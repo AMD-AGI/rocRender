@@ -48,6 +48,11 @@ subdir('winsys/sw/wrapper')
 if with_platform_haiku
   subdir('winsys/sw/hgl')
 endif
+if with_gallium_instinct
+  subdir('drivers/instinct')
+else
+  driver_instinct = declare_dependency()
+endif
 if with_gallium_softpipe
   subdir('drivers/softpipe')
 else
@@ -68,6 +73,12 @@ elif with_gallium_softpipe
   driver_swrast = driver_softpipe
 else
   driver_swrast = declare_dependency()
+endif
+
+if with_gallium_instinct
+  driver_swrast = declare_dependency(
+    dependencies : [driver_swrast, driver_instinct],
+  )
 endif
 
 if with_gallium_asahi

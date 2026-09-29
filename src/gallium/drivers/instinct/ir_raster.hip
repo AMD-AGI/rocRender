@@ -1,0 +1,400 @@
+enum {
+   IR_RASTER_ERROR_CLIP = 1,
+   IR_RASTER_ERROR_RANGE = 2,
+   IR_RASTER_ERROR_INDEX = 4,
+   IR_RASTER_ERROR_STATE = 8,
+};
+
+enum {
+   IR_RASTER_INTERP_SMOOTH = 0,
+   IR_RASTER_INTERP_FLAT = 1,
+   IR_RASTER_INTERP_LINEAR = 2,
+};
+
+struct ir_raster_state {
+   unsigned width, height, color_stride, depth_stride;
+   unsigned vertex_count, triangle_count, position_slot, color_slot;
+   float viewport_scale[3], viewport_translate[3];
+   unsigned color_bgra, color_mask, depth_format, depth_func;
+   unsigned depth_test, depth_write, cull_face, front_ccw;
+   unsigned flatshade_first, clip_halfz, scissor_enable, reserved;
+   unsigned scissor_minx, scissor_miny, scissor_maxx, scissor_maxy;
+   unsigned active_inputs[2];
+   unsigned interpolation[64];
+};
+
+extern "C" __global__ void
+ir_vertex_kernel(const float4 *attrs, float4 *outputs,
+                 const unsigned char *const *ubos, unsigned count,
+                 const unsigned *ids, unsigned instance_id, unsigned *error)
+{
+   unsigned v = blockIdx.x * blockDim.x + threadIdx.x;
+   if (v >= count)
+      return;
+
+   float4 out[64] = {};
+   unsigned vertex_id = ids ? ids[v] : v;
+   if (!ir_vs(attrs + (size_t)v * 64, out, ubos, vertex_id, instance_id))
+      atomicOr(error, IR_RASTER_ERROR_STATE);
+
+   for (unsigned slot = 0; slot < 64; slot++)
+      outputs[(size_t)v * 64 + slot] = out[slot];
+}
+
+template <typename T>
+__device__ void
+ir_swap(T &a, T &b)
+{
+   T tmp = a;
+   a = b;
+   b = tmp;
+}
+
+__device__ unsigned
+ir_clip_code(float4 p, unsigned halfz)
+{
+   if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z) || !isfinite(p.w))
+      return 64;
+
+   unsigned code = 0;
+   if (p.x < -p.w)
+      code |= 1u;
+   if (p.x > p.w)
+      code |= 2u;
+   if (p.y < -p.w)
+      code |= 4u;
+   if (p.y > p.w)
+      code |= 8u;
+   if (p.z < (halfz ? 0.f : -p.w))
+      code |= 16u;
+   if (p.z > p.w)
+      code |= 32u;
+   return code;
+}
+
+__device__ long long
+ir_edge(int ax, int ay, int bx, int by, int px, int py)
+{
+   return ((long long)bx - ax) * ((long long)py - ay) -
+          ((long long)by - ay) * ((long long)px - ax);
+}
+
+__device__ bool
+ir_top_left(int ax, int ay, int bx, int by)
+{
+   return by < ay || (by == ay && bx > ax);
+}
+
+__device__ bool
+ir_edge_covers(long long edge, int ax, int ay, int bx, int by)
+{
+   return edge > 0 || (edge == 0 && ir_top_left(ax, ay, bx, by));
+}
+
+__device__ bool
+ir_depth_compare(float a, float b, unsigned func)
+{
+   switch (func) {
+   case 0:
+      return false;
+   case 1:
+      return a < b;
+   case 2:
+      return a == b;
+   case 3:
+      return a <= b;
+   case 4:
+      return a > b;
+   case 5:
+      return a != b;
+   case 6:
+      return a >= b;
+   case 7:
+      return true;
+   default:
+      return false;
+   }
+}
+
+__device__ unsigned
+ir_depth_bytes(unsigned fmt)
+{
+   return fmt == 3 ? 2 : fmt == 4 ? 8 : 4;
+}
+
+__device__ float
+ir_load_depth(const unsigned char *p, unsigned fmt)
+{
+   if (fmt == 1)
+      return (*(const unsigned *)p & 0xffffffu) * (1.f / 16777215.f);
+   if (fmt == 2 || fmt == 4)
+      return *(const float *)p;
+   return *(const unsigned short *)p * (1.f / 65535.f);
+}
+
+__device__ float
+ir_quantize_depth(float z, unsigned fmt)
+{
+   z = fminf(fmaxf(z, 0.f), 1.f);
+   if (fmt == 1)
+      return (float)__float2uint_rn(z * 16777215.f) * (1.f / 16777215.f);
+   if (fmt == 3)
+      return (float)__float2uint_rn(z * 65535.f) * (1.f / 65535.f);
+   return z;
+}
+
+__device__ void
+ir_store_depth(unsigned char *p, unsigned fmt, float z)
+{
+   if (fmt == 1) {
+      unsigned old = *(unsigned *)p;
+      unsigned z24 = __float2uint_rn(z * 16777215.f) & 0xffffffu;
+      *(unsigned *)p = (old & 0xff000000u) | z24;
+   } else if (fmt == 2 || fmt == 4) {
+      *(float *)p = z;
+   } else {
+      *(unsigned short *)p = (unsigned short)__float2uint_rn(z * 65535.f);
+   }
+}
+
+__device__ unsigned
+ir_unorm8(float x)
+{
+   return __float2uint_rn(fminf(fmaxf(x, 0.f), 1.f) * 255.f);
+}
+
+__device__ unsigned
+ir_pack_color(float4 c, unsigned bgra)
+{
+   unsigned r = ir_unorm8(c.x);
+   unsigned g = ir_unorm8(c.y);
+   unsigned b = ir_unorm8(c.z);
+   unsigned a = ir_unorm8(c.w);
+   if (bgra)
+      return b | (g << 8) | (r << 16) | (a << 24);
+   return r | (g << 8) | (b << 16) | (a << 24);
+}
+
+__device__ unsigned
+ir_color_write_mask(unsigned color_mask, unsigned bgra)
+{
+   unsigned mask = 0;
+   if (color_mask & 1)
+      mask |= bgra ? 0x00ff0000u : 0x000000ffu;
+   if (color_mask & 2)
+      mask |= 0x0000ff00u;
+   if (color_mask & 4)
+      mask |= bgra ? 0x000000ffu : 0x00ff0000u;
+   if (color_mask & 8)
+      mask |= 0xff000000u;
+   return mask;
+}
+
+__device__ bool
+ir_state_valid(const ir_raster_state &state)
+{
+   if (state.position_slot >= 64 || state.color_slot >= 64 ||
+       state.depth_format > 4 || state.depth_func > 7)
+      return false;
+
+   for (unsigned slot = 0; slot < 64; slot++) {
+      bool active = state.active_inputs[slot / 32] & (1u << (slot % 32));
+      if (active && state.interpolation[slot] > IR_RASTER_INTERP_LINEAR)
+         return false;
+   }
+   return true;
+}
+
+extern "C" __global__ void
+ir_raster_kernel(const float4 *vertices, const unsigned *indices,
+                 const unsigned char *const *ubos, unsigned char *color,
+                 unsigned char *depth, ir_raster_state state, unsigned *error)
+{
+   unsigned x = blockIdx.x * 16 + threadIdx.x % 16;
+   unsigned y = blockIdx.y * 16 + threadIdx.x / 16;
+   if (x >= state.width || y >= state.height)
+      return;
+
+   if (!ir_state_valid(state)) {
+      atomicOr(error, IR_RASTER_ERROR_STATE);
+      return;
+   }
+
+   if (state.scissor_enable &&
+       (x < state.scissor_minx || y < state.scissor_miny ||
+        x >= state.scissor_maxx || y >= state.scissor_maxy))
+      return;
+
+   if (state.width > 32768 || state.height > 32768) {
+      atomicOr(error, IR_RASTER_ERROR_RANGE);
+      return;
+   }
+
+   unsigned *color_ptr = nullptr;
+   if (color)
+      color_ptr =
+          (unsigned *)(color + y * (size_t)state.color_stride + x * 4);
+
+   unsigned char *depth_ptr = nullptr;
+   if (depth && state.depth_format)
+      depth_ptr = depth + y * (size_t)state.depth_stride +
+                  x * (size_t)ir_depth_bytes(state.depth_format);
+
+   unsigned dst = color_ptr ? *color_ptr : 0;
+   float dst_z =
+       depth_ptr ? ir_load_depth(depth_ptr, state.depth_format) : 1.f;
+   bool color_dirty = false;
+   bool depth_dirty = false;
+
+   for (unsigned t = 0; t < state.triangle_count; t++) {
+      size_t first = (size_t)t * 3;
+      unsigned ids[3] = { indices[first], indices[first + 1],
+                          indices[first + 2] };
+      if (ids[0] >= state.vertex_count || ids[1] >= state.vertex_count ||
+          ids[2] >= state.vertex_count) {
+         atomicOr(error, IR_RASTER_ERROR_INDEX);
+         continue;
+      }
+
+      unsigned provoking = ids[state.flatshade_first ? 0 : 2];
+      float4 p[3];
+      unsigned codes[3];
+      for (unsigned j = 0; j < 3; j++) {
+         p[j] = vertices[(size_t)ids[j] * 64 + state.position_slot];
+         codes[j] = ir_clip_code(p[j], state.clip_halfz);
+      }
+
+      unsigned any_code = codes[0] | codes[1] | codes[2];
+      if (any_code & 64) {
+         atomicOr(error, IR_RASTER_ERROR_RANGE);
+         continue;
+      }
+      if (codes[0] & codes[1] & codes[2])
+         continue;
+      if (any_code || p[0].w <= 0 || p[1].w <= 0 || p[2].w <= 0) {
+         atomicOr(error, IR_RASTER_ERROR_CLIP);
+         continue;
+      }
+
+      float sx[3], sy[3], sz[3], iw[3];
+      int ix[3], iy[3];
+      bool out_of_range = false;
+      for (unsigned j = 0; j < 3; j++) {
+         iw[j] = 1.f / p[j].w;
+         sx[j] = p[j].x * iw[j] * state.viewport_scale[0] +
+                 state.viewport_translate[0];
+         sy[j] = p[j].y * iw[j] * state.viewport_scale[1] +
+                 state.viewport_translate[1];
+         sz[j] = p[j].z * iw[j] * state.viewport_scale[2] +
+                 state.viewport_translate[2];
+         if (!isfinite(sx[j]) || !isfinite(sy[j]) || !isfinite(sz[j]) ||
+             fabsf(sx[j]) > 1048576.f || fabsf(sy[j]) > 1048576.f) {
+            out_of_range = true;
+            break;
+         }
+         ix[j] = __float2int_rn(sx[j] * 256.f);
+         iy[j] = __float2int_rn(sy[j] * 256.f);
+      }
+      if (out_of_range) {
+         atomicOr(error, IR_RASTER_ERROR_RANGE);
+         continue;
+      }
+
+      long long area = ir_edge(ix[0], iy[0], ix[1], iy[1], ix[2], iy[2]);
+      if (!area)
+         continue;
+
+      bool front = (area > 0) == (state.front_ccw != 0);
+      if ((front && (state.cull_face & 1)) ||
+          (!front && (state.cull_face & 2)))
+         continue;
+
+      if (area < 0) {
+         ir_swap(ids[1], ids[2]);
+         ir_swap(ix[1], ix[2]);
+         ir_swap(iy[1], iy[2]);
+         ir_swap(sx[1], sx[2]);
+         ir_swap(sy[1], sy[2]);
+         ir_swap(sz[1], sz[2]);
+         ir_swap(iw[1], iw[2]);
+      }
+
+      int px = x * 256 + 128;
+      int py = y * 256 + 128;
+      long long e0 = ir_edge(ix[1], iy[1], ix[2], iy[2], px, py);
+      long long e1 = ir_edge(ix[2], iy[2], ix[0], iy[0], px, py);
+      long long e2 = ir_edge(ix[0], iy[0], ix[1], iy[1], px, py);
+      if (!ir_edge_covers(e0, ix[1], iy[1], ix[2], iy[2]) ||
+          !ir_edge_covers(e1, ix[2], iy[2], ix[0], iy[0]) ||
+          !ir_edge_covers(e2, ix[0], iy[0], ix[1], iy[1]))
+         continue;
+
+      float fx = x + .5f;
+      float fy = y + .5f;
+      float denom = (sx[1] - sx[0]) * (sy[2] - sy[0]) -
+                    (sy[1] - sy[0]) * (sx[2] - sx[0]);
+      if (denom == 0.f)
+         continue;
+
+      float b0 =
+          ((sx[2] - sx[1]) * (fy - sy[1]) - (sy[2] - sy[1]) * (fx - sx[1])) /
+          denom;
+      float b1 =
+          ((sx[0] - sx[2]) * (fy - sy[2]) - (sy[0] - sy[2]) * (fx - sx[2])) /
+          denom;
+      float b2 = 1.f - b0 - b1;
+      float z = ir_quantize_depth(b0 * sz[0] + b1 * sz[1] + b2 * sz[2],
+                                  state.depth_format);
+      if (depth_ptr && state.depth_test &&
+          !ir_depth_compare(z, dst_z, state.depth_func))
+         continue;
+
+      float reciprocal_w = b0 * iw[0] + b1 * iw[1] + b2 * iw[2];
+      float4 input[64] = {};
+      float4 output[64] = {};
+      for (unsigned slot = 0; slot < 64; slot++) {
+         if (!(state.active_inputs[slot / 32] & (1u << (slot % 32))))
+            continue;
+
+         if (state.interpolation[slot] == IR_RASTER_INTERP_FLAT) {
+            input[slot] = vertices[(size_t)provoking * 64 + slot];
+            continue;
+         }
+
+         float4 a = vertices[(size_t)ids[0] * 64 + slot];
+         float4 b = vertices[(size_t)ids[1] * 64 + slot];
+         float4 c = vertices[(size_t)ids[2] * 64 + slot];
+         float w0 = b0, w1 = b1, w2 = b2;
+         if (state.interpolation[slot] == IR_RASTER_INTERP_SMOOTH) {
+            w0 *= iw[0] / reciprocal_w;
+            w1 *= iw[1] / reciprocal_w;
+            w2 *= iw[2] / reciprocal_w;
+         }
+         input[slot] = make_float4(
+             a.x * w0 + b.x * w1 + c.x * w2, a.y * w0 + b.y * w1 + c.y * w2,
+             a.z * w0 + b.z * w1 + c.z * w2, a.w * w0 + b.w * w1 + c.w * w2);
+      }
+      input[state.position_slot] = make_float4(fx, fy, z, reciprocal_w);
+
+      if (!ir_fs(input, output, ubos, 0, 0))
+         continue;
+
+      if (color_ptr) {
+         unsigned value =
+             ir_pack_color(output[state.color_slot], state.color_bgra);
+         unsigned mask =
+             ir_color_write_mask(state.color_mask, state.color_bgra);
+         dst = (dst & ~mask) | (value & mask);
+         color_dirty = true;
+      }
+      if (depth_ptr && state.depth_test && state.depth_write) {
+         dst_z = z;
+         depth_dirty = true;
+      }
+   }
+
+   if (color_ptr && color_dirty)
+      *color_ptr = dst;
+   if (depth_ptr && depth_dirty)
+      ir_store_depth(depth_ptr, state.depth_format, dst_z);
+}

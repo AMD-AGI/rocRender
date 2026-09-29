@@ -1,0 +1,67 @@
+Instinct
+========
+
+Instinct is an experimental Gallium driver for AMD Instinct MI355X (gfx950).
+It uses HIP compute kernels for rendering and compiles NIR shaders through
+hipRTC. Fixed kernels are maintained as ``.hip`` source files; Mesa's build
+embeds them in generated headers so installed drivers need no source files. It is not conformant and is not ready to run MuJoCo or Genesis scenes.
+The current implementation supports clears, readback and a limited untextured
+triangle pipeline. Unsupported rendering operations fail explicitly.
+
+Build and install
+-----------------
+
+Build with Mesa's normal Meson workflow. ROCm's HIP runtime and hipRTC are
+loaded at runtime; LLVM and the ROCm development headers are not needed to
+build this driver. The runtime libraries must be discoverable by the dynamic
+loader, and the user must have access to ``/dev/kfd`` and the GPU render nodes.
+
+Use a private prefix and GLVND vendor name to avoid replacing system Mesa::
+
+   prefix="$HOME/.local/opt/mesa-instinct"
+   meson setup build-instinct --prefix="$prefix" --libdir=lib \
+     -Dgallium-drivers=instinct -Dvulkan-drivers= \
+     -Degl=enabled -Dgbm=enabled -Dglvnd=enabled \
+     -Dglvnd-vendor-name=instinct -Dglx=disabled \
+     -Dplatforms=x11,wayland -Dllvm=disabled \
+     -Dgallium-rusticl=false -Dgallium-va=disabled
+   meson compile -C build-instinct
+   meson install -C build-instinct
+
+Select the installed EGL vendor for one application process::
+
+   export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+   export __EGL_VENDOR_LIBRARY_FILENAMES="$prefix/share/glvnd/egl_vendor.d/50_instinct.json"
+   export LIBGL_ALWAYS_SOFTWARE=1
+   export GALLIUM_DRIVER=instinct
+
+``LIBGL_ALWAYS_SOFTWARE`` selects Mesa's software-loader path; rendering still
+executes HIP kernels on the GPU. ``HIP_VISIBLE_DEVICES`` selects the HIP device.
+The driver reuses an already loaded HIP runtime, including one loaded by
+PyTorch, rather than loading a second copy.
+
+Python applications
+-------------------
+
+Applications use their existing OpenGL renderer and system GLVND libraries;
+there is no replacement Python renderer package or ``libOpenGL`` symlink.
+Set ``MUJOCO_GL=egl`` for MuJoCo or ``PYOPENGL_PLATFORM=egl`` for PyOpenGL-based
+applications before importing them. These settings select the intended loading
+path, but do not imply that their rendering features are implemented.
+
+The private-prefix GLVND path has been tested with PyOpenGL: EGL initialization,
+color clear/readback and an interpolated triangle use the instinct driver.
+The same checks also pass after importing ROCm PyTorch, with exactly one HIP
+runtime loaded; this does not establish GL tensor-memory interop.
+The existing piglit ``gl-1.0-scissor-clear``, ``gl-1.0-scissor-depth-clear``,
+``depthrange-clear`` and ``dlist-clear`` tests are the initial regression checks.
+Run them with ``PIGLIT_PLATFORM=surfaceless_egl PIGLIT_NO_WINDOW=1``.
+
+Current limitations
+-------------------
+
+Vertex attributes are staged and converted on the CPU. Vertex and fragment
+shaders and rasterization execute on the GPU, but draws synchronize individually
+and each tile walks all submitted triangles. Texture sampling, partial clipping,
+blending/stencil draws, MSAA and the deferred frame architecture remain pending.
+Neither a GL version string nor the initial tests establish conformance.

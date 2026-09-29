@@ -1,0 +1,1780 @@
+/*
+ * Experimental HIP-backed Gallium driver.
+ *
+ * Unsupported shader, raster and resource state fails explicitly through
+ * ir_reject() instead of rendering something wrong.  Clears are recorded and
+ * replayed at flush time; draws run the generated vertex kernel and the fixed
+ * raster kernel (ir_raster.hip) synchronously.
+ */
+
+#include "ir_public.h"
+#include "ir_hip.h"
+#include "ir_nir.h"
+#include "ir_raster.h"
+#include "ir_raster_source.h"
+
+#include "compiler/nir/nir.h"
+#include "pipe/p_context.h"
+#include "pipe/p_screen.h"
+#include "util/format/u_format.h"
+#include "util/macros.h"
+#include "util/ralloc.h"
+#include "util/u_framebuffer.h"
+#include "util/u_helpers.h"
+#include "util/u_inlines.h"
+#include "util/u_math.h"
+#include "util/u_memory.h"
+#include "util/u_pack_color.h"
+#include "util/u_screen.h"
+#include "util/u_surface.h"
+#include "util/u_transfer.h"
+#include "util/u_upload_mgr.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define IR_MAX_SLOTS IR_RASTER_SLOTS
+#define IR_MAX_CONST_BUFFERS 16
+
+/* Only the vertex and fragment stages exist. */
+enum ir_stage {
+   IR_STAGE_VERTEX,
+   IR_STAGE_FRAGMENT,
+   IR_NUM_STAGES,
+};
+
+struct ir_screen {
+   struct pipe_screen base;
+   struct ir_hip *hip;
+};
+
+/* Device memory laid out as levels of (layers x rows x stride) bytes. */
+struct ir_resource {
+   struct pipe_resource base;
+   void *device;
+   size_t size;
+   size_t offset[PIPE_MAX_TEXTURE_LEVELS];
+   unsigned stride[PIPE_MAX_TEXTURE_LEVELS];
+   unsigned layer[PIPE_MAX_TEXTURE_LEVELS];
+};
+
+/* A recorded clear, replayed by ir_flush(). */
+struct ir_clear {
+   struct pipe_resource *resource;
+   unsigned level;
+   struct pipe_box box;
+   uint8_t value[16];
+   uint8_t mask[16];
+};
+
+struct ir_shader {
+   nir_shader *nir;
+   char *source;
+   unsigned input_slot[IR_MAX_SLOTS];
+   uint64_t inputs;
+};
+
+struct ir_elements {
+   unsigned count;
+   struct pipe_vertex_element element[PIPE_MAX_ATTRIBS];
+};
+
+/* A compiled vertex/fragment shader pair. */
+struct ir_program {
+   struct ir_shader *vs;
+   struct ir_shader *fs;
+   struct ir_hip_module *module;
+   struct ir_program *next;
+};
+
+struct ir_context {
+   struct pipe_context base;
+
+   struct ir_shader *vs;
+   struct ir_shader *fs;
+   struct ir_elements *elements;
+
+   struct pipe_vertex_buffer vb[PIPE_MAX_ATTRIBS];
+   unsigned num_vb;
+   struct pipe_constant_buffer cb[IR_NUM_STAGES][IR_MAX_CONST_BUFFERS];
+
+   struct pipe_viewport_state viewport;
+   struct pipe_scissor_state scissor;
+   struct pipe_rasterizer_state rasterizer;
+   struct pipe_depth_stencil_alpha_state dsa;
+   struct pipe_blend_state blend;
+   struct pipe_framebuffer_state fb;
+
+   struct ir_program *programs;
+
+   struct ir_clear *commands;
+   unsigned num_commands;
+   unsigned max_commands;
+   bool failed;
+};
+
+struct ir_transfer {
+   struct pipe_transfer base;
+   void *data;    /* pinned host staging memory */
+};
+
+struct pipe_fence_handle {
+   struct pipe_reference reference;
+   struct ir_hip_event *event;
+};
+
+/* Host and device allocations owned by one draw range. */
+struct ir_draw {
+   unsigned vertex_count;
+   unsigned triangle_count;
+   uint32_t *vertex_ids;
+   uint32_t *indices;
+   float *attrs;
+   void *vb_host[PIPE_MAX_ATTRIBS];
+   void *user_ubo[IR_NUM_STAGES][IR_MAX_CONST_BUFFERS];
+   const void *ubo_table[IR_NUM_STAGES][IR_MAX_CONST_BUFFERS];
+   void *dev_ubos[IR_NUM_STAGES];
+   void *dev_indices;
+   void *dev_ids;
+   void *dev_outputs;
+   void *dev_error;
+};
+
+static inline struct ir_screen *
+ir_screen(struct pipe_screen *pscreen)
+{
+   return (struct ir_screen *)pscreen;
+}
+
+static inline struct ir_context *
+ir_context(struct pipe_context *pipe)
+{
+   return (struct ir_context *)pipe;
+}
+
+static inline struct ir_resource *
+ir_resource(struct pipe_resource *pres)
+{
+   return (struct ir_resource *)pres;
+}
+
+static inline struct ir_transfer *
+ir_transfer(struct pipe_transfer *ptrans)
+{
+   return (struct ir_transfer *)ptrans;
+}
+
+static inline struct ir_hip *
+ir_device(struct pipe_context *pipe)
+{
+   return ir_screen(pipe->screen)->hip;
+}
+
+static NORETURN void
+ir_reject(const char *what)
+{
+   fprintf(stderr, "instinct: %s is not implemented\n", what);
+   abort();
+}
+
+/* Bytes per element; buffers are addressed in bytes. */
+static unsigned
+ir_bytes_per_element(const struct pipe_resource *pres)
+{
+   if (pres->target == PIPE_BUFFER)
+      return 1;
+   return util_format_get_blocksize(pres->format);
+}
+
+static size_t
+ir_resource_offset(const struct ir_resource *res, unsigned level,
+                   unsigned x, unsigned y, unsigned z)
+{
+   return res->offset[level] + (size_t)z * res->layer[level] +
+          (size_t)y * res->stride[level] +
+          (size_t)x * ir_bytes_per_element(&res->base);
+}
+
+static enum ir_stage
+ir_stage_index(mesa_shader_stage stage)
+{
+   return stage == MESA_SHADER_FRAGMENT ? IR_STAGE_FRAGMENT : IR_STAGE_VERTEX;
+}
+
+/*
+ * Screen
+ */
+
+static const char *
+ir_get_name(struct pipe_screen *pscreen)
+{
+   return "instinct (HIP gfx950, experimental)";
+}
+
+static const char *
+ir_get_vendor(struct pipe_screen *pscreen)
+{
+   return "Mesa";
+}
+
+static const char *
+ir_get_device_vendor(struct pipe_screen *pscreen)
+{
+   return "AMD";
+}
+
+static int
+ir_get_screen_fd(struct pipe_screen *pscreen)
+{
+   return -1;
+}
+
+static bool
+ir_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
+                       enum pipe_texture_target target, unsigned sample_count,
+                       unsigned storage_sample_count, unsigned bindings)
+{
+   if (sample_count > 1 || storage_sample_count > 1)
+      return false;
+
+   if (target == PIPE_BUFFER)
+      return true;
+
+   if (target != PIPE_TEXTURE_1D && target != PIPE_TEXTURE_2D &&
+       target != PIPE_TEXTURE_RECT)
+      return false;
+
+   switch (format) {
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_R8G8B8X8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8X8_UNORM:
+   case PIPE_FORMAT_B5G6R5_UNORM:
+   case PIPE_FORMAT_Z16_UNORM:
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+   case PIPE_FORMAT_Z24X8_UNORM:
+   case PIPE_FORMAT_Z32_FLOAT:
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+   case PIPE_FORMAT_S8_UINT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static struct pipe_resource *
+ir_resource_create(struct pipe_screen *pscreen,
+                   const struct pipe_resource *templ)
+{
+   struct ir_resource *res;
+   unsigned bpp;
+   uint64_t size = 0;
+
+   if (templ->last_level >= PIPE_MAX_TEXTURE_LEVELS ||
+       !ir_is_format_supported(pscreen, templ->format, templ->target,
+                               templ->nr_samples, templ->nr_storage_samples,
+                               templ->bind))
+      return NULL;
+
+   res = CALLOC_STRUCT(ir_resource);
+   if (!res)
+      return NULL;
+
+   res->base = *templ;
+   res->base.screen = pscreen;
+   pipe_reference_init(&res->base.reference, 1);
+
+   bpp = ir_bytes_per_element(templ);
+   for (unsigned l = 0; l <= templ->last_level; l++) {
+      uint64_t stride = align64((uint64_t)u_minify(templ->width0, l) * bpp, 64);
+      uint64_t layer = stride * MAX2(1, u_minify(templ->height0, l));
+      uint64_t layers = MAX2(templ->array_size, u_minify(templ->depth0, l));
+
+      /* Strides are stored as 32 bits. */
+      if (stride > UINT32_MAX || layer > UINT32_MAX)
+         goto fail;
+
+      res->offset[l] = size;
+      res->stride[l] = stride;
+      res->layer[l] = layer;
+      if (layers && layer > (SIZE_MAX - size) / layers)
+         goto fail;
+      size += layer * layers;
+   }
+   res->size = size;
+
+   res->device = ir_hip_alloc(ir_screen(pscreen)->hip, res->size);
+   if (!res->device)
+      goto fail;
+
+   return &res->base;
+
+fail:
+   FREE(res);
+   return NULL;
+}
+
+static void
+ir_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *pres)
+{
+   struct ir_resource *res = ir_resource(pres);
+
+   ir_hip_free(ir_screen(pscreen)->hip, res->device);
+   FREE(res);
+}
+
+static void
+ir_fence_reference(struct pipe_screen *pscreen,
+                   struct pipe_fence_handle **ptr,
+                   struct pipe_fence_handle *fence)
+{
+   struct pipe_fence_handle *old = *ptr;
+
+   if (pipe_reference(old ? &old->reference : NULL,
+                      fence ? &fence->reference : NULL)) {
+      ir_hip_event_destroy(old->event);
+      FREE(old);
+   }
+   *ptr = fence;
+}
+
+static bool
+ir_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
+                struct pipe_fence_handle *fence, uint64_t timeout)
+{
+   return !fence || ir_hip_event_wait(fence->event, timeout);
+}
+
+static void
+ir_flush_frontbuffer(struct pipe_screen *pscreen, struct pipe_context *pipe,
+                     struct pipe_resource *pres, unsigned level, unsigned layer,
+                     void *winsys_drawable_handle, unsigned nboxes,
+                     struct pipe_box *sub_box)
+{
+   if (pipe)
+      pipe->flush(pipe, NULL, 0);
+   ir_hip_synchronize(ir_screen(pscreen)->hip);
+}
+
+static void
+ir_screen_destroy(struct pipe_screen *pscreen)
+{
+   ir_hip_destroy(ir_screen(pscreen)->hip);
+   FREE(pscreen);
+}
+
+/*
+ * Flush and clears
+ */
+
+static void
+ir_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
+         unsigned flags)
+{
+   struct ir_context *ctx = ir_context(pipe);
+
+   for (unsigned i = 0; i < ctx->num_commands; i++) {
+      struct ir_clear *cmd = &ctx->commands[i];
+      struct ir_resource *res = ir_resource(cmd->resource);
+
+      if (!ir_hip_clear(ir_device(pipe),
+                        (uint8_t *)res->device + res->offset[cmd->level],
+                        res->stride[cmd->level], res->layer[cmd->level],
+                        cmd->box.x, cmd->box.y, cmd->box.z,
+                        cmd->box.width, cmd->box.height, cmd->box.depth,
+                        ir_bytes_per_element(&res->base),
+                        cmd->value, cmd->mask))
+         ctx->failed = true;
+
+      pipe_resource_reference(&cmd->resource, NULL);
+   }
+   ctx->num_commands = 0;
+
+   if (fence) {
+      struct pipe_fence_handle *f = CALLOC_STRUCT(pipe_fence_handle);
+
+      if (f) {
+         pipe_reference_init(&f->reference, 1);
+         f->event = ir_hip_event_record(ir_device(pipe));
+         if (!f->event) {
+            FREE(f);
+            f = NULL;
+         }
+      }
+      if (!f)
+         ctx->failed = true;
+
+      ir_fence_reference(pipe->screen, fence, f);
+      /* *fence holds its own reference now. */
+      if (f)
+         ir_fence_reference(pipe->screen, &f, NULL);
+   }
+
+   if (ctx->failed)
+      ir_reject("HIP submission failure");
+}
+
+static void
+ir_record_clear(struct pipe_context *pipe, struct pipe_resource *pres,
+                unsigned level, const struct pipe_box *box,
+                const void *value, const void *mask)
+{
+   struct ir_context *ctx = ir_context(pipe);
+   struct ir_clear *cmd;
+   unsigned bytes;
+
+   if (!pres || box->width <= 0 || box->height <= 0 || box->depth <= 0)
+      return;
+
+   if (ctx->num_commands == ctx->max_commands) {
+      unsigned max = MAX2(ctx->max_commands * 2, 64);
+      struct ir_clear *commands =
+         REALLOC(ctx->commands, ctx->max_commands * sizeof(*commands),
+                 max * sizeof(*commands));
+
+      if (!commands)
+         ir_reject("command allocation failure");
+      ctx->commands = commands;
+      ctx->max_commands = max;
+   }
+
+   cmd = &ctx->commands[ctx->num_commands++];
+   memset(cmd, 0, sizeof(*cmd));
+   pipe_resource_reference(&cmd->resource, pres);
+   cmd->level = level;
+   cmd->box = *box;
+
+   bytes = ir_bytes_per_element(pres);
+   memcpy(cmd->value, value, bytes);
+   if (mask)
+      memcpy(cmd->mask, mask, bytes);
+   else
+      memset(cmd->mask, 0xff, bytes);
+}
+
+/*
+ * Bits of a packed depth/stencil value that a clear touches.  A float depth
+ * value uses every bit, not just the representation of 1.0.
+ */
+static uint64_t
+ir_zs_clear_mask(enum pipe_format format, unsigned buffers,
+                 uint8_t stencil_mask)
+{
+   uint64_t mask = 0;
+
+   if (buffers & PIPE_CLEAR_DEPTH) {
+      mask |= util_pack64_z_stencil(format, 1.0, 0);
+      if (format == PIPE_FORMAT_Z32_FLOAT ||
+          format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+         mask |= UINT32_MAX;
+   }
+   if (buffers & PIPE_CLEAR_STENCIL)
+      mask |= util_pack64_z_stencil(format, 0.0, stencil_mask);
+
+   return mask;
+}
+
+static void
+ir_clear_render_target(struct pipe_context *pipe, struct pipe_surface *surf,
+                       const union pipe_color_union *color,
+                       unsigned dstx, unsigned dsty,
+                       unsigned width, unsigned height, bool render_condition)
+{
+   union util_color packed;
+   struct pipe_box box = {
+      .x = dstx,
+      .y = dsty,
+      .z = surf->first_layer,
+      .width = width,
+      .height = height,
+      .depth = surf->last_layer - surf->first_layer + 1,
+   };
+
+   util_pack_color_union(surf->format, &packed, color);
+   ir_record_clear(pipe, surf->texture, surf->level, &box, &packed, NULL);
+}
+
+static void
+ir_clear_depth_stencil(struct pipe_context *pipe, struct pipe_surface *surf,
+                       unsigned clear_flags, double depth, unsigned stencil,
+                       unsigned dstx, unsigned dsty,
+                       unsigned width, unsigned height, bool render_condition)
+{
+   uint64_t value = util_pack64_z_stencil(surf->format, depth, stencil);
+   uint64_t mask = ir_zs_clear_mask(surf->format, clear_flags, 0xff);
+   struct pipe_box box = {
+      .x = dstx,
+      .y = dsty,
+      .z = surf->first_layer,
+      .width = width,
+      .height = height,
+      .depth = surf->last_layer - surf->first_layer + 1,
+   };
+
+   ir_record_clear(pipe, surf->texture, surf->level, &box, &value, &mask);
+}
+
+static void
+ir_clear(struct pipe_context *pipe, unsigned buffers, uint32_t color_mask,
+         uint8_t stencil_mask, const struct pipe_scissor_state *scissor,
+         const union pipe_color_union *color, double depth, unsigned stencil)
+{
+   struct ir_context *ctx = ir_context(pipe);
+   unsigned minx = scissor ? scissor->minx : 0;
+   unsigned miny = scissor ? scissor->miny : 0;
+   unsigned maxx = scissor ? MIN2(scissor->maxx, ctx->fb.width) : ctx->fb.width;
+   unsigned maxy = scissor ? MIN2(scissor->maxy, ctx->fb.height) : ctx->fb.height;
+
+   if (minx >= maxx || miny >= maxy)
+      return;
+
+   for (unsigned i = 0; i < ctx->fb.nr_cbufs; i++) {
+      struct pipe_surface *surf = &ctx->fb.cbufs[i];
+      union util_color packed, mask;
+      union pipe_color_union selected = {0};
+      struct pipe_box box = {
+         .x = minx,
+         .y = miny,
+         .z = surf->first_layer,
+         .width = maxx - minx,
+         .height = maxy - miny,
+         .depth = 1,
+      };
+
+      if (!(buffers & (PIPE_CLEAR_COLOR0 << i)) || !surf->texture)
+         continue;
+
+      /* Per-channel write mask, as all-ones/all-zeros in the packed format. */
+      for (unsigned c = 0; c < 4; c++)
+         selected.f[c] = (color_mask >> (4 * i + c)) & 1 ? 1.0f : 0.0f;
+      util_pack_color_union(surf->format, &packed, color);
+      util_pack_color_union(surf->format, &mask, &selected);
+      ir_record_clear(pipe, surf->texture, surf->level, &box, &packed, &mask);
+   }
+
+   if ((buffers & PIPE_CLEAR_DEPTHSTENCIL) && ctx->fb.zsbuf.texture) {
+      struct pipe_surface *surf = &ctx->fb.zsbuf;
+      uint64_t value = util_pack64_z_stencil(surf->format, depth, stencil);
+      uint64_t mask = ir_zs_clear_mask(surf->format, buffers, stencil_mask);
+      struct pipe_box box = {
+         .x = minx,
+         .y = miny,
+         .z = surf->first_layer,
+         .width = maxx - minx,
+         .height = maxy - miny,
+         .depth = 1,
+      };
+
+      ir_record_clear(pipe, surf->texture, surf->level, &box, &value, &mask);
+   }
+}
+
+/*
+ * Transfers
+ */
+
+/*
+ * Unmap uploads the whole mapped box, so the staging copy must hold the
+ * current contents unless the caller promises to overwrite them.  Skipping
+ * this for write-only maps clobbers the bytes the caller did not touch with
+ * uninitialized pinned memory.
+ */
+static bool
+ir_map_needs_readback(unsigned usage)
+{
+   if (usage & PIPE_MAP_READ)
+      return true;
+
+   return (usage & PIPE_MAP_WRITE) &&
+          !(usage & (PIPE_MAP_DISCARD_RANGE |
+                     PIPE_MAP_DISCARD_WHOLE_RESOURCE));
+}
+
+static void *
+ir_transfer_map(struct pipe_context *pipe, struct pipe_resource *pres,
+                unsigned level, unsigned usage, const struct pipe_box *box,
+                struct pipe_transfer **out_transfer)
+{
+   struct ir_resource *res = ir_resource(pres);
+   struct ir_transfer *trans;
+   unsigned bpp = ir_bytes_per_element(pres);
+
+   ir_flush(pipe, NULL, 0);
+   if (!ir_hip_synchronize(ir_device(pipe)))
+      return NULL;
+
+   trans = CALLOC_STRUCT(ir_transfer);
+   if (!trans)
+      return NULL;
+
+   pipe_resource_reference(&trans->base.resource, pres);
+   trans->base.level = level;
+   trans->base.usage = usage;
+   trans->base.box = *box;
+   trans->base.stride = box->width * bpp;
+   trans->base.layer_stride = (size_t)trans->base.stride * box->height;
+
+   trans->data = ir_hip_alloc_pinned(ir_device(pipe),
+                                     trans->base.layer_stride * box->depth);
+   if (!trans->data) {
+      pipe_resource_reference(&trans->base.resource, NULL);
+      FREE(trans);
+      return NULL;
+   }
+
+   if (ir_map_needs_readback(usage)) {
+      for (int z = 0; z < box->depth; z++) {
+         size_t offset = ir_resource_offset(res, level, box->x, box->y,
+                                            box->z + z);
+
+         if (!ir_hip_copy2d_d2h(ir_device(pipe),
+                                (uint8_t *)trans->data +
+                                   z * trans->base.layer_stride,
+                                trans->base.stride,
+                                (uint8_t *)res->device + offset,
+                                res->stride[level], trans->base.stride,
+                                box->height))
+            ir_reject("readback failure");
+      }
+   }
+
+   *out_transfer = &trans->base;
+   return trans->data;
+}
+
+static void
+ir_transfer_unmap(struct pipe_context *pipe, struct pipe_transfer *ptrans)
+{
+   struct ir_transfer *trans = ir_transfer(ptrans);
+   struct ir_resource *res = ir_resource(ptrans->resource);
+   const struct pipe_box *box = &ptrans->box;
+
+   if (ptrans->usage & PIPE_MAP_WRITE) {
+      for (int z = 0; z < box->depth; z++) {
+         size_t offset = ir_resource_offset(res, ptrans->level, box->x, box->y,
+                                            box->z + z);
+
+         if (!ir_hip_copy2d_h2d(ir_device(pipe),
+                                (uint8_t *)res->device + offset,
+                                res->stride[ptrans->level],
+                                (uint8_t *)trans->data +
+                                   z * ptrans->layer_stride,
+                                ptrans->stride, ptrans->stride, box->height))
+            ir_reject("upload failure");
+      }
+   }
+
+   pipe_resource_reference(&ptrans->resource, NULL);
+   ir_hip_free_pinned(ir_device(pipe), trans->data);
+   FREE(trans);
+}
+
+static void
+ir_resource_copy_region(struct pipe_context *pipe, struct pipe_resource *dst,
+                        unsigned dst_level, unsigned dstx, unsigned dsty,
+                        unsigned dstz, struct pipe_resource *src,
+                        unsigned src_level, const struct pipe_box *src_box)
+{
+   struct ir_resource *dres = ir_resource(dst);
+   struct ir_resource *sres = ir_resource(src);
+   unsigned bpp = ir_bytes_per_element(src);
+
+   ir_flush(pipe, NULL, 0);
+
+   if (bpp != ir_bytes_per_element(dst))
+      ir_reject("incompatible resource copy");
+
+   for (int z = 0; z < src_box->depth; z++) {
+      for (int y = 0; y < src_box->height; y++) {
+         size_t soff = ir_resource_offset(sres, src_level, src_box->x,
+                                          src_box->y + y, src_box->z + z);
+         size_t doff = ir_resource_offset(dres, dst_level, dstx, dsty + y,
+                                          dstz + z);
+
+         if (!ir_hip_copy_d2d_async(ir_device(pipe),
+                                    (uint8_t *)dres->device + doff,
+                                    (uint8_t *)sres->device + soff,
+                                    src_box->width * bpp))
+            ir_reject("device copy");
+      }
+   }
+}
+
+static void
+ir_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
+{
+   if (!util_try_blit_via_copy_region(pipe, info, false))
+      ir_reject("scaled/format-converting blit");
+}
+
+static void
+ir_memory_barrier(struct pipe_context *pipe, unsigned flags)
+{
+   ir_flush(pipe, NULL, 0);
+   ir_hip_synchronize(ir_device(pipe));
+}
+
+/*
+ * State objects
+ */
+
+static void *
+ir_create_state(struct pipe_context *pipe, const void *state, size_t size)
+{
+   return mem_dup(state, size);
+}
+
+static void *
+ir_create_blend_state(struct pipe_context *pipe,
+                      const struct pipe_blend_state *state)
+{
+   return ir_create_state(pipe, state, sizeof(*state));
+}
+
+static void *
+ir_create_rasterizer_state(struct pipe_context *pipe,
+                           const struct pipe_rasterizer_state *state)
+{
+   return ir_create_state(pipe, state, sizeof(*state));
+}
+
+static void *
+ir_create_dsa_state(struct pipe_context *pipe,
+                    const struct pipe_depth_stencil_alpha_state *state)
+{
+   return ir_create_state(pipe, state, sizeof(*state));
+}
+
+static void *
+ir_create_sampler_state(struct pipe_context *pipe,
+                        const struct pipe_sampler_state *state)
+{
+   return ir_create_state(pipe, state, sizeof(*state));
+}
+
+static void
+ir_delete_state(struct pipe_context *pipe, void *state)
+{
+   FREE(state);
+}
+
+/* Binding copies the state; NULL restores the zeroed defaults. */
+static void
+ir_bind_blend_state(struct pipe_context *pipe, void *state)
+{
+   struct ir_context *ctx = ir_context(pipe);
+
+   if (state)
+      ctx->blend = *(struct pipe_blend_state *)state;
+   else
+      memset(&ctx->blend, 0, sizeof(ctx->blend));
+}
+
+static void
+ir_bind_rasterizer_state(struct pipe_context *pipe, void *state)
+{
+   struct ir_context *ctx = ir_context(pipe);
+
+   if (state)
+      ctx->rasterizer = *(struct pipe_rasterizer_state *)state;
+   else
+      memset(&ctx->rasterizer, 0, sizeof(ctx->rasterizer));
+}
+
+static void
+ir_bind_dsa_state(struct pipe_context *pipe, void *state)
+{
+   struct ir_context *ctx = ir_context(pipe);
+
+   if (state)
+      ctx->dsa = *(struct pipe_depth_stencil_alpha_state *)state;
+   else
+      memset(&ctx->dsa, 0, sizeof(ctx->dsa));
+}
+
+/*
+ * Samplers and sampler views are placeholders: nothing is sampled.  A shader
+ * that samples a texture is rejected by ir_nir_emit() ("unsupported NIR
+ * instruction type"), so a bound view can never be silently ignored while
+ * drawing.  The frontend keeps ownership of the views it passes in.
+ */
+static void
+ir_bind_sampler_states(struct pipe_context *pipe, mesa_shader_stage shader,
+                       unsigned start, unsigned count, void **states)
+{
+}
+
+static void
+ir_set_sampler_views(struct pipe_context *pipe, mesa_shader_stage shader,
+                     unsigned start, unsigned count,
+                     unsigned unbind_num_trailing_slots,
+                     struct pipe_sampler_view **views)
+{
+}
+
+static struct pipe_sampler_view *
+ir_create_sampler_view(struct pipe_context *pipe, struct pipe_resource *pres,
+                       const struct pipe_sampler_view *templ)
+{
+   struct pipe_sampler_view *view = CALLOC_STRUCT(pipe_sampler_view);
+
+   if (!view)
+      return NULL;
+
+   *view = *templ;
+   pipe_reference_init(&view->reference, 1);
+   view->texture = NULL;
+   pipe_resource_reference(&view->texture, pres);
+   view->context = pipe;
+   return view;
+}
+
+static void
+ir_sampler_view_destroy(struct pipe_context *pipe,
+                        struct pipe_sampler_view *view)
+{
+   pipe_resource_reference(&view->texture, NULL);
+   FREE(view);
+}
+
+/*
+ * State that is accepted but has no effect because draws that would depend
+ * on it (blending, stencil, alpha test) are rejected in ir_draw_vbo().
+ */
+static void
+ir_set_blend_color(struct pipe_context *pipe, const struct pipe_blend_color *color)
+{
+}
+
+static void
+ir_set_stencil_ref(struct pipe_context *pipe, const struct pipe_stencil_ref ref)
+{
+}
+
+static void
+ir_set_sample_mask(struct pipe_context *pipe, unsigned sample_mask)
+{
+}
+
+static void
+ir_set_clip_state(struct pipe_context *pipe, const struct pipe_clip_state *clip)
+{
+}
+
+static void
+ir_set_polygon_stipple(struct pipe_context *pipe,
+                       const struct pipe_poly_stipple *stipple)
+{
+}
+
+static void
+ir_set_framebuffer_state(struct pipe_context *pipe,
+                         const struct pipe_framebuffer_state *fb)
+{
+   util_copy_framebuffer_state(&ir_context(pipe)->fb, fb);
+}
+
+static void
+ir_set_viewport_states(struct pipe_context *pipe, unsigned start_slot,
+                       unsigned num_viewports,
+                       const struct pipe_viewport_state *viewport)
+{
+   /* Only viewport 0 exists (caps.max_viewports == 1). */
+   if (start_slot == 0 && num_viewports > 0)
+      ir_context(pipe)->viewport = viewport[0];
+}
+
+static void
+ir_set_scissor_states(struct pipe_context *pipe, unsigned start_slot,
+                      unsigned num_scissors,
+                      const struct pipe_scissor_state *scissor)
+{
+   if (start_slot == 0 && num_scissors > 0)
+      ir_context(pipe)->scissor = scissor[0];
+}
+
+static void
+ir_set_constant_buffer(struct pipe_context *pipe, mesa_shader_stage shader,
+                       unsigned index, const struct pipe_constant_buffer *buf)
+{
+   struct ir_context *ctx = ir_context(pipe);
+
+   if (index >= IR_MAX_CONST_BUFFERS ||
+       (shader != MESA_SHADER_VERTEX && shader != MESA_SHADER_FRAGMENT))
+      return;
+
+   util_copy_constant_buffer(&ctx->cb[ir_stage_index(shader)][index], buf);
+}
+
+static void *
+ir_create_vertex_elements_state(struct pipe_context *pipe, unsigned count,
+                                const struct pipe_vertex_element *elements)
+{
+   struct ir_elements *state;
+
+   if (count > PIPE_MAX_ATTRIBS)
+      return NULL;
+
+   state = CALLOC_STRUCT(ir_elements);
+   if (!state)
+      return NULL;
+
+   state->count = count;
+   memcpy(state->element, elements, count * sizeof(*elements));
+   return state;
+}
+
+static void
+ir_bind_vertex_elements_state(struct pipe_context *pipe, void *state)
+{
+   ir_context(pipe)->elements = state;
+}
+
+static void
+ir_set_vertex_buffers(struct pipe_context *pipe, unsigned count,
+                      const struct pipe_vertex_buffer *buffers)
+{
+   struct ir_context *ctx = ir_context(pipe);
+
+   if (count > PIPE_MAX_ATTRIBS)
+      ir_reject("too many vertex buffers");
+
+   /* Takes and drops resource references; user buffers are not referenced. */
+   util_set_vertex_buffers_count(ctx->vb, &ctx->num_vb, buffers, count);
+}
+
+/*
+ * Shaders
+ */
+
+static void *
+ir_create_shader_state(struct pipe_context *pipe,
+                       const struct pipe_shader_state *templ)
+{
+   struct ir_shader *shader;
+
+   if (templ->type != PIPE_SHADER_IR_NIR)
+      ir_reject("non-NIR shader");
+
+   shader = CALLOC_STRUCT(ir_shader);
+   if (!shader)
+      return NULL;
+
+   /* The driver owns the NIR of a PIPE_SHADER_IR_NIR shader. */
+   shader->nir = templ->ir.nir;
+
+   /* Vertex elements map to inputs by index unless the NIR says otherwise. */
+   for (unsigned i = 0; i < IR_MAX_SLOTS; i++)
+      shader->input_slot[i] = i;
+
+   nir_foreach_shader_in_variable(var, shader->nir) {
+      unsigned slot = var->data.location;
+      unsigned driver = var->data.driver_location;
+
+      if (slot < IR_MAX_SLOTS && driver < IR_MAX_SLOTS) {
+         shader->input_slot[driver] = slot;
+         shader->inputs |= UINT64_C(1) << slot;
+      }
+   }
+
+   return shader;
+}
+
+static void
+ir_program_destroy(struct ir_program *program)
+{
+   ir_hip_module_destroy(program->module);
+   FREE(program);
+}
+
+static void
+ir_delete_shader_state(struct pipe_context *pipe, void *state)
+{
+   struct ir_context *ctx = ir_context(pipe);
+   struct ir_shader *shader = state;
+   struct ir_program **link = &ctx->programs;
+
+   if (!shader)
+      return;
+
+   /* Drop cached programs that were built from this shader. */
+   while (*link) {
+      struct ir_program *program = *link;
+
+      if (program->vs == shader || program->fs == shader) {
+         *link = program->next;
+         ir_program_destroy(program);
+      } else {
+         link = &program->next;
+      }
+   }
+
+   if (ctx->vs == shader)
+      ctx->vs = NULL;
+   if (ctx->fs == shader)
+      ctx->fs = NULL;
+
+   ralloc_free(shader->nir);
+   free(shader->source);
+   FREE(shader);
+}
+
+static void
+ir_bind_vs_state(struct pipe_context *pipe, void *state)
+{
+   ir_context(pipe)->vs = state;
+}
+
+static void
+ir_bind_fs_state(struct pipe_context *pipe, void *state)
+{
+   ir_context(pipe)->fs = state;
+}
+
+/* Emit the HIP source of a shader once and cache it on the shader. */
+static void
+ir_shader_emit(struct ir_shader *shader, const char *name, const char *label,
+               const char *reject)
+{
+   char *error = NULL;
+
+   if (shader->source)
+      return;
+
+   shader->source = ir_nir_emit(shader->nir, name, &error);
+   if (!shader->source) {
+      fprintf(stderr, "instinct %s: %s\n", label,
+              error ? error : "out of memory");
+      free(error);
+      ir_reject(reject);
+   }
+}
+
+/* Find or build the module for the currently bound shader pair. */
+static struct ir_hip_module *
+ir_get_program(struct ir_context *ctx)
+{
+   struct ir_program *program;
+   char *source, *error = NULL;
+   size_t len;
+
+   if (!ctx->vs || !ctx->fs)
+      ir_reject("draw without shaders");
+
+   for (program = ctx->programs; program; program = program->next) {
+      if (program->vs == ctx->vs && program->fs == ctx->fs)
+         return program->module;
+   }
+
+   ir_shader_emit(ctx->vs, "ir_vs", "VS", "vertex shader compilation");
+   ir_shader_emit(ctx->fs, "ir_fs", "FS", "fragment shader compilation");
+
+   len = strlen(ctx->vs->source) + strlen(ctx->fs->source) +
+         strlen(ir_raster_source) + 128;
+   source = malloc(len);
+   if (!source)
+      ir_reject("module allocation");
+   snprintf(source, len,
+            "#include <hip/hip_runtime.h>\n%s\n%s\n"
+            "#line 1 \"ir_raster.hip\"\n%s",
+            ctx->vs->source, ctx->fs->source, ir_raster_source);
+
+   program = CALLOC_STRUCT(ir_program);
+   if (!program)
+      ir_reject("program allocation");
+
+   program->module = ir_hip_compile(ir_device(&ctx->base), source, &error);
+   free(source);
+   if (!program->module) {
+      fprintf(stderr, "instinct hipRTC: %s\n", error ? error : "out of memory");
+      free(error);
+      ir_reject("frame module compilation");
+   }
+   free(error);
+
+   program->vs = ctx->vs;
+   program->fs = ctx->fs;
+   program->next = ctx->programs;
+   ctx->programs = program;
+   return program->module;
+}
+
+/*
+ * Draw
+ */
+
+static void *
+ir_upload(struct pipe_context *pipe, const void *data, size_t size)
+{
+   void *dev = ir_hip_alloc(ir_device(pipe), size);
+
+   if (!dev || !ir_hip_copy_h2d(ir_device(pipe), dev, data, size))
+      ir_reject("draw upload");
+   return dev;
+}
+
+/* Copy a whole device resource back to newly allocated host memory. */
+static void *
+ir_read_resource(struct pipe_context *pipe, struct ir_resource *res,
+                 const char *what)
+{
+   void *host = malloc(res->size);
+
+   if (!host || !ir_hip_copy_d2h(ir_device(pipe), host, res->device, res->size))
+      ir_reject(what);
+   return host;
+}
+
+static bool
+ir_prim_is_supported(unsigned mode)
+{
+   return mode == MESA_PRIM_TRIANGLES || mode == MESA_PRIM_TRIANGLE_STRIP ||
+          mode == MESA_PRIM_TRIANGLE_FAN || mode == MESA_PRIM_QUADS;
+}
+
+static unsigned
+ir_triangle_count(unsigned mode, unsigned count)
+{
+   switch (mode) {
+   case MESA_PRIM_TRIANGLES:
+      return count / 3;
+   case MESA_PRIM_TRIANGLE_STRIP:
+   case MESA_PRIM_TRIANGLE_FAN:
+      return count > 2 ? count - 2 : 0;
+   case MESA_PRIM_QUADS:
+      return (count / 4) * 2;
+   default:
+      return 0;
+   }
+}
+
+/* Indices are into the draw's vertices, not into the vertex buffers. */
+static void
+ir_build_triangles(unsigned mode, unsigned num_triangles, uint32_t *indices)
+{
+   for (unsigned t = 0; t < num_triangles; t++) {
+      uint32_t *tri = &indices[t * 3];
+
+      switch (mode) {
+      case MESA_PRIM_TRIANGLES:
+         tri[0] = t * 3;
+         tri[1] = t * 3 + 1;
+         tri[2] = t * 3 + 2;
+         break;
+      case MESA_PRIM_TRIANGLE_STRIP:
+         tri[0] = t + (t & 1);
+         tri[1] = t + 1 - (t & 1);
+         tri[2] = t + 2;
+         break;
+      case MESA_PRIM_TRIANGLE_FAN:
+         tri[0] = 0;
+         tri[1] = t + 1;
+         tri[2] = t + 2;
+         break;
+      default: {
+         /* Quads split into (0,1,2) and (0,2,3) -style pairs. */
+         unsigned q = (t / 2) * 4;
+
+         tri[0] = q;
+         tri[1] = q + 1 + (t & 1);
+         tri[2] = q + 2 + (t & 1);
+         break;
+      }
+      }
+   }
+}
+
+/* Resolve each vertex of the range to the element index used for fetching. */
+static void
+ir_fetch_vertex_ids(struct pipe_context *pipe,
+                    const struct pipe_draw_info *info,
+                    const struct pipe_draw_start_count_bias *draw,
+                    uint32_t *ids)
+{
+   const void *indices = info->has_user_indices ? info->index.user : NULL;
+   void *indices_copy = NULL;
+   size_t index_buffer_size = SIZE_MAX;
+
+   if (draw->count > UINT32_MAX - draw->start)
+      ir_reject("vertex range overflow");
+
+   if (info->index_size != 0 && info->index_size != 1 &&
+       info->index_size != 2 && info->index_size != 4)
+      ir_reject("index size");
+
+   if (info->index_size && !indices) {
+      struct ir_resource *res = ir_resource(info->index.resource);
+
+      indices_copy = ir_read_resource(pipe, res, "index read");
+      indices = indices_copy;
+      index_buffer_size = res->size;
+   }
+
+   for (unsigned j = 0; j < draw->count; j++) {
+      unsigned k = draw->start + j;
+      uint32_t v = k;
+
+      if (info->index_size) {
+         size_t offset = (size_t)k * info->index_size;
+         const uint8_t *ptr;
+
+         if (offset > index_buffer_size ||
+             info->index_size > index_buffer_size - offset)
+            ir_reject("index buffer range");
+         ptr = (const uint8_t *)indices + offset;
+
+         if (info->index_size == 1) {
+            v = *ptr;
+         } else if (info->index_size == 2) {
+            uint16_t v16;
+            memcpy(&v16, ptr, sizeof(v16));
+            v = v16;
+         } else {
+            memcpy(&v, ptr, sizeof(v));
+         }
+         v += draw->index_bias;
+      }
+      ids[j] = v;
+   }
+
+   free(indices_copy);
+}
+
+/* Interpolation mode of one fragment shader input. */
+static unsigned
+ir_input_interp(const struct pipe_rasterizer_state *rast,
+                const nir_variable *var)
+{
+   switch (var->data.interpolation) {
+   case INTERP_MODE_FLAT:
+      return IR_RASTER_INTERP_FLAT;
+   case INTERP_MODE_NOPERSPECTIVE:
+      return IR_RASTER_INTERP_LINEAR;
+   case INTERP_MODE_NONE:
+      /*
+       * Integers cannot be interpolated.  Legacy colors follow the shade
+       * model: the frontend leaves them as NONE and sets rasterizer.flatshade
+       * because caps.flatshade is true.
+       */
+      if (glsl_base_type_is_integer(glsl_get_base_type(glsl_without_array(var->type))))
+         return IR_RASTER_INTERP_FLAT;
+      if (rast->flatshade &&
+          (var->data.location == VARYING_SLOT_COL0 ||
+           var->data.location == VARYING_SLOT_COL1 ||
+           var->data.location == VARYING_SLOT_BFC0 ||
+           var->data.location == VARYING_SLOT_BFC1))
+         return IR_RASTER_INTERP_FLAT;
+      return IR_RASTER_INTERP_SMOOTH;
+   default:
+      return IR_RASTER_INTERP_SMOOTH;
+   }
+}
+
+/* Only depth formats the raster kernel can store are mapped. */
+static unsigned
+ir_raster_depth_format(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_Z16_UNORM:
+      return IR_RASTER_DEPTH_Z16;
+   case PIPE_FORMAT_Z32_FLOAT:
+      return IR_RASTER_DEPTH_Z32F;
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+      return IR_RASTER_DEPTH_Z32FS8;
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+   case PIPE_FORMAT_Z24X8_UNORM:
+      return IR_RASTER_DEPTH_Z24S8;
+   default:
+      /* Stencil-only (S8_UINT) has no depth; never treat it as Z24. */
+      return IR_RASTER_DEPTH_NONE;
+   }
+}
+
+static void
+ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
+                     void **color, void **depth)
+{
+   const struct pipe_rasterizer_state *rast = &ctx->rasterizer;
+   uint64_t inputs = ctx->fs->inputs;
+
+   memset(state, 0, sizeof(*state));
+   *color = NULL;
+   *depth = NULL;
+
+   state->width = ctx->fb.width;
+   state->height = ctx->fb.height;
+   state->position_slot = VARYING_SLOT_POS;
+   state->color_slot =
+      (ctx->fs->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DATA0)) ?
+      FRAG_RESULT_DATA0 : FRAG_RESULT_COLOR;
+
+   memcpy(state->viewport_scale, ctx->viewport.scale, sizeof(state->viewport_scale));
+   memcpy(state->viewport_translate, ctx->viewport.translate,
+          sizeof(state->viewport_translate));
+
+   state->color_mask = ctx->blend.rt[0].colormask;
+   state->depth_test = ctx->dsa.depth_enabled;
+   state->depth_write = ctx->dsa.depth_writemask;
+   state->depth_func = ctx->dsa.depth_func;
+
+   state->cull_face = rast->cull_face;
+   /* A flipped viewport (negative y scale) reverses the winding. */
+   state->front_ccw = rast->front_ccw ^ (ctx->viewport.scale[1] < 0);
+   state->flatshade_first = rast->flatshade_first;
+   state->clip_halfz = rast->clip_halfz;
+
+   state->scissor_enable = rast->scissor;
+   state->scissor_minx = ctx->scissor.minx;
+   state->scissor_miny = ctx->scissor.miny;
+   state->scissor_maxx = ctx->scissor.maxx;
+   state->scissor_maxy = ctx->scissor.maxy;
+
+   state->active_inputs[0] = (uint32_t)inputs;
+   state->active_inputs[1] = inputs >> 32;
+   nir_foreach_shader_in_variable(var, ctx->fs->nir) {
+      if (var->data.location < IR_MAX_SLOTS)
+         state->interpolation[var->data.location] = ir_input_interp(rast, var);
+   }
+
+   if (ctx->fb.nr_cbufs && ctx->fb.cbufs[0].texture) {
+      struct pipe_surface *surf = &ctx->fb.cbufs[0];
+      struct ir_resource *res = ir_resource(surf->texture);
+
+      if (util_format_get_blocksize(surf->format) != 4)
+         ir_reject("draw color format");
+
+      *color = (uint8_t *)res->device +
+               ir_resource_offset(res, surf->level, 0, 0, surf->first_layer);
+      state->color_stride = res->stride[surf->level];
+      state->color_bgra = surf->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                          surf->format == PIPE_FORMAT_B8G8R8X8_UNORM;
+   }
+
+   if (ctx->fb.zsbuf.texture) {
+      struct pipe_surface *surf = &ctx->fb.zsbuf;
+      struct ir_resource *res = ir_resource(surf->texture);
+
+      state->depth_format = ir_raster_depth_format(surf->format);
+      if (state->depth_format != IR_RASTER_DEPTH_NONE) {
+         *depth = (uint8_t *)res->device +
+                  ir_resource_offset(res, surf->level, 0, 0, surf->first_layer);
+         state->depth_stride = res->stride[surf->level];
+      }
+   }
+}
+
+/* Unpack one instance worth of vertex attributes into d->attrs. */
+static void
+ir_fetch_attributes(struct ir_context *ctx, struct ir_draw *d,
+                    unsigned instance, unsigned start_instance)
+{
+   for (unsigned a = 0; a < ctx->elements->count; a++) {
+      const struct pipe_vertex_element *elem = &ctx->elements->element[a];
+      unsigned vb_index = elem->vertex_buffer_index;
+      unsigned slot = ctx->vs->input_slot[a];
+      const struct pipe_vertex_buffer *vb;
+      const uint8_t *base;
+      unsigned elem_size;
+
+      if (vb_index >= ctx->num_vb || slot >= IR_MAX_SLOTS)
+         ir_reject("vertex input binding");
+
+      vb = &ctx->vb[vb_index];
+      base = vb->is_user_buffer ? vb->buffer.user : d->vb_host[vb_index];
+      if (!base)
+         ir_reject("missing vertex buffer");
+
+      elem_size = util_format_get_blocksize(elem->src_format);
+      for (unsigned j = 0; j < d->vertex_count; j++) {
+         unsigned v = elem->instance_divisor ?
+                      instance / elem->instance_divisor + start_instance :
+                      d->vertex_ids[j];
+         size_t off = (size_t)vb->buffer_offset + elem->src_offset;
+
+         if (v && elem->src_stride > (SIZE_MAX - off) / v)
+            ir_reject("vertex offset overflow");
+         off += (size_t)v * elem->src_stride;
+         if (!vb->is_user_buffer) {
+            size_t size = ir_resource(vb->buffer.resource)->size;
+
+            if (off > size || elem_size > size - off)
+               ir_reject("vertex buffer range");
+         }
+
+         util_format_unpack_rgba(elem->src_format,
+                                 d->attrs + ((size_t)j * IR_MAX_SLOTS + slot) * 4,
+                                 base + off, 1);
+      }
+   }
+}
+
+static void
+ir_draw_fini(struct pipe_context *pipe, struct ir_draw *d)
+{
+   struct ir_hip *hip = ir_device(pipe);
+
+   for (unsigned i = 0; i < PIPE_MAX_ATTRIBS; i++)
+      free(d->vb_host[i]);
+   for (unsigned s = 0; s < IR_NUM_STAGES; s++) {
+      for (unsigned i = 0; i < IR_MAX_CONST_BUFFERS; i++)
+         ir_hip_free(hip, d->user_ubo[s][i]);
+      ir_hip_free(hip, d->dev_ubos[s]);
+   }
+   ir_hip_free(hip, d->dev_indices);
+   ir_hip_free(hip, d->dev_ids);
+   ir_hip_free(hip, d->dev_outputs);
+   ir_hip_free(hip, d->dev_error);
+   free(d->attrs);
+   free(d->indices);
+   free(d->vertex_ids);
+}
+
+/* Draw one start/count range for all instances. */
+static void
+ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
+              const struct pipe_draw_info *info,
+              const struct pipe_draw_start_count_bias *range,
+              unsigned num_triangles)
+{
+   struct pipe_context *pipe = &ctx->base;
+   struct ir_hip *hip = ir_device(pipe);
+   struct ir_raster_state state;
+   struct ir_draw d = {0};
+   uint32_t error = 0;
+   void *color, *depth;
+
+   d.vertex_count = range->count;
+   d.triangle_count = num_triangles;
+   d.vertex_ids = malloc((size_t)d.vertex_count * sizeof(*d.vertex_ids));
+   d.indices = malloc((size_t)num_triangles * 3 * sizeof(*d.indices));
+   d.attrs = calloc((size_t)d.vertex_count * IR_MAX_SLOTS * 4, sizeof(float));
+   if (!d.vertex_ids || !d.indices || !d.attrs)
+      ir_reject("draw host arena allocation");
+
+   ir_fetch_vertex_ids(pipe, info, range, d.vertex_ids);
+   ir_build_triangles(info->mode, num_triangles, d.indices);
+
+   for (unsigned i = 0; i < ctx->num_vb; i++) {
+      if (!ctx->vb[i].is_user_buffer && ctx->vb[i].buffer.resource)
+         d.vb_host[i] = ir_read_resource(pipe, ir_resource(ctx->vb[i].buffer.resource),
+                                         "vertex read");
+   }
+
+   /* Constant buffers: bound resources are used in place, user memory is uploaded. */
+   for (unsigned s = 0; s < IR_NUM_STAGES; s++) {
+      for (unsigned i = 0; i < IR_MAX_CONST_BUFFERS; i++) {
+         struct pipe_constant_buffer *cb = &ctx->cb[s][i];
+
+         if (cb->buffer) {
+            d.ubo_table[s][i] = (uint8_t *)ir_resource(cb->buffer)->device +
+                                cb->buffer_offset;
+         } else if (cb->user_buffer && cb->buffer_size) {
+            d.user_ubo[s][i] = ir_upload(pipe, cb->user_buffer, cb->buffer_size);
+            d.ubo_table[s][i] = d.user_ubo[s][i];
+         }
+      }
+      d.dev_ubos[s] = ir_upload(pipe, d.ubo_table[s], sizeof(d.ubo_table[s]));
+   }
+
+   d.dev_indices = ir_upload(pipe, d.indices,
+                             (size_t)num_triangles * 3 * sizeof(*d.indices));
+   d.dev_ids = ir_upload(pipe, d.vertex_ids,
+                         d.vertex_count * sizeof(*d.vertex_ids));
+   d.dev_outputs = ir_hip_alloc(hip, (size_t)d.vertex_count * IR_MAX_SLOTS * 16);
+   if (!d.dev_outputs)
+      ir_reject("draw output allocation");
+   d.dev_error = ir_upload(pipe, &error, sizeof(error));
+
+   ir_fill_raster_state(ctx, &state, &color, &depth);
+   state.vertex_count = d.vertex_count;
+   state.triangle_count = num_triangles;
+
+   for (unsigned instance = 0; instance < info->instance_count; instance++) {
+      unsigned instance_id = info->start_instance + instance;
+      unsigned vertex_count = d.vertex_count;
+      void *dev_attrs;
+
+      ir_fetch_attributes(ctx, &d, instance, info->start_instance);
+      dev_attrs = ir_upload(pipe, d.attrs,
+                            (size_t)d.vertex_count * IR_MAX_SLOTS * 16);
+
+      void *vs_args[] = {
+         &dev_attrs, &d.dev_outputs, &d.dev_ubos[IR_STAGE_VERTEX],
+         &vertex_count, &d.dev_ids, &instance_id, &d.dev_error,
+      };
+      if (!ir_hip_launch(module, "ir_vertex_kernel",
+                         (d.vertex_count + 255) / 256, 1, 1, 256, 1, 1, 0,
+                         vs_args))
+         ir_reject("vertex launch");
+
+      void *fs_args[] = {
+         &d.dev_outputs, &d.dev_indices, &d.dev_ubos[IR_STAGE_FRAGMENT],
+         &color, &depth, &state, &d.dev_error,
+      };
+      if (!ir_hip_launch(module, "ir_raster_kernel",
+                         (state.width + 15) / 16, (state.height + 15) / 16, 1,
+                         256, 1, 1, 0, fs_args) ||
+          !ir_hip_synchronize(hip))
+         ir_reject("raster launch");
+
+      if (!ir_hip_copy_d2h(hip, &error, d.dev_error, sizeof(error)))
+         ir_reject("raster status");
+      if (error) {
+         fprintf(stderr, "instinct raster status=%x\n", error);
+         ir_reject("unsupported raster state");
+      }
+
+      ir_hip_free(hip, dev_attrs);
+   }
+
+   ir_draw_fini(pipe, &d);
+}
+
+static void
+ir_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
+            unsigned drawid_offset,
+            const struct pipe_draw_indirect_info *indirect,
+            const struct pipe_draw_start_count_bias *draws,
+            unsigned num_draws)
+{
+   struct ir_context *ctx = ir_context(pipe);
+   struct ir_hip_module *module;
+
+   if (indirect || info->primitive_restart)
+      ir_reject("indirect/restart draw");
+   if (!ctx->elements)
+      ir_reject("missing vertex elements");
+   if (ctx->blend.rt[0].blend_enable || ctx->blend.logicop_enable ||
+       ctx->dsa.stencil[0].enabled || ctx->dsa.alpha_enabled)
+      ir_reject("blend/stencil/alpha draw state");
+
+   if (!ctx->fb.width || !ctx->fb.height)
+      return;
+
+   ir_flush(pipe, NULL, 0);
+   module = ir_get_program(ctx);
+
+   for (unsigned i = 0; i < num_draws; i++) {
+      unsigned num_triangles;
+
+      if (!draws[i].count || !info->instance_count)
+         continue;
+      if (!ir_prim_is_supported(info->mode))
+         ir_reject("unsupported primitive topology");
+
+      /* Too few vertices for one primitive draws nothing. */
+      num_triangles = ir_triangle_count(info->mode, draws[i].count);
+      if (!num_triangles)
+         continue;
+
+      ir_draw_range(ctx, module, info, &draws[i], num_triangles);
+   }
+}
+
+/*
+ * Context
+ */
+
+static void
+ir_context_destroy(struct pipe_context *pipe)
+{
+   struct ir_context *ctx = ir_context(pipe);
+
+   ir_flush(pipe, NULL, 0);
+   ir_hip_synchronize(ir_device(pipe));
+
+   util_unreference_framebuffer_state(&ctx->fb);
+   util_set_vertex_buffers_count(ctx->vb, &ctx->num_vb, NULL, 0);
+   for (unsigned s = 0; s < IR_NUM_STAGES; s++) {
+      for (unsigned i = 0; i < IR_MAX_CONST_BUFFERS; i++)
+         pipe_resource_reference(&ctx->cb[s][i].buffer, NULL);
+   }
+
+   while (ctx->programs) {
+      struct ir_program *program = ctx->programs;
+
+      ctx->programs = program->next;
+      ir_program_destroy(program);
+   }
+
+   if (pipe->stream_uploader)
+      u_upload_destroy(pipe->stream_uploader);
+
+   FREE(ctx->commands);
+   FREE(ctx);
+}
+
+static struct pipe_context *
+ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
+{
+   struct ir_context *ctx = CALLOC_STRUCT(ir_context);
+   struct pipe_context *pipe;
+
+   if (!ctx)
+      return NULL;
+
+   pipe = &ctx->base;
+   pipe->screen = pscreen;
+   pipe->priv = priv;
+   pipe->destroy = ir_context_destroy;
+
+   pipe->flush = ir_flush;
+   pipe->memory_barrier = ir_memory_barrier;
+   pipe->draw_vbo = ir_draw_vbo;
+
+   pipe->clear = ir_clear;
+   pipe->clear_render_target = ir_clear_render_target;
+   pipe->clear_depth_stencil = ir_clear_depth_stencil;
+
+   pipe->buffer_map = ir_transfer_map;
+   pipe->texture_map = ir_transfer_map;
+   pipe->buffer_unmap = ir_transfer_unmap;
+   pipe->texture_unmap = ir_transfer_unmap;
+   pipe->buffer_subdata = u_default_buffer_subdata;
+   pipe->texture_subdata = u_default_texture_subdata;
+   pipe->transfer_flush_region = u_default_transfer_flush_region;
+   pipe->resource_release = u_default_resource_release;
+   pipe->resource_copy_region = ir_resource_copy_region;
+   pipe->blit = ir_blit;
+
+   pipe->set_framebuffer_state = ir_set_framebuffer_state;
+   pipe->set_viewport_states = ir_set_viewport_states;
+   pipe->set_scissor_states = ir_set_scissor_states;
+   pipe->set_constant_buffer = ir_set_constant_buffer;
+   pipe->set_vertex_buffers = ir_set_vertex_buffers;
+   pipe->set_blend_color = ir_set_blend_color;
+   pipe->set_stencil_ref = ir_set_stencil_ref;
+   pipe->set_sample_mask = ir_set_sample_mask;
+   pipe->set_clip_state = ir_set_clip_state;
+   pipe->set_polygon_stipple = ir_set_polygon_stipple;
+
+   pipe->create_blend_state = ir_create_blend_state;
+   pipe->bind_blend_state = ir_bind_blend_state;
+   pipe->delete_blend_state = ir_delete_state;
+   pipe->create_rasterizer_state = ir_create_rasterizer_state;
+   pipe->bind_rasterizer_state = ir_bind_rasterizer_state;
+   pipe->delete_rasterizer_state = ir_delete_state;
+   pipe->create_depth_stencil_alpha_state = ir_create_dsa_state;
+   pipe->bind_depth_stencil_alpha_state = ir_bind_dsa_state;
+   pipe->delete_depth_stencil_alpha_state = ir_delete_state;
+   pipe->create_vertex_elements_state = ir_create_vertex_elements_state;
+   pipe->bind_vertex_elements_state = ir_bind_vertex_elements_state;
+   pipe->delete_vertex_elements_state = ir_delete_state;
+
+   pipe->create_sampler_state = ir_create_sampler_state;
+   pipe->bind_sampler_states = ir_bind_sampler_states;
+   pipe->delete_sampler_state = ir_delete_state;
+   pipe->create_sampler_view = ir_create_sampler_view;
+   pipe->set_sampler_views = ir_set_sampler_views;
+   pipe->sampler_view_destroy = ir_sampler_view_destroy;
+   pipe->sampler_view_release = u_default_sampler_view_release;
+
+   pipe->create_vs_state = ir_create_shader_state;
+   pipe->bind_vs_state = ir_bind_vs_state;
+   pipe->delete_vs_state = ir_delete_shader_state;
+   pipe->create_fs_state = ir_create_shader_state;
+   pipe->bind_fs_state = ir_bind_fs_state;
+   pipe->delete_fs_state = ir_delete_shader_state;
+
+   pipe->stream_uploader = u_upload_create_default(pipe);
+   if (!pipe->stream_uploader) {
+      FREE(ctx);
+      return NULL;
+   }
+   pipe->const_uploader = pipe->stream_uploader;
+
+   return pipe;
+}
+
+/*
+ * Screen creation
+ */
+
+static const nir_shader_compiler_options ir_nir_options = {
+   .lower_uniforms_to_ubo = true,
+};
+
+struct pipe_screen *
+instinct_create_screen(struct sw_winsys *winsys)
+{
+   struct ir_screen *screen = CALLOC_STRUCT(ir_screen);
+   struct pipe_screen *pscreen;
+   struct pipe_caps *caps;
+
+   if (!screen)
+      return NULL;
+
+   screen->hip = ir_hip_create();
+   if (!screen->hip) {
+      FREE(screen);
+      return NULL;
+   }
+
+   pscreen = &screen->base;
+   pscreen->destroy = ir_screen_destroy;
+   pscreen->get_name = ir_get_name;
+   pscreen->get_vendor = ir_get_vendor;
+   pscreen->get_device_vendor = ir_get_device_vendor;
+   pscreen->get_screen_fd = ir_get_screen_fd;
+   pscreen->get_timestamp = u_default_get_timestamp;
+   pscreen->context_create = ir_context_create;
+   pscreen->is_format_supported = ir_is_format_supported;
+   pscreen->resource_create = ir_resource_create;
+   pscreen->resource_destroy = ir_resource_destroy;
+   pscreen->flush_frontbuffer = ir_flush_frontbuffer;
+   pscreen->fence_reference = ir_fence_reference;
+   pscreen->fence_finish = ir_fence_finish;
+
+   u_init_pipe_screen_caps(pscreen, 1);
+
+   caps = (struct pipe_caps *)&pscreen->caps;
+   caps->clear_scissored = true;
+   caps->clear_masked = true;
+   caps->max_render_targets = 1;
+   caps->mixed_framebuffer_sizes = true;
+   caps->mixed_color_depth_bits = true;
+   caps->texture_transfer_modes = 0;
+   caps->buffer_map_persistent_coherent = false;
+   caps->shareable_shaders = false;
+   caps->max_texture_2d_size = 4096;
+   caps->max_texture_3d_levels = 1;
+   caps->max_texture_cube_levels = 1;
+   caps->max_texture_array_layers = 1;
+   caps->max_viewports = 1;
+   caps->glsl_feature_level = 0;
+   caps->glsl_feature_level_compatibility = 0;
+   caps->supported_prim_modes = BITFIELD_BIT(MESA_PRIM_TRIANGLES) |
+                                BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP) |
+                                BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN) |
+                                BITFIELD_BIT(MESA_PRIM_QUADS);
+   caps->supported_prim_modes_with_restart = 0;
+   caps->dithering = false;
+   caps->max_line_width = 1;
+   caps->min_line_width = 1;
+   caps->max_point_size = 1;
+   caps->min_point_size = 1;
+
+   for (unsigned s = 0; s < IR_NUM_STAGES; s++) {
+      mesa_shader_stage stage =
+         s == IR_STAGE_FRAGMENT ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
+      struct pipe_shader_caps *scaps =
+         (struct pipe_shader_caps *)&pscreen->shader_caps[stage];
+
+      pscreen->nir_options[stage] = &ir_nir_options;
+      scaps->max_instructions = 16384;
+      scaps->max_alu_instructions = 16384;
+      scaps->max_inputs = 16;
+      scaps->max_outputs = 16;
+      scaps->max_temps = 256;
+      scaps->max_const_buffer0_size = 65536;
+      scaps->max_const_buffers = 1;
+      scaps->max_texture_samplers = 16;
+      scaps->max_sampler_views = 16;
+      scaps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
+   }
+
+   fprintf(stderr, "instinct: experimental HIP backend; "
+                   "unsupported rendering fails explicitly\n");
+   return pscreen;
+}

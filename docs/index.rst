@@ -81,6 +81,7 @@ Linux, FreeBSD, and other operating systems.
    drivers/asahi
    drivers/d3d12
    drivers/freedreno
+   drivers/instinct
    drivers/kosmickrisp
    drivers/lima
    drivers/llvmpipe

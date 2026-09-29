@@ -1,0 +1,540 @@
+/* Emit the supported NIR subset as HIP device functions. */
+#include "ir_nir.h"
+#include "compiler/nir/nir.h"
+#include "compiler/glsl_types.h"
+#include "util/ralloc.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+struct ir_nir_emitter {
+   char *text;
+   size_t len, capacity;
+   char *error;
+   bool failed;
+   nir_shader *nir;
+};
+
+static void
+ir_nir_fail(struct ir_nir_emitter *e, const char *fmt, ...)
+{
+   if (e->failed)
+      return;
+   va_list ap;
+   va_start(ap, fmt);
+   char buf[512];
+   vsnprintf(buf, sizeof(buf), fmt, ap);
+   va_end(ap);
+   e->failed = true;
+   e->error = strdup(buf);
+}
+
+static void
+ir_nir_printf(struct ir_nir_emitter *e, const char *fmt, ...)
+{
+   if (e->failed)
+      return;
+   va_list ap, copy;
+   va_start(ap, fmt);
+   va_copy(copy, ap);
+   int n = vsnprintf(NULL, 0, fmt, copy);
+   va_end(copy);
+   if (n < 0) {
+      va_end(ap);
+      ir_nir_fail(e, "source formatting failed");
+      return;
+   }
+   if ((size_t)n > SIZE_MAX - e->len - 1) {
+      va_end(ap);
+      ir_nir_fail(e, "generated source too large");
+      return;
+   }
+   if (e->len + n + 1 > e->capacity) {
+      size_t required = e->len + n + 1;
+      size_t cap = required <= SIZE_MAX / 2 ? required * 2 : required;
+      void *p = realloc(e->text, cap);
+      if (!p) {
+         va_end(ap);
+         ir_nir_fail(e, "source allocation failed");
+         return;
+      }
+      e->text = p;
+      e->capacity = cap;
+   }
+   vsnprintf(e->text + e->len, e->capacity - e->len, fmt, ap);
+   va_end(ap);
+   e->len += n;
+}
+
+static void
+ir_nir_source(char *dst, size_t size, nir_src src, unsigned component,
+              char type)
+{
+   unsigned id = src.ssa->index;
+   if (type == 'f')
+      snprintf(dst, size, "__uint_as_float(s%u[%u])", id, component);
+   else if (type == 'i')
+      snprintf(dst, size, "((int)s%u[%u])", id, component);
+   else
+      snprintf(dst, size, "s%u[%u]", id, component);
+}
+
+static bool
+ir_nir_op_is(const char *op, const char *name)
+{
+   return strcmp(op, name) == 0;
+}
+
+struct ir_alu_expression {
+   const char *name;
+   const char *format;
+};
+
+static bool
+ir_alu_expression(const char *op, char src[4][160], char *dst, size_t size)
+{
+   static const struct ir_alu_expression expressions[] = {
+      { "fadd", "(%s + %s)" },
+      { "fmul", "(%s * %s)" },
+      { "fsub", "(%s - %s)" },
+      { "fdiv", "(%s / %s)" },
+      { "ffma", "fmaf(%s, %s, %s)" },
+      { "fmin", "fminf(%s, %s)" },
+      { "fmax", "fmaxf(%s, %s)" },
+      { "fsat", "fminf(fmaxf(%s, 0.0f), 1.0f)" },
+      { "fneg", "(-%s)" },
+      { "fabs", "fabsf(%s)" },
+      { "frcp", "(1.0f / %s)" },
+      { "frsq", "rsqrtf(%s)" },
+      { "fsqrt", "sqrtf(%s)" },
+      { "fexp2", "exp2f(%s)" },
+      { "flog2", "log2f(%s)" },
+      { "fsin", "sinf(%s)" },
+      { "fcos", "cosf(%s)" },
+      { "ffloor", "floorf(%s)" },
+      { "fceil", "ceilf(%s)" },
+      { "ftrunc", "truncf(%s)" },
+      { "fround_even", "nearbyintf(%s)" },
+      { "fpow", "powf(%s, %s)" },
+      { "flt32", "-(unsigned)(%s < %s)" },
+      { "fge32", "-(unsigned)(%s >= %s)" },
+      { "feq32", "-(unsigned)(%s == %s)" },
+      { "fneu32", "-(unsigned)(%s != %s)" },
+      { "flt", "-(unsigned)(%s < %s)" },
+      { "fge", "-(unsigned)(%s >= %s)" },
+      { "feq", "-(unsigned)(%s == %s)" },
+      { "fneu", "-(unsigned)(%s != %s)" },
+      { "ilt", "-(unsigned)(%s < %s)" },
+      { "ige", "-(unsigned)(%s >= %s)" },
+      { "ult", "-(unsigned)(%s < %s)" },
+      { "uge", "-(unsigned)(%s >= %s)" },
+      { "ieq", "-(unsigned)(%s == %s)" },
+      { "ine", "-(unsigned)(%s != %s)" },
+      { "iand", "(%s & %s)" },
+      { "ior", "(%s | %s)" },
+      { "ixor", "(%s ^ %s)" },
+      { "inot", "(~%s)" },
+      { "b2b1", "(%s != 0u)" },
+      { "b2b32", "-(unsigned)(%s != 0u)" },
+      { "b2f32", "(%s ? 1.0f : 0.0f)" },
+      { "b2i32", "(%s ? 1u : 0u)" },
+      { "i2f32", "((float)%s)" },
+      { "u2f32", "((float)%s)" },
+      { "f2i32", "((int)%s)" },
+      { "f2u32", "((unsigned)%s)" },
+      { "imin", "min(%s, %s)" },
+      { "imax", "max(%s, %s)" },
+      { "umin", "min(%s, %s)" },
+      { "umax", "max(%s, %s)" },
+      { "ishr", "(%s >> (%s & 31))" },
+   };
+
+   for (unsigned i = 0; i < sizeof(expressions) / sizeof(expressions[0]);
+        i++) {
+      if (strcmp(op, expressions[i].name) == 0) {
+         snprintf(dst, size, expressions[i].format, src[0], src[1], src[2]);
+         return true;
+      }
+   }
+   return false;
+}
+
+static void
+ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
+{
+   const nir_op_info *info = &nir_op_infos[a->op];
+   const char *op = info->name;
+   unsigned size = a->def.bit_size;
+
+   if (size != 32 && size != 1) {
+      ir_nir_fail(e, "ALU %s: unsupported %u-bit result", op, size);
+      return;
+   }
+   for (unsigned j = 0; j < info->num_inputs; j++) {
+      unsigned bits = a->src[j].src.ssa->bit_size;
+      if (bits != 32 && bits != 1) {
+         ir_nir_fail(e, "ALU %s: unsupported %u-bit source", op, bits);
+         return;
+      }
+   }
+   for (unsigned c = 0; c < a->def.num_components; c++) {
+      char v[4][160] = { { 0 } }, expr[2048] = { 0 };
+      bool float_result =
+          nir_alu_type_get_base_type(info->output_type) == nir_type_float;
+      for (unsigned j = 0; j < info->num_inputs && j < 4; j++) {
+         nir_alu_type type = nir_alu_type_get_base_type(info->input_types[j]);
+         ir_nir_source(v[j], sizeof(v[j]), a->src[j].src,
+                       a->src[j].swizzle[c],
+                       type == nir_type_float ? 'f'
+                       : type == nir_type_int ? 'i'
+                                              : 'u');
+      }
+      if (ir_nir_op_is(op, "mov")) {
+         ir_nir_source(expr, sizeof(expr), a->src[0].src,
+                       a->src[0].swizzle[c], 'u');
+         float_result = false;
+      } else if (strncmp(op, "vec", 3) == 0 &&
+                 info->num_inputs == a->def.num_components) {
+         ir_nir_source(expr, sizeof(expr), a->src[c].src,
+                       a->src[c].swizzle[0], 'u');
+         float_result = false;
+      } else if (ir_nir_op_is(op, "flrp")) {
+         snprintf(expr, sizeof(expr), "(%s * (1.0f - %s) + %s * %s)", v[0],
+                  v[2], v[1], v[2]);
+      } else if (ir_nir_op_is(op, "iadd") || ir_nir_op_is(op, "isub") ||
+                 ir_nir_op_is(op, "imul") || ir_nir_op_is(op, "ishl") ||
+                 ir_nir_op_is(op, "ushr")) {
+         for (unsigned j = 0; j < 2; j++)
+            ir_nir_source(v[j], sizeof(v[j]), a->src[j].src,
+                          a->src[j].swizzle[c], 'u');
+         const char *symbol = ir_nir_op_is(op, "iadd")   ? "+"
+                              : ir_nir_op_is(op, "isub") ? "-"
+                              : ir_nir_op_is(op, "imul") ? "*"
+                              : ir_nir_op_is(op, "ishl") ? "<<"
+                                                         : ">>";
+         snprintf(expr, sizeof(expr),
+                  ir_nir_op_is(op, "ishl") || ir_nir_op_is(op, "ushr")
+                      ? "(%s %s (%s & 31u))"
+                      : "(%s %s %s)",
+                  v[0], symbol, v[1]);
+      } else if (ir_nir_op_is(op, "ineg")) {
+         ir_nir_source(v[0], sizeof(v[0]), a->src[0].src,
+                       a->src[0].swizzle[c], 'u');
+         snprintf(expr, sizeof(expr), "(0u - %s)", v[0]);
+      } else if (ir_nir_op_is(op, "bcsel")) {
+         for (unsigned j = 0; j < 3; j++)
+            ir_nir_source(v[j], sizeof(v[j]), a->src[j].src,
+                          a->src[j].swizzle[c], 'u');
+         snprintf(expr, sizeof(expr), "(%s ? %s : %s)", v[0], v[1], v[2]);
+         float_result = false;
+      } else if (strncmp(op, "fdot", 4) == 0 && info->num_inputs == 2) {
+         unsigned n = info->input_sizes[0];
+         size_t len = 0;
+
+         if (!n || n > 4) {
+            ir_nir_fail(e, "unsupported dot operation %s", op);
+            return;
+         }
+         for (unsigned j = 0; j < n; j++) {
+            ir_nir_source(v[0], sizeof(v[0]), a->src[0].src,
+                          a->src[0].swizzle[j], 'f');
+            ir_nir_source(v[1], sizeof(v[1]), a->src[1].src,
+                          a->src[1].swizzle[j], 'f');
+            len += snprintf(expr + len, sizeof(expr) - len, "%s(%s * %s)",
+                            j ? " + " : "", v[0], v[1]);
+         }
+      } else if (ir_nir_op_is(op, "ffract"))
+         snprintf(expr, sizeof(expr), "(%s - floorf(%s))", v[0], v[0]);
+      else if (!ir_alu_expression(op, v, expr, sizeof(expr))) {
+         ir_nir_fail(e, "unsupported ALU operation: %s", op);
+         return;
+      }
+      ir_nir_printf(e, "s%u[%u] = %s(%s)%s;\n", a->def.index, c,
+                    float_result ? "__float_as_uint(" : "(unsigned)(", expr,
+                    ")");
+      if (size == 1)
+         ir_nir_printf(e, "s%u[%u] &= 1u;\n", a->def.index, c);
+   }
+}
+
+static void
+ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
+{
+   const char *op = nir_intrinsic_infos[in->intrinsic].name;
+   char x[128], y[128];
+   unsigned id = in->def.index, n = in->def.num_components;
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+   case nir_intrinsic_load_output: {
+      unsigned slot = nir_intrinsic_io_semantics(in).location;
+      unsigned component = nir_intrinsic_component(in);
+      unsigned index =
+          in->intrinsic == nir_intrinsic_load_interpolated_input ? 1 : 0;
+      ir_nir_source(x, sizeof(x), in->src[index], 0, 'u');
+      if (slot >= 64 || component + n > 4) {
+         ir_nir_fail(e, "unsupported IO location/component");
+         return;
+      }
+      for (unsigned c = 0; c < n; c++)
+         ir_nir_printf(e,
+                       "s%u[%u] = __float_as_uint(((const "
+                       "float*)%s)[4u*(%u+%s)+%u]);\n",
+                       id, c,
+                       in->intrinsic == nir_intrinsic_load_output ? "outputs"
+                                                                  : "inputs",
+                       slot, x, component + c);
+      return;
+   }
+   case nir_intrinsic_store_output: {
+      unsigned slot = nir_intrinsic_io_semantics(in).location,
+               component = nir_intrinsic_component(in);
+      ir_nir_source(y, sizeof(y), in->src[1], 0, 'u');
+      if (slot >= 64 || component + in->num_components > 4) {
+         ir_nir_fail(e, "unsupported output location/component");
+         return;
+      }
+      for (unsigned c = 0; c < in->num_components; c++)
+         if (nir_intrinsic_write_mask(in) & (1u << c)) {
+            ir_nir_source(x, sizeof(x), in->src[0], c, 'f');
+            ir_nir_printf(e, "((float*)outputs)[4u*(%u+%s)+%u] = %s;\n", slot,
+                          y, component + c, x);
+         }
+      return;
+   }
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ubo_vec4:
+      ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
+      ir_nir_source(y, sizeof(y), in->src[1], 0, 'u');
+      if (in->def.bit_size != 32) {
+         ir_nir_fail(e, "only 32-bit UBO loads supported");
+         return;
+      }
+      for (unsigned c = 0; c < n; c++) {
+         if (in->intrinsic == nir_intrinsic_load_ubo)
+            ir_nir_printf(
+                e, "s%u[%u] = *(const unsigned*)(ubos[%s] + %s + %u);\n", id,
+                c, x, y, c * 4);
+         else
+            ir_nir_printf(e,
+                          "s%u[%u] = *(const unsigned*)(ubos[%s] + "
+                          "16u*(%s+%u) + %u);\n",
+                          id, c, x, y, nir_intrinsic_base(in),
+                          4 * (nir_intrinsic_component(in) + c));
+      }
+      return;
+   case nir_intrinsic_load_vertex_id:
+   case nir_intrinsic_load_vertex_id_zero_base:
+      ir_nir_printf(e, "s%u[0] = vertex_id;\n", id);
+      return;
+   case nir_intrinsic_load_instance_id:
+      ir_nir_printf(e, "s%u[0] = instance_id;\n", id);
+      return;
+   case nir_intrinsic_load_base_vertex:
+   case nir_intrinsic_load_base_instance:
+      ir_nir_fail(e, "%s requires a draw-parameter ABI", op);
+      return;
+   case nir_intrinsic_load_front_face:
+      ir_nir_fail(e, "front-face requires rasterizer ABI support");
+      return;
+   case nir_intrinsic_load_barycentric_pixel:
+      /* The caller interpolates pixel-center inputs before invoking the
+       * shader. */
+      for (unsigned c = 0; c < n; c++)
+         ir_nir_printf(e, "s%u[%u] = 0u;\n", id, c);
+      return;
+   case nir_intrinsic_load_barycentric_centroid:
+      ir_nir_fail(
+          e, "centroid interpolation is not supported by the shader ABI");
+      return;
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_demote:
+      ir_nir_printf(e, "return false;\n");
+      return;
+   case nir_intrinsic_terminate_if:
+   case nir_intrinsic_demote_if:
+      ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
+      ir_nir_printf(e, "if (%s) return false;\n", x);
+      return;
+   default:
+      ir_nir_fail(e, "unsupported intrinsic: %s", op);
+      return;
+   }
+}
+
+static void
+ir_nir_emit_instruction(struct ir_nir_emitter *e, nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+      ir_nir_emit_alu(e, nir_instr_as_alu(instr));
+      break;
+   case nir_instr_type_intrinsic:
+      ir_nir_emit_intrinsic(e, nir_instr_as_intrinsic(instr));
+      break;
+   case nir_instr_type_load_const: {
+      nir_load_const_instr *c = nir_instr_as_load_const(instr);
+      for (unsigned i = 0; i < c->def.num_components; i++)
+         ir_nir_printf(e, "s%u[%u] = 0x%08xu;\n", c->def.index, i,
+                       c->value[i].u32);
+      break;
+   }
+   case nir_instr_type_undef: {
+      nir_def *d = nir_instr_def(instr);
+      for (unsigned i = 0; i < d->num_components; i++)
+         ir_nir_printf(e, "s%u[%u] = 0u;\n", d->index, i);
+      break;
+   }
+   case nir_instr_type_phi:
+      break;
+   case nir_instr_type_jump: {
+      nir_jump_instr *jump = nir_instr_as_jump(instr);
+      if (jump->type != nir_jump_break && jump->type != nir_jump_continue &&
+          jump->type != nir_jump_return)
+         ir_nir_fail(e, "unsupported NIR jump type %u", jump->type);
+      break;
+   }
+   default:
+      ir_nir_fail(e, "unsupported NIR instruction type %u", instr->type);
+      break;
+   }
+}
+
+static void
+ir_nir_emit_branch(struct ir_nir_emitter *e, nir_block *block,
+                   nir_block *dest)
+{
+   ir_nir_printf(e, "pred = %u; goto b%u;\n", block->index, dest->index);
+}
+
+static unsigned
+ir_nir_io_size(const struct glsl_type *type, bool bindless)
+{
+   (void)bindless;
+   return glsl_count_attribute_slots(type, false);
+}
+
+char *
+ir_nir_emit(const struct nir_shader *shader, const char *name, char **error)
+{
+   if (error)
+      *error = NULL;
+   struct ir_nir_emitter e = { 0 };
+   if (!shader || !name || (!isalpha((unsigned char)*name) && *name != '_')) {
+      ir_nir_fail(&e, "invalid shader or function name");
+      goto done;
+   }
+   for (const char *p = name; *p; p++)
+      if (!isalnum((unsigned char)*p) && *p != '_') {
+         ir_nir_fail(&e, "invalid function name");
+         goto done;
+      }
+   if (shader->info.stage != MESA_SHADER_VERTEX &&
+       shader->info.stage != MESA_SHADER_FRAGMENT) {
+      ir_nir_fail(&e, "only vertex and fragment shaders are supported");
+      goto done;
+   }
+   e.nir = nir_shader_clone(NULL, shader);
+   if (!e.nir) {
+      ir_nir_fail(&e, "NIR clone failed");
+      goto done;
+   }
+   nir_inline_functions(e.nir);
+   nir_lower_var_copies(e.nir);
+   nir_lower_vars_to_ssa(e.nir);
+   nir_lower_system_values(e.nir);
+   nir_lower_io(e.nir,
+                nir_var_shader_in | nir_var_shader_out | nir_var_uniform,
+                ir_nir_io_size, 0);
+   nir_lower_uniforms_to_ubo(e.nir, false, false);
+   nir_opt_dce(e.nir);
+   nir_function_impl *impl = nir_shader_get_entrypoint(e.nir);
+   if (!impl) {
+      ir_nir_fail(&e, "shader has no entrypoint");
+      goto done;
+   }
+   nir_index_ssa_defs(impl);
+   nir_index_blocks(impl);
+   ir_nir_printf(&e,
+                 "__device__ bool %s(const float4 *inputs, float4 *outputs, "
+                 "const unsigned char *const *ubos, unsigned vertex_id, "
+                 "unsigned instance_id) {\nunsigned pred=~0u;\n",
+                 name);
+   nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
+   {
+      nir_def *d = nir_instr_def(instr);
+      if (d) {
+         if (d->bit_size != 32 && d->bit_size != 1) {
+            ir_nir_fail(&e, "unsupported %u-bit SSA value", d->bit_size);
+            break;
+         }
+         ir_nir_printf(&e, "unsigned s%u[%u];\n", d->index,
+                       d->num_components);
+         if (instr->type == nir_instr_type_phi)
+            ir_nir_printf(&e, "unsigned p%u[%u];\n", d->index,
+                          d->num_components);
+      }
+   }
+   ir_nir_printf(&e, "goto b%u;\n", nir_start_block(impl)->index);
+   nir_foreach_block(block, impl)
+   {
+      ir_nir_printf(&e, "b%u:;\n", block->index);
+      nir_foreach_instr(instr, block)
+      {
+         if (instr->type != nir_instr_type_phi)
+            break;
+         nir_phi_instr *phi = nir_instr_as_phi(instr);
+         nir_foreach_phi_src(src, phi)
+         {
+            ir_nir_printf(&e, "if (pred == %u) {\n", src->pred->index);
+            for (unsigned c = 0; c < phi->def.num_components; c++)
+               ir_nir_printf(&e, "p%u[%u]=s%u[%u];\n", phi->def.index, c,
+                             src->src.ssa->index, c);
+            ir_nir_printf(&e, "}\n");
+         }
+      }
+      nir_foreach_instr(instr, block)
+      {
+         if (instr->type != nir_instr_type_phi)
+            break;
+         nir_phi_instr *phi = nir_instr_as_phi(instr);
+         for (unsigned c = 0; c < phi->def.num_components; c++)
+            ir_nir_printf(&e, "s%u[%u]=p%u[%u];\n", phi->def.index, c,
+                          phi->def.index, c);
+      }
+      nir_foreach_instr(instr, block) ir_nir_emit_instruction(&e, instr);
+      if (block->successors[1]) {
+         nir_cf_node *next = nir_cf_node_next(&block->cf_node);
+         if (!next || next->type != nir_cf_node_if) {
+            ir_nir_fail(&e, "unsupported conditional CFG");
+            break;
+         }
+         nir_if *cond = nir_cf_node_as_if(next);
+         char x[128];
+         ir_nir_source(x, sizeof(x), cond->condition, 0, 'u');
+         ir_nir_printf(&e, "if (%s) {\n", x);
+         ir_nir_emit_branch(&e, block, block->successors[0]);
+         ir_nir_printf(&e, "} else {\n");
+         ir_nir_emit_branch(&e, block, block->successors[1]);
+         ir_nir_printf(&e, "}\n");
+      } else if (block->successors[0])
+         ir_nir_emit_branch(&e, block, block->successors[0]);
+      else
+         ir_nir_printf(&e, "return true;\n");
+   }
+   ir_nir_printf(&e, "b%u:; return true;\n}\n", impl->end_block->index);
+done:
+   if (e.nir)
+      ralloc_free(e.nir);
+   if (e.failed) {
+      free(e.text);
+      if (error)
+         *error = e.error;
+      else
+         free(e.error);
+      return NULL;
+   }
+   return e.text;
+}

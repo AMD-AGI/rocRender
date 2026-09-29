@@ -218,6 +218,7 @@ with_gallium_r300 = gallium_drivers.contains('r300')
 with_gallium_r600 = gallium_drivers.contains('r600')
 with_gallium_nouveau = gallium_drivers.contains('nouveau')
 with_gallium_freedreno = gallium_drivers.contains('freedreno')
+with_gallium_instinct = gallium_drivers.contains('instinct')
 with_gallium_softpipe = gallium_drivers.contains('softpipe')
 with_gallium_llvmpipe = gallium_drivers.contains('llvmpipe')
 with_gallium_vc4 = gallium_drivers.contains('vc4')
@@ -251,7 +252,7 @@ with_llvm = with_llvm \
   .enable_if(with_gallium_radeonsi and amd_with_llvm, error_message : 'RadeonSI Gallium driver configured to require LLVM')
 
 # compatibility for "swrast" as an internal-ish driver name
-with_gallium_swrast = with_gallium_softpipe or with_gallium_llvmpipe
+with_gallium_swrast = with_gallium_softpipe or with_gallium_llvmpipe or with_gallium_instinct
 if with_gallium_swrast
   pre_args += '-DHAVE_SWRAST'
 endif

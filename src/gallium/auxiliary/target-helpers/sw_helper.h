@@ -24,6 +24,10 @@
 #include "softpipe/sp_public.h"
 #endif
 
+#ifdef GALLIUM_INSTINCT
+#include "instinct/ir_public.h"
+#endif
+
 #ifdef GALLIUM_LLVMPIPE
 #include "llvmpipe/lp_public.h"
 #endif
@@ -37,6 +41,11 @@ static inline struct pipe_screen *
 sw_screen_create_named(struct sw_winsys *winsys, const struct pipe_screen_config *config, const char *driver)
 {
    struct pipe_screen *screen = NULL;
+
+#ifdef GALLIUM_INSTINCT
+   if (strcmp(driver, "instinct") == 0)
+      screen = instinct_create_screen(winsys);
+#endif
 
 #if defined(GALLIUM_LLVMPIPE)
    if (screen == NULL && (strcmp(driver, "llvmpipe") == 0 || !driver[0]))
