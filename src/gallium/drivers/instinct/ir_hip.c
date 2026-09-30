@@ -7,8 +7,12 @@
 
 #include "ir_hip.h"
 #include "ir_clear_source.h"
+#include "util/disk_cache.h"
+#include "util/macros.h"
+#include "util/os_file.h"
 
 #include <dlfcn.h>
+#include <glob.h>
 #include <limits.h>
 #include <link.h>
 #include <stdatomic.h>
@@ -46,6 +50,8 @@ _Static_assert(sizeof(struct ir_hip_clear_record) == 104, "clear record ABI");
 
 struct ir_hip {
    atomic_uint refs;
+   struct disk_cache *cache;
+   char device_lib_option[PATH_MAX];
    void *runtime, *rtc, *stream, *module;
    int device;
    void *clear_batch;
@@ -155,6 +161,7 @@ ir_hip_release(struct ir_hip *hip)
       if (slot->host)
          hip->host_free(slot->host);
    }
+   disk_cache_destroy(hip->cache);
    if (hip->module && hip->module_unload)
       ir_hip_ok(hip->module_unload(hip->module), "hipModuleUnload");
    if (hip->stream && hip->stream_destroy)
@@ -240,6 +247,95 @@ ir_hip_open_rtc(struct ir_hip *hip)
    return rtc;
 }
 
+static int
+ir_hip_find_comgr(struct dl_phdr_info *info, size_t size, void *data)
+{
+   struct ir_hip_runtime_path *found = data;
+   const char *name = strrchr(info->dlpi_name, '/');
+
+   (void)size;
+   name = name ? name + 1 : info->dlpi_name;
+   if (!strncmp(name, "libamd_comgr.so", 15) &&
+       (!name[15] || name[15] == '.')) {
+      found->count++;
+      snprintf(found->path, sizeof(found->path), "%s", info->dlpi_name);
+   }
+   return 0;
+}
+
+/* Cache only a uniquely identified compiler and explicitly selected bitcode.
+ * RTC injects its own builtin header; generated sources need no disk headers.
+ */
+static void
+ir_hip_init_cache(struct ir_hip *hip)
+{
+   struct ir_hip_runtime_path found = {0};
+   glob_t dirs = {0}, files = {0};
+   char path[PATH_MAX], pattern[PATH_MAX], driver_id[BLAKE3_HEX_LEN];
+   blake3_hasher hash;
+   cache_key id;
+   void *program = NULL, *comgr = NULL;
+
+   if (getenv("HIPRTC_COMPILE_OPTIONS_APPEND") ||
+       getenv("HIPRTC_LINK_OPTIONS_APPEND") || getenv("HIP_DEVICE_LIB_PATH") ||
+       getenv("ROCM_PATH"))
+      return;
+
+   /* CreateProgram loads COMGR; dlopen/Version alone do not. No compilation. */
+   if (hip->rtc_create(&program, ir_hip_clear_source,
+                       "instinct.hip", 0, NULL, NULL))
+      return;
+   hip->rtc_destroy(&program);
+   dl_iterate_phdr(ir_hip_find_comgr, &found);
+   if (found.count != 1 || !realpath(found.path, path))
+      return;
+   comgr = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+   if (!comgr)
+      return;
+
+   _mesa_blake3_init(&hash);
+   void *action = dlsym(comgr, "amd_comgr_do_action");
+   if (!action || !disk_cache_get_function_identifier(action, &hash) ||
+       !disk_cache_get_function_identifier(ir_hip_create, &hash) ||
+       !disk_cache_get_function_identifier(hip->module_load, &hash) ||
+       !disk_cache_get_function_identifier(hip->rtc_compile, &hash))
+      goto out;
+
+   *strrchr(path, '/') = '\0';
+   if (snprintf(pattern, sizeof(pattern),
+                "%s/../llvm/lib/clang/*/lib/amdgcn/bitcode/", path) >=
+       (int)sizeof(pattern) || glob(pattern, 0, NULL, &dirs) ||
+       dirs.gl_pathc != 1 || !realpath(dirs.gl_pathv[0], path))
+      goto out;
+   if (snprintf(pattern, sizeof(pattern), "%s/*.bc", path) >=
+       (int)sizeof(pattern) || glob(pattern, 0, NULL, &files) ||
+       !files.gl_pathc)
+      goto out;
+   for (size_t i = 0; i < files.gl_pathc; i++) {
+      size_t bytes;
+      char *data = os_read_file(files.gl_pathv[i], &bytes);
+      if (!data)
+         goto out;
+      _mesa_blake3_update(&hash, files.gl_pathv[i], strlen(files.gl_pathv[i]) + 1);
+      _mesa_blake3_update(&hash, &bytes, sizeof(bytes));
+      _mesa_blake3_update(&hash, data, bytes);
+      free(data);
+   }
+   if (snprintf(hip->device_lib_option, sizeof(hip->device_lib_option),
+                "--hip-device-lib-path=%s", path) >=
+       (int)sizeof(hip->device_lib_option)) {
+      hip->device_lib_option[0] = '\0';
+      goto out;
+   }
+   _mesa_blake3_final(&hash, id);
+   _mesa_blake3_format(driver_id, id);
+   hip->cache = disk_cache_create("instinct-gfx950", driver_id, 0);
+out:
+   globfree(&files);
+   globfree(&dirs);
+   dlclose(comgr);
+}
+
 struct ir_hip *
 ir_hip_create(void)
 {
@@ -303,6 +399,8 @@ ir_hip_create(void)
    IR_HIP_LOAD(hip->rtc, hip->rtc_log_size, "hiprtcGetProgramLogSize");
    IR_HIP_LOAD(hip->rtc, hip->rtc_get_log, "hiprtcGetProgramLog");
 
+   ir_hip_init_cache(hip);
+
    /*
     * The clear module is owned by hip itself, so take it out of the
     * ir_hip_module wrapper and drop the reference the wrapper held.
@@ -340,10 +438,13 @@ fail:
 struct ir_hip_module *
 ir_hip_compile(struct ir_hip *hip, const char *source, char **error)
 {
-   static const char *options[] = {"--gpu-architecture=gfx950", "-O3"};
+   const char *options[] = {"--gpu-architecture=gfx950", "-O3", "-nogpuinc",
+                            hip ? hip->device_lib_option : NULL};
+   unsigned num_options = hip && hip->device_lib_option[0] ? 4 : 3;
    struct ir_hip_module *module = NULL;
    void *program = NULL;
    char *code = NULL, *log = NULL;
+   cache_key key;
    size_t bytes = 0;
 
    if (error)
@@ -351,12 +452,35 @@ ir_hip_compile(struct ir_hip *hip, const char *source, char **error)
    if (!source || !ir_hip_select_device(hip))
       return NULL;
 
+   module = calloc(1, sizeof(*module));
+   if (!module)
+      goto fail;
+
+   if (hip->cache) {
+      blake3_hasher hash;
+      _mesa_blake3_init(&hash);
+      _mesa_blake3_update(&hash, source, strlen(source) + 1);
+      for (unsigned i = 0; i < num_options; i++)
+         _mesa_blake3_update(&hash, options[i], strlen(options[i]) + 1);
+      _mesa_blake3_final(&hash, key);
+      disk_cache_compute_key(hip->cache, key, sizeof(key), key);
+      code = disk_cache_get(hip->cache, key, &bytes);
+      if (code) {
+         if (bytes && hip->module_load(&module->module, code) == 0)
+            goto loaded;
+         free(code);
+         code = NULL;
+      }
+      /* Remove corrupt entries too: get returns NULL for a checksum failure. */
+      disk_cache_remove(hip->cache, key);
+   }
+
    if (!ir_hip_ok(hip->rtc_create(&program, source, "instinct.hip", 0, NULL,
                                   NULL),
                   "hiprtcCreateProgram"))
       goto fail;
 
-   if (hip->rtc_compile(program, 2, options)) {
+   if (hip->rtc_compile(program, num_options, options)) {
       if (!hip->rtc_log_size(program, &bytes) && bytes < SIZE_MAX) {
          log = calloc(bytes + 1, 1);
          if (log)
@@ -370,14 +494,16 @@ ir_hip_compile(struct ir_hip *hip, const char *source, char **error)
       goto fail;
 
    code = malloc(bytes);
-   module = calloc(1, sizeof(*module));
-   if (!code || !module ||
+   if (!code ||
        !ir_hip_ok(hip->rtc_get_code(program, code), "hiprtcGetCode") ||
        !ir_hip_ok(hip->module_load(&module->module, code),
                   "hipModuleLoadData"))
       goto fail;
 
+   if (hip->cache)
+      disk_cache_put(hip->cache, key, code, bytes, NULL);
    hip->rtc_destroy(&program);
+loaded:
    free(code);
    module->hip = hip;
    atomic_fetch_add(&hip->refs, 1);

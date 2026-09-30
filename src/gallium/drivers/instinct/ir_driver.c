@@ -1087,7 +1087,7 @@ ir_get_program(struct ir_context *ctx)
    if (!source)
       ir_reject("module allocation");
    snprintf(source, len,
-            "#include <hip/hip_runtime.h>\n%s\n%s\n"
+            "%s\n%s\n"
             "#line 1 \"ir_raster.hip\"\n%s",
             ctx->vs->source, ctx->fs->source, ir_raster_source);
 
