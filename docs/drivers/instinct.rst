@@ -5,9 +5,11 @@ Instinct is an experimental Gallium driver for AMD Instinct MI355X (gfx950).
 It uses HIP compute kernels for rendering and compiles NIR shaders through
 hipRTC. Fixed kernels are maintained as ``.hip`` source files; Mesa's build
 embeds them in generated headers so installed drivers need no source files.
-It is not conformant and is not ready to run MuJoCo or Genesis scenes.
-The current implementation supports batched clears, readback, clipped triangles
-and limited base-level 2D texturing. Unsupported operations fail explicitly.
+It is not conformant. MuJoCo classic scenes run through EGL, but image and depth
+comparisons still have unresolved differences. Genesis and Newton require
+higher GL versions than the driver currently provides.
+The implementation includes deferred rendering, tiled primitive bins, texture
+sampling and four-sample rendering. Unsupported operations fail explicitly.
 
 Build and install
 -----------------
@@ -71,13 +73,14 @@ A canonical shader module executes compatible commands in aggregate framebuffer
 epochs. Framebuffer changes and resource dependencies split epochs; bounded bin
 ranges add launches for large scenes. The complete performance gates remain open.
 
-Sampling supports fragment-stage 2D/rectangle RGBA8/BGRA8 (including RGBX),
-existing depth formats and per-tap shadow comparison, nearest/linear image and
-mip filtering, and LOD clamps/bias. Other texture targets and formats remain pending. Derivatives and mip-dependent
-sampling with general shader control flow are explicitly unsupported. Single-target
-UNORM blending, stencil and legacy alpha testing are supported. Logic operations,
-dual-source blending, MSAA and the complete deferred frame architecture remain
-pending.
+Sampling supports 1D, 2D, rectangle, 2D-array and nonseamless cube textures in
+selected color/depth formats, including mip filtering and shadow comparisons.
+Derivatives and implicit mip-dependent sampling with general shader control flow
+are explicitly unsupported. Single-target UNORM blending, logic operations,
+stencil and legacy alpha testing are supported. Four-sample rendering and Mesa
+color/depth resolves are implemented; other sample counts, sample shading,
+seamless cube filtering and broader GL/GLES features remain pending.
+
 Non-power-of-two dimensions are supported by the implemented texture targets.
 Mesa consequently exposes OpenGL 2.0 and OpenGL ES 2.0 contexts; these version
 strings do not establish conformance or support for every feature of those APIs.
