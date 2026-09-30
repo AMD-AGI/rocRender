@@ -2569,8 +2569,8 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->max_viewports = 1;
    caps->fs_coord_origin_upper_left = true;
    caps->fs_coord_pixel_center_half_integer = true;
-   caps->glsl_feature_level = 0;
-   caps->glsl_feature_level_compatibility = 0;
+   caps->glsl_feature_level = 120;
+   caps->glsl_feature_level_compatibility = 120;
    caps->supported_prim_modes = BITFIELD_BIT(MESA_PRIM_TRIANGLES) |
                                 BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP) |
                                 BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN) |
