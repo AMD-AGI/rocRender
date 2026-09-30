@@ -37,6 +37,7 @@ struct ir_raster_state {
    unsigned depth_test, depth_write, cull_face, front_ccw;
    unsigned flatshade_first, clip_halfz, scissor_enable, depth_output;
    unsigned scissor_minx, scissor_miny, scissor_maxx, scissor_maxy;
+   unsigned needs_quads;
    unsigned active_inputs[2];
    unsigned interpolation[IR_RASTER_SLOTS];
 };

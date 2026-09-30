@@ -103,7 +103,7 @@ ir_vertex_kernel(const ir_vertex_state *state, float4 *outputs,
          __uint_as_float(channels[elem.swizzle[2]]),
          __uint_as_float(channels[elem.swizzle[3]]));
    }
-   if (!ir_vs(input, output, ubos, resources, ids))
+   if (!ir_vs(input, output, ubos, resources, ids, false))
       atomicOr(error, IR_RASTER_ERROR_STATE);
    for (unsigned slot = 0; slot < IR_RASTER_SLOTS; slot++)
       outputs[(unsigned long long)v * IR_RASTER_SLOTS + slot] = output[slot];

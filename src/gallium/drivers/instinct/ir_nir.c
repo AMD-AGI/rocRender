@@ -15,6 +15,7 @@ struct ir_nir_emitter {
    size_t len, capacity;
    char *error;
    bool failed;
+   bool derivatives;
    nir_shader *nir;
    struct ir_nir_resources resources;
 };
@@ -355,14 +356,60 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       ir_nir_fail(
           e, "centroid interpolation is not supported by the shader ABI");
       return;
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddx_fine:
+   case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddy:
+   case nir_intrinsic_ddy_fine:
+   case nir_intrinsic_ddy_coarse: {
+      if (e->nir->info.stage != MESA_SHADER_FRAGMENT || in->def.bit_size != 32) {
+         ir_nir_fail(e, "only 32-bit fragment derivatives supported");
+         return;
+      }
+      bool vertical = in->intrinsic == nir_intrinsic_ddy ||
+                      in->intrinsic == nir_intrinsic_ddy_fine ||
+                      in->intrinsic == nir_intrinsic_ddy_coarse;
+      bool coarse = in->intrinsic == nir_intrinsic_ddx_coarse ||
+                    in->intrinsic == nir_intrinsic_ddy_coarse;
+      unsigned mask = vertical ? 16 : 1;
+      for (unsigned c = 0; c < n; c++) {
+         ir_nir_source(x, sizeof(x), in->src[0], c, 'f');
+         ir_nir_printf(e,
+            "{ unsigned lane = threadIdx.x & 63u; float v = %s; "
+            "float other = __shfl_xor(v, %u, 64); "
+            "float d = (lane & %u) ? v - other : other - v;\n",
+            x, mask, mask);
+         if (coarse)
+            ir_nir_printf(e, "d = __shfl(d, lane & ~17u, 64);\n");
+         ir_nir_printf(e, "s%u[%u] = __float_as_uint(d); }\n", id, c);
+      }
+      return;
+   }
+   case nir_intrinsic_load_helper_invocation:
+   case nir_intrinsic_is_helper_invocation:
+      ir_nir_printf(e, "s%u[0] = %s;\n", id,
+                    in->def.bit_size == 1 ? "(helper || demoted)" :
+                                           "-(unsigned)(helper || demoted)");
+      return;
    case nir_intrinsic_terminate:
+      if (!e->derivatives) {
+         ir_nir_printf(e, "return false;\n");
+         return;
+      }
+      FALLTHROUGH;
    case nir_intrinsic_demote:
-      ir_nir_printf(e, "return false;\n");
+      ir_nir_printf(e, "demoted = true;\n");
       return;
    case nir_intrinsic_terminate_if:
+      if (!e->derivatives) {
+         ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
+         ir_nir_printf(e, "if (%s) return false;\n", x);
+         return;
+      }
+      FALLTHROUGH;
    case nir_intrinsic_demote_if:
       ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
-      ir_nir_printf(e, "if (%s) return false;\n", x);
+      ir_nir_printf(e, "demoted |= (%s != 0);\n", x);
       return;
    default:
       ir_nir_fail(e, "unsupported intrinsic: %s", op);
@@ -500,13 +547,39 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
       ir_nir_fail(&e, "shader has no entrypoint");
       goto done;
    }
+   /* Without quad-uniform analysis, branches and loops in a shader using
+    * derivatives may strand shuffle partners. Base-level tex needs no gradient.
+    */
+   bool derivatives = false, control_flow = false;
+   nir_foreach_block(block, impl) {
+      control_flow |= block->successors[1] != NULL ||
+                      block->cf_node.parent->type != nir_cf_node_function;
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            e.resources.needs_quads |= op == nir_intrinsic_is_helper_invocation ||
+                                       op == nir_intrinsic_load_helper_invocation;
+            derivatives |= op == nir_intrinsic_ddx || op == nir_intrinsic_ddy ||
+                           op == nir_intrinsic_ddx_fine || op == nir_intrinsic_ddy_fine ||
+                           op == nir_intrinsic_ddx_coarse || op == nir_intrinsic_ddy_coarse;
+         }
+      }
+   }
+   e.derivatives = derivatives;
+   e.resources.needs_quads |= derivatives;
+   e.resources.has_control_flow = control_flow;
+   if (derivatives && control_flow) {
+      ir_nir_fail(&e, "derivatives with shader control flow need quad-uniform analysis");
+      goto done;
+   }
    nir_index_ssa_defs(impl);
    nir_index_blocks(impl);
    ir_nir_printf(&e,
                  "__device__ bool %s(const float4 *inputs, float4 *outputs, "
                  "const unsigned char *const *ubos, "
                  "const struct ir_shader_resources *resources, "
-                 "struct ir_draw_id draw_id) {\nunsigned pred=~0u;\n",
+                 "struct ir_draw_id draw_id, bool helper) {\nunsigned pred=~0u;\n"
+                 "bool demoted = false;\n",
                  name);
    nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
    {
@@ -568,9 +641,9 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
       } else if (block->successors[0])
          ir_nir_emit_branch(&e, block, block->successors[0]);
       else
-         ir_nir_printf(&e, "return true;\n");
+         ir_nir_printf(&e, "return !demoted;\n");
    }
-   ir_nir_printf(&e, "b%u:; return true;\n}\n", impl->end_block->index);
+   ir_nir_printf(&e, "b%u:; return !demoted;\n}\n", impl->end_block->index);
 done:
    if (e.nir)
       ralloc_free(e.nir);

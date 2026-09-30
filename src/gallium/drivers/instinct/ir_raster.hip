@@ -292,8 +292,9 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
 {
    unsigned x = blockIdx.x * 16 + threadIdx.x % 16;
    unsigned y = blockIdx.y * 16 + threadIdx.x / 16;
-   if (x >= state.width || y >= state.height)
-      return;
+   bool live = x < state.width && y < state.height;
+   unsigned lane = threadIdx.x & 63u;
+   unsigned long long quad = 0x30003ull << (lane & ~17u);
 
    if (!ir_state_valid(state)) {
       atomicOr(error, IR_RASTER_ERROR_STATE);
@@ -303,7 +304,7 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
    if (state.scissor_enable &&
        (x < state.scissor_minx || y < state.scissor_miny ||
         x >= state.scissor_maxx || y >= state.scissor_maxy))
-      return;
+      live = false;
 
    if (state.width > 32768 || state.height > 32768) {
       atomicOr(error, IR_RASTER_ERROR_RANGE);
@@ -329,15 +330,15 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
       }
       if ((int)x < (int)bounds[0] || (int)y < (int)bounds[1] ||
           (int)x > (int)bounds[2] || (int)y > (int)bounds[3])
-         return;
+         live = false;
    }
 
    bool color16 = state.color_format == IR_COLOR_B5G6R5;
-   unsigned char *color_ptr = color ?
+   unsigned char *color_ptr = live && color ?
       color + y * (size_t)state.color_stride + x * (color16 ? 2 : 4) : nullptr;
 
    unsigned char *depth_ptr = nullptr;
-   if (depth && state.depth_format)
+   if (live && depth && state.depth_format)
       depth_ptr = depth + y * (size_t)state.depth_stride +
                   x * (size_t)ir_depth_bytes(state.depth_format);
 
@@ -417,10 +418,16 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
          long long e0 = ir_edge(ix[1], iy[1], ix[2], iy[2], px, py);
          long long e1 = ir_edge(ix[2], iy[2], ix[0], iy[0], px, py);
          long long e2 = ir_edge(ix[0], iy[0], ix[1], iy[1], px, py);
-         if (!ir_edge_covers(e0, ix[1], iy[1], ix[2], iy[2]) ||
-             !ir_edge_covers(e1, ix[2], iy[2], ix[0], iy[0]) ||
-             !ir_edge_covers(e2, ix[0], iy[0], ix[1], iy[1]))
+         bool covered = live &&
+            ir_edge_covers(e0, ix[1], iy[1], ix[2], iy[2]) &&
+            ir_edge_covers(e1, ix[2], iy[2], ix[0], iy[0]) &&
+            ir_edge_covers(e2, ix[0], iy[0], ix[1], iy[1]);
+         if (state.needs_quads) {
+            if (!(__ballot(covered) & quad))
+               continue;
+         } else if (!covered) {
             continue;
+         }
 
          float fx = x + .5f;
          float fy = y + .5f;
@@ -438,12 +445,14 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
          float b2 = 1.f - b0 - b1;
          float frag_z = b0 * sz[0] + b1 * sz[1] + b2 * sz[2];
          float z = ir_quantize_depth(frag_z, state.depth_format);
-         if (!state.depth_output && depth_ptr && state.depth_test &&
-             !ir_depth_compare(z, dst_z, state.depth_func))
+         if (!state.needs_quads && !state.depth_output && depth_ptr &&
+             state.depth_test && !ir_depth_compare(z, dst_z, state.depth_func))
             continue;
 
          float reciprocal_w = b0 * iw[0] + b1 * iw[1] + b2 * iw[2];
-         if (!isfinite(reciprocal_w) || reciprocal_w <= 0.f) {
+         bool invalid = covered &&
+            (!isfinite(reciprocal_w) || reciprocal_w <= 0.f);
+         if (state.needs_quads ? (__ballot(invalid) & quad) != 0 : invalid) {
             atomicOr(error, IR_RASTER_ERROR_RANGE);
             continue;
          }
@@ -487,16 +496,17 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
          }
          input[state.position_slot] = make_float4(fx, fy, frag_z, reciprocal_w);
 
-         if (!ir_fs(input, output, ubos, resources, ir_draw_id{}))
+         /* Helpers execute the same primitive but never commit outputs. */
+         bool keep = ir_fs(input, output, ubos, resources, ir_draw_id{}, !covered);
+         if (!covered || !keep)
             continue;
 
-         if (state.depth_output) {
+         if (state.depth_output)
             z = ir_quantize_depth(output[state.depth_output - 1].x,
                                   state.depth_format);
-            if (depth_ptr && state.depth_test &&
-                !ir_depth_compare(z, dst_z, state.depth_func))
-               continue;
-         }
+         if ((state.needs_quads || state.depth_output) && depth_ptr &&
+             state.depth_test && !ir_depth_compare(z, dst_z, state.depth_func))
+            continue;
 
          if (color_ptr) {
             unsigned value =

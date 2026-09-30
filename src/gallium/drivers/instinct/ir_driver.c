@@ -1326,6 +1326,7 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
    state->scissor_maxx = ctx->scissor.maxx;
    state->scissor_maxy = ctx->scissor.maxy;
 
+   state->needs_quads = ctx->fs->resources.needs_quads;
    state->active_inputs[0] = (uint32_t)inputs;
    state->active_inputs[1] = inputs >> 32;
    nir_foreach_shader_in_variable(var, ctx->fs->nir) {
@@ -1867,6 +1868,8 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->max_texture_cube_levels = 1;
    caps->max_texture_array_layers = 1;
    caps->max_viewports = 1;
+   caps->fs_coord_origin_upper_left = true;
+   caps->fs_coord_pixel_center_half_integer = true;
    caps->glsl_feature_level = 0;
    caps->glsl_feature_level_compatibility = 0;
    caps->supported_prim_modes = BITFIELD_BIT(MESA_PRIM_TRIANGLES) |
