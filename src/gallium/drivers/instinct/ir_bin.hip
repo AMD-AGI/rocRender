@@ -97,32 +97,89 @@ ir_bin_coarse_kernel(ir_bins bins, bool scatter, const unsigned *error)
    }
 }
 
-/* Bounded batches keep this prefix small; totals and addresses stay 64-bit. */
-extern "C" __global__ void
-ir_bin_prefix_kernel(ir_bins bins, bool fine, unsigned *error)
+/* Counts above capacity saturate, so malformed inputs cannot wrap a prefix. */
+static __device__ unsigned long long
+ir_bin_scan_add(unsigned long long a, unsigned long long b,
+                unsigned long long limit)
 {
-   if (blockIdx.x || threadIdx.x || *error)
-      return;
+   return a >= limit || b >= limit - a ? limit : a + b;
+}
+
+extern "C" __global__ void
+ir_bin_prefix_kernel(ir_bins bins, bool fine, bool totals, unsigned *error)
+{
+   __shared__ unsigned long long waves[4];
+   /* Do not branch on the shared error flag here: another block may set it. */
    unsigned n = fine ? bins.tiles_x * bins.tiles_y :
       (bins.regions_x * bins.regions_y + 1) * bins.chunks;
-   unsigned long long sum = 0;
-   for (unsigned i = 0; i < n; i++) {
-      unsigned long long count = fine ? bins.tiles[i] : bins.counts[i];
-      if (fine)
-         bins.tiles[i] = sum;
-      else
-         bins.offsets[i] = sum;
-      sum += count;
-   }
+   unsigned blocks = (n + IR_BIN_SCAN_BLOCK - 1) / IR_BIN_SCAN_BLOCK;
+   unsigned length = totals ? blocks : n;
+   unsigned first = blockIdx.x * IR_BIN_SCAN_BLOCK + threadIdx.x * 16;
+   unsigned long long *output = totals ? bins.scan : fine ? bins.tiles : bins.offsets;
    unsigned long long capacity = (unsigned long long)bins.count *
       (fine ? min(bins.tiles_x * bins.tiles_y, IR_BIN_MAX_REGIONS * 64u) :
               IR_BIN_MAX_REGIONS + 1);
-   if (sum > capacity)
-      atomicOr(error, IR_RASTER_ERROR_RANGE);
-   if (fine)
-      bins.tiles[n] = sum;
-   else
-      bins.offsets[n] = sum;
+   unsigned long long limit = capacity + 1;
+   unsigned long long values[16], sum = 0;
+
+   /* Load each segment before overwriting in-place fine counts or block totals. */
+   for (unsigned j = 0; j < 16; j++) {
+      unsigned i = first + j;
+      values[j] = i >= length ? 0 : totals ? bins.scan[i] :
+                  fine ? bins.tiles[i] : bins.counts[i];
+      sum = ir_bin_scan_add(sum, values[j], limit);
+   }
+   unsigned long long inclusive = sum;
+   unsigned lane = threadIdx.x & 63u;
+   for (unsigned step = 1; step < 64; step *= 2) {
+      unsigned long long other = __shfl_up(inclusive, step, 64);
+      if (lane >= step)
+         inclusive = ir_bin_scan_add(other, inclusive, limit);
+   }
+   unsigned wave = threadIdx.x / 64;
+   if (lane == 63)
+      waves[wave] = inclusive;
+   __syncthreads();
+   unsigned long long prefix = 0;
+   for (unsigned w = 0; w < wave; w++)
+      prefix = ir_bin_scan_add(prefix, waves[w], limit);
+   unsigned long long previous = __shfl_up(inclusive, 1, 64);
+   if (lane)
+      prefix = ir_bin_scan_add(prefix, previous, limit);
+
+   for (unsigned j = 0; j < 16 && first + j < length; j++) {
+      output[first + j] = prefix;
+      prefix = ir_bin_scan_add(prefix, values[j], limit);
+   }
+   if (threadIdx.x == 255) {
+      unsigned long long total = 0;
+      for (unsigned w = 0; w < 4; w++)
+         total = ir_bin_scan_add(total, waves[w], limit);
+      if (total > capacity)
+         atomicOr(error, IR_RASTER_ERROR_RANGE);
+      if (totals || blocks <= 1) {
+         if (fine)
+            bins.tiles[n] = total;
+         else
+            bins.offsets[n] = total;
+      } else {
+         bins.scan[blockIdx.x] = total;
+      }
+   }
+}
+
+extern "C" __global__ void
+ir_bin_prefix_add_kernel(ir_bins bins, bool fine, const unsigned *error)
+{
+   if (*error)
+      return;
+   unsigned n = fine ? bins.tiles_x * bins.tiles_y :
+      (bins.regions_x * bins.regions_y + 1) * bins.chunks;
+   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+   if (i < n) {
+      unsigned long long *output = fine ? bins.tiles : bins.offsets;
+      output[i] += bins.scan[i / IR_BIN_SCAN_BLOCK];
+   }
 }
 
 extern "C" __global__ void

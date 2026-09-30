@@ -579,7 +579,7 @@ struct ir_epoch {
    struct ir_command *clear;
    unsigned commands, vertex_work, setup_work;
    unsigned vertex_groups, setup_groups, primitives;
-   size_t primitive_offset, bin_offsets[6];
+   size_t primitive_offset, bin_offsets[7];
    struct ir_bins bins;
 };
 
@@ -883,6 +883,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
          (histogram + 1) * sizeof(*bins->offsets), (tiles + 1) * sizeof(*bins->tiles),
          (size_t)bins->count * (IR_BIN_MAX_REGIONS + 1) * sizeof(*bins->coarse),
          (size_t)bins->count * MIN2(tiles, IR_BIN_MAX_REGIONS * 64u) * sizeof(*bins->fine),
+         DIV_ROUND_UP(MAX2(tiles, histogram), IR_BIN_SCAN_BLOCK) * sizeof(*bins->scan),
       };
       for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++)
          epoch->bin_offsets[i] = ir_scratch_alloc(&scratch, sizes[i]);
@@ -894,6 +895,31 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
    }
 }
 
+static bool
+ir_bins_prefix(struct ir_hip_module *module, struct ir_bins *bins,
+               bool fine, void *error)
+{
+   unsigned count = fine ? bins->tiles_x * bins->tiles_y :
+      (bins->regions_x * bins->regions_y + 1) * bins->chunks;
+   unsigned blocks = DIV_ROUND_UP(count, IR_BIN_SCAN_BLOCK);
+   if (blocks > IR_BIN_SCAN_BLOCK)
+      return false;
+   bool totals = false;
+   void *args[] = {bins, &fine, &totals, &error};
+   if (!ir_hip_launch(module, "ir_bin_prefix_kernel", MAX2(blocks, 1), 1, 1,
+                      IR_BIN_CHUNK, 1, 1, 0, args))
+      return false;
+   if (blocks <= 1)
+      return true;
+   totals = true;
+   void *add_args[] = {bins, &fine, &error};
+   return ir_hip_launch(module, "ir_bin_prefix_kernel", 1, 1, 1,
+                        IR_BIN_CHUNK, 1, 1, 0, args) &&
+          ir_hip_launch(module, "ir_bin_prefix_add_kernel",
+                        DIV_ROUND_UP(count, IR_BIN_CHUNK), 1, 1,
+                        IR_BIN_CHUNK, 1, 1, 0, add_args);
+}
+
 static void
 ir_bins_build(struct ir_hip_module *module, struct ir_bins *bins,
               void *primitives, void *commands, void *error,
@@ -902,7 +928,6 @@ ir_bins_build(struct ir_hip_module *module, struct ir_bins *bins,
    bool scatter = false, fine = false;
    void *bounds_args[] = {&primitives, &commands, bins, (void *)state};
    void *coarse_args[] = {bins, &scatter, &error};
-   void *prefix_args[] = {bins, &fine, &error};
    void *fine_args[] = {bins, &scatter, &error};
    unsigned regions = bins->regions_x * bins->regions_y + 1;
    unsigned tiles = bins->tiles_x * bins->tiles_y;
@@ -911,7 +936,7 @@ ir_bins_build(struct ir_hip_module *module, struct ir_bins *bins,
                       IR_BIN_CHUNK, 1, 1, 0, bounds_args) ||
        !ir_hip_launch(module, "ir_bin_coarse_kernel", regions * bins->chunks, 1, 1,
                       IR_BIN_CHUNK, 1, 1, 0, coarse_args) ||
-       !ir_hip_launch(module, "ir_bin_prefix_kernel", 1, 1, 1, 1, 1, 1, 0, prefix_args))
+       !ir_bins_prefix(module, bins, fine, error))
       ir_reject("coarse bin count");
    scatter = true;
    if (!ir_hip_launch(module, "ir_bin_coarse_kernel", regions * bins->chunks, 1, 1,
@@ -921,7 +946,7 @@ ir_bins_build(struct ir_hip_module *module, struct ir_bins *bins,
    fine = true;
    if (!ir_hip_launch(module, "ir_bin_fine_kernel", tiles, 1, 1,
                       IR_BIN_CHUNK, 1, 1, 0, fine_args) ||
-       !ir_hip_launch(module, "ir_bin_prefix_kernel", 1, 1, 1, 1, 1, 1, 0, prefix_args))
+       !ir_bins_prefix(module, bins, fine, error))
       ir_reject("fine bin count");
    scatter = true;
    if (!ir_hip_launch(module, "ir_bin_fine_kernel", tiles, 1, 1,
@@ -997,6 +1022,7 @@ ir_submit(struct ir_context *ctx, struct pipe_fence_handle **fence)
          bins.tiles = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[3]);
          bins.coarse = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[4]);
          bins.fine = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[5]);
+         bins.scan = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[6]);
          struct ir_draw *target = epoch->target;
          for (unsigned first = 0; first < epoch->primitives;) {
             bins.first = first;
