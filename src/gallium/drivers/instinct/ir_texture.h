@@ -37,7 +37,7 @@ struct ir_texture_level {
 
 struct ir_texture {
    struct ir_texture_level levels[IR_MAX_TEXTURE_LEVELS];
-   unsigned last_level, layers, dimension;
+   unsigned last_level, layers, dimension, sample_count;
    unsigned format, bytes;
    unsigned swizzle[4];
 };

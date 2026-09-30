@@ -140,6 +140,7 @@ struct ir_context {
    struct pipe_rasterizer_state rasterizer;
    struct pipe_depth_stencil_alpha_state dsa;
    struct pipe_stencil_ref stencil_ref;
+   unsigned sample_mask;
    struct pipe_blend_state blend;
    struct pipe_blend_color blend_color;
    struct pipe_framebuffer_state fb;
@@ -240,7 +241,7 @@ ir_resource_offset(const struct ir_resource *res, unsigned level,
 {
    return res->offset[level] + (size_t)z * res->layer[level] +
           (size_t)y * res->stride[level] +
-          (size_t)x * ir_bytes_per_element(&res->base);
+          (size_t)x * ir_bytes_per_element(&res->base) * MAX2(res->base.nr_samples, 1);
 }
 
 static enum ir_stage
@@ -304,7 +305,11 @@ ir_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
                        enum pipe_texture_target target, unsigned sample_count,
                        unsigned storage_sample_count, unsigned bindings)
 {
-   if (sample_count > 1 || storage_sample_count > 1)
+   unsigned samples = MAX2(sample_count, 1);
+   if ((samples != 1 && samples != 4) ||
+       (storage_sample_count && storage_sample_count != samples))
+      return false;
+   if (samples > 1 && target != PIPE_TEXTURE_2D)
       return false;
 
    if (target == PIPE_BUFFER)
@@ -318,7 +323,7 @@ ir_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
 
    switch (format) {
    case PIPE_FORMAT_R8_UNORM:
-      return !(bindings & ~PIPE_BIND_SAMPLER_VIEW);
+      return samples == 1 && !(bindings & ~PIPE_BIND_SAMPLER_VIEW);
    case PIPE_FORMAT_R8G8B8A8_UNORM:
    case PIPE_FORMAT_R8G8B8X8_UNORM:
    case PIPE_FORMAT_B8G8R8A8_UNORM:
@@ -344,7 +349,8 @@ ir_resource_create(struct pipe_screen *pscreen,
    unsigned bpp;
    uint64_t size = 0;
 
-   if (templ->last_level >= PIPE_MAX_TEXTURE_LEVELS ||
+   if ((templ->nr_samples > 1 && templ->last_level) ||
+       templ->last_level >= PIPE_MAX_TEXTURE_LEVELS ||
        (templ->target != PIPE_BUFFER &&
         !ir_is_format_supported(pscreen, templ->format, templ->target,
                                 templ->nr_samples, templ->nr_storage_samples,
@@ -357,9 +363,11 @@ ir_resource_create(struct pipe_screen *pscreen,
 
    res->base = *templ;
    res->base.screen = pscreen;
+   if (res->base.nr_samples > 1 && !res->base.nr_storage_samples)
+      res->base.nr_storage_samples = res->base.nr_samples;
    pipe_reference_init(&res->base.reference, 1);
 
-   bpp = ir_bytes_per_element(templ);
+   bpp = ir_bytes_per_element(templ) * MAX2(templ->nr_samples, 1);
    for (unsigned l = 0; l <= templ->last_level; l++) {
       uint64_t stride = align64((uint64_t)u_minify(templ->width0, l) * bpp, 64);
       uint64_t layer = stride * MAX2(1, u_minify(templ->height0, l));
@@ -666,7 +674,7 @@ ir_frame_module(struct ir_context *ctx, struct ir_frame *frame,
       if (stage) {
          ir_source_append(&source,
             "unsigned variant, const float4 *vertices, const ir_primitive &primitive, "
-            "const ir_raster_state &state, float3 weight, float4 fragcoord, bool front, "
+            "const ir_raster_state &state, float3 weight, float4 centroid, float4 fragcoord, bool front, "
             "float4 &color, float &depth, ");
       } else {
          ir_source_append(&source,
@@ -696,7 +704,7 @@ ir_frame_module(struct ir_context *ctx, struct ir_frame *frame,
                continue;
             snprintf(call, sizeof(call),
                      "input[%u] = ir_fragment_input<%u>(vertices, primitive, "
-                     "state, weight, fragcoord.w);\n", slot, slot);
+                     "state, weight, fragcoord.w, centroid);\n", slot, slot);
             ir_source_append(&source, call);
          }
          unsigned color_slot =
@@ -742,6 +750,7 @@ ir_epoch_target_equal(const struct ir_draw *a, const struct ir_draw *b)
           a->state.width == b->state.width && a->state.height == b->state.height &&
           a->state.color_format == b->state.color_format &&
           a->state.color_stride == b->state.color_stride &&
+          a->state.sample_count == b->state.sample_count &&
           a->state.depth_format == b->state.depth_format &&
           a->state.depth_stride == b->state.depth_stride &&
           a->state.stencil_bytes == b->state.stencil_bytes;
@@ -774,7 +783,8 @@ ir_epoch_clear_compatible(struct ir_frame *frame, struct ir_command *clear,
          (target->state.stencil_bytes ? target->state.stencil_bytes :
           target->state.depth_format == IR_RASTER_DEPTH_Z16 ? 2 : 4) :
          (target->state.color_format == IR_COLOR_B5G6R5 ? 2 : 4);
-      if (r->element_bytes != bytes)
+      if (r->element_bytes != bytes ||
+          r->sample_count != target->state.sample_count)
          return false;
       if ((!depth && r->dst != (uintptr_t)target->color) || c->z || c->depth != 1 ||
           c->x > target->state.width || c->width > target->state.width - c->x ||
@@ -1140,6 +1150,7 @@ ir_record_clear(struct pipe_context *pipe, struct pipe_resource *pres,
       .x = box->x, .y = box->y, .z = box->z,
       .width = box->width, .height = box->height, .depth = box->depth,
       .element_bytes = bytes,
+      .sample_count = MAX2(pres->nr_samples, 1),
    };
    memcpy(clear.value, value, bytes);
    if (mask)
@@ -1301,6 +1312,8 @@ ir_transfer_map(struct pipe_context *pipe, struct pipe_resource *pres,
    struct ir_resource *res = ir_resource(pres);
    struct ir_transfer *trans;
    unsigned bpp = ir_bytes_per_element(pres);
+   if (pres->nr_samples > 1)
+      return NULL;
 
    struct ir_screen *screen = ir_screen(pipe->screen);
    simple_mtx_lock(&screen->submit_mutex);
@@ -1395,6 +1408,9 @@ ir_resource_copy_region(struct pipe_context *pipe, struct pipe_resource *dst,
    struct ir_resource *sres = ir_resource(src);
    unsigned bpp = ir_bytes_per_element(src);
 
+   if (src->nr_samples > 1 || dst->nr_samples > 1)
+      ir_reject("multisample resource_copy_region");
+
    struct ir_screen *screen = ir_screen(pipe->screen);
    simple_mtx_lock(&screen->submit_mutex);
    ir_submit_users(screen, dst, src);
@@ -1432,12 +1448,24 @@ static void
 ir_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
    struct ir_context *ctx = ir_context(pipe);
-   if (util_try_blit_via_copy_region(pipe, info, false))
+   unsigned src_samples = MAX2(info->src.resource->nr_samples, 1);
+   unsigned dst_samples = MAX2(info->dst.resource->nr_samples, 1);
+   if (src_samples == 1 && dst_samples == 1 &&
+       util_try_blit_via_copy_region(pipe, info, false))
       return;
 
-   /* Only the currently implemented single-sample UNORM color path. */
-   if ((info->mask & ~PIPE_MASK_RGBA) ||
-       info->src.resource->nr_samples > 1 || info->dst.resource->nr_samples > 1 ||
+   bool color = !(info->mask & ~PIPE_MASK_RGBA) &&
+      ir_blit_color_format(info->src.format) &&
+      (ir_blit_color_format(info->dst.format) || info->dst.format == PIPE_FORMAT_B5G6R5_UNORM);
+   bool depth = info->mask == PIPE_MASK_Z &&
+      util_format_has_depth(util_format_description(info->src.format)) &&
+      util_format_has_depth(util_format_description(info->dst.format)) &&
+      info->filter == PIPE_TEX_FILTER_NEAREST;
+   if ((!color && !depth) ||
+       (src_samples != 1 && src_samples != 4) ||
+       (dst_samples != 1 && dst_samples != 4) ||
+       (src_samples > 1 && (info->src.resource->target != PIPE_TEXTURE_2D || info->src.level)) ||
+       (dst_samples > 1 && (info->dst.resource->target != PIPE_TEXTURE_2D || info->dst.level)) ||
        (info->src.resource->target != PIPE_TEXTURE_2D &&
         info->src.resource->target != PIPE_TEXTURE_RECT &&
         info->src.resource->target != PIPE_TEXTURE_CUBE) ||
@@ -1445,9 +1473,6 @@ ir_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
         info->dst.resource->target != PIPE_TEXTURE_RECT &&
         info->dst.resource->target != PIPE_TEXTURE_CUBE) ||
        info->src.box.depth != 1 || info->dst.box.depth != 1 ||
-       !ir_blit_color_format(info->src.format) ||
-       (!ir_blit_color_format(info->dst.format) &&
-        info->dst.format != PIPE_FORMAT_B5G6R5_UNORM) ||
        !util_blitter_is_blit_supported(ctx->blitter, info))
       ir_reject("unsupported blit");
 
@@ -1472,7 +1497,7 @@ ir_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    util_blitter_save_stencil_ref(ctx->blitter, &ctx->stencil_ref);
    util_blitter_save_viewport(ctx->blitter, &ctx->viewport);
    util_blitter_save_scissor(ctx->blitter, &ctx->scissor);
-   util_blitter_save_sample_mask(ctx->blitter, ~0u, 0);
+   util_blitter_save_sample_mask(ctx->blitter, ctx->sample_mask, 0);
    util_blitter_save_framebuffer(ctx->blitter, &ctx->fb);
    util_blitter_save_fragment_sampler_states(ctx->blitter, IR_MAX_SAMPLERS,
                                              sampler_states);
@@ -1649,8 +1674,24 @@ ir_set_stencil_ref(struct pipe_context *pipe, const struct pipe_stencil_ref ref)
 }
 
 static void
+ir_get_sample_position(struct pipe_context *pipe, unsigned sample_count,
+                       unsigned sample_index, float *out_value)
+{
+   static const float positions[4][2] = {
+      {.375f, .125f}, {.875f, .375f}, {.125f, .625f}, {.625f, .875f},
+   };
+   if (sample_count == 4 && sample_index < 4) {
+      out_value[0] = positions[sample_index][0];
+      out_value[1] = positions[sample_index][1];
+   } else {
+      out_value[0] = out_value[1] = .5f;
+   }
+}
+
+static void
 ir_set_sample_mask(struct pipe_context *pipe, unsigned sample_mask)
 {
+   ir_context(pipe)->sample_mask = sample_mask;
 }
 
 static void
@@ -2053,6 +2094,11 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
    *color = NULL;
    *depth = NULL;
 
+   state->sample_count = util_framebuffer_get_num_samples(&ctx->fb);
+   state->sample_mask = ctx->sample_mask;
+   state->multisample = rast->multisample;
+   state->alpha_to_coverage = ctx->blend.alpha_to_coverage;
+   state->alpha_to_one = ctx->blend.alpha_to_one;
    state->width = ctx->fb.width;
    state->height = ctx->fb.height;
    state->position_slot = VARYING_SLOT_POS;
@@ -2138,8 +2184,11 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
    state->active_inputs[0] = (uint32_t)inputs;
    state->active_inputs[1] = inputs >> 32;
    nir_foreach_shader_in_variable(var, ctx->fs->nir) {
-      if (var->data.location < IR_MAX_SLOTS)
+      if (var->data.location < IR_MAX_SLOTS) {
          state->interpolation[var->data.location] = ir_input_interp(rast, var);
+         if (var->data.centroid)
+            state->centroid_inputs[var->data.location / 32] |= 1u << (var->data.location % 32);
+      }
    }
 
    if (ctx->fb.nr_cbufs && ctx->fb.cbufs[0].texture) {
@@ -2316,6 +2365,13 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
             ir_reject("cube texture view");
          ir_frame_reference(frame, view->texture);
          struct ir_texture *texture = &resources.textures[i];
+         texture->sample_count = MAX2(view->texture->nr_samples, 1);
+         if (texture->sample_count != MAX2(view->texture->nr_storage_samples, 1) ||
+             (texture->sample_count != 1 && texture->sample_count != 4) ||
+             (texture->sample_count > 1 &&
+              (view->target != PIPE_TEXTURE_2D || view->u.tex.first_level ||
+               view->u.tex.last_level)))
+            ir_reject("multisample texture view");
          switch (view->format) {
          case PIPE_FORMAT_R8_UNORM:
             texture->format = IR_TEXTURE_R8;
@@ -2524,7 +2580,8 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
       ir_reject("primitive size outside supported range");
    if (d->state.primitive_kind == IR_PRIMITIVE_LINE &&
        (ctx->rasterizer.line_smooth ||
-        ctx->rasterizer.line_stipple_enable || ctx->rasterizer.line_rectangular ||
+        ctx->rasterizer.line_stipple_enable ||
+        (ctx->rasterizer.line_rectangular && !ctx->rasterizer.multisample) ||
         ctx->rasterizer.line_last_pixel))
       ir_reject("non-aliased line state");
    if (d->state.primitive_kind == IR_PRIMITIVE_POINT &&
@@ -2646,6 +2703,7 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    if (!ctx)
       return NULL;
 
+   ctx->sample_mask = ~0u;
    pipe = &ctx->base;
    pipe->screen = pscreen;
    pipe->priv = priv;
@@ -2679,6 +2737,7 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    pipe->set_blend_color = ir_set_blend_color;
    pipe->set_stencil_ref = ir_set_stencil_ref;
    pipe->set_sample_mask = ir_set_sample_mask;
+   pipe->get_sample_position = ir_get_sample_position;
    pipe->set_clip_state = ir_set_clip_state;
    pipe->set_polygon_stipple = ir_set_polygon_stipple;
 
@@ -2722,6 +2781,8 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
       FREE(ctx);
       return NULL;
    }
+   /* Internal resolve shaders can fetch samples without exposing the full API. */
+   util_blitter_set_texture_multisample(ctx->blitter, true);
    struct ir_screen *screen = ir_screen(pscreen);
    simple_mtx_lock(&screen->submit_mutex);
    ctx->next = screen->contexts;

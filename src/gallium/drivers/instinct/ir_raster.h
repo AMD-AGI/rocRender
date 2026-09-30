@@ -61,6 +61,9 @@ struct ir_raster_state {
    unsigned primitive_kind;
    float primitive_size;
    unsigned face_slot;
+   unsigned sample_count, sample_mask, multisample;
+   unsigned alpha_to_coverage, alpha_to_one;
+   unsigned centroid_inputs[2];
    unsigned needs_quads;
    unsigned active_inputs[2];
    unsigned interpolation[IR_RASTER_SLOTS];

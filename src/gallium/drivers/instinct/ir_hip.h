@@ -60,13 +60,13 @@ ir_hip_launch(struct ir_hip_module *module, const char *name,
 struct ir_hip_clear_cmd {
    void *dst;
    size_t row_stride, layer_stride;
-   unsigned x, y, z, width, height, depth, element_bytes;
+   unsigned x, y, z, width, height, depth, element_bytes, sample_count;
    uint8_t value[16], mask[16];
 };
 
 struct ir_hip_clear_record {
    uint64_t dst, row_stride, layer_stride, first, pixels;
-   uint32_t x, y, z, width, height, depth, element_bytes, resource;
+   uint32_t x, y, z, width, height, depth, element_bytes, resource, sample_count;
    uint8_t value[16], mask[16];
 };
 

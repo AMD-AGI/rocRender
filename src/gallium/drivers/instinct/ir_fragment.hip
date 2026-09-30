@@ -2,12 +2,16 @@
 template <unsigned slot>
 static __device__ __forceinline__ float4
 ir_fragment_input(const float4 *vertices, const ir_primitive &primitive,
-                  const ir_raster_state &state, float3 weight, float reciprocal_w)
+                  const ir_raster_state &state, float3 weight, float reciprocal_w, float4 centroid)
 {
 #pragma clang fp contract(off)
    if (state.interpolation[slot] == IR_RASTER_INTERP_FLAT)
       return vertices[(size_t)primitive.provoking * IR_RASTER_SLOTS + slot];
 
+   if (state.centroid_inputs[slot / 32] & (1u << (slot % 32))) {
+      weight = make_float3(centroid.x, centroid.y, centroid.z);
+      reciprocal_w = centroid.w;
+   }
    float4 a = vertices[(size_t)primitive.ids[0] * IR_RASTER_SLOTS + slot];
    float4 b = vertices[(size_t)primitive.ids[1] * IR_RASTER_SLOTS + slot];
    float4 c = vertices[(size_t)primitive.ids[2] * IR_RASTER_SLOTS + slot];

@@ -1,10 +1,10 @@
 struct ir_clear_record {
    unsigned long long dst, row, layer, first, pixels;
-   unsigned x, y, z, width, height, depth, bytes, resource;
+   unsigned x, y, z, width, height, depth, bytes, resource, sample_count;
    unsigned char value[16], mask[16];
 };
 
-static_assert(sizeof(ir_clear_record) == 104, "clear record ABI");
+static_assert(sizeof(ir_clear_record) == 112, "clear record ABI");
 
 extern "C" __global__ void
 ir_clear_batch(const ir_clear_record *records, unsigned resources,
@@ -20,7 +20,8 @@ ir_clear_batch(const ir_clear_record *records, unsigned resources,
          r++;
 
       const ir_clear_record &res = records[r];
-      unsigned long long local = i - res.first;
+      unsigned sample = (i - res.first) % res.sample_count;
+      unsigned long long local = (i - res.first) / res.sample_count;
       unsigned x = local % res.width;
       unsigned y = local / res.width % res.height;
       unsigned z = local / res.width / res.height;
@@ -41,7 +42,8 @@ ir_clear_batch(const ir_clear_record *records, unsigned resources,
       }
 
       unsigned char *dst = (unsigned char *)res.dst +
-         z * res.layer + y * res.row + (unsigned long long)x * res.bytes;
+         z * res.layer + y * res.row +
+         ((unsigned long long)x * res.sample_count + sample) * res.bytes;
       for (unsigned b = 0; b < res.bytes; b++) {
          if (mask[b] == 255)
             dst[b] = value[b];

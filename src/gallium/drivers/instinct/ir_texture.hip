@@ -52,11 +52,12 @@ ir_texture_index(int i, unsigned size, unsigned wrap, bool linear)
 
 static __device__ float4
 ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
-                int x, int y, unsigned layer)
+                int x, int y, unsigned layer, unsigned sample = 0)
 {
    const unsigned char *p = (const unsigned char *)level.address +
       (unsigned long long)layer * level.layer_stride +
-      (unsigned long long)y * level.stride + (unsigned long long)x * texture.bytes;
+      (unsigned long long)y * level.stride +
+      ((unsigned long long)x * texture.sample_count + sample) * texture.bytes;
    if (texture.format == IR_TEXTURE_R8)
       return make_float4(p[0] * (1.0f / 255.0f), 0.f, 0.f, 1.f);
    if (texture.format >= IR_TEXTURE_Z16) {
@@ -126,6 +127,18 @@ ir_texture_fetch(const ir_texture &texture, const ir_sampler &sampler,
       return make_float4(result, result, result, result);
    }
    return value;
+}
+
+/* Multisample fetches never apply sampler filtering, wrapping or comparison. */
+static __device__ float4
+ir_texel_fetch_ms(const ir_texture &texture, int x, int y, int sample)
+{
+   const ir_texture_level &level = texture.levels[0];
+   if (x < 0 || y < 0 || sample < 0 ||
+       (unsigned)x >= level.width || (unsigned)y >= level.height ||
+       (unsigned)sample >= texture.sample_count)
+      return make_float4(0.f, 0.f, 0.f, 0.f);
+   return ir_texture_swizzle(texture, ir_texture_load(texture, level, x, y, 0, sample));
 }
 
 static __device__ float4

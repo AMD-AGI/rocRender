@@ -362,6 +362,27 @@ ir_line_edges(ir_setup_triangle &tri, float width)
    }
 }
 
+/* Multisampled lines use rectangular coverage, not aliased diamond exits. */
+static __device__ void
+ir_multisample_line_edges(ir_setup_triangle &tri, float width)
+{
+   float dx = tri.sx[0] - tri.sx[1], dy = tri.sy[0] - tri.sy[1];
+   float scale = width * .5f / sqrtf(dx * dx + dy * dy);
+   int tx = ir_line_snap(-dy * scale), ty = ir_line_snap(dx * scale);
+   int x[4] = {ir_line_snap(tri.sx[0]) - tx, ir_line_snap(tri.sx[1]) - tx,
+               ir_line_snap(tri.sx[1]) + tx, ir_line_snap(tri.sx[0]) + tx};
+   int y[4] = {ir_line_snap(tri.sy[0]) - ty, ir_line_snap(tri.sy[1]) - ty,
+               ir_line_snap(tri.sy[1]) + ty, ir_line_snap(tri.sy[0]) + ty};
+   for (unsigned j = 0; j < 4; j++) {
+      unsigned k = (j + 1) % 4;
+      tri.edges[j].x = y[k] - y[j];
+      tri.edges[j].y = x[j] - x[k];
+      tri.edges[j].constant = (long long)x[k] * y[j] - (long long)y[k] * x[j];
+      if (tri.edges[j].x > 0 || (tri.edges[j].x == 0 && tri.edges[j].y < 0))
+         tri.top_left |= 1u << j;
+   }
+}
+
 static __device__ void
 ir_setup_small(const float4 original[3], ir_primitive &primitive,
                const ir_raster_state &state, unsigned *error)
@@ -422,25 +443,38 @@ ir_setup_small(const float4 original[3], ir_primitive &primitive,
    tri.sx[2] = tri.sx[1]; tri.sy[2] = tri.sy[1];
    tri.sz[2] = tri.sz[1]; tri.iw[2] = tri.iw[1];
    if (point) {
-      /* Legacy points round half-size ties down, then snap odd/even centers. */
-      int width = max(1, (ir_line_snap(state.primitive_size) + 127) >> 8);
-      int x = ir_line_snap(tri.sx[0]);
-      int y = ir_line_snap(tri.sy[0]) - 1;
-      if (width & 1) {
-         x = (x >> 8) - (width - 1) / 2;
-         y = (y >> 8) - (width - 1) / 2;
+      int x = ir_line_snap(tri.sx[0]), y = ir_line_snap(tri.sy[0]);
+      int fixed_width;
+      if (state.sample_count > 1 && state.multisample) {
+         fixed_width = max(256, ir_line_snap(state.primitive_size));
+         x -= fixed_width / 2;
+         y -= fixed_width / 2;
       } else {
-         x = ((x + 128) >> 8) - width / 2;
-         y = ((y + 128) >> 8) - width / 2;
+         int width = max(1, (ir_line_snap(state.primitive_size) + 127) >> 8);
+         y--;
+         if (width & 1) {
+            x = (x >> 8) - (width - 1) / 2;
+            y = (y >> 8) - (width - 1) / 2;
+         } else {
+            x = ((x + 128) >> 8) - width / 2;
+            y = ((y + 128) >> 8) - width / 2;
+         }
+         x *= 256;
+         y *= 256;
+         fixed_width = width * 256;
       }
-      tri.edges[0] = {-(long long)x * 256, 1, 0};
-      tri.edges[1] = {(long long)(x + width) * 256, -1, 0};
-      tri.edges[2] = {-(long long)y * 256, 0, 1};
-      tri.edges[3] = {(long long)(y + width) * 256, 0, -1};
+      tri.edges[0] = {-(long long)x, 1, 0};
+      tri.edges[1] = {(long long)x + fixed_width, -1, 0};
+      tri.edges[2] = {-(long long)y, 0, 1};
+      tri.edges[3] = {(long long)y + fixed_width, 0, -1};
+      tri.top_left |= 1u | 8u;
    } else {
       if (tri.sx[0] == tri.sx[1] && tri.sy[0] == tri.sy[1])
          return;
-      ir_line_edges(tri, state.primitive_size);
+      if (state.sample_count > 1 && state.multisample)
+         ir_multisample_line_edges(tri, state.primitive_size);
+      else
+         ir_line_edges(tri, state.primitive_size);
    }
    primitive.triangles[0] = tri;
    primitive.count = 1;

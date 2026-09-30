@@ -453,8 +453,8 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          ir_nir_printf(e, "s%u[%u] = 0u;\n", id, c);
       return;
    case nir_intrinsic_load_barycentric_centroid:
-      ir_nir_fail(
-          e, "centroid interpolation is not supported by the shader ABI");
+      for (unsigned c = 0; c < n; c++)
+         ir_nir_printf(e, "s%u[%u] = 0u;\n", id, c);
       return;
    case nir_intrinsic_ddx:
    case nir_intrinsic_ddx_fine:
@@ -520,8 +520,80 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
 }
 
 static void
+ir_nir_emit_texture_ms(struct ir_nir_emitter *e, nir_tex_instr *tex)
+{
+   bool fetch = tex->op == nir_texop_txf_ms;
+   bool size = tex->op == nir_texop_txs;
+   bool samples = tex->op == nir_texop_texture_samples;
+   if (e->nir->info.stage != MESA_SHADER_FRAGMENT ||
+       (!fetch && !size && !samples) || tex->is_array || tex->is_shadow ||
+       tex->is_sparse || tex->embedded_sampler ||
+       tex->texture_index >= IR_MAX_SAMPLERS || tex->def.bit_size != 32 ||
+       tex->def.num_components != (fetch ? 4 : size ? 2 : 1) ||
+       (fetch ? tex->dest_type != nir_type_float32 :
+                tex->dest_type != nir_type_int32 && tex->dest_type != nir_type_uint32) ||
+       (fetch && tex->coord_components != 2)) {
+      ir_nir_fail(e, "unsupported multisample texture operation %u", tex->op);
+      return;
+   }
+
+   int coord = -1, sample = -1;
+   for (unsigned i = 0; i < tex->num_srcs; i++) {
+      /* TGSI TXQ supplies a constant zero LOD even for multisample size. */
+      if (size && tex->src[i].src_type == nir_tex_src_lod &&
+          tex->src[i].src.ssa->bit_size == 32 &&
+          tex->src[i].src.ssa->num_components == 1 &&
+          nir_src_is_const(tex->src[i].src) && nir_src_as_uint(tex->src[i].src) == 0)
+         continue;
+      int *index = NULL;
+      unsigned components = 1;
+      if (fetch && tex->src[i].src_type == nir_tex_src_coord) {
+         index = &coord;
+         components = 2;
+      } else if (fetch && tex->src[i].src_type == nir_tex_src_ms_index) {
+         index = &sample;
+      }
+      if (!index || *index >= 0 || tex->src[i].src.ssa->bit_size != 32 ||
+          tex->src[i].src.ssa->num_components != components) {
+         ir_nir_fail(e, "unsupported multisample texture source %u", tex->src[i].src_type);
+         return;
+      }
+      *index = i;
+   }
+   if (fetch && (coord < 0 || sample < 0)) {
+      ir_nir_fail(e, "missing multisample fetch source");
+      return;
+   }
+
+   e->resources.textures |= 1u << tex->texture_index;
+   if (fetch) {
+      char x[160], y[160], index[160];
+      ir_nir_source(x, sizeof(x), tex->src[coord].src, 0, 'i');
+      ir_nir_source(y, sizeof(y), tex->src[coord].src, 1, 'i');
+      ir_nir_source(index, sizeof(index), tex->src[sample].src, 0, 'i');
+      ir_nir_printf(e, "{ float4 texel = ir_texel_fetch_ms(resources->textures[%u], "
+                       "%s, %s, %s);\n", tex->texture_index, x, y, index);
+      for (unsigned c = 0; c < 4; c++)
+         ir_nir_printf(e, "s%u[%u] = __float_as_uint(texel.%c);\n",
+                       tex->def.index, c, "xyzw"[c]);
+      ir_nir_printf(e, "}\n");
+   } else if (size) {
+      for (unsigned c = 0; c < 2; c++)
+         ir_nir_printf(e, "s%u[%u] = resources->textures[%u].levels[0].%s;\n",
+                       tex->def.index, c, tex->texture_index, c ? "height" : "width");
+   } else {
+      ir_nir_printf(e, "s%u[0] = resources->textures[%u].sample_count;\n",
+                    tex->def.index, tex->texture_index);
+   }
+}
+
+static void
 ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
 {
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_MS) {
+      ir_nir_emit_texture_ms(e, tex);
+      return;
+   }
    bool implicit = tex->op == nir_texop_tex || tex->op == nir_texop_txb;
    bool fetch = tex->op == nir_texop_txf;
    bool size_query = tex->op == nir_texop_txs;

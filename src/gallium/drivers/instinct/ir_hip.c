@@ -673,7 +673,7 @@ ir_hip_copy2d_d2h(struct ir_hip *hip, void *dst, size_t dst_pitch,
 static bool
 ir_hip_clear_layout(struct ir_hip_clear_record *res, uint64_t *end)
 {
-   uint64_t row_bytes = (uint64_t)res->width * res->element_bytes;
+   uint64_t row_bytes = (uint64_t)res->width * res->element_bytes * res->sample_count;
    uint64_t last_row, last_layer;
 
    if (row_bytes > res->row_stride ||
@@ -690,6 +690,9 @@ ir_hip_clear_layout(struct ir_hip_clear_record *res, uint64_t *end)
       return false;
    *end = res->dst + last_layer;
    res->pixels = (uint64_t)res->width * res->height * res->depth;
+   if (res->pixels > UINT64_MAX / res->sample_count)
+      return false;
+   res->pixels *= res->sample_count;
    return true;
 }
 
@@ -712,6 +715,7 @@ ir_hip_pack_clears(const struct ir_hip_clear_cmd *commands, unsigned count,
       if (!src->width || !src->height || !src->depth)
          continue;
       if (!src->dst || !src->element_bytes || src->element_bytes > IR_HIP_MAX_ELEMENT_BYTES ||
+          (src->sample_count != 1 && src->sample_count != 4) ||
           src->width > UINT_MAX - src->x ||
           src->height > UINT_MAX - src->y ||
           src->depth > UINT_MAX - src->z)
@@ -726,10 +730,12 @@ ir_hip_pack_clears(const struct ir_hip_clear_cmd *commands, unsigned count,
          res->row_stride = src->row_stride;
          res->layer_stride = src->layer_stride;
          res->element_bytes = src->element_bytes;
+         res->sample_count = src->sample_count;
          resources++;
       } else if (res->row_stride != src->row_stride ||
                  res->layer_stride != src->layer_stride ||
-                 res->element_bytes != src->element_bytes) {
+                 res->element_bytes != src->element_bytes ||
+                 res->sample_count != src->sample_count) {
          return false;
       }
       if (res->width < src->x + src->width)

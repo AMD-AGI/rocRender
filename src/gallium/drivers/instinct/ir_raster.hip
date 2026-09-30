@@ -230,7 +230,7 @@ ir_state_valid(const ir_raster_state &state)
        state.depth_format > 4 || state.depth_func > 7 ||
        state.color_format > IR_COLOR_B5G6R5 || state.depth_output > 64 ||
        state.face_slot >= IR_RASTER_SLOTS ||
-       state.alpha_func > 7 || (state.logicop_enable && state.logicop_func > 15) ||
+       (state.sample_count != 1 && state.sample_count != 4) || state.alpha_func > 7 || (state.logicop_enable && state.logicop_func > 15) ||
        (state.stencil_bytes && state.stencil_bytes != 1 &&
         state.stencil_bytes != 4 && state.stencil_bytes != 8))
       return false;
@@ -250,6 +250,56 @@ ir_state_valid(const ir_raster_state &state)
    return true;
 }
 
+/* Fixed llvmpipe four-sample pattern, in framebuffer coordinates. */
+static __device__ float2
+ir_sample_position(unsigned sample)
+{
+   const float2 positions[4] = {{.375f, .125f}, {.875f, .375f},
+                                {.125f, .625f}, {.625f, .875f}};
+   return positions[sample];
+}
+
+static __device__ bool
+ir_sample_covered(const ir_setup_triangle &tri, unsigned kind, int x, int y)
+{
+   for (unsigned j = 0; j < (kind ? 4u : 3u); j++) {
+      const ir_setup_edge &edge = tri.edges[j];
+      long long value = (long long)edge.x * x + (long long)edge.y * y + edge.constant;
+      if (value < 0 || (value == 0 && !(tri.top_left & (1u << j))))
+         return false;
+   }
+   return true;
+}
+
+static __device__ float3
+ir_pixel_barycentric(const ir_setup_triangle &tri, const ir_raster_state &state, float x, float y)
+{
+   if (state.primitive_kind == IR_PRIMITIVE_POINT)
+      return make_float3(1.f, 0.f, 0.f);
+   if (state.primitive_kind == IR_PRIMITIVE_LINE) {
+      float dx = tri.sx[1] - tri.sx[0], dy = tri.sy[1] - tri.sy[0];
+      float b = state.sample_count > 1 && state.multisample ?
+         ((x - tri.sx[0]) * dx + (y - tri.sy[0]) * dy) / (dx * dx + dy * dy) :
+         fabsf(dx) >= fabsf(dy) ? (x - tri.sx[0]) / dx : (y - tri.sy[0]) / dy;
+      return make_float3(1.f - b, b, 0.f);
+   }
+   float a = ((tri.sx[2] - tri.sx[1]) * (y - tri.sy[1]) -
+              (tri.sy[2] - tri.sy[1]) * (x - tri.sx[1])) / tri.denom;
+   float b = ((tri.sx[0] - tri.sx[2]) * (y - tri.sy[2]) -
+              (tri.sy[0] - tri.sy[2]) * (x - tri.sx[2])) / tri.denom;
+   return make_float3(a, b, 1.f - a - b);
+}
+
+static __device__ float4
+ir_interpolation_weights(const ir_setup_triangle &tri, float3 b)
+{
+   return make_float4(
+      b.x * tri.iw[0] * tri.weight[0][0] + b.y * tri.iw[1] * tri.weight[1][0] + b.z * tri.iw[2] * tri.weight[2][0],
+      b.x * tri.iw[0] * tri.weight[0][1] + b.y * tri.iw[1] * tri.weight[1][1] + b.z * tri.iw[2] * tri.weight[2][1],
+      b.x * tri.iw[0] * tri.weight[0][2] + b.y * tri.iw[1] * tri.weight[1][2] + b.z * tri.iw[2] * tri.weight[2][2],
+      b.x * tri.iw[0] + b.y * tri.iw[1] + b.z * tri.iw[2]);
+}
+
 extern "C" __global__ void
 ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
                  const ir_epoch_command *commands, const ir_primitive *primitives,
@@ -267,31 +317,36 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
       return;
    }
 
+   unsigned samples = state.sample_count;
+   unsigned all_samples = (1u << samples) - 1;
    bool color16 = state.color_format == IR_COLOR_B5G6R5;
    unsigned char *color_ptr = live && color ?
-      color + y * (size_t)state.color_stride + x * (color16 ? 2 : 4) : nullptr;
+      color + y * (size_t)state.color_stride + (size_t)x * samples * (color16 ? 2 : 4) : nullptr;
 
    unsigned char *depth_ptr = nullptr;
    if (live && depth && state.depth_format)
       depth_ptr = depth + y * (size_t)state.depth_stride +
-                  x * (size_t)ir_depth_bytes(state.depth_format);
+                  (size_t)x * samples * ir_depth_bytes(state.depth_format);
 
    unsigned char *stencil_ptr = nullptr;
    if (live && depth && state.stencil_bytes) {
       unsigned offset = state.stencil_bytes == 4 ? 3 :
                         state.stencil_bytes == 8 ? 4 : 0;
       stencil_ptr = depth + y * (size_t)state.depth_stride +
-                    x * (size_t)state.stencil_bytes + offset;
+                    (size_t)x * samples * state.stencil_bytes + offset;
    }
-   unsigned dst_stencil = stencil_ptr ? *stencil_ptr : 0;
-   bool stencil_dirty = false;
-
-   unsigned dst = color_ptr ? (color16 ? *(const unsigned short *)color_ptr :
-                                       *(const unsigned *)color_ptr) : 0;
-   float dst_z =
-       depth_ptr ? ir_load_depth(depth_ptr, state.depth_format) : 1.f;
-   bool color_dirty = false;
-   bool depth_dirty = false;
+   unsigned dst[4] = {}, dst_stencil[4] = {};
+   float dst_z[4] = {};
+   unsigned color_dirty = 0, depth_dirty = 0, stencil_dirty = 0;
+   for (unsigned sample = 0; sample < samples; sample++) {
+      if (color_ptr)
+         dst[sample] = color16 ? ((const unsigned short *)color_ptr)[sample] :
+                                ((const unsigned *)color_ptr)[sample];
+      dst_z[sample] = depth_ptr ? ir_load_depth(depth_ptr + sample * ir_depth_bytes(state.depth_format),
+                                               state.depth_format) : 1.f;
+      if (stencil_ptr)
+         dst_stencil[sample] = stencil_ptr[sample * state.stencil_bytes];
+   }
 
    if (*error)
       return;
@@ -316,31 +371,33 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
          const ir_epoch_clear &c = cmd.c;
          if (live && x >= c.x && x - c.x < c.width &&
              y >= c.y && y - c.y < c.height) {
-            alignas(8) unsigned char value[8] = {};
-            if (!c.depth) {
-               for (unsigned b = 0; b < c.bytes; b++)
-                  value[b] = dst >> (8 * b);
-            } else {
-               if (depth_ptr)
-                  ir_store_depth(value, state.depth_format, dst_z);
-               if (stencil_ptr)
-                  value[state.stencil_bytes == 4 ? 3 : state.stencil_bytes == 8 ? 4 : 0] = dst_stencil;
-            }
-            for (unsigned b = 0; b < c.bytes; b++)
-               value[b] = (value[b] & ~c.mask[b]) | (c.value[b] & c.mask[b]);
-            if (!c.depth) {
-               dst = 0;
-               for (unsigned b = 0; b < c.bytes; b++)
-                  dst |= (unsigned)value[b] << (8 * b);
-               color_dirty = true;
-            } else {
-               if (depth_ptr) {
-                  dst_z = ir_load_depth(value, state.depth_format);
-                  depth_dirty = true;
+            for (unsigned sample = 0; sample < samples; sample++) {
+               alignas(8) unsigned char value[8] = {};
+               if (!c.depth) {
+                  for (unsigned b = 0; b < c.bytes; b++)
+                     value[b] = dst[sample] >> (8 * b);
+               } else {
+                  if (depth_ptr)
+                     ir_store_depth(value, state.depth_format, dst_z[sample]);
+                  if (stencil_ptr)
+                     value[state.stencil_bytes == 4 ? 3 : state.stencil_bytes == 8 ? 4 : 0] = dst_stencil[sample];
                }
-               if (stencil_ptr) {
-                  dst_stencil = value[state.stencil_bytes == 4 ? 3 : state.stencil_bytes == 8 ? 4 : 0];
-                  stencil_dirty = true;
+               for (unsigned b = 0; b < c.bytes; b++)
+                  value[b] = (value[b] & ~c.mask[b]) | (c.value[b] & c.mask[b]);
+               if (!c.depth) {
+                  dst[sample] = 0;
+                  for (unsigned b = 0; b < c.bytes; b++)
+                     dst[sample] |= (unsigned)value[b] << (8 * b);
+                  color_dirty |= 1u << sample;
+               } else {
+                  if (depth_ptr) {
+                     dst_z[sample] = ir_load_depth(value, state.depth_format);
+                     depth_dirty |= 1u << sample;
+                  }
+                  if (stencil_ptr) {
+                     dst_stencil[sample] = value[state.stencil_bytes == 4 ? 3 : state.stencil_bytes == 8 ? 4 : 0];
+                     stencil_dirty |= 1u << sample;
+                  }
                }
             }
          }
@@ -389,15 +446,23 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
       for (unsigned k = 0; k < primitive.count; k++) {
          const ir_setup_triangle &tri = primitive.triangles[k];
          const float *sx = tri.sx, *sy = tri.sy, *sz = tri.sz, *iw = tri.iw;
-         int px = x * 256 + 128;
-         int py = y * 256 + 128;
-         bool covered = draw_live;
-         for (unsigned j = 0; j < (state.primitive_kind ? 4u : 3u); j++) {
-            const ir_setup_edge &edge = tri.edges[j];
-            long long value = (long long)edge.x * px +
-                              (long long)edge.y * py + edge.constant;
-            covered &= value > 0 || (value == 0 && (tri.top_left & (1u << j)));
+         unsigned geometric = 0;
+         if (draw_live) {
+            if (samples == 1 || !state.multisample) {
+               if (ir_sample_covered(tri, state.primitive_kind, x * 256 + 128, y * 256 + 128))
+                  geometric = all_samples;
+            } else {
+               for (unsigned sample = 0; sample < samples; sample++) {
+                  float2 pos = ir_sample_position(sample);
+                  if (ir_sample_covered(tri, state.primitive_kind,
+                                        x * 256 + (int)(pos.x * 256),
+                                        y * 256 + (int)(pos.y * 256)))
+                     geometric |= 1u << sample;
+               }
+            }
          }
+         unsigned coverage = geometric & state.sample_mask;
+         bool covered = coverage != 0;
          if (state.needs_quads) {
             if (!(__ballot(covered) & quad))
                continue;
@@ -405,47 +470,35 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
             continue;
          }
 
-         float fx = x + .5f;
-         float fy = y + .5f;
-         float denom = tri.denom;
-
-         float b0, b1, b2;
-         if (state.primitive_kind == IR_PRIMITIVE_POINT) {
-            b0 = 1.f; b1 = b2 = 0.f;
-         } else if (state.primitive_kind == IR_PRIMITIVE_LINE) {
-            float dx = sx[1] - sx[0], dy = sy[1] - sy[0];
-            b1 = fabsf(dx) >= fabsf(dy) ? (fx - sx[0]) / dx : (fy - sy[0]) / dy;
-            b0 = 1.f - b1;
-            b2 = 0.f;
-         } else {
-            b0 = ((sx[2] - sx[1]) * (fy - sy[1]) - (sy[2] - sy[1]) * (fx - sx[1])) / denom;
-            b1 = ((sx[0] - sx[2]) * (fy - sy[2]) - (sy[0] - sy[2]) * (fx - sx[2])) / denom;
-            b2 = 1.f - b0 - b1;
-         }
+         float fx = x + .5f, fy = y + .5f;
+         float3 bary = ir_pixel_barycentric(tri, state, fx, fy);
+         float b0 = bary.x, b1 = bary.y, b2 = bary.z;
          float frag_z = sz[0] + b1 * (sz[1] - sz[0]) + b2 * (sz[2] - sz[0]) +
                         tri.depth_bias;
          float z = ir_quantize_depth(frag_z, state.depth_format);
-         if (!late_tests && depth_ptr &&
-             state.depth_test && !ir_depth_compare(z, dst_z, state.depth_func))
+         if (samples == 1 && !late_tests && depth_ptr &&
+             state.depth_test && !ir_depth_compare(z, dst_z[0], state.depth_func))
             continue;
 
          float reciprocal_w = b0 * iw[0] + b1 * iw[1] + b2 * iw[2];
-         bool invalid = covered &&
+         bool invalid = covered && (samples == 1 || !state.multisample) &&
             (!isfinite(reciprocal_w) || reciprocal_w <= 0.f);
          if (state.needs_quads ? (__ballot(invalid) & quad) != 0 : invalid) {
             atomicOr(error, IR_RASTER_ERROR_RANGE);
             continue;
          }
-         float3 weight = make_float3(
-            b0 * iw[0] * tri.weight[0][0] + b1 * iw[1] * tri.weight[1][0] +
-            b2 * iw[2] * tri.weight[2][0],
-            b0 * iw[0] * tri.weight[0][1] + b1 * iw[1] * tri.weight[1][1] +
-            b2 * iw[2] * tri.weight[2][1],
-            b0 * iw[0] * tri.weight[0][2] + b1 * iw[1] * tri.weight[1][2] +
-            b2 * iw[2] * tri.weight[2][2]);
+         float4 weights = ir_interpolation_weights(tri, bary);
+         float3 weight = make_float3(weights.x, weights.y, weights.z);
+         float4 centroid = weights;
+         if (samples > 1 && coverage != all_samples && coverage) {
+            unsigned sample = __ffs((int)coverage) - 1;
+            float2 pos = ir_sample_position(sample);
+            centroid = ir_interpolation_weights(tri,
+               ir_pixel_barycentric(tri, state, x + pos.x, y + pos.y));
+         }
          float4 fragment_color = {};
          float fragment_depth = 0.f;
-         bool keep = ir_run_fs(cmd.fs, vertices, primitive, state, weight,
+         bool keep = ir_run_fs(cmd.fs, vertices, primitive, state, weight, centroid,
                               make_float4(fx, fy, frag_z, reciprocal_w),
                               (tri.top_left & IR_SETUP_FRONT) != 0, fragment_color, fragment_depth,
                               ubos, resources, ir_draw_id{}, !covered);
@@ -462,58 +515,79 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
             if (!ir_depth_compare(alpha, ref, state.alpha_func))
                continue;
          }
-         if (state.depth_output)
-            z = ir_quantize_depth(fragment_depth,
-                                  state.depth_format);
-         bool depth_pass = !depth_ptr || !state.depth_test ||
-                           ir_depth_compare(z, dst_z, state.depth_func);
-         if (stencil_ptr && state.stencil_enable) {
-            unsigned face = (tri.top_left & IR_SETUP_FRONT) ? 0 : 1;
-            const ir_stencil_state &stencil = state.stencil[face];
-            bool stencil_pass = ir_depth_compare(stencil.ref & stencil.value_mask,
-                                                dst_stencil & stencil.value_mask,
-                                                stencil.func);
-            unsigned op = !stencil_pass ? stencil.fail_op :
-                          depth_pass ? stencil.zpass_op : stencil.zfail_op;
-            dst_stencil = ir_stencil_op(dst_stencil, op, stencil);
-            stencil_dirty = true;
-            if (!stencil_pass)
+         if (state.alpha_to_coverage && samples > 1) {
+            for (unsigned sample = 0; sample < samples; sample++) {
+               if (!(fragment_color.w > (float)sample / samples))
+                  coverage &= ~(1u << sample);
+            }
+         }
+         if (state.alpha_to_one && samples > 1)
+            fragment_color.w = 1.f;
+         for (unsigned sample = 0; sample < samples; sample++) {
+            if (!(coverage & (1u << sample)))
                continue;
-         }
-         if (late_tests && !depth_pass)
-            continue;
+            if (samples > 1 && state.multisample) {
+               float2 pos = ir_sample_position(sample);
+               float3 b = ir_pixel_barycentric(tri, state, x + pos.x, y + pos.y);
+               z = ir_quantize_depth(sz[0] + b.y * (sz[1] - sz[0]) +
+                                     b.z * (sz[2] - sz[0]) + tri.depth_bias,
+                                     state.depth_format);
+            }
+            if (state.depth_output)
+               z = ir_quantize_depth(fragment_depth,
+                                     state.depth_format);
+            bool depth_pass = !depth_ptr || !state.depth_test ||
+                              ir_depth_compare(z, dst_z[sample], state.depth_func);
+            if (stencil_ptr && state.stencil_enable) {
+               unsigned face = (tri.top_left & IR_SETUP_FRONT) ? 0 : 1;
+               const ir_stencil_state &stencil = state.stencil[face];
+               bool stencil_pass = ir_depth_compare(stencil.ref & stencil.value_mask,
+                                                   dst_stencil[sample] & stencil.value_mask,
+                                                   stencil.func);
+               unsigned op = !stencil_pass ? stencil.fail_op :
+                             depth_pass ? stencil.zpass_op : stencil.zfail_op;
+               dst_stencil[sample] = ir_stencil_op(dst_stencil[sample], op, stencil);
+               stencil_dirty |= 1u << sample;
+               if (!stencil_pass)
+                  continue;
+            }
+            if ((late_tests || samples > 1) && !depth_pass)
+               continue;
 
-         if (color_ptr) {
-            float4 source = fragment_color;
-            if (state.blend_enable && !state.logicop_enable)
-               source = ir_blend_color(source, dst, state);
-            unsigned value = ir_pack_color(source, state.color_format);
-            if (state.logicop_enable)
-               value = ir_logicop(value, dst, state.logicop_func);
-            unsigned mask =
-                ir_color_write_mask(state.color_mask, state.color_format);
-            dst = (dst & ~mask) | (value & mask);
-            color_dirty = true;
-         }
-         if (depth_ptr && state.depth_test && state.depth_write) {
-            dst_z = z;
-            depth_dirty = true;
+            if (color_ptr) {
+               float4 source = fragment_color;
+               if (state.blend_enable && !state.logicop_enable)
+                  source = ir_blend_color(source, dst[sample], state);
+               unsigned value = ir_pack_color(source, state.color_format);
+               if (state.logicop_enable)
+                  value = ir_logicop(value, dst[sample], state.logicop_func);
+               unsigned mask =
+                   ir_color_write_mask(state.color_mask, state.color_format);
+               dst[sample] = (dst[sample] & ~mask) | (value & mask);
+               color_dirty |= 1u << sample;
+            }
+            if (depth_ptr && state.depth_test && state.depth_write) {
+               dst_z[sample] = z;
+               depth_dirty |= 1u << sample;
+            }
          }
       }
    }
 
-   if (color_ptr && color_dirty) {
-      if (color16)
-         *(unsigned short *)color_ptr = dst;
-      else {
-         if (state.color_format == IR_COLOR_RGBX8 ||
-             state.color_format == IR_COLOR_BGRX8)
-            dst |= 0xff000000u;
-         *(unsigned *)color_ptr = dst;
+   for (unsigned sample = 0; sample < samples; sample++) {
+      if (color_ptr && (color_dirty & (1u << sample))) {
+         if (color16)
+            ((unsigned short *)color_ptr)[sample] = dst[sample];
+         else {
+            if (state.color_format == IR_COLOR_RGBX8 || state.color_format == IR_COLOR_BGRX8)
+               dst[sample] |= 0xff000000u;
+            ((unsigned *)color_ptr)[sample] = dst[sample];
+         }
       }
+      if (depth_ptr && (depth_dirty & (1u << sample)))
+         ir_store_depth(depth_ptr + sample * ir_depth_bytes(state.depth_format),
+                        state.depth_format, dst_z[sample]);
+      if (stencil_ptr && (stencil_dirty & (1u << sample)))
+         stencil_ptr[sample * state.stencil_bytes] = dst_stencil[sample];
    }
-   if (depth_ptr && depth_dirty)
-      ir_store_depth(depth_ptr, state.depth_format, dst_z);
-   if (stencil_ptr && stencil_dirty)
-      *stencil_ptr = dst_stencil;
 }
