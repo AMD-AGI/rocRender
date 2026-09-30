@@ -60,7 +60,7 @@ ir_clip_triangle(const float4 p[3], ir_clip_vertex polygon[9],
    ir_clip_vertex scratch[9];
    ir_clip_vertex *in = polygon, *out = scratch;
    unsigned count = 3;
-   bool guard_band = !state.depth_format;
+   bool guard_band = !state.depth_format && !state.stencil_bytes;
 
    for (unsigned i = 0; i < 3; i++) {
       if (!isfinite(p[i].x) || !isfinite(p[i].y) ||
@@ -216,6 +216,7 @@ ir_setup_kernel(const float4 *vertices, const unsigned *indices,
       bool front = (area > 0) == (state.front_ccw != 0);
       if ((front && (state.cull_face & 1)) || (!front && (state.cull_face & 2)))
          continue;
+      tri.top_left = front ? 8u : 0u;
       if (area < 0) {
          ir_swap(v[1], v[2]);
          ir_swap(ix[1], ix[2]);

@@ -122,6 +122,7 @@ struct ir_context {
    struct pipe_scissor_state scissor;
    struct pipe_rasterizer_state rasterizer;
    struct pipe_depth_stencil_alpha_state dsa;
+   struct pipe_stencil_ref stencil_ref;
    struct pipe_blend_state blend;
    struct pipe_blend_color blend_color;
    struct pipe_framebuffer_state fb;
@@ -918,13 +919,10 @@ ir_set_blend_color(struct pipe_context *pipe, const struct pipe_blend_color *col
    ir_context(pipe)->blend_color = *color;
 }
 
-/*
- * State that is accepted but has no effect because draws that would depend
- * on it (stencil, alpha test) are rejected in ir_draw_vbo().
- */
 static void
 ir_set_stencil_ref(struct pipe_context *pipe, const struct pipe_stencil_ref ref)
 {
+   ir_context(pipe)->stencil_ref = ref;
 }
 
 static void
@@ -1371,6 +1369,25 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
    state->depth_test = ctx->dsa.depth_enabled;
    state->depth_write = ctx->dsa.depth_writemask;
    state->depth_func = ctx->dsa.depth_func;
+   if (ctx->fs->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_STENCIL))
+      ir_reject("shader stencil reference export");
+   state->alpha_enable = ctx->dsa.alpha_enabled;
+   state->alpha_func = ctx->dsa.alpha_func;
+   state->alpha_ref = ctx->dsa.alpha_ref_value;
+   state->stencil_enable = ctx->dsa.stencil[0].enabled;
+   for (unsigned face = 0; face < 2; face++) {
+      unsigned index = face && ctx->dsa.stencil[1].enabled ? 1 : 0;
+      const struct pipe_stencil_state *stencil = &ctx->dsa.stencil[index];
+      state->stencil[face] = (struct ir_stencil_state) {
+         .func = stencil->func,
+         .fail_op = stencil->fail_op,
+         .zfail_op = stencil->zfail_op,
+         .zpass_op = stencil->zpass_op,
+         .value_mask = stencil->valuemask,
+         .write_mask = stencil->writemask,
+         .ref = ctx->stencil_ref.ref_value[index],
+      };
+   }
    if (ctx->fs->nir->info.fs.early_fragment_tests ||
        ctx->fs->nir->info.fs.early_and_late_fragment_tests)
       ir_reject("explicit early fragment tests");
@@ -1424,6 +1441,8 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
       *color = (uint8_t *)res->device +
                ir_resource_offset(res, surf->level, 0, 0, surf->first_layer);
       state->color_stride = res->stride[surf->level];
+      state->alpha_unorm8 =
+         util_format_is_rgba8_variant(util_format_description(surf->format));
    }
 
    if (ctx->fb.zsbuf.texture) {
@@ -1431,7 +1450,13 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
       struct ir_resource *res = ir_resource(surf->texture);
 
       state->depth_format = ir_raster_depth_format(surf->format);
-      if (state->depth_format != IR_RASTER_DEPTH_NONE) {
+      if (surf->format == PIPE_FORMAT_Z24_UNORM_S8_UINT)
+         state->stencil_bytes = 4;
+      else if (surf->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+         state->stencil_bytes = 8;
+      else if (surf->format == PIPE_FORMAT_S8_UINT)
+         state->stencil_bytes = 1;
+      if (state->depth_format != IR_RASTER_DEPTH_NONE || state->stencil_bytes) {
          *depth = (uint8_t *)res->device +
                   ir_resource_offset(res, surf->level, 0, 0, surf->first_layer);
          state->depth_stride = res->stride[surf->level];
@@ -1846,9 +1871,10 @@ ir_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       ir_reject("indirect/restart draw");
    if (!ctx->elements)
       ir_reject("missing vertex elements");
-   if (ctx->blend.logicop_enable || ctx->blend.advanced_blend_func ||
-       ctx->dsa.stencil[0].enabled || ctx->dsa.alpha_enabled)
-      ir_reject("logicop/stencil/alpha draw state");
+   if (ctx->blend.logicop_enable || ctx->blend.advanced_blend_func)
+      ir_reject("logicop/advanced blend draw state");
+   if (ctx->dsa.depth_bounds_test)
+      ir_reject("depth bounds test");
 
    if (!ctx->fb.width || !ctx->fb.height)
       return;

@@ -21,6 +21,12 @@
 #define IR_RASTER_ERROR_INDEX 4u
 #define IR_RASTER_ERROR_STATE 8u
 
+/* PIPE_FUNC_* and PIPE_STENCIL_OP_* values; ref and masks are eight bits. */
+struct ir_stencil_state {
+   unsigned func, fail_op, zfail_op, zpass_op;
+   unsigned value_mask, write_mask, ref;
+};
+
 /* Passed by value to ir_raster_kernel. Strides are bytes. Color uses an
  * IR_COLOR_* packed format. Comparisons use PIPE_FUNC_* numeric values.
  * front_ccw describes post-viewport XY coordinates; cull bits are front=1/back=2.
@@ -40,6 +46,10 @@ struct ir_raster_state {
    /* PIPE_BLEND_* equations and PIPE_BLENDFACTOR_* factors, RGB then alpha. */
    unsigned blend_enable, blend_func[2], blend_src[2], blend_dst[2];
    float blend_color[4];
+   unsigned stencil_bytes, stencil_enable;
+   struct ir_stencil_state stencil[2];
+   unsigned alpha_enable, alpha_func, alpha_unorm8;
+   float alpha_ref;
    unsigned needs_quads;
    unsigned active_inputs[2];
    unsigned interpolation[IR_RASTER_SLOTS];
@@ -57,7 +67,7 @@ struct ir_setup_triangle {
    float sx[3], sy[3], sz[3], iw[3];
    float weight[3][3], denom;
    struct ir_setup_edge edges[3];
-   unsigned top_left;
+   unsigned top_left; /* Edge inclusion bits 0..2; front face in bit 3. */
 };
 
 struct ir_primitive {

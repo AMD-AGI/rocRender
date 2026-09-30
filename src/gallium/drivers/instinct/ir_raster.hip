@@ -182,14 +182,41 @@ ir_color_write_mask(unsigned color_mask, unsigned format)
    return mask;
 }
 
+__device__ unsigned
+ir_stencil_op(unsigned old, unsigned op, const ir_stencil_state &state)
+{
+   unsigned value;
+   switch (op) {
+   case 0: value = old; break;                       /* KEEP */
+   case 1: value = 0; break;                         /* ZERO */
+   case 2: value = state.ref; break;                 /* REPLACE */
+   case 3: value = min(old + 1, 255u); break;        /* INCR */
+   case 4: value = old ? old - 1 : 0; break;         /* DECR */
+   case 5: value = (old + 1) & 255u; break;          /* INCR_WRAP */
+   case 6: value = (old - 1) & 255u; break;          /* DECR_WRAP */
+   default: value = old ^ 255u; break;              /* INVERT */
+   }
+   return (old & ~state.write_mask) | (value & state.write_mask);
+}
+
 __device__ bool
 ir_state_valid(const ir_raster_state &state)
 {
    if (state.position_slot >= 64 || state.color_slot >= 64 ||
        state.depth_format > 4 || state.depth_func > 7 ||
-       state.color_format > IR_COLOR_B5G6R5 || state.depth_output > 64)
+       state.color_format > IR_COLOR_B5G6R5 || state.depth_output > 64 ||
+       state.alpha_func > 7 ||
+       (state.stencil_bytes && state.stencil_bytes != 1 &&
+        state.stencil_bytes != 4 && state.stencil_bytes != 8))
       return false;
 
+   for (unsigned face = 0; face < 2; face++) {
+      const ir_stencil_state &stencil = state.stencil[face];
+      if (stencil.func > 7 || stencil.fail_op > 7 || stencil.zfail_op > 7 ||
+          stencil.zpass_op > 7 || stencil.ref > 255 ||
+          stencil.value_mask > 255 || stencil.write_mask > 255)
+         return false;
+   }
    for (unsigned slot = 0; slot < 64; slot++) {
       bool active = state.active_inputs[slot / 32] & (1u << (slot % 32));
       if (active && state.interpolation[slot] > IR_RASTER_INTERP_LINEAR)
@@ -229,7 +256,7 @@ ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
    /* llvmpipe replaces XY clipping with a viewport scissor for its no-depth
     * guard band.  Preserve its half-pixel rounding, including negative y scale.
     */
-   if (!state.depth_format) {
+   if (!state.depth_format && !state.stencil_bytes) {
       float half_height = fabsf(state.viewport_scale[1]);
       float x0 = state.viewport_translate[0] - state.viewport_scale[0];
       float y0 = state.viewport_translate[1] - half_height;
@@ -256,6 +283,18 @@ ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
    if (live && depth && state.depth_format)
       depth_ptr = depth + y * (size_t)state.depth_stride +
                   x * (size_t)ir_depth_bytes(state.depth_format);
+
+   unsigned char *stencil_ptr = nullptr;
+   if (live && depth && state.stencil_bytes) {
+      unsigned offset = state.stencil_bytes == 4 ? 3 :
+                        state.stencil_bytes == 8 ? 4 : 0;
+      stencil_ptr = depth + y * (size_t)state.depth_stride +
+                    x * (size_t)state.stencil_bytes + offset;
+   }
+   unsigned dst_stencil = stencil_ptr ? *stencil_ptr : 0;
+   bool stencil_dirty = false;
+   bool late_tests = state.needs_quads || state.depth_output ||
+                     state.alpha_enable || (stencil_ptr && state.stencil_enable);
 
    unsigned dst = color_ptr ? (color16 ? *(const unsigned short *)color_ptr :
                                        *(const unsigned *)color_ptr) : 0;
@@ -316,7 +355,7 @@ ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
          float b2 = 1.f - b0 - b1;
          float frag_z = b0 * sz[0] + b1 * sz[1] + b2 * sz[2];
          float z = ir_quantize_depth(frag_z, state.depth_format);
-         if (!state.needs_quads && !state.depth_output && depth_ptr &&
+         if (!late_tests && depth_ptr &&
              state.depth_test && !ir_depth_compare(z, dst_z, state.depth_func))
             continue;
 
@@ -372,11 +411,35 @@ ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
          if (!covered || !keep)
             continue;
 
+         if (state.alpha_enable) {
+            float alpha = output[state.color_slot].w;
+            float ref = state.alpha_ref;
+            if (state.alpha_unorm8) {
+               alpha = ir_unorm8(alpha);
+               ref = ir_unorm8(ref);
+            }
+            if (!ir_depth_compare(alpha, ref, state.alpha_func))
+               continue;
+         }
          if (state.depth_output)
             z = ir_quantize_depth(output[state.depth_output - 1].x,
                                   state.depth_format);
-         if ((state.needs_quads || state.depth_output) && depth_ptr &&
-             state.depth_test && !ir_depth_compare(z, dst_z, state.depth_func))
+         bool depth_pass = !depth_ptr || !state.depth_test ||
+                           ir_depth_compare(z, dst_z, state.depth_func);
+         if (stencil_ptr && state.stencil_enable) {
+            unsigned face = (tri.top_left & 8u) ? 0 : 1;
+            const ir_stencil_state &stencil = state.stencil[face];
+            bool stencil_pass = ir_depth_compare(stencil.ref & stencil.value_mask,
+                                                dst_stencil & stencil.value_mask,
+                                                stencil.func);
+            unsigned op = !stencil_pass ? stencil.fail_op :
+                          depth_pass ? stencil.zpass_op : stencil.zfail_op;
+            dst_stencil = ir_stencil_op(dst_stencil, op, stencil);
+            stencil_dirty = true;
+            if (!stencil_pass)
+               continue;
+         }
+         if (late_tests && !depth_pass)
             continue;
 
          if (color_ptr) {
@@ -408,4 +471,6 @@ ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
    }
    if (depth_ptr && depth_dirty)
       ir_store_depth(depth_ptr, state.depth_format, dst_z);
+   if (stencil_ptr && stencil_dirty)
+      *stencil_ptr = dst_stencil;
 }
