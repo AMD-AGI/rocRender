@@ -390,7 +390,8 @@ ir_setup_small(const float4 original[3], ir_primitive &primitive,
    bool point = state.primitive_kind == IR_PRIMITIVE_POINT;
    ir_clip_vertex v[2] = {{original[0], make_float3(1.f, 0.f, 0.f)},
                           {original[1], make_float3(0.f, 1.f, 0.f)}};
-   bool guard_band = !point && !state.depth_format && !state.stencil_bytes;
+   bool guard_band = state.point_line_tri_clip ||
+                     (!point && !state.depth_format && !state.stencil_bytes);
    for (unsigned j = 0; j < 2; j++) {
       float sx = original[j].x / original[j].w * state.viewport_scale[0] + state.viewport_translate[0];
       float sy = original[j].y / original[j].w * state.viewport_scale[1] + state.viewport_translate[1];

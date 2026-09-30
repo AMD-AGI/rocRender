@@ -2572,6 +2572,7 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
    d->state.triangle_count = num_triangles;
    d->state.primitive_kind = info->mode == MESA_PRIM_POINTS ? IR_PRIMITIVE_POINT :
       info->mode < MESA_PRIM_TRIANGLES ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
+   d->state.point_line_tri_clip = ctx->rasterizer.point_line_tri_clip;
    d->state.primitive_size = d->state.primitive_kind == IR_PRIMITIVE_LINE ?
       ctx->rasterizer.line_width : ctx->rasterizer.point_size;
    if (d->state.primitive_kind != IR_PRIMITIVE_TRIANGLE &&

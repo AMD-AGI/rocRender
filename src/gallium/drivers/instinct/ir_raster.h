@@ -59,6 +59,7 @@ struct ir_raster_state {
    unsigned alpha_enable, alpha_func, alpha_unorm8;
    float alpha_ref;
    unsigned primitive_kind;
+   unsigned point_line_tri_clip;
    float primitive_size;
    unsigned face_slot;
    unsigned sample_count, sample_mask, multisample;

@@ -422,7 +422,8 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
       /* llvmpipe replaces XY clipping with a viewport scissor for its no-depth
        * guard band.  Preserve its half-pixel rounding, including negative y scale.
        */
-      if (!state.depth_format && !state.stencil_bytes) {
+      if ((!state.depth_format && !state.stencil_bytes) ||
+          (state.primitive_kind != IR_PRIMITIVE_TRIANGLE && state.point_line_tri_clip)) {
          float half_height = fabsf(state.viewport_scale[1]);
          float x0 = state.viewport_translate[0] - state.viewport_scale[0];
          float y0 = state.viewport_translate[1] - half_height;
