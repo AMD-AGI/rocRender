@@ -32,7 +32,7 @@ enum ir_texture_format {
 /* Shared verbatim by the host and runtime-compiled HIP source. */
 struct ir_texture_level {
    unsigned long long address;
-   unsigned width, height, stride, layer_stride;
+   unsigned width, height, stride, layer_stride, depth;
 };
 
 struct ir_texture {
@@ -43,7 +43,7 @@ struct ir_texture {
 };
 
 struct ir_sampler {
-   unsigned wrap_s, wrap_t, min_linear, mag_linear, mip_filter;
+   unsigned wrap_s, wrap_t, wrap_r, min_linear, mag_linear, mip_filter;
    unsigned unnormalized, compare, compare_func;
    float lod_bias, min_lod, max_lod;
    float border[4];
@@ -56,11 +56,11 @@ struct ir_shader_resources {
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(ir_texture_level) == 24 && sizeof(ir_texture) == 424 &&
-              sizeof(ir_sampler) == 60, "texture descriptor ABI");
+static_assert(sizeof(ir_texture_level) == 32 && sizeof(ir_texture) == 552 &&
+              sizeof(ir_sampler) == 64, "texture descriptor ABI");
 #else
-_Static_assert(sizeof(struct ir_texture_level) == 24 &&
-               sizeof(struct ir_texture) == 424 && sizeof(struct ir_sampler) == 60,
+_Static_assert(sizeof(struct ir_texture_level) == 32 &&
+               sizeof(struct ir_texture) == 552 && sizeof(struct ir_sampler) == 64,
                "texture descriptor ABI");
 #endif
 

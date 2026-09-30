@@ -318,7 +318,8 @@ ir_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
              ir_vertex_format_supported(format);
 
    if (target != PIPE_TEXTURE_1D && target != PIPE_TEXTURE_2D &&
-       target != PIPE_TEXTURE_RECT && target != PIPE_TEXTURE_2D_ARRAY &&
+       target != PIPE_TEXTURE_3D && target != PIPE_TEXTURE_RECT &&
+       target != PIPE_TEXTURE_2D_ARRAY &&
        target != PIPE_TEXTURE_CUBE)
       return false;
 
@@ -2332,6 +2333,11 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
          struct ir_sampler *sampler = &resources.samplers[i];
          sampler->wrap_s = ir_texture_wrap(state->wrap_s);
          sampler->wrap_t = ir_texture_wrap(state->wrap_t);
+         if (shader->resources.volume_samplers & (1u << i)) {
+            if (state->unnormalized_coords)
+               ir_reject("unnormalized 3D sampling");
+            sampler->wrap_r = ir_texture_wrap(state->wrap_r);
+         }
          sampler->unnormalized = state->unnormalized_coords;
          sampler->compare = state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE;
          sampler->compare_func = state->compare_func;
@@ -2365,6 +2371,7 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
          if (!view || (view->target != PIPE_TEXTURE_1D &&
                        view->target != PIPE_TEXTURE_2D &&
                        view->target != PIPE_TEXTURE_2D_ARRAY &&
+                       view->target != PIPE_TEXTURE_3D &&
                        view->target != PIPE_TEXTURE_CUBE &&
                        view->target != PIPE_TEXTURE_RECT) || view->is_tex2d_from_buf ||
              view->texture->target != view->target ||
@@ -2437,7 +2444,8 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
          struct ir_resource *res = ir_resource(view->texture);
          texture->last_level = view->u.tex.last_level - view->u.tex.first_level;
          texture->layers = view->u.tex.last_layer - view->u.tex.first_layer + 1;
-         texture->dimension = view->target == PIPE_TEXTURE_1D ? 1 : 2;
+         texture->dimension = view->target == PIPE_TEXTURE_1D ? 1 :
+                              view->target == PIPE_TEXTURE_3D ? 3 : 2;
          if (texture->last_level >= IR_MAX_TEXTURE_LEVELS)
             ir_reject("texture mip level count");
          for (unsigned l = 0; l <= texture->last_level; l++) {
@@ -2449,6 +2457,8 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
                .height = u_minify(view->texture->height0, level),
                .stride = res->stride[level],
                .layer_stride = res->layer[level],
+               .depth = view->target == PIPE_TEXTURE_3D ?
+                        u_minify(view->texture->depth0, level) : 1,
             };
          }
       }
@@ -2869,7 +2879,7 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->npot_textures = true;
    caps->clip_halfz = true;
    caps->max_texture_2d_size = 4096;
-   caps->max_texture_3d_levels = 1;
+   caps->max_texture_3d_levels = 9;
    caps->max_texture_cube_levels = 13;
    caps->max_texture_array_layers = 2048;
    caps->max_viewports = 1;
