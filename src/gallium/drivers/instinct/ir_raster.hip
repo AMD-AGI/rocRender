@@ -25,7 +25,8 @@ struct ir_raster_state {
 
 extern "C" __global__ void
 ir_vertex_kernel(const float4 *attrs, float4 *outputs,
-                 const unsigned char *const *ubos, unsigned count,
+                 const unsigned char *const *ubos,
+                 const ir_shader_resources *resources, unsigned count,
                  const unsigned *ids, unsigned instance_id, unsigned *error)
 {
    unsigned v = blockIdx.x * blockDim.x + threadIdx.x;
@@ -34,7 +35,7 @@ ir_vertex_kernel(const float4 *attrs, float4 *outputs,
 
    float4 out[64] = {};
    unsigned vertex_id = ids ? ids[v] : v;
-   if (!ir_vs(attrs + (size_t)v * 64, out, ubos, vertex_id, instance_id))
+   if (!ir_vs(attrs + (size_t)v * 64, out, ubos, resources, vertex_id, instance_id))
       atomicOr(error, IR_RASTER_ERROR_STATE);
 
    for (unsigned slot = 0; slot < 64; slot++)
@@ -315,7 +316,8 @@ ir_state_valid(const ir_raster_state &state)
 
 extern "C" __global__ void
 ir_raster_kernel(const float4 *vertices, const unsigned *indices,
-                 const unsigned char *const *ubos, unsigned char *color,
+                 const unsigned char *const *ubos,
+                 const ir_shader_resources *resources, unsigned char *color,
                  unsigned char *depth, ir_raster_state state, unsigned *error)
 {
    unsigned x = blockIdx.x * 16 + threadIdx.x % 16;
@@ -515,7 +517,7 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
          }
          input[state.position_slot] = make_float4(fx, fy, z, reciprocal_w);
 
-         if (!ir_fs(input, output, ubos, 0, 0))
+         if (!ir_fs(input, output, ubos, resources, 0, 0))
             continue;
 
          if (color_ptr) {

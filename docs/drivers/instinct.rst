@@ -4,9 +4,10 @@ Instinct
 Instinct is an experimental Gallium driver for AMD Instinct MI355X (gfx950).
 It uses HIP compute kernels for rendering and compiles NIR shaders through
 hipRTC. Fixed kernels are maintained as ``.hip`` source files; Mesa's build
-embeds them in generated headers so installed drivers need no source files. It is not conformant and is not ready to run MuJoCo or Genesis scenes.
-The current implementation supports clears, readback and a limited untextured
-triangle pipeline. Unsupported rendering operations fail explicitly.
+embeds them in generated headers so installed drivers need no source files.
+It is not conformant and is not ready to run MuJoCo or Genesis scenes.
+The current implementation supports batched clears, readback, clipped triangles
+and limited base-level 2D texturing. Unsupported operations fail explicitly.
 
 Build and install
 -----------------
@@ -62,6 +63,11 @@ Current limitations
 
 Vertex attributes are staged and converted on the CPU. Vertex and fragment
 shaders and rasterization execute on the GPU, but draws synchronize individually
-and each tile walks all submitted triangles. Texture sampling, partial clipping,
-blending/stencil draws, MSAA and the deferred frame architecture remain pending.
+and each tile walks all submitted triangles. Clears use ordered batches with
+three reusable frame slots; draws are not yet deferred or binned.
+
+Sampling is limited to fragment-stage normalized 2D RGBA8/BGRA8 (including RGBX),
+nearest or linear filtering with equal minification and magnification filters,
+and no mipmapping or comparison. Other formats, derivatives, blending/stencil
+draws, MSAA and the complete deferred frame architecture remain pending.
 Neither a GL version string nor the initial tests establish conformance.

@@ -12,6 +12,9 @@
 #include "ir_nir.h"
 #include "ir_raster.h"
 #include "ir_raster_source.h"
+#include "ir_texture.h"
+#include "ir_texture_header.h"
+#include "ir_texture_source.h"
 
 #include "compiler/nir/nir.h"
 #include "pipe/p_context.h"
@@ -74,6 +77,7 @@ struct ir_shader {
    char *source;
    unsigned input_slot[IR_MAX_SLOTS];
    uint64_t inputs;
+   struct ir_nir_resources resources;
 };
 
 struct ir_elements {
@@ -99,6 +103,9 @@ struct ir_context {
    struct pipe_vertex_buffer vb[PIPE_MAX_ATTRIBS];
    unsigned num_vb;
    struct pipe_constant_buffer cb[IR_NUM_STAGES][IR_MAX_CONST_BUFFERS];
+   struct pipe_sampler_state samplers[IR_NUM_STAGES][IR_MAX_SAMPLERS];
+   uint32_t sampler_mask[IR_NUM_STAGES];
+   struct pipe_sampler_view *views[IR_NUM_STAGES][IR_MAX_SAMPLERS];
 
    struct pipe_viewport_state viewport;
    struct pipe_scissor_state scissor;
@@ -134,6 +141,7 @@ struct ir_draw {
    void *user_ubo[IR_NUM_STAGES][IR_MAX_CONST_BUFFERS];
    const void *ubo_table[IR_NUM_STAGES][IR_MAX_CONST_BUFFERS];
    void *dev_ubos[IR_NUM_STAGES];
+   void *dev_resources[IR_NUM_STAGES];
    void *dev_indices;
    void *dev_ids;
    void *dev_outputs;
@@ -804,16 +812,24 @@ ir_bind_dsa_state(struct pipe_context *pipe, void *state)
       memset(&ctx->dsa, 0, sizeof(ctx->dsa));
 }
 
-/*
- * Samplers and sampler views are placeholders: nothing is sampled.  A shader
- * that samples a texture is rejected by ir_nir_emit() ("unsupported NIR
- * instruction type"), so a bound view can never be silently ignored while
- * drawing.  The frontend keeps ownership of the views it passes in.
- */
 static void
 ir_bind_sampler_states(struct pipe_context *pipe, mesa_shader_stage shader,
                        unsigned start, unsigned count, void **states)
 {
+   struct ir_context *ctx = ir_context(pipe);
+   unsigned s = ir_stage_index(shader);
+
+   if (start > IR_MAX_SAMPLERS || count > IR_MAX_SAMPLERS - start)
+      ir_reject("sampler binding range");
+   for (unsigned i = 0; i < count; i++) {
+      unsigned slot = start + i;
+      if (states && states[i]) {
+         ctx->samplers[s][slot] = *(struct pipe_sampler_state *)states[i];
+         ctx->sampler_mask[s] |= 1u << slot;
+      } else {
+         ctx->sampler_mask[s] &= ~(1u << slot);
+      }
+   }
 }
 
 static void
@@ -822,6 +838,17 @@ ir_set_sampler_views(struct pipe_context *pipe, mesa_shader_stage shader,
                      unsigned unbind_num_trailing_slots,
                      struct pipe_sampler_view **views)
 {
+   struct ir_context *ctx = ir_context(pipe);
+   unsigned s = ir_stage_index(shader);
+
+   if (start > IR_MAX_SAMPLERS || count > IR_MAX_SAMPLERS - start ||
+       unbind_num_trailing_slots > IR_MAX_SAMPLERS - start - count)
+      ir_reject("sampler view binding range");
+   for (unsigned i = 0; i < count; i++)
+      pipe_sampler_view_reference(&ctx->views[s][start + i],
+                                  views ? views[i] : NULL);
+   for (unsigned i = 0; i < unbind_num_trailing_slots; i++)
+      pipe_sampler_view_reference(&ctx->views[s][start + count + i], NULL);
 }
 
 static struct pipe_sampler_view *
@@ -1053,7 +1080,7 @@ ir_shader_emit(struct ir_shader *shader, const char *name, const char *label,
    if (shader->source)
       return;
 
-   shader->source = ir_nir_emit(shader->nir, name, &error);
+   shader->source = ir_nir_emit(shader->nir, name, &shader->resources, &error);
    if (!shader->source) {
       fprintf(stderr, "instinct %s: %s\n", label,
               error ? error : "out of memory");
@@ -1082,13 +1109,16 @@ ir_get_program(struct ir_context *ctx)
    ir_shader_emit(ctx->fs, "ir_fs", "FS", "fragment shader compilation");
 
    len = strlen(ctx->vs->source) + strlen(ctx->fs->source) +
-         strlen(ir_raster_source) + 128;
+         strlen(ir_texture_header) + strlen(ir_texture_source) +
+         strlen(ir_raster_source) + 256;
    source = malloc(len);
    if (!source)
       ir_reject("module allocation");
    snprintf(source, len,
-            "%s\n%s\n"
+            "%s\n"
+            "#line 1 \"ir_texture.hip\"\n%s\n%s\n%s\n"
             "#line 1 \"ir_raster.hip\"\n%s",
+            ir_texture_header, ir_texture_source,
             ctx->vs->source, ctx->fs->source, ir_raster_source);
 
    program = CALLOC_STRUCT(ir_program);
@@ -1420,6 +1450,100 @@ ir_fetch_attributes(struct ir_context *ctx, struct ir_draw *d,
    }
 }
 
+static unsigned
+ir_texture_wrap(unsigned wrap)
+{
+   switch (wrap) {
+   case PIPE_TEX_WRAP_REPEAT:
+      return IR_WRAP_REPEAT;
+   case PIPE_TEX_WRAP_CLAMP:
+      return IR_WRAP_CLAMP;
+   case PIPE_TEX_WRAP_CLAMP_TO_EDGE:
+      return IR_WRAP_EDGE;
+   case PIPE_TEX_WRAP_CLAMP_TO_BORDER:
+      return IR_WRAP_BORDER;
+   case PIPE_TEX_WRAP_MIRROR_REPEAT:
+      return IR_WRAP_MIRROR;
+   default:
+      ir_reject("texture wrap mode");
+   }
+}
+
+static void *
+ir_upload_shader_resources(struct ir_context *ctx, unsigned stage,
+                            const struct ir_shader *shader)
+{
+   struct ir_shader_resources resources = {0};
+
+   if (!shader->resources.textures && !shader->resources.samplers)
+      return NULL;
+   for (unsigned i = 0; i < IR_MAX_SAMPLERS; i++) {
+      if (shader->resources.samplers & (1u << i)) {
+         const struct pipe_sampler_state *state = &ctx->samplers[stage][i];
+         if (!(ctx->sampler_mask[stage] & (1u << i)) ||
+             state->min_mip_filter != PIPE_TEX_MIPFILTER_NONE ||
+             state->min_img_filter != state->mag_img_filter ||
+             (state->min_img_filter != PIPE_TEX_FILTER_NEAREST &&
+              state->min_img_filter != PIPE_TEX_FILTER_LINEAR) ||
+             state->compare_mode != PIPE_TEX_COMPARE_NONE ||
+             state->unnormalized_coords || state->max_anisotropy > 1 ||
+             state->reduction_mode != PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE ||
+             state->border_color_is_integer || state->lod_bias != 0.0f ||
+             !(state->min_lod <= 0.0f) || !(state->max_lod >= 0.0f))
+            ir_reject("texture sampler state");
+
+         struct ir_sampler *sampler = &resources.samplers[i];
+         sampler->wrap_s = ir_texture_wrap(state->wrap_s);
+         sampler->wrap_t = ir_texture_wrap(state->wrap_t);
+         sampler->linear = state->min_img_filter == PIPE_TEX_FILTER_LINEAR;
+         for (unsigned c = 0; c < 4; c++)
+            sampler->border[c] = CLAMP(state->border_color.f[c], 0.0f, 1.0f);
+      }
+      if (shader->resources.textures & (1u << i)) {
+         const struct pipe_sampler_view *view = ctx->views[stage][i];
+         if (!view || view->target != PIPE_TEXTURE_2D || view->is_tex2d_from_buf ||
+             view->texture->target != PIPE_TEXTURE_2D ||
+             view->u.tex.first_layer || view->u.tex.last_layer ||
+             view->u.tex.first_level > view->u.tex.last_level ||
+             view->u.tex.last_level > view->texture->last_level ||
+             view->u.tex.min_lod_clamp != 0.0f)
+            ir_reject("texture view state");
+
+         struct ir_texture *texture = &resources.textures[i];
+         switch (view->format) {
+         case PIPE_FORMAT_B8G8R8A8_UNORM:
+         case PIPE_FORMAT_B8G8R8X8_UNORM:
+            texture->bgra = 1;
+            break;
+         case PIPE_FORMAT_R8G8B8A8_UNORM:
+         case PIPE_FORMAT_R8G8B8X8_UNORM:
+            break;
+         default:
+            ir_reject("texture view format");
+         }
+         if (util_format_get_blocksize(view->texture->format) != 4)
+            ir_reject("texture storage format");
+         texture->opaque = view->format == PIPE_FORMAT_R8G8B8X8_UNORM ||
+                           view->format == PIPE_FORMAT_B8G8R8X8_UNORM;
+         texture->swizzle[0] = view->swizzle_r;
+         texture->swizzle[1] = view->swizzle_g;
+         texture->swizzle[2] = view->swizzle_b;
+         texture->swizzle[3] = view->swizzle_a;
+         for (unsigned c = 0; c < 4; c++) {
+            if (texture->swizzle[c] > PIPE_SWIZZLE_1)
+               ir_reject("texture swizzle");
+         }
+         struct ir_resource *res = ir_resource(view->texture);
+         unsigned level = view->u.tex.first_level;
+         texture->address = (uintptr_t)res->device + res->offset[level];
+         texture->width = u_minify(view->texture->width0, level);
+         texture->height = u_minify(view->texture->height0, level);
+         texture->stride = res->stride[level];
+      }
+   }
+   return ir_upload(&ctx->base, &resources, sizeof(resources));
+}
+
 static void
 ir_draw_fini(struct pipe_context *pipe, struct ir_draw *d)
 {
@@ -1431,6 +1555,7 @@ ir_draw_fini(struct pipe_context *pipe, struct ir_draw *d)
       for (unsigned i = 0; i < IR_MAX_CONST_BUFFERS; i++)
          ir_hip_free(hip, d->user_ubo[s][i]);
       ir_hip_free(hip, d->dev_ubos[s]);
+      ir_hip_free(hip, d->dev_resources[s]);
    }
    ir_hip_free(hip, d->dev_indices);
    ir_hip_free(hip, d->dev_ids);
@@ -1486,6 +1611,8 @@ ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
          }
       }
       d.dev_ubos[s] = ir_upload(pipe, d.ubo_table[s], sizeof(d.ubo_table[s]));
+      d.dev_resources[s] = ir_upload_shader_resources(ctx, s,
+         s == IR_STAGE_VERTEX ? ctx->vs : ctx->fs);
    }
 
    d.dev_indices = ir_upload(pipe, d.indices,
@@ -1512,7 +1639,8 @@ ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
 
       void *vs_args[] = {
          &dev_attrs, &d.dev_outputs, &d.dev_ubos[IR_STAGE_VERTEX],
-         &vertex_count, &d.dev_ids, &instance_id, &d.dev_error,
+         &d.dev_resources[IR_STAGE_VERTEX], &vertex_count, &d.dev_ids,
+         &instance_id, &d.dev_error,
       };
       if (!ir_hip_launch(module, "ir_vertex_kernel",
                          (d.vertex_count + 255) / 256, 1, 1, 256, 1, 1, 0,
@@ -1521,7 +1649,7 @@ ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
 
       void *fs_args[] = {
          &d.dev_outputs, &d.dev_indices, &d.dev_ubos[IR_STAGE_FRAGMENT],
-         &color, &depth, &state, &d.dev_error,
+         &d.dev_resources[IR_STAGE_FRAGMENT], &color, &depth, &state, &d.dev_error,
       };
       if (!ir_hip_launch(module, "ir_raster_kernel",
                          (state.width + 15) / 16, (state.height + 15) / 16, 1,
@@ -1600,6 +1728,8 @@ ir_context_destroy(struct pipe_context *pipe)
    for (unsigned s = 0; s < IR_NUM_STAGES; s++) {
       for (unsigned i = 0; i < IR_MAX_CONST_BUFFERS; i++)
          pipe_resource_reference(&ctx->cb[s][i].buffer, NULL);
+      for (unsigned i = 0; i < IR_MAX_SAMPLERS; i++)
+         pipe_sampler_view_reference(&ctx->views[s][i], NULL);
    }
 
    while (ctx->programs) {

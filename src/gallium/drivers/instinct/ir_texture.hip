@@ -1,0 +1,94 @@
+/* Normalized coordinates are reduced before conversion to integer texels. */
+static __device__ float
+ir_texture_coord(float s, unsigned wrap)
+{
+   if (!isfinite(s))
+      return 0.0f;
+
+   switch (wrap) {
+   case IR_WRAP_REPEAT:
+      return fmodf(s, 1.0f);
+   case IR_WRAP_MIRROR:
+      return fmodf(s, 2.0f);
+   case IR_WRAP_CLAMP:
+   case IR_WRAP_EDGE:
+      return fminf(fmaxf(s, 0.0f), 1.0f);
+   default:
+      return fminf(fmaxf(s, -1.0f), 2.0f);
+   }
+}
+
+static __device__ int
+ir_texture_index(int i, unsigned size, unsigned wrap, bool linear)
+{
+   if (wrap == IR_WRAP_REPEAT) {
+      int r = i % (int)size;
+      return r < 0 ? r + size : r;
+   }
+   if (wrap == IR_WRAP_MIRROR) {
+      int period = 2 * (int)size;
+      int r = i % period;
+      if (r < 0)
+         r += period;
+      return r < size ? r : period - 1 - r;
+   }
+   if (wrap == IR_WRAP_EDGE || (wrap == IR_WRAP_CLAMP && !linear))
+      return min(max(i, 0), (int)size - 1);
+   return i;
+}
+
+static __device__ float4
+ir_texture_fetch(const ir_texture &texture, const ir_sampler &sampler,
+                 int x, int y)
+{
+   x = ir_texture_index(x, texture.width, sampler.wrap_s, sampler.linear);
+   y = ir_texture_index(y, texture.height, sampler.wrap_t, sampler.linear);
+   if (x < 0 || y < 0 || x >= texture.width || y >= texture.height)
+      return make_float4(sampler.border[0], sampler.border[1],
+                         sampler.border[2], sampler.border[3]);
+
+   const unsigned char *p = (const unsigned char *)texture.address +
+      (unsigned long long)y * texture.stride + (unsigned long long)x * 4;
+   return make_float4(p[texture.bgra ? 2 : 0] * (1.0f / 255.0f),
+                     p[1] * (1.0f / 255.0f),
+                     p[texture.bgra ? 0 : 2] * (1.0f / 255.0f),
+                     texture.opaque ? 1.0f : p[3] * (1.0f / 255.0f));
+}
+
+static __device__ float4
+ir_texture_mix(float4 a, float4 b, float w)
+{
+   return make_float4(a.x * (1.0f - w) + b.x * w,
+                     a.y * (1.0f - w) + b.y * w,
+                     a.z * (1.0f - w) + b.z * w,
+                     a.w * (1.0f - w) + b.w * w);
+}
+
+static __device__ float4
+ir_sample_2d(const ir_shader_resources *resources, unsigned texture_index,
+             unsigned sampler_index, float s, float t)
+{
+   const ir_texture &texture = resources->textures[texture_index];
+   const ir_sampler &sampler = resources->samplers[sampler_index];
+   float u = ir_texture_coord(s, sampler.wrap_s) * texture.width;
+   float v = ir_texture_coord(t, sampler.wrap_t) * texture.height;
+   float4 value;
+
+   if (sampler.linear) {
+      u -= 0.5f;
+      v -= 0.5f;
+      int x = (int)floorf(u), y = (int)floorf(v);
+      float wx = u - floorf(u), wy = v - floorf(v);
+      float4 a = ir_texture_mix(ir_texture_fetch(texture, sampler, x, y),
+                               ir_texture_fetch(texture, sampler, x + 1, y), wx);
+      float4 b = ir_texture_mix(ir_texture_fetch(texture, sampler, x, y + 1),
+                               ir_texture_fetch(texture, sampler, x + 1, y + 1), wx);
+      value = ir_texture_mix(a, b, wy);
+   } else {
+      value = ir_texture_fetch(texture, sampler, (int)floorf(u), (int)floorf(v));
+   }
+
+   float channels[6] = {value.x, value.y, value.z, value.w, 0.0f, 1.0f};
+   return make_float4(channels[texture.swizzle[0]], channels[texture.swizzle[1]],
+                     channels[texture.swizzle[2]], channels[texture.swizzle[3]]);
+}

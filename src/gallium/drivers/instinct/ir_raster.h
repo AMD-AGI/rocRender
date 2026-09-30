@@ -40,11 +40,12 @@ struct ir_raster_state {
  * Requires HIP runtime
  * float4/builtins, automatically provided by hipRTC.
  *
- * ir_vertex_kernel(attrs, outputs, ubos, vertex_count, vertex_ids,
+ * ir_vertex_kernel(attrs, outputs, ubos, resources, vertex_count, vertex_ids,
  *                  instance_id, error)
  * attrs/outputs: float4[vertex_count][64]; vertex_ids NULL means dense IDs.
  *
- * ir_raster_kernel(outputs, uint32_indices, ubos, color, depth, state, error)
+ * ir_raster_kernel(outputs, uint32_indices, ubos, resources, color, depth,
+ *                  state, error)
  * indices: triangle_count*3 dense indices into outputs. color/depth may be
  * NULL when their attachment is absent. error: zeroed device uint32, checked
  * after completion. Launch raster with grid ceil(width/16),ceil(height/16),

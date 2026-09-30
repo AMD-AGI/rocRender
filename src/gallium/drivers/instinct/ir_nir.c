@@ -1,5 +1,6 @@
 /* Emit the supported NIR subset as HIP device functions. */
 #include "ir_nir.h"
+#include "ir_texture.h"
 #include "compiler/nir/nir.h"
 #include "compiler/glsl_types.h"
 #include "util/ralloc.h"
@@ -15,6 +16,7 @@ struct ir_nir_emitter {
    char *error;
    bool failed;
    nir_shader *nir;
+   struct ir_nir_resources resources;
 };
 
 static void
@@ -365,6 +367,35 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
 }
 
 static void
+ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
+{
+   if (e->nir->info.stage != MESA_SHADER_FRAGMENT ||
+       tex->op != nir_texop_tex || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+       tex->is_array || tex->is_shadow || tex->is_sparse || tex->embedded_sampler ||
+       tex->dest_type != nir_type_float32 || tex->def.num_components != 4 ||
+       tex->def.bit_size != 32 || tex->coord_components != 2 ||
+       tex->texture_index >= IR_MAX_SAMPLERS ||
+       tex->sampler_index >= IR_MAX_SAMPLERS ||
+       tex->num_srcs != 1 || tex->src[0].src_type != nir_tex_src_coord ||
+       tex->src[0].src.ssa->bit_size != 32) {
+      ir_nir_fail(e, "unsupported texture operation %u", tex->op);
+      return;
+   }
+
+   char s[160], t[160];
+   ir_nir_source(s, sizeof(s), tex->src[0].src, 0, 'f');
+   ir_nir_source(t, sizeof(t), tex->src[0].src, 1, 'f');
+   e->resources.textures |= 1u << tex->texture_index;
+   e->resources.samplers |= 1u << tex->sampler_index;
+   ir_nir_printf(e, "{ float4 texel = ir_sample_2d(resources, %u, %u, %s, %s);\n",
+                 tex->texture_index, tex->sampler_index, s, t);
+   for (unsigned c = 0; c < 4; c++)
+      ir_nir_printf(e, "s%u[%u] = __float_as_uint(texel.%c);\n",
+                    tex->def.index, c, "xyzw"[c]);
+   ir_nir_printf(e, "}\n");
+}
+
+static void
 ir_nir_emit_instruction(struct ir_nir_emitter *e, nir_instr *instr)
 {
    switch (instr->type) {
@@ -373,6 +404,9 @@ ir_nir_emit_instruction(struct ir_nir_emitter *e, nir_instr *instr)
       break;
    case nir_instr_type_intrinsic:
       ir_nir_emit_intrinsic(e, nir_instr_as_intrinsic(instr));
+      break;
+   case nir_instr_type_tex:
+      ir_nir_emit_texture(e, nir_instr_as_tex(instr));
       break;
    case nir_instr_type_load_const: {
       nir_load_const_instr *c = nir_instr_as_load_const(instr);
@@ -417,8 +451,11 @@ ir_nir_io_size(const struct glsl_type *type, bool bindless)
 }
 
 char *
-ir_nir_emit(const struct nir_shader *shader, const char *name, char **error)
+ir_nir_emit(const struct nir_shader *shader, const char *name,
+            struct ir_nir_resources *resources, char **error)
 {
+   if (resources)
+      *resources = (struct ir_nir_resources){0};
    if (error)
       *error = NULL;
    struct ir_nir_emitter e = { 0 };
@@ -449,6 +486,10 @@ ir_nir_emit(const struct nir_shader *shader, const char *name, char **error)
                 nir_var_shader_in | nir_var_shader_out | nir_var_uniform,
                 ir_nir_io_size, 0);
    nir_lower_uniforms_to_ubo(e.nir, false, false);
+   const nir_lower_tex_options tex_options = {
+      .lower_txp = 1 << GLSL_SAMPLER_DIM_2D,
+   };
+   nir_lower_tex(e.nir, &tex_options);
    nir_opt_dce(e.nir);
    nir_function_impl *impl = nir_shader_get_entrypoint(e.nir);
    if (!impl) {
@@ -459,7 +500,8 @@ ir_nir_emit(const struct nir_shader *shader, const char *name, char **error)
    nir_index_blocks(impl);
    ir_nir_printf(&e,
                  "__device__ bool %s(const float4 *inputs, float4 *outputs, "
-                 "const unsigned char *const *ubos, unsigned vertex_id, "
+                 "const unsigned char *const *ubos, "
+                 "const struct ir_shader_resources *resources, unsigned vertex_id, "
                  "unsigned instance_id) {\nunsigned pred=~0u;\n",
                  name);
    nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
@@ -536,5 +578,7 @@ done:
          free(e.error);
       return NULL;
    }
+   if (resources)
+      *resources = e.resources;
    return e.text;
 }
