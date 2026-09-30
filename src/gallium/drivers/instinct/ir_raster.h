@@ -60,6 +60,9 @@ struct ir_raster_state {
    float alpha_ref;
    unsigned primitive_kind;
    unsigned point_line_tri_clip;
+   unsigned point_quad, point_size_slot;
+   unsigned sprite_upper_left, point_bottom_edge;
+   unsigned sprite_inputs[2];
    float primitive_size;
    unsigned face_slot;
    unsigned sample_count, sample_mask, multisample;
@@ -89,6 +92,7 @@ struct ir_primitive {
    unsigned command;
    unsigned ids[3], provoking;
    float original_w[3];
+   float point_size;
    unsigned count;
    struct ir_setup_triangle triangles[IR_SETUP_MAX_TRIANGLES];
 };

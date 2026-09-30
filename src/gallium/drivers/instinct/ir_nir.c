@@ -442,6 +442,11 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
    case nir_intrinsic_load_base_instance:
       ir_nir_printf(e, "s%u[0] = draw_id.base_instance;\n", id);
       return;
+   case nir_intrinsic_load_point_coord:
+      for (unsigned c = 0; c < n; c++)
+         ir_nir_printf(e, "s%u[%u] = __float_as_uint(inputs[%u].%c);\n",
+                       id, c, VARYING_SLOT_PNTC, "xy"[c]);
+      return;
    case nir_intrinsic_load_front_face:
       ir_nir_printf(e, "s%u[0] = __float_as_uint(inputs[%u].x)%s;\n", id,
                     VARYING_SLOT_FACE, in->def.bit_size == 1 ? " & 1u" : "");
@@ -894,6 +899,8 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
    nir_inline_functions(e.nir);
    nir_lower_var_copies(e.nir);
    nir_lower_vars_to_ssa(e.nir);
+   if (e.nir->info.stage == MESA_SHADER_VERTEX)
+      nir_lower_point_size(e.nir, 1.0f, 8.0f);
    nir_lower_system_values(e.nir);
    nir_lower_io(e.nir,
                 nir_var_shader_in | nir_var_shader_out | nir_var_uniform,

@@ -60,8 +60,10 @@ ir_bin_bounds_kernel(const ir_primitive *primitives, const ir_epoch_command *com
       }
    }
    /* Include snapped coverage and the width of native lines/points. */
+   float size = state.primitive_kind == IR_PRIMITIVE_POINT ? p.point_size :
+                state.primitive_size;
    int margin = state.primitive_kind == IR_PRIMITIVE_TRIANGLE ? 1 :
-                (int)ceilf(state.primitive_size * 0.5f) + 1;
+                (int)ceilf(size * 0.5f) + 1;
    int x0 = max(0, (int)floorf(minx) - margin);
    int y0 = max(0, (int)floorf(miny) - margin);
    int x1 = min((int)state.width, (int)ceilf(maxx) + margin);

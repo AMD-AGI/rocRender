@@ -446,7 +446,7 @@ ir_setup_small(const float4 original[3], ir_primitive &primitive,
    if (point) {
       int x = ir_line_snap(tri.sx[0]), y = ir_line_snap(tri.sy[0]);
       int fixed_width;
-      if (state.sample_count > 1 && state.multisample) {
+      if (state.point_quad || (state.sample_count > 1 && state.multisample)) {
          fixed_width = max(256, ir_line_snap(state.primitive_size));
          x -= fixed_width / 2;
          y -= fixed_width / 2;
@@ -468,7 +468,8 @@ ir_setup_small(const float4 original[3], ir_primitive &primitive,
       tri.edges[1] = {(long long)x + fixed_width, -1, 0};
       tri.edges[2] = {-(long long)y, 0, 1};
       tri.edges[3] = {(long long)y + fixed_width, 0, -1};
-      tri.top_left |= 1u | 8u;
+      primitive.point_size = fixed_width * (1.f / 256.f);
+      tri.top_left |= 1u | (1u << (state.point_bottom_edge ? 3 : 2));
    } else {
       if (tri.sx[0] == tri.sx[1] && tri.sy[0] == tri.sy[1])
          return;
@@ -519,6 +520,13 @@ ir_setup_kernel(const unsigned char *arena, const unsigned char *scratch,
       primitive.original_w[j] = original[j].w;
    }
    primitive.provoking = primitive.ids[state.flatshade_first ? 0 : 2];
+   primitive.point_size = state.primitive_size;
+   if (state.primitive_kind == IR_PRIMITIVE_POINT && state.point_size_slot) {
+      float size = vertices[(size_t)primitive.ids[0] * IR_RASTER_SLOTS +
+                            state.point_size_slot - 1].x;
+      state.primitive_size = fminf(fmaxf(size, 1.f), 8.f);
+      primitive.point_size = state.primitive_size;
+   }
    if (state.primitive_kind != IR_PRIMITIVE_TRIANGLE) {
       ir_setup_small(original, primitive, state, error);
       return;

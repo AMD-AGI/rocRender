@@ -28,6 +28,7 @@
 #include "ir_vertex_source.h"
 
 #include "compiler/nir/nir.h"
+#include "tgsi/tgsi_from_mesa.h"
 #include "nir/tgsi_to_nir.h"
 #include "util/u_blitter.h"
 #include "indices/u_indices.h"
@@ -704,7 +705,7 @@ ir_frame_module(struct ir_context *ctx, struct ir_frame *frame,
                continue;
             snprintf(call, sizeof(call),
                      "input[%u] = ir_fragment_input<%u>(vertices, primitive, "
-                     "state, weight, fragcoord.w, centroid);\n", slot, slot);
+                     "state, weight, fragcoord, centroid);\n", slot, slot);
             ir_source_append(&source, call);
          }
          unsigned color_slot =
@@ -712,9 +713,11 @@ ir_frame_module(struct ir_context *ctx, struct ir_frame *frame,
             FRAG_RESULT_DATA0 : FRAG_RESULT_COLOR;
          snprintf(call, sizeof(call),
                   "input[%u] = fragcoord; input[%u].x = __uint_as_float(front ? ~0u : 0u);\n"
+                  "input[%u] = ir_fragment_input<%u>(vertices, primitive, state, weight, fragcoord, centroid);\n"
                   "bool keep = %s(input, output, ubos, resources, ids, helper);\n"
                   "color = output[%u]; depth = output[%u].x; return keep; }\n",
-                  VARYING_SLOT_POS, VARYING_SLOT_FACE, v->name,
+                  VARYING_SLOT_POS, VARYING_SLOT_FACE,
+                  VARYING_SLOT_PNTC, VARYING_SLOT_PNTC, v->name,
                   color_slot, FRAG_RESULT_DEPTH);
          ir_source_append(&source, call);
       }
@@ -2171,6 +2174,24 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
    /* Gallium defines winding in Y-down coordinates; our edge sign is Y-up. */
    state->front_ccw = !rast->front_ccw;
    state->face_slot = VARYING_SLOT_FACE;
+   state->point_quad = rast->point_quad_rasterization;
+   state->point_bottom_edge = rast->bottom_edge_rule;
+   state->sprite_upper_left = rast->sprite_coord_mode == PIPE_SPRITE_COORD_UPPER_LEFT;
+   if (rast->point_size_per_vertex &&
+       (ctx->vs->nir->info.outputs_written & VARYING_BIT_PSIZ))
+      state->point_size_slot = VARYING_SLOT_PSIZ + 1;
+   if (state->point_quad) {
+      for (unsigned slot = 0; slot < IR_MAX_SLOTS; slot++) {
+         if ((slot >= VARYING_SLOT_TEX0 && slot <= VARYING_SLOT_TEX7) ||
+             slot == VARYING_SLOT_PNTC || slot >= VARYING_SLOT_VAR0) {
+            unsigned index = tgsi_get_generic_gl_varying_index(slot, false);
+            if (index < 16 && (rast->sprite_coord_enable & (1u << index)))
+               state->sprite_inputs[slot / 32] |= 1u << (slot % 32);
+         }
+      }
+      state->sprite_inputs[VARYING_SLOT_PNTC / 32] |=
+         1u << (VARYING_SLOT_PNTC % 32);
+   }
    state->flatshade_first = rast->flatshade_first;
    state->clip_halfz = rast->clip_halfz;
 
@@ -2574,7 +2595,8 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
       info->mode < MESA_PRIM_TRIANGLES ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
    d->state.point_line_tri_clip = ctx->rasterizer.point_line_tri_clip;
    d->state.primitive_size = d->state.primitive_kind == IR_PRIMITIVE_LINE ?
-      ctx->rasterizer.line_width : ctx->rasterizer.point_size;
+      ctx->rasterizer.line_width :
+      ctx->rasterizer.point_size_per_vertex ? 1.0f : ctx->rasterizer.point_size;
    if (d->state.primitive_kind != IR_PRIMITIVE_TRIANGLE &&
        (!isfinite(d->state.primitive_size) || d->state.primitive_size < 1.0f ||
         d->state.primitive_size > 8.0f))
@@ -2586,9 +2608,8 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
         ctx->rasterizer.line_last_pixel))
       ir_reject("non-aliased line state");
    if (d->state.primitive_kind == IR_PRIMITIVE_POINT &&
-       (ctx->rasterizer.point_smooth ||
-        ctx->rasterizer.point_size_per_vertex || ctx->rasterizer.point_quad_rasterization))
-      ir_reject("smooth or sprite point state");
+       ctx->rasterizer.point_smooth)
+      ir_reject("smooth point state");
    for (unsigned i = 0; i < ctx->fb.nr_cbufs; i++)
       ir_frame_reference(frame, ctx->fb.cbufs[i].texture);
    ir_frame_reference(frame, ctx->fb.zsbuf.texture);
