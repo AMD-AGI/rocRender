@@ -56,6 +56,8 @@ ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
 {
    const unsigned char *p = (const unsigned char *)level.address +
       (unsigned long long)y * level.stride + (unsigned long long)x * texture.bytes;
+   if (texture.format == IR_TEXTURE_R8)
+      return make_float4(p[0] * (1.0f / 255.0f), 0.f, 0.f, 1.f);
    if (texture.format >= IR_TEXTURE_Z16) {
       float depth;
       if (texture.format == IR_TEXTURE_Z16)

@@ -315,6 +315,8 @@ ir_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
       return false;
 
    switch (format) {
+   case PIPE_FORMAT_R8_UNORM:
+      return !(bindings & ~PIPE_BIND_SAMPLER_VIEW);
    case PIPE_FORMAT_R8G8B8A8_UNORM:
    case PIPE_FORMAT_R8G8B8X8_UNORM:
    case PIPE_FORMAT_B8G8R8A8_UNORM:
@@ -2200,6 +2202,9 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
          ir_frame_reference(frame, view->texture);
          struct ir_texture *texture = &resources.textures[i];
          switch (view->format) {
+         case PIPE_FORMAT_R8_UNORM:
+            texture->format = IR_TEXTURE_R8;
+            break;
          case PIPE_FORMAT_R8G8B8A8_UNORM:
             texture->format = IR_TEXTURE_RGBA8;
             break;
