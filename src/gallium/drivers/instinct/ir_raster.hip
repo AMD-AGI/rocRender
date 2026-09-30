@@ -235,10 +235,10 @@ __device__ float
 ir_load_depth(const unsigned char *p, unsigned fmt)
 {
    if (fmt == 1)
-      return (*(const unsigned *)p & 0xffffffu) * (1.f / 16777215.f);
+      return __fdiv_rn((float)(*(const unsigned *)p & 0xffffffu), 16777215.f);
    if (fmt == 2 || fmt == 4)
       return *(const float *)p;
-   return *(const unsigned short *)p * (1.f / 65535.f);
+   return __fdiv_rn((float)*(const unsigned short *)p, 65535.f);
 }
 
 __device__ float
@@ -246,9 +246,9 @@ ir_quantize_depth(float z, unsigned fmt)
 {
    z = fminf(fmaxf(z, 0.f), 1.f);
    if (fmt == 1)
-      return (float)__float2uint_rn(z * 16777215.f) * (1.f / 16777215.f);
+      return __fdiv_rn((float)__float2uint_rn(z * 16777215.f), 16777215.f);
    if (fmt == 3)
-      return (float)__float2uint_rn(z * 65535.f) * (1.f / 65535.f);
+      return __fdiv_rn((float)__float2uint_rn(z * 65535.f), 65535.f);
    return z;
 }
 
