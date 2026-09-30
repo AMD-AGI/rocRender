@@ -205,6 +205,7 @@ ir_state_valid(const ir_raster_state &state)
    if (state.position_slot >= 64 || state.color_slot >= 64 ||
        state.depth_format > 4 || state.depth_func > 7 ||
        state.color_format > IR_COLOR_B5G6R5 || state.depth_output > 64 ||
+       state.face_slot >= IR_RASTER_SLOTS ||
        state.alpha_func > 7 ||
        (state.stencil_bytes && state.stencil_bytes != 1 &&
         state.stencil_bytes != 4 && state.stencil_bytes != 8))
@@ -405,6 +406,7 @@ ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
                 a.z * w0 + b.z * w1 + c.z * w2, a.w * w0 + b.w * w1 + c.w * w2);
          }
          input[state.position_slot] = make_float4(fx, fy, frag_z, reciprocal_w);
+         input[state.face_slot].x = __uint_as_float((tri.top_left & 8u) ? ~0u : 0u);
 
          /* Helpers execute the same primitive but never commit outputs. */
          bool keep = ir_fs(input, output, ubos, resources, ir_draw_id{}, !covered);

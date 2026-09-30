@@ -18,6 +18,19 @@ ir_texture_coord(float s, unsigned wrap)
    }
 }
 
+/* Rectangle coordinates are already in texels; avoid divide/multiply rounding. */
+static __device__ float
+ir_texture_texel(float s, unsigned wrap, unsigned size, bool unnormalized)
+{
+   if (!unnormalized)
+      return ir_texture_coord(s, wrap) * size;
+   if (!isfinite(s))
+      return 0.0f;
+   float low = wrap == IR_WRAP_BORDER ? -1.0f : 0.0f;
+   float high = wrap == IR_WRAP_BORDER ? size + 1.0f : (float)size;
+   return fminf(fmaxf(s, low), high);
+}
+
 static __device__ int
 ir_texture_index(int i, unsigned size, unsigned wrap, bool linear)
 {
@@ -94,8 +107,8 @@ ir_sample_level(const ir_texture &texture, const ir_sampler &sampler,
                 unsigned lod, bool linear, float s, float t)
 {
    const ir_texture_level &level = texture.levels[lod];
-   float u = ir_texture_coord(s, sampler.wrap_s) * level.width;
-   float v = ir_texture_coord(t, sampler.wrap_t) * level.height;
+   float u = ir_texture_texel(s, sampler.wrap_s, level.width, sampler.unnormalized);
+   float v = ir_texture_texel(t, sampler.wrap_t, level.height, sampler.unnormalized);
 
    if (!linear)
       return ir_texture_fetch(texture, sampler, level, false,
@@ -115,12 +128,15 @@ ir_sample_level(const ir_texture &texture, const ir_sampler &sampler,
 }
 
 static __device__ float
-ir_texture_lod(const ir_texture &texture, float dsdx, float dtdx,
+ir_texture_lod(const ir_texture &texture, const ir_sampler &sampler,
+               float dsdx, float dtdx,
                 float dsdy, float dtdy)
 {
    const ir_texture_level &base = texture.levels[0];
-   float rho = fmaxf(fmaxf(fabsf(dsdx), fabsf(dsdy)) * base.width,
-                     fmaxf(fabsf(dtdx), fabsf(dtdy)) * base.height);
+   float width = sampler.unnormalized ? 1.0f : (float)base.width;
+   float height = sampler.unnormalized ? 1.0f : (float)base.height;
+   float rho = fmaxf(fmaxf(fabsf(dsdx), fabsf(dsdy)) * width,
+                     fmaxf(fabsf(dtdx), fabsf(dtdy)) * height);
    return log2f(rho);
 }
 

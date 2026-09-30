@@ -1678,8 +1678,9 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
       state->depth_output = FRAG_RESULT_DEPTH + 1;
 
    state->cull_face = rast->cull_face;
-   /* A flipped viewport (negative y scale) reverses the winding. */
-   state->front_ccw = rast->front_ccw ^ (ctx->viewport.scale[1] < 0);
+   /* Gallium defines winding in Y-down coordinates; our edge sign is Y-up. */
+   state->front_ccw = !rast->front_ccw;
+   state->face_slot = VARYING_SLOT_FACE;
    state->flatshade_first = rast->flatshade_first;
    state->clip_halfz = rast->clip_halfz;
 
@@ -1786,7 +1787,7 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
              (state->min_img_filter != PIPE_TEX_FILTER_NEAREST &&
               state->min_img_filter != PIPE_TEX_FILTER_LINEAR) ||
              state->compare_mode != PIPE_TEX_COMPARE_NONE ||
-             state->unnormalized_coords || state->max_anisotropy > 1 ||
+             state->max_anisotropy > 1 ||
              state->reduction_mode != PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE ||
              state->border_color_is_integer || !isfinite(state->lod_bias) ||
              !isfinite(state->min_lod) || !isfinite(state->max_lod))
@@ -1795,6 +1796,12 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
          struct ir_sampler *sampler = &resources.samplers[i];
          sampler->wrap_s = ir_texture_wrap(state->wrap_s);
          sampler->wrap_t = ir_texture_wrap(state->wrap_t);
+         sampler->unnormalized = state->unnormalized_coords;
+         if (sampler->unnormalized &&
+             (state->min_mip_filter != PIPE_TEX_MIPFILTER_NONE ||
+              sampler->wrap_s == IR_WRAP_REPEAT || sampler->wrap_s == IR_WRAP_MIRROR ||
+              sampler->wrap_t == IR_WRAP_REPEAT || sampler->wrap_t == IR_WRAP_MIRROR))
+            ir_reject("rectangle sampler state");
          sampler->min_linear = state->min_img_filter == PIPE_TEX_FILTER_LINEAR;
          sampler->mag_linear = state->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
          sampler->mip_filter = state->min_mip_filter == PIPE_TEX_MIPFILTER_NONE ?
@@ -1812,8 +1819,11 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
       }
       if (shader->resources.textures & (1u << i)) {
          const struct pipe_sampler_view *view = ctx->views[stage][i];
-         if (!view || view->target != PIPE_TEXTURE_2D || view->is_tex2d_from_buf ||
-             view->texture->target != PIPE_TEXTURE_2D ||
+         if (!view || (view->target != PIPE_TEXTURE_2D &&
+                       view->target != PIPE_TEXTURE_RECT) || view->is_tex2d_from_buf ||
+             view->texture->target != view->target ||
+             (view->target == PIPE_TEXTURE_RECT &&
+              (view->u.tex.first_level || view->u.tex.last_level)) ||
              view->u.tex.first_layer || view->u.tex.last_layer ||
              view->u.tex.first_level > view->u.tex.last_level ||
              view->u.tex.last_level > view->texture->last_level ||

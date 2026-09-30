@@ -368,7 +368,8 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       ir_nir_printf(e, "s%u[0] = draw_id.base_instance;\n", id);
       return;
    case nir_intrinsic_load_front_face:
-      ir_nir_fail(e, "front-face requires rasterizer ABI support");
+      ir_nir_printf(e, "s%u[0] = __float_as_uint(inputs[%u].x)%s;\n", id,
+                    VARYING_SLOT_FACE, in->def.bit_size == 1 ? " & 1u" : "");
       return;
    case nir_intrinsic_load_barycentric_pixel:
       /* The caller interpolates pixel-center inputs before invoking the
@@ -453,7 +454,11 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
    if (e->nir->info.stage != MESA_SHADER_FRAGMENT ||
        (!implicit && tex->op != nir_texop_txl && tex->op != nir_texop_txd &&
         !fetch && !size_query) ||
-       tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
+       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+        tex->sampler_dim != GLSL_SAMPLER_DIM_RECT) ||
+       (tex->sampler_dim == GLSL_SAMPLER_DIM_RECT &&
+        (tex->op == nir_texop_txb || tex->op == nir_texop_txl ||
+         tex->op == nir_texop_txf || tex->op == nir_texop_txs)) || tex->is_array ||
        tex->is_shadow || tex->is_sparse || tex->embedded_sampler ||
        tex->dest_type != (size_query ? nir_type_int32 : nir_type_float32) ||
        tex->def.num_components != (size_query ? 2 : 4) ||
@@ -551,16 +556,16 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
          "float dtdx = __shfl(t, base | 1u, 64) - t0;\n"
          "float dsdy = __shfl(s, base | 16u, 64) - s0;\n"
          "float dtdy = __shfl(t, base | 16u, 64) - t0;\n"
-         "lod += ir_texture_lod(resources->textures[%u], dsdx, dtdx, dsdy, dtdy);\n"
-         "}\n", tex->sampler_index, tex->texture_index);
+         "lod += ir_texture_lod(resources->textures[%u], resources->samplers[%u], dsdx, dtdx, dsdy, dtdy);\n"
+         "}\n", tex->sampler_index, tex->texture_index, tex->sampler_index);
    } else if (tex->op == nir_texop_txd) {
       char gradient[4][160];
       ir_nir_source(gradient[0], sizeof(gradient[0]), tex->src[dx].src, 0, 'f');
       ir_nir_source(gradient[1], sizeof(gradient[1]), tex->src[dx].src, 1, 'f');
       ir_nir_source(gradient[2], sizeof(gradient[2]), tex->src[dy].src, 0, 'f');
       ir_nir_source(gradient[3], sizeof(gradient[3]), tex->src[dy].src, 1, 'f');
-      ir_nir_printf(e, "lod = ir_texture_lod(resources->textures[%u], %s, %s, %s, %s);\n",
-                    tex->texture_index, gradient[0], gradient[1],
+      ir_nir_printf(e, "lod = ir_texture_lod(resources->textures[%u], resources->samplers[%u], %s, %s, %s, %s);\n",
+                    tex->texture_index, tex->sampler_index, gradient[0], gradient[1],
                     gradient[2], gradient[3]);
    }
    ir_nir_printf(e, "float4 texel = ir_sample_2d(resources, %u, %u, s, t, lod);\n",
@@ -663,7 +668,7 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
                 ir_nir_io_size, 0);
    nir_lower_uniforms_to_ubo(e.nir, false, false);
    const nir_lower_tex_options tex_options = {
-      .lower_txp = 1 << GLSL_SAMPLER_DIM_2D,
+      .lower_txp = (1 << GLSL_SAMPLER_DIM_2D) | (1 << GLSL_SAMPLER_DIM_RECT),
    };
    nir_lower_tex(e.nir, &tex_options);
    nir_opt_dce(e.nir);

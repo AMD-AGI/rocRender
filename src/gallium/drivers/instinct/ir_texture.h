@@ -33,6 +33,7 @@ struct ir_texture {
 
 struct ir_sampler {
    unsigned wrap_s, wrap_t, min_linear, mag_linear, mip_filter;
+   unsigned unnormalized;
    float lod_bias, min_lod, max_lod;
    float border[4];
 };
@@ -45,10 +46,10 @@ struct ir_shader_resources {
 
 #ifdef __cplusplus
 static_assert(sizeof(ir_texture_level) == 24 && sizeof(ir_texture) == 416 &&
-              sizeof(ir_sampler) == 48, "texture descriptor ABI");
+              sizeof(ir_sampler) == 52, "texture descriptor ABI");
 #else
 _Static_assert(sizeof(struct ir_texture_level) == 24 &&
-               sizeof(struct ir_texture) == 416 && sizeof(struct ir_sampler) == 48,
+               sizeof(struct ir_texture) == 416 && sizeof(struct ir_sampler) == 52,
                "texture descriptor ABI");
 #endif
 

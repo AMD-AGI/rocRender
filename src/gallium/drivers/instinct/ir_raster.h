@@ -50,6 +50,7 @@ struct ir_raster_state {
    struct ir_stencil_state stencil[2];
    unsigned alpha_enable, alpha_func, alpha_unorm8;
    float alpha_ref;
+   unsigned face_slot;
    unsigned needs_quads;
    unsigned active_inputs[2];
    unsigned interpolation[IR_RASTER_SLOTS];
