@@ -71,9 +71,9 @@ A canonical shader module executes compatible commands in aggregate framebuffer
 epochs. Framebuffer changes and resource dependencies split epochs; bounded bin
 ranges add launches for large scenes. The complete performance gates remain open.
 
-Sampling supports fragment-stage normalized 2D RGBA8/BGRA8 (including RGBX),
-nearest/linear image and mip filtering, and LOD clamps/bias. Comparison sampling,
-other texture targets and formats remain pending. Derivatives and mip-dependent
+Sampling supports fragment-stage 2D/rectangle RGBA8/BGRA8 (including RGBX),
+existing depth formats and per-tap shadow comparison, nearest/linear image and
+mip filtering, and LOD clamps/bias. Other texture targets and formats remain pending. Derivatives and mip-dependent
 sampling with general shader control flow are explicitly unsupported. Single-target
 UNORM blending, stencil and legacy alpha testing are supported. Logic operations,
 dual-source blending, MSAA and the complete deferred frame architecture remain

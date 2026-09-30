@@ -2077,7 +2077,9 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
               state->mag_img_filter != PIPE_TEX_FILTER_LINEAR) ||
              (state->min_img_filter != PIPE_TEX_FILTER_NEAREST &&
               state->min_img_filter != PIPE_TEX_FILTER_LINEAR) ||
-             state->compare_mode != PIPE_TEX_COMPARE_NONE ||
+             (state->compare_mode != PIPE_TEX_COMPARE_NONE &&
+              state->compare_mode != PIPE_TEX_COMPARE_R_TO_TEXTURE) ||
+             state->compare_func > PIPE_FUNC_ALWAYS ||
              state->max_anisotropy > 1 ||
              state->reduction_mode != PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE ||
              state->border_color_is_integer || !isfinite(state->lod_bias) ||
@@ -2088,6 +2090,8 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
          sampler->wrap_s = ir_texture_wrap(state->wrap_s);
          sampler->wrap_t = ir_texture_wrap(state->wrap_t);
          sampler->unnormalized = state->unnormalized_coords;
+         sampler->compare = state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE;
+         sampler->compare_func = state->compare_func;
          if (sampler->unnormalized &&
              (state->min_mip_filter != PIPE_TEX_MIPFILTER_NONE ||
               sampler->wrap_s == IR_WRAP_REPEAT || sampler->wrap_s == IR_WRAP_MIRROR ||
@@ -2106,7 +2110,7 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
               sampler->min_linear != sampler->mag_linear))
             resources.needs_texture_gradients |= 1u << i;
          for (unsigned c = 0; c < 4; c++)
-            sampler->border[c] = CLAMP(state->border_color.f[c], 0.0f, 1.0f);
+            sampler->border[c] = state->border_color.f[c];
       }
       if (shader->resources.textures & (1u << i)) {
          const struct pipe_sampler_view *view = ctx->views[stage][i];
@@ -2124,20 +2128,35 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
          ir_frame_reference(frame, view->texture);
          struct ir_texture *texture = &resources.textures[i];
          switch (view->format) {
-         case PIPE_FORMAT_B8G8R8A8_UNORM:
-         case PIPE_FORMAT_B8G8R8X8_UNORM:
-            texture->bgra = 1;
-            break;
          case PIPE_FORMAT_R8G8B8A8_UNORM:
+            texture->format = IR_TEXTURE_RGBA8;
+            break;
+         case PIPE_FORMAT_B8G8R8A8_UNORM:
+            texture->format = IR_TEXTURE_BGRA8;
+            break;
          case PIPE_FORMAT_R8G8B8X8_UNORM:
+            texture->format = IR_TEXTURE_RGBX8;
+            break;
+         case PIPE_FORMAT_B8G8R8X8_UNORM:
+            texture->format = IR_TEXTURE_BGRX8;
+            break;
+         case PIPE_FORMAT_Z16_UNORM:
+            texture->format = IR_TEXTURE_Z16;
+            break;
+         case PIPE_FORMAT_Z24X8_UNORM:
+         case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+            texture->format = IR_TEXTURE_Z24;
+            break;
+         case PIPE_FORMAT_Z32_FLOAT:
+         case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+            texture->format = IR_TEXTURE_Z32F;
             break;
          default:
             ir_reject("texture view format");
          }
-         if (util_format_get_blocksize(view->texture->format) != 4)
+         texture->bytes = util_format_get_blocksize(view->format);
+         if (util_format_get_blocksize(view->texture->format) != texture->bytes)
             ir_reject("texture storage format");
-         texture->opaque = view->format == PIPE_FORMAT_R8G8B8X8_UNORM ||
-                           view->format == PIPE_FORMAT_B8G8R8X8_UNORM;
          texture->swizzle[0] = view->swizzle_r;
          texture->swizzle[1] = view->swizzle_g;
          texture->swizzle[2] = view->swizzle_b;

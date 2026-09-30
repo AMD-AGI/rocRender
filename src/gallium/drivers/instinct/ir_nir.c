@@ -530,9 +530,10 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
        (tex->sampler_dim == GLSL_SAMPLER_DIM_RECT &&
         (tex->op == nir_texop_txb || tex->op == nir_texop_txl ||
          tex->op == nir_texop_txf || tex->op == nir_texop_txs)) || tex->is_array ||
-       tex->is_shadow || tex->is_sparse || tex->embedded_sampler ||
+       (tex->is_shadow && !sampler) || tex->is_sparse || tex->embedded_sampler ||
        tex->dest_type != (size_query ? nir_type_int32 : nir_type_float32) ||
-       tex->def.num_components != (size_query ? 2 : 4) ||
+       tex->def.num_components != (size_query ? 2 :
+                                  tex->is_shadow && tex->is_new_style_shadow ? 1 : 4) ||
        tex->def.bit_size != 32 || (!size_query && tex->coord_components != 2) ||
        tex->texture_index >= IR_MAX_SAMPLERS ||
        (sampler && tex->sampler_index >= IR_MAX_SAMPLERS)) {
@@ -540,7 +541,7 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
       return;
    }
 
-   int coord = -1, lod = -1, dx = -1, dy = -1;
+   int coord = -1, lod = -1, dx = -1, dy = -1, comparator = -1;
    for (unsigned i = 0; i < tex->num_srcs; i++) {
       int *index = NULL;
       unsigned components = 1;
@@ -549,6 +550,10 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
          if (!size_query)
             index = &coord;
          components = 2;
+         break;
+      case nir_tex_src_comparator:
+         if (tex->is_shadow)
+            index = &comparator;
          break;
       case nir_tex_src_bias:
          if (tex->op == nir_texop_txb)
@@ -575,7 +580,7 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
       }
       *index = i;
    }
-   if ((!size_query && coord < 0) ||
+   if ((tex->is_shadow && comparator < 0) || (!size_query && coord < 0) ||
        ((tex->op == nir_texop_txb || tex->op == nir_texop_txl || fetch || size_query) &&
         lod < 0) ||
        (tex->op == nir_texop_txd && (dx < 0 || dy < 0))) {
@@ -639,9 +644,15 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
                     tex->texture_index, tex->sampler_index, gradient[0], gradient[1],
                     gradient[2], gradient[3]);
    }
-   ir_nir_printf(e, "float4 texel = ir_sample_2d(resources, %u, %u, s, t, lod);\n",
-                 tex->texture_index, tex->sampler_index);
-   for (unsigned c = 0; c < 4; c++)
+   char reference[160] = "0.0f";
+   if (comparator >= 0)
+      ir_nir_source(reference, sizeof(reference), tex->src[comparator].src, 0, 'f');
+   ir_nir_printf(e, "float4 texel = ir_sample_2d(resources, %u, %u, s, t, lod, %s, %s, %s);\n",
+                 tex->texture_index, tex->sampler_index,
+                 tex->is_shadow ? "true" : "false",
+                 tex->is_shadow && tex->is_new_style_shadow ? "true" : "false",
+                 reference);
+   for (unsigned c = 0; c < tex->def.num_components; c++)
       ir_nir_printf(e, "s%u[%u] = __float_as_uint(texel.%c);\n",
                     tex->def.index, c, "xyzw"[c]);
    ir_nir_printf(e, "}\n");

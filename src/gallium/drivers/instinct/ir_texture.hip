@@ -55,11 +55,25 @@ ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
                 int x, int y)
 {
    const unsigned char *p = (const unsigned char *)level.address +
-      (unsigned long long)y * level.stride + (unsigned long long)x * 4;
-   return make_float4(p[texture.bgra ? 2 : 0] * (1.0f / 255.0f),
+      (unsigned long long)y * level.stride + (unsigned long long)x * texture.bytes;
+   if (texture.format >= IR_TEXTURE_Z16) {
+      float depth;
+      if (texture.format == IR_TEXTURE_Z16)
+         depth = __fdiv_rn((float)*(const unsigned short *)p, 65535.f);
+      else if (texture.format == IR_TEXTURE_Z24)
+         depth = __fdiv_rn((float)(*(const unsigned *)p & 0xffffffu), 16777215.f);
+      else
+         depth = *(const float *)p;
+      return make_float4(depth, 0.f, 0.f, 1.f);
+   }
+   bool bgra = texture.format == IR_TEXTURE_BGRA8 ||
+               texture.format == IR_TEXTURE_BGRX8;
+   bool opaque = texture.format == IR_TEXTURE_RGBX8 ||
+                 texture.format == IR_TEXTURE_BGRX8;
+   return make_float4(p[bgra ? 2 : 0] * (1.0f / 255.0f),
                      p[1] * (1.0f / 255.0f),
-                     p[texture.bgra ? 0 : 2] * (1.0f / 255.0f),
-                     texture.opaque ? 1.0f : p[3] * (1.0f / 255.0f));
+                     p[bgra ? 0 : 2] * (1.0f / 255.0f),
+                     opaque ? 1.0f : p[3] * (1.0f / 255.0f));
 }
 
 static __device__ float4
@@ -70,16 +84,44 @@ ir_texture_swizzle(const ir_texture &texture, float4 value)
                      channels[texture.swizzle[2]], channels[texture.swizzle[3]]);
 }
 
+/* PIPE_FUNC_* compares reference against the depth sample, before filtering. */
+static __device__ float
+ir_shadow_compare(float reference, float depth, unsigned func)
+{
+   switch (func) {
+   case 0: return 0.f;
+   case 1: return reference < depth;
+   case 2: return reference == depth;
+   case 3: return reference <= depth;
+   case 4: return reference > depth;
+   case 5: return reference != depth;
+   case 6: return reference >= depth;
+   default: return 1.f;
+   }
+}
+
 static __device__ float4
 ir_texture_fetch(const ir_texture &texture, const ir_sampler &sampler,
-                 const ir_texture_level &level, bool linear, int x, int y)
+                 const ir_texture_level &level, bool linear, int x, int y,
+                 bool shadow, float reference)
 {
    x = ir_texture_index(x, level.width, sampler.wrap_s, linear);
    y = ir_texture_index(y, level.height, sampler.wrap_t, linear);
-   if (x < 0 || y < 0 || x >= level.width || y >= level.height)
-      return make_float4(sampler.border[0], sampler.border[1],
-                         sampler.border[2], sampler.border[3]);
-   return ir_texture_load(texture, level, x, y);
+   float4 value;
+   if (x < 0 || y < 0 || x >= level.width || y >= level.height) {
+      float border[4];
+      for (unsigned c = 0; c < 4; c++)
+         border[c] = texture.format == IR_TEXTURE_Z32F ? sampler.border[c] :
+                     fminf(fmaxf(sampler.border[c], 0.f), 1.f);
+      value = make_float4(border[0], border[1], border[2], border[3]);
+   } else {
+      value = ir_texture_load(texture, level, x, y);
+   }
+   if (shadow && sampler.compare) {
+      float result = ir_shadow_compare(reference, value.x, sampler.compare_func);
+      return make_float4(result, result, result, result);
+   }
+   return value;
 }
 
 static __device__ float4
@@ -104,7 +146,8 @@ ir_texture_mix(float4 a, float4 b, float w)
 
 static __device__ float4
 ir_sample_level(const ir_texture &texture, const ir_sampler &sampler,
-                unsigned lod, bool linear, float s, float t)
+                unsigned lod, bool linear, float s, float t,
+                bool shadow, float reference)
 {
    const ir_texture_level &level = texture.levels[lod];
    float u = ir_texture_texel(s, sampler.wrap_s, level.width, sampler.unnormalized);
@@ -112,18 +155,18 @@ ir_sample_level(const ir_texture &texture, const ir_sampler &sampler,
 
    if (!linear)
       return ir_texture_fetch(texture, sampler, level, false,
-                              (int)floorf(u), (int)floorf(v));
+                              (int)floorf(u), (int)floorf(v), shadow, reference);
 
    u -= 0.5f;
    v -= 0.5f;
    int x = (int)floorf(u), y = (int)floorf(v);
    float wx = u - floorf(u), wy = v - floorf(v);
    float4 a = ir_texture_mix(
-      ir_texture_fetch(texture, sampler, level, true, x, y),
-      ir_texture_fetch(texture, sampler, level, true, x + 1, y), wx);
+      ir_texture_fetch(texture, sampler, level, true, x, y, shadow, reference),
+      ir_texture_fetch(texture, sampler, level, true, x + 1, y, shadow, reference), wx);
    float4 b = ir_texture_mix(
-      ir_texture_fetch(texture, sampler, level, true, x, y + 1),
-      ir_texture_fetch(texture, sampler, level, true, x + 1, y + 1), wx);
+      ir_texture_fetch(texture, sampler, level, true, x, y + 1, shadow, reference),
+      ir_texture_fetch(texture, sampler, level, true, x + 1, y + 1, shadow, reference), wx);
    return ir_texture_mix(a, b, wy);
 }
 
@@ -142,10 +185,13 @@ ir_texture_lod(const ir_texture &texture, const ir_sampler &sampler,
 
 static __device__ float4
 ir_sample_2d(const ir_shader_resources *resources, unsigned texture_index,
-             unsigned sampler_index, float s, float t, float lod)
+             unsigned sampler_index, float s, float t, float lod,
+             bool shadow, bool shadow_scalar, float reference)
 {
    const ir_texture &texture = resources->textures[texture_index];
    const ir_sampler &sampler = resources->samplers[sampler_index];
+   if (shadow && texture.format != IR_TEXTURE_Z32F)
+      reference = fminf(fmaxf(reference, 0.f), 1.f);
    bool linear = sampler.min_linear;
    unsigned level = 0;
    float weight = 0.0f;
@@ -168,10 +214,10 @@ ir_sample_2d(const ir_shader_resources *resources, unsigned texture_index,
       }
    }
 
-   float4 value = ir_sample_level(texture, sampler, level, linear, s, t);
+   float4 value = ir_sample_level(texture, sampler, level, linear, s, t, shadow, reference);
    if (weight > 0.0f && level < texture.last_level)
       value = ir_texture_mix(value,
-         ir_sample_level(texture, sampler, level + 1, linear, s, t), weight);
+         ir_sample_level(texture, sampler, level + 1, linear, s, t, shadow, reference), weight);
 
-   return ir_texture_swizzle(texture, value);
+   return shadow_scalar ? value : ir_texture_swizzle(texture, value);
 }

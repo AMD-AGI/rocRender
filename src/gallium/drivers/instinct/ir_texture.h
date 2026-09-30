@@ -18,6 +18,16 @@ enum ir_mip_filter {
    IR_MIP_LINEAR,
 };
 
+enum ir_texture_format {
+   IR_TEXTURE_RGBA8,
+   IR_TEXTURE_BGRA8,
+   IR_TEXTURE_RGBX8,
+   IR_TEXTURE_BGRX8,
+   IR_TEXTURE_Z16,
+   IR_TEXTURE_Z24,
+   IR_TEXTURE_Z32F,
+};
+
 /* Shared verbatim by the host and runtime-compiled HIP source. */
 struct ir_texture_level {
    unsigned long long address;
@@ -27,13 +37,13 @@ struct ir_texture_level {
 struct ir_texture {
    struct ir_texture_level levels[IR_MAX_TEXTURE_LEVELS];
    unsigned last_level;
-   unsigned bgra, opaque;
+   unsigned format, bytes;
    unsigned swizzle[4];
 };
 
 struct ir_sampler {
    unsigned wrap_s, wrap_t, min_linear, mag_linear, mip_filter;
-   unsigned unnormalized;
+   unsigned unnormalized, compare, compare_func;
    float lod_bias, min_lod, max_lod;
    float border[4];
 };
@@ -46,10 +56,10 @@ struct ir_shader_resources {
 
 #ifdef __cplusplus
 static_assert(sizeof(ir_texture_level) == 24 && sizeof(ir_texture) == 416 &&
-              sizeof(ir_sampler) == 52, "texture descriptor ABI");
+              sizeof(ir_sampler) == 60, "texture descriptor ABI");
 #else
 _Static_assert(sizeof(struct ir_texture_level) == 24 &&
-               sizeof(struct ir_texture) == 416 && sizeof(struct ir_sampler) == 52,
+               sizeof(struct ir_texture) == 416 && sizeof(struct ir_sampler) == 60,
                "texture descriptor ABI");
 #endif
 
