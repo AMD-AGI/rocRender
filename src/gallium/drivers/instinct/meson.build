@@ -75,12 +75,20 @@ ir_bin_source_h = custom_target(
   command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_bin_source'],
 )
 
+ir_fragment_source_h = custom_target(
+  'ir_fragment_source.h',
+  input : [files_xxd, 'ir_fragment.hip'],
+  output : 'ir_fragment_source.h',
+  command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_fragment_source'],
+)
+
 libinstinct = static_library(
   'instinct',
   files('ir_driver.c', 'ir_hip.c', 'ir_nir.c'),
   ir_epoch_header_h,
   ir_raster_header_h,
   ir_raster_source_h,
+  ir_fragment_source_h,
   ir_setup_source_h,
   ir_bin_header_h,
   ir_bin_source_h,

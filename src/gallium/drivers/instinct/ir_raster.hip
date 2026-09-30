@@ -386,8 +386,6 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
 
       bool late_tests = state.needs_quads || state.depth_output ||
                         state.alpha_enable || (stencil_ptr && state.stencil_enable);
-      const unsigned *ids = primitive.ids;
-      unsigned provoking = primitive.provoking;
       for (unsigned k = 0; k < primitive.count; k++) {
          const ir_setup_triangle &tri = primitive.triangles[k];
          const float *sx = tri.sx, *sy = tri.sy, *sz = tri.sz, *iw = tri.iw;
@@ -445,47 +443,17 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
             b2 * iw[2] * tri.weight[2][1],
             b0 * iw[0] * tri.weight[0][2] + b1 * iw[1] * tri.weight[1][2] +
             b2 * iw[2] * tri.weight[2][2]);
-         float4 input[64] = {};
-         float4 output[64] = {};
-         for (unsigned slot = 0; slot < 64; slot++) {
-            if (!(state.active_inputs[slot / 32] & (1u << (slot % 32))))
-               continue;
-
-            if (state.interpolation[slot] == IR_RASTER_INTERP_FLAT) {
-               input[slot] = vertices[(size_t)provoking * 64 + slot];
-               continue;
-            }
-
-            float4 a = vertices[(size_t)ids[0] * 64 + slot];
-            float4 b = vertices[(size_t)ids[1] * 64 + slot];
-            float4 c = vertices[(size_t)ids[2] * 64 + slot];
-            float w0 = weight.x, w1 = weight.y, w2 = weight.z;
-            if (state.interpolation[slot] == IR_RASTER_INTERP_SMOOTH) {
-               w0 /= reciprocal_w;
-               w1 /= reciprocal_w;
-               w2 /= reciprocal_w;
-            } else {
-               /* Screen-linear clipping weights are homogeneous weights times
-                * the original w divided by the generated vertex w.
-                */
-               w0 *= primitive.original_w[0];
-               w1 *= primitive.original_w[1];
-               w2 *= primitive.original_w[2];
-            }
-            input[slot] = make_float4(
-                a.x * w0 + b.x * w1 + c.x * w2, a.y * w0 + b.y * w1 + c.y * w2,
-                a.z * w0 + b.z * w1 + c.z * w2, a.w * w0 + b.w * w1 + c.w * w2);
-         }
-         input[state.position_slot] = make_float4(fx, fy, frag_z, reciprocal_w);
-         input[state.face_slot].x = __uint_as_float((tri.top_left & IR_SETUP_FRONT) ? ~0u : 0u);
-
-         /* Helpers execute the same primitive but never commit outputs. */
-         bool keep = ir_run_fs(cmd.fs, input, output, ubos, resources, ir_draw_id{}, !covered);
+         float4 fragment_color = {};
+         float fragment_depth = 0.f;
+         bool keep = ir_run_fs(cmd.fs, vertices, primitive, state, weight,
+                              make_float4(fx, fy, frag_z, reciprocal_w),
+                              (tri.top_left & IR_SETUP_FRONT) != 0, fragment_color, fragment_depth,
+                              ubos, resources, ir_draw_id{}, !covered);
          if (!covered || !keep)
             continue;
 
          if (state.alpha_enable) {
-            float alpha = output[state.color_slot].w;
+            float alpha = fragment_color.w;
             float ref = state.alpha_ref;
             if (state.alpha_unorm8) {
                alpha = ir_unorm8(alpha);
@@ -495,7 +463,7 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
                continue;
          }
          if (state.depth_output)
-            z = ir_quantize_depth(output[state.depth_output - 1].x,
+            z = ir_quantize_depth(fragment_depth,
                                   state.depth_format);
          bool depth_pass = !depth_ptr || !state.depth_test ||
                            ir_depth_compare(z, dst_z, state.depth_func);
@@ -516,7 +484,7 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
             continue;
 
          if (color_ptr) {
-            float4 source = output[state.color_slot];
+            float4 source = fragment_color;
             if (state.blend_enable && !state.logicop_enable)
                source = ir_blend_color(source, dst, state);
             unsigned value = ir_pack_color(source, state.color_format);

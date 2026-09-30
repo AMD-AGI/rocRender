@@ -13,6 +13,7 @@
 #include "ir_raster.h"
 #include "ir_raster_header.h"
 #include "ir_raster_source.h"
+#include "ir_fragment_source.h"
 #include "ir_setup_source.h"
 #include "ir_epoch.h"
 #include "ir_epoch_header.h"
@@ -657,21 +658,56 @@ ir_frame_module(struct ir_context *ctx, struct ir_frame *frame,
    ir_source_append(&source, ir_texture_source);
    util_dynarray_foreach(variants, struct ir_shader *, v)
       ir_source_append(&source, (*v)->source);
-   for (unsigned s = 0; s < 2; s++) {
-      ir_source_append(&source, s ?
-         "\n__device__ bool ir_run_fs(" : "\n__device__ bool ir_run_vs(");
+   ir_source_append(&source, ir_fragment_source);
+   for (unsigned stage = 0; stage < 2; stage++) {
+      ir_source_append(&source, stage ?
+         "\n__device__ __forceinline__ bool ir_run_fs(" :
+         "\n__device__ bool ir_run_vs(");
+      if (stage) {
+         ir_source_append(&source,
+            "unsigned variant, const float4 *vertices, const ir_primitive &primitive, "
+            "const ir_raster_state &state, float3 weight, float4 fragcoord, bool front, "
+            "float4 &color, float &depth, ");
+      } else {
+         ir_source_append(&source,
+            "unsigned variant, const float4 *input, float4 *output, ");
+      }
       ir_source_append(&source,
-         "unsigned variant, const float4 *input, float4 *output, "
          "const unsigned char *const *ubos, const ir_shader_resources *resources, "
          "ir_draw_id ids, bool helper) { switch (variant) {\n");
       for (unsigned i = 0; i < count; i++) {
          struct ir_shader *v = *util_dynarray_element(variants, struct ir_shader *, i);
-         if (v->nir->info.stage != (s ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX))
+         if (v->nir->info.stage != (stage ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX))
             continue;
-         char call[256];
+         char call[512];
+         if (!stage) {
+            snprintf(call, sizeof(call),
+                     "case %u: return %s(input, output, ubos, resources, ids, helper);\n",
+                     i, v->name);
+            ir_source_append(&source, call);
+            continue;
+         }
          snprintf(call, sizeof(call),
-                  "case %u: return %s(input, output, ubos, resources, ids, helper);\n",
-                  i, v->name);
+                  "case %u: { float4 input[64] = {}, output[64] = {};\n", i);
+         ir_source_append(&source, call);
+         for (unsigned slot = 0; slot < IR_MAX_SLOTS; slot++) {
+            if (!(v->inputs & BITFIELD64_BIT(slot)) ||
+                slot == VARYING_SLOT_POS || slot == VARYING_SLOT_FACE)
+               continue;
+            snprintf(call, sizeof(call),
+                     "input[%u] = ir_fragment_input<%u>(vertices, primitive, "
+                     "state, weight, fragcoord.w);\n", slot, slot);
+            ir_source_append(&source, call);
+         }
+         unsigned color_slot =
+            (v->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DATA0)) ?
+            FRAG_RESULT_DATA0 : FRAG_RESULT_COLOR;
+         snprintf(call, sizeof(call),
+                  "input[%u] = fragcoord; input[%u].x = __uint_as_float(front ? ~0u : 0u);\n"
+                  "bool keep = %s(input, output, ubos, resources, ids, helper);\n"
+                  "color = output[%u]; depth = output[%u].x; return keep; }\n",
+                  VARYING_SLOT_POS, VARYING_SLOT_FACE, v->name,
+                  color_slot, FRAG_RESULT_DEPTH);
          ir_source_append(&source, call);
       }
       ir_source_append(&source, "default: return false; } }\n");
