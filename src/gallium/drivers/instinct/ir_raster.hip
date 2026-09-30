@@ -25,7 +25,7 @@ struct ir_raster_state {
    float viewport_scale[3], viewport_translate[3];
    unsigned color_format, color_mask, depth_format, depth_func;
    unsigned depth_test, depth_write, cull_face, front_ccw;
-   unsigned flatshade_first, clip_halfz, scissor_enable, reserved;
+   unsigned flatshade_first, clip_halfz, scissor_enable, depth_output;
    unsigned scissor_minx, scissor_miny, scissor_maxx, scissor_maxy;
    unsigned active_inputs[2];
    unsigned interpolation[64];
@@ -325,7 +325,7 @@ ir_state_valid(const ir_raster_state &state)
 {
    if (state.position_slot >= 64 || state.color_slot >= 64 ||
        state.depth_format > 4 || state.depth_func > 7 ||
-       state.color_format > IR_COLOR_B5G6R5)
+       state.color_format > IR_COLOR_B5G6R5 || state.depth_output > 64)
       return false;
 
    for (unsigned slot = 0; slot < 64; slot++) {
@@ -488,9 +488,9 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
              ((sx[0] - sx[2]) * (fy - sy[2]) - (sy[0] - sy[2]) * (fx - sx[2])) /
              denom;
          float b2 = 1.f - b0 - b1;
-         float z = ir_quantize_depth(b0 * sz[0] + b1 * sz[1] + b2 * sz[2],
-                                     state.depth_format);
-         if (depth_ptr && state.depth_test &&
+         float frag_z = b0 * sz[0] + b1 * sz[1] + b2 * sz[2];
+         float z = ir_quantize_depth(frag_z, state.depth_format);
+         if (!state.depth_output && depth_ptr && state.depth_test &&
              !ir_depth_compare(z, dst_z, state.depth_func))
             continue;
 
@@ -537,10 +537,18 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
                 a.x * w0 + b.x * w1 + c.x * w2, a.y * w0 + b.y * w1 + c.y * w2,
                 a.z * w0 + b.z * w1 + c.z * w2, a.w * w0 + b.w * w1 + c.w * w2);
          }
-         input[state.position_slot] = make_float4(fx, fy, z, reciprocal_w);
+         input[state.position_slot] = make_float4(fx, fy, frag_z, reciprocal_w);
 
          if (!ir_fs(input, output, ubos, resources, 0, 0))
             continue;
+
+         if (state.depth_output) {
+            z = ir_quantize_depth(output[state.depth_output - 1].x,
+                                  state.depth_format);
+            if (depth_ptr && state.depth_test &&
+                !ir_depth_compare(z, dst_z, state.depth_func))
+               continue;
+         }
 
          if (color_ptr) {
             unsigned value =

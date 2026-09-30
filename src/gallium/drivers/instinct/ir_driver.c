@@ -1349,6 +1349,11 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
    state->depth_test = ctx->dsa.depth_enabled;
    state->depth_write = ctx->dsa.depth_writemask;
    state->depth_func = ctx->dsa.depth_func;
+   if (ctx->fs->nir->info.fs.early_fragment_tests ||
+       ctx->fs->nir->info.fs.early_and_late_fragment_tests)
+      ir_reject("explicit early fragment tests");
+   if (ctx->fs->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH))
+      state->depth_output = FRAG_RESULT_DEPTH + 1;
 
    state->cull_face = rast->cull_face;
    /* A flipped viewport (negative y scale) reverses the winding. */

@@ -25,9 +25,11 @@
 
 /* Passed by value to ir_raster_kernel. Strides are bytes. Color uses an
  * IR_COLOR_* packed format. Comparisons use PIPE_FUNC_* numeric values.
- * front_ccw describes post-viewport XY coordinates; cull bits are front=1/back=2. active_inputs is a semantic-slot mask. POSITION is filled
+ * front_ccw describes post-viewport XY coordinates; cull bits are front=1/back=2.
+ * active_inputs is a semantic-slot mask. POSITION is filled
  * as gl_FragCoord. Canonical clip planes are handled before rasterization;
  * unsupported numeric ranges signal an error rather than rendering silently.
+ * depth_output is zero without a depth export, otherwise its semantic slot + 1.
  */
 struct ir_raster_state {
    uint32_t width, height, color_stride, depth_stride;
@@ -35,7 +37,7 @@ struct ir_raster_state {
    float viewport_scale[3], viewport_translate[3];
    uint32_t color_format, color_mask, depth_format, depth_func;
    uint32_t depth_test, depth_write, cull_face, front_ccw;
-   uint32_t flatshade_first, clip_halfz, scissor_enable, reserved;
+   uint32_t flatshade_first, clip_halfz, scissor_enable, depth_output;
    uint32_t scissor_minx, scissor_miny, scissor_maxx, scissor_maxy;
    uint32_t active_inputs[2];
    uint32_t interpolation[IR_RASTER_SLOTS];
