@@ -27,6 +27,8 @@
 #include "ir_vertex_source.h"
 
 #include "compiler/nir/nir.h"
+#include "nir/tgsi_to_nir.h"
+#include "util/u_blitter.h"
 #include "indices/u_indices.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
@@ -119,6 +121,7 @@ struct ir_program {
 
 struct ir_context {
    struct pipe_context base;
+   struct blitter_context *blitter;
 
    struct ir_shader *vs;
    struct ir_shader *fs;
@@ -1351,11 +1354,70 @@ ir_resource_copy_region(struct pipe_context *pipe, struct pipe_resource *dst,
    simple_mtx_unlock(&screen->submit_mutex);
 }
 
+static bool
+ir_blit_color_format(enum pipe_format format)
+{
+   return format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+          format == PIPE_FORMAT_R8G8B8X8_UNORM ||
+          format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+          format == PIPE_FORMAT_B8G8R8X8_UNORM;
+}
+
 static void
 ir_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
-   if (!util_try_blit_via_copy_region(pipe, info, false))
-      ir_reject("scaled/format-converting blit");
+   struct ir_context *ctx = ir_context(pipe);
+   if (util_try_blit_via_copy_region(pipe, info, false))
+      return;
+
+   /* Only the currently implemented single-sample UNORM color path. */
+   if ((info->mask & ~PIPE_MASK_RGBA) ||
+       info->src.resource->nr_samples > 1 || info->dst.resource->nr_samples > 1 ||
+       (info->src.resource->target != PIPE_TEXTURE_2D &&
+        info->src.resource->target != PIPE_TEXTURE_RECT) ||
+       (info->dst.resource->target != PIPE_TEXTURE_2D &&
+        info->dst.resource->target != PIPE_TEXTURE_RECT) ||
+       info->src.box.depth != 1 || info->dst.box.depth != 1 ||
+       !ir_blit_color_format(info->src.format) ||
+       (!ir_blit_color_format(info->dst.format) &&
+        info->dst.format != PIPE_FORMAT_B5G6R5_UNORM) ||
+       !util_blitter_is_blit_supported(ctx->blitter, info))
+      ir_reject("unsupported blit");
+
+   /* Bind callbacks copy these objects into ctx, so save independent copies. */
+   struct pipe_blend_state blend = ctx->blend;
+   struct pipe_depth_stencil_alpha_state dsa = ctx->dsa;
+   struct pipe_rasterizer_state rasterizer = ctx->rasterizer;
+   struct pipe_sampler_state samplers[IR_MAX_SAMPLERS];
+   void *sampler_states[IR_MAX_SAMPLERS];
+   memcpy(samplers, ctx->samplers[IR_STAGE_FRAGMENT], sizeof(samplers));
+   for (unsigned i = 0; i < IR_MAX_SAMPLERS; i++)
+      sampler_states[i] = ctx->sampler_mask[IR_STAGE_FRAGMENT] & (1u << i) ?
+         &samplers[i] : NULL;
+
+   util_blitter_save_vertex_buffers(ctx->blitter, ctx->vb, ctx->num_vb);
+   util_blitter_save_vertex_elements(ctx->blitter, ctx->elements);
+   util_blitter_save_vertex_shader(ctx->blitter, ctx->vs);
+   util_blitter_save_rasterizer(ctx->blitter, &rasterizer);
+   util_blitter_save_fragment_shader(ctx->blitter, ctx->fs);
+   util_blitter_save_blend(ctx->blitter, &blend);
+   util_blitter_save_depth_stencil_alpha(ctx->blitter, &dsa);
+   util_blitter_save_stencil_ref(ctx->blitter, &ctx->stencil_ref);
+   util_blitter_save_viewport(ctx->blitter, &ctx->viewport);
+   util_blitter_save_scissor(ctx->blitter, &ctx->scissor);
+   util_blitter_save_sample_mask(ctx->blitter, ~0u, 0);
+   util_blitter_save_framebuffer(ctx->blitter, &ctx->fb);
+   util_blitter_save_fragment_sampler_states(ctx->blitter, IR_MAX_SAMPLERS,
+                                             sampler_states);
+   util_blitter_save_fragment_sampler_views(ctx->blitter, IR_MAX_SAMPLERS,
+                                            ctx->views[IR_STAGE_FRAGMENT]);
+   util_blitter_blit(ctx->blitter, info, NULL);
+}
+
+/* No query objects are implemented; blitter still brackets internal draws. */
+static void
+ir_set_active_query_state(struct pipe_context *pipe, bool enable)
+{
 }
 
 static void
@@ -1621,15 +1683,20 @@ ir_create_shader_state(struct pipe_context *pipe,
 {
    struct ir_shader *shader;
 
-   if (templ->type != PIPE_SHADER_IR_NIR)
-      ir_reject("non-NIR shader");
+   if (templ->type != PIPE_SHADER_IR_NIR && templ->type != PIPE_SHADER_IR_TGSI)
+      ir_reject("shader IR");
 
    shader = CALLOC_STRUCT(ir_shader);
    if (!shader)
       return NULL;
 
-   /* The driver owns the NIR of a PIPE_SHADER_IR_NIR shader. */
-   shader->nir = templ->ir.nir;
+   /* util_blitter supplies TGSI; both paths use the same owned NIR compiler. */
+   shader->nir = templ->type == PIPE_SHADER_IR_NIR ? templ->ir.nir :
+      tgsi_to_nir(templ->tokens, pipe->screen, false);
+   if (!shader->nir) {
+      FREE(shader);
+      return NULL;
+   }
    shader->refs = 1;
 
    /* Vertex elements map to inputs by index unless the NIR says otherwise. */
@@ -2092,15 +2159,20 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
          sampler->unnormalized = state->unnormalized_coords;
          sampler->compare = state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE;
          sampler->compare_func = state->compare_func;
+         unsigned mip_filter = state->min_mip_filter;
+         /* util_blitter's rectangle sampler uses NEAREST with LOD fixed at 0. */
+         if (sampler->unnormalized && mip_filter == PIPE_TEX_MIPFILTER_NEAREST &&
+             state->min_lod == 0.0f && state->max_lod == 0.0f)
+            mip_filter = PIPE_TEX_MIPFILTER_NONE;
          if (sampler->unnormalized &&
-             (state->min_mip_filter != PIPE_TEX_MIPFILTER_NONE ||
+             (mip_filter != PIPE_TEX_MIPFILTER_NONE ||
               sampler->wrap_s == IR_WRAP_REPEAT || sampler->wrap_s == IR_WRAP_MIRROR ||
               sampler->wrap_t == IR_WRAP_REPEAT || sampler->wrap_t == IR_WRAP_MIRROR))
             ir_reject("rectangle sampler state");
          sampler->min_linear = state->min_img_filter == PIPE_TEX_FILTER_LINEAR;
          sampler->mag_linear = state->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
-         sampler->mip_filter = state->min_mip_filter == PIPE_TEX_MIPFILTER_NONE ?
-            IR_MIP_NONE : state->min_mip_filter == PIPE_TEX_MIPFILTER_NEAREST ?
+         sampler->mip_filter = mip_filter == PIPE_TEX_MIPFILTER_NONE ?
+            IR_MIP_NONE : mip_filter == PIPE_TEX_MIPFILTER_NEAREST ?
             IR_MIP_NEAREST : IR_MIP_LINEAR;
          sampler->lod_bias = state->lod_bias;
          sampler->min_lod = state->min_lod;
@@ -2389,6 +2461,7 @@ ir_context_destroy(struct pipe_context *pipe)
    *link = ctx->next;
    simple_mtx_unlock(&screen->submit_mutex);
 
+   util_blitter_destroy(ctx->blitter);
    util_unreference_framebuffer_state(&ctx->fb);
    util_set_vertex_buffers_count(ctx->vb, &ctx->num_vb, NULL, 0);
    for (unsigned s = 0; s < IR_NUM_STAGES; s++) {
@@ -2455,6 +2528,7 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    pipe->resource_release = u_default_resource_release;
    pipe->resource_copy_region = ir_resource_copy_region;
    pipe->blit = ir_blit;
+   pipe->set_active_query_state = ir_set_active_query_state;
 
    pipe->set_framebuffer_state = ir_set_framebuffer_state;
    pipe->set_viewport_states = ir_set_viewport_states;
@@ -2501,6 +2575,12 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
       return NULL;
    }
    pipe->const_uploader = pipe->stream_uploader;
+   ctx->blitter = util_blitter_create(pipe);
+   if (!ctx->blitter) {
+      u_upload_destroy(pipe->stream_uploader);
+      FREE(ctx);
+      return NULL;
+   }
    struct ir_screen *screen = ir_screen(pscreen);
    simple_mtx_lock(&screen->submit_mutex);
    ctx->next = screen->contexts;

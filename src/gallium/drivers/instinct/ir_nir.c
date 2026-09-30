@@ -343,6 +343,10 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
             len += snprintf(expr + len, sizeof(expr) - len, "%s(%s * %s)",
                             j ? " + " : "", v[0], v[1]);
          }
+      } else if (ir_nir_op_is(op, "fmod") || ir_nir_op_is(op, "frem")) {
+         snprintf(expr, sizeof(expr), "(%s - %s * %s(%s / %s))",
+                  v[0], v[1], ir_nir_op_is(op, "fmod") ? "floorf" : "truncf",
+                  v[0], v[1]);
       } else if (ir_nir_op_is(op, "ffract"))
          snprintf(expr, sizeof(expr), "(%s - floorf(%s))", v[0], v[0]);
       else if (!ir_alu_expression(op, v, expr, sizeof(expr))) {
