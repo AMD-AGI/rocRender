@@ -60,12 +60,19 @@ ir_hip_launch(struct ir_hip_module *module, const char *name,
               unsigned block_x, unsigned block_y, unsigned block_z,
               unsigned shared_bytes, void **args);
 
+struct ir_hip_clear_cmd {
+   void *dst;
+   size_t row_stride, layer_stride;
+   unsigned x, y, z, width, height, depth, element_bytes;
+   uint8_t value[16], mask[16];
+};
+
+/* Calls on one ir_hip must be serialized. Destinations remain owned by the
+ * caller until completion; command data is copied before returning.
+ */
 bool
-ir_hip_clear(struct ir_hip *hip, void *dst,
-             size_t row_stride, size_t layer_stride,
-             unsigned x, unsigned y, unsigned z,
-             unsigned width, unsigned height, unsigned depth,
-             unsigned element_bytes, const void *pattern, const void *mask);
+ir_hip_clear_batch(struct ir_hip *hip,
+                   const struct ir_hip_clear_cmd *commands, unsigned count);
 
 bool
 ir_hip_synchronize(struct ir_hip *hip);

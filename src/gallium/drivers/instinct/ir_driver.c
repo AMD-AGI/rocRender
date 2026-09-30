@@ -19,6 +19,8 @@
 #include "util/format/u_format.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
+#include "util/simple_mtx.h"
+#include "util/u_dynarray.h"
 #include "util/u_framebuffer.h"
 #include "util/u_helpers.h"
 #include "util/u_inlines.h"
@@ -47,6 +49,7 @@ enum ir_stage {
 struct ir_screen {
    struct pipe_screen base;
    struct ir_hip *hip;
+   simple_mtx_t submit_mutex;
 };
 
 /* Device memory laid out as levels of (layers x rows x stride) bytes. */
@@ -59,13 +62,11 @@ struct ir_resource {
    unsigned layer[PIPE_MAX_TEXTURE_LEVELS];
 };
 
-/* A recorded clear, replayed by ir_flush(). */
-struct ir_clear {
-   struct pipe_resource *resource;
-   unsigned level;
-   struct pipe_box box;
-   uint8_t value[16];
-   uint8_t mask[16];
+/* Command storage and resource references are recycled only after completion. */
+struct ir_frame {
+   struct util_dynarray commands;
+   struct util_dynarray resources;
+   struct pipe_fence_handle *fence;
 };
 
 struct ir_shader {
@@ -108,10 +109,8 @@ struct ir_context {
 
    struct ir_program *programs;
 
-   struct ir_clear *commands;
-   unsigned num_commands;
-   unsigned max_commands;
-   bool failed;
+   struct ir_frame frames[3];
+   unsigned current_frame;
 };
 
 struct ir_transfer {
@@ -361,6 +360,7 @@ static void
 ir_screen_destroy(struct pipe_screen *pscreen)
 {
    ir_hip_destroy(ir_screen(pscreen)->hip);
+   simple_mtx_destroy(&ir_screen(pscreen)->submit_mutex);
    FREE(pscreen);
 }
 
@@ -369,50 +369,54 @@ ir_screen_destroy(struct pipe_screen *pscreen)
  */
 
 static void
+ir_frame_recycle(struct pipe_screen *screen, struct ir_frame *frame)
+{
+   if (frame->fence) {
+      if (!ir_fence_finish(screen, NULL, frame->fence, OS_TIMEOUT_INFINITE))
+         ir_reject("frame completion failure");
+      ir_fence_reference(screen, &frame->fence, NULL);
+   }
+
+   util_dynarray_foreach(&frame->resources, struct pipe_resource *, res)
+      pipe_resource_reference(res, NULL);
+   util_dynarray_clear(&frame->resources);
+   util_dynarray_clear(&frame->commands);
+}
+
+static void
 ir_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
          unsigned flags)
 {
    struct ir_context *ctx = ir_context(pipe);
+   struct ir_screen *screen = ir_screen(pipe->screen);
+   struct ir_frame *frame = &ctx->frames[ctx->current_frame];
+   unsigned count = frame->fence ? 0 :
+      util_dynarray_num_elements(&frame->commands, struct ir_hip_clear_cmd);
 
-   for (unsigned i = 0; i < ctx->num_commands; i++) {
-      struct ir_clear *cmd = &ctx->commands[i];
-      struct ir_resource *res = ir_resource(cmd->resource);
-
-      if (!ir_hip_clear(ir_device(pipe),
-                        (uint8_t *)res->device + res->offset[cmd->level],
-                        res->stride[cmd->level], res->layer[cmd->level],
-                        cmd->box.x, cmd->box.y, cmd->box.z,
-                        cmd->box.width, cmd->box.height, cmd->box.depth,
-                        ir_bytes_per_element(&res->base),
-                        cmd->value, cmd->mask))
-         ctx->failed = true;
-
-      pipe_resource_reference(&cmd->resource, NULL);
-   }
-   ctx->num_commands = 0;
-
-   if (fence) {
+   if (count || fence) {
       struct pipe_fence_handle *f = CALLOC_STRUCT(pipe_fence_handle);
-
-      if (f) {
-         pipe_reference_init(&f->reference, 1);
-         f->event = ir_hip_event_record(ir_device(pipe));
-         if (!f->event) {
-            FREE(f);
-            f = NULL;
-         }
-      }
       if (!f)
-         ctx->failed = true;
+         ir_reject("fence allocation failure");
+      pipe_reference_init(&f->reference, 1);
 
-      ir_fence_reference(pipe->screen, fence, f);
-      /* *fence holds its own reference now. */
-      if (f)
-         ir_fence_reference(pipe->screen, &f, NULL);
+      simple_mtx_lock(&screen->submit_mutex);
+      bool ok = !count || ir_hip_clear_batch(screen->hip,
+                                            frame->commands.data, count);
+      f->event = ok ? ir_hip_event_record(screen->hip) : NULL;
+      simple_mtx_unlock(&screen->submit_mutex);
+
+      /* A failed submission may already reference device resources. */
+      if (!f->event)
+         ir_reject("HIP submission failure");
+
+      if (count) {
+         ir_fence_reference(pipe->screen, &frame->fence, f);
+         ctx->current_frame = (ctx->current_frame + 1) % ARRAY_SIZE(ctx->frames);
+      }
+      if (fence)
+         ir_fence_reference(pipe->screen, fence, f);
+      ir_fence_reference(pipe->screen, &f, NULL);
    }
-
-   if (ctx->failed)
-      ir_reject("HIP submission failure");
 }
 
 static void
@@ -421,31 +425,38 @@ ir_record_clear(struct pipe_context *pipe, struct pipe_resource *pres,
                 const void *value, const void *mask)
 {
    struct ir_context *ctx = ir_context(pipe);
-   struct ir_clear *cmd;
+   struct ir_frame *frame = &ctx->frames[ctx->current_frame];
+   struct ir_resource *res = ir_resource(pres);
    unsigned bytes;
 
    if (!pres || box->width <= 0 || box->height <= 0 || box->depth <= 0)
       return;
 
-   if (ctx->num_commands == ctx->max_commands) {
-      unsigned max = MAX2(ctx->max_commands * 2, 64);
-      struct ir_clear *commands =
-         REALLOC(ctx->commands, ctx->max_commands * sizeof(*commands),
-                 max * sizeof(*commands));
+   if (frame->fence)
+      ir_frame_recycle(pipe->screen, frame);
 
-      if (!commands)
-         ir_reject("command allocation failure");
-      ctx->commands = commands;
-      ctx->max_commands = max;
-   }
+   struct ir_hip_clear_cmd *cmd =
+      util_dynarray_grow(&frame->commands, struct ir_hip_clear_cmd, 1);
+   struct pipe_resource **ref =
+      util_dynarray_grow(&frame->resources, struct pipe_resource *, 1);
+   if (!cmd || !ref)
+      ir_reject("command allocation failure");
 
-   cmd = &ctx->commands[ctx->num_commands++];
-   memset(cmd, 0, sizeof(*cmd));
-   pipe_resource_reference(&cmd->resource, pres);
-   cmd->level = level;
-   cmd->box = *box;
-
+   *ref = NULL;
+   pipe_resource_reference(ref, pres);
    bytes = ir_bytes_per_element(pres);
+   *cmd = (struct ir_hip_clear_cmd) {
+      .dst = (uint8_t *)res->device + res->offset[level],
+      .row_stride = res->stride[level],
+      .layer_stride = res->layer[level],
+      .x = box->x,
+      .y = box->y,
+      .z = box->z,
+      .width = box->width,
+      .height = box->height,
+      .depth = box->depth,
+      .element_bytes = bytes,
+   };
    memcpy(cmd->value, value, bytes);
    if (mask)
       memcpy(cmd->mask, mask, bytes);
@@ -1601,7 +1612,11 @@ ir_context_destroy(struct pipe_context *pipe)
    if (pipe->stream_uploader)
       u_upload_destroy(pipe->stream_uploader);
 
-   FREE(ctx->commands);
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->frames); i++) {
+      ir_frame_recycle(pipe->screen, &ctx->frames[i]);
+      util_dynarray_fini(&ctx->frames[i].commands);
+      util_dynarray_fini(&ctx->frames[i].resources);
+   }
    FREE(ctx);
 }
 
@@ -1711,6 +1726,7 @@ instinct_create_screen(struct sw_winsys *winsys)
       return NULL;
    }
 
+   simple_mtx_init(&screen->submit_mutex, mtx_plain);
    pscreen = &screen->base;
    pscreen->destroy = ir_screen_destroy;
    pscreen->get_name = ir_get_name;

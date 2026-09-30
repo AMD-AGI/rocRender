@@ -29,10 +29,29 @@
 #define IR_HIP_CLEAR_MAX_BLOCKS 65535
 #define IR_HIP_MAX_ELEMENT_BYTES 16
 
+struct ir_hip_clear_slot {
+   void *host, *device, *event;
+   size_t capacity;
+   bool pending;
+};
+
+/* One layout shared by host resource records and device command records. */
+struct ir_hip_clear_record {
+   uint64_t dst, row_stride, layer_stride, first, pixels;
+   uint32_t x, y, z, width, height, depth, element_bytes, resource;
+   uint8_t value[16], mask[16];
+};
+
+_Static_assert(sizeof(struct ir_hip_clear_record) == 104, "clear record ABI");
+
 struct ir_hip {
    atomic_uint refs;
-   void *runtime, *rtc, *stream, *module, *clear;
+   void *runtime, *rtc, *stream, *module;
    int device;
+   void *clear_batch;
+   struct ir_hip_clear_slot clear_slots[3];
+   unsigned next_clear_slot;
+   bool clear_failed;
 
    int (*set_device)(int);
    int (*mem_alloc)(void **, size_t);
@@ -122,6 +141,20 @@ ir_hip_release(struct ir_hip *hip)
 
    if (hip->set_device)
       hip->set_device(hip->device);
+   for (unsigned i = 0; i < 3; i++) {
+      struct ir_hip_clear_slot *slot = &hip->clear_slots[i];
+
+      /* A failed synchronization cannot establish upload-buffer lifetime. */
+      if (slot->pending && !ir_hip_ok(hip->sync(hip->stream),
+                                      "hipStreamSynchronize(clear cleanup)"))
+         return;
+      if (slot->event)
+         hip->event_destroy(slot->event);
+      if (slot->device)
+         hip->mem_free(slot->device);
+      if (slot->host)
+         hip->host_free(slot->host);
+   }
    if (hip->module && hip->module_unload)
       ir_hip_ok(hip->module_unload(hip->module), "hipModuleUnload");
    if (hip->stream && hip->stream_destroy)
@@ -285,8 +318,9 @@ ir_hip_create(void)
    free(module);
    atomic_fetch_sub(&hip->refs, 1);
 
-   if (!ir_hip_ok(hip->module_function(&hip->clear, hip->module, "ir_clear"),
-                  "hipModuleGetFunction") ||
+   if (!ir_hip_ok(hip->module_function(&hip->clear_batch, hip->module,
+                                       "ir_clear_batch"),
+                  "hipModuleGetFunction(clear batch)") ||
        !ir_hip_ok(stream_create(&hip->stream, IR_HIP_STREAM_NON_BLOCKING),
                   "hipStreamCreateWithFlags"))
       goto fail;
@@ -526,71 +560,169 @@ ir_hip_copy2d_d2h(struct ir_hip *hip, void *dst, size_t dst_pitch,
                         height, IR_HIP_MEMCPY_D2H);
 }
 
-bool
-ir_hip_clear(struct ir_hip *hip, void *dst, size_t row_stride,
-             size_t layer_stride, unsigned x, unsigned y, unsigned z,
-             unsigned width, unsigned height, unsigned depth,
-             unsigned element_bytes, const void *pattern, const void *mask)
+static bool
+ir_hip_clear_layout(struct ir_hip_clear_record *res, uint64_t *end)
 {
-   struct { unsigned char b[IR_HIP_MAX_ELEMENT_BYTES]; } value = {{0}};
-   struct { unsigned char b[IR_HIP_MAX_ELEMENT_BYTES]; } bits = {{0}};
-   uint64_t end_x, end_row, last_y, last_z;
-   uint64_t row, layer, count, blocks_needed;
-   unsigned blocks;
-   void *args[12];
+   uint64_t row_bytes = (uint64_t)res->width * res->element_bytes;
+   uint64_t last_row, last_layer;
 
-   if (!width || !height || !depth)
+   if (row_bytes > res->row_stride ||
+       res->row_stride > UINT64_MAX / res->height ||
+       res->row_stride * res->height > res->layer_stride)
+      return false;
+   last_row = (res->height - 1) * res->row_stride + row_bytes;
+   if (res->depth > 1 &&
+       res->layer_stride > (UINT64_MAX - last_row) / (res->depth - 1))
+      return false;
+   last_layer = (res->depth - 1) * res->layer_stride + last_row;
+   if (last_layer > UINTPTR_MAX - res->dst ||
+       (uint64_t)res->width * res->height > UINT64_MAX / res->depth)
+      return false;
+   *end = res->dst + last_layer;
+   res->pixels = (uint64_t)res->width * res->height * res->depth;
+   return true;
+}
+
+bool
+ir_hip_clear_batch(struct ir_hip *hip,
+                   const struct ir_hip_clear_cmd *commands, unsigned count)
+{
+   struct ir_hip_clear_record *records, *cmds;
+   struct ir_hip_clear_slot *slot;
+   unsigned resources = 0, active = 0, blocks;
+   uint64_t pixels = 0, groups;
+   size_t bytes;
+   void *args[4];
+
+   if (!count)
       return true;
+   if (!commands || !ir_hip_select_device(hip) || hip->clear_failed ||
+       SIZE_MAX / count < 2 * sizeof(*records))
+      return false;
+   slot = &hip->clear_slots[hip->next_clear_slot];
+   if (slot->pending) {
+      if (!ir_hip_ok(hip->event_sync(slot->event),
+                     "hipEventSynchronize(clear upload)")) {
+         hip->clear_failed = true;
+         return false;
+      }
+      slot->pending = false;
+   }
 
-   if (!dst || !pattern || !element_bytes ||
-       element_bytes > IR_HIP_MAX_ELEMENT_BYTES ||
-       (uint64_t)width * height > UINT64_MAX / depth ||
-       (uint64_t)x + width > UINT_MAX || (uint64_t)y + height > UINT_MAX ||
-       (uint64_t)z + depth > UINT_MAX)
+   bytes = (size_t)count * 2 * sizeof(*records);
+   if (slot->capacity < bytes) {
+      size_t capacity = bytes <= SIZE_MAX / 2 ? bytes * 2 : bytes;
+      if (slot->device)
+         hip->mem_free(slot->device);
+      if (slot->host)
+         hip->host_free(slot->host);
+      slot->device = slot->host = NULL;
+      slot->capacity = 0;
+      if (!ir_hip_ok(hip->host_alloc(&slot->host, capacity, 0),
+                     "hipHostMalloc(clear upload)") ||
+          !ir_hip_ok(hip->mem_alloc(&slot->device, capacity),
+                     "hipMalloc(clear upload)"))
+         return false;
+      slot->capacity = capacity;
+   }
+   if (!slot->event &&
+       !ir_hip_ok(hip->event_create(&slot->event, IR_HIP_EVENT_DISABLE_TIMING),
+                  "hipEventCreateWithFlags(clear upload)"))
       return false;
 
-   /* Reject a box whose last byte offset would overflow. */
-   end_x = ((uint64_t)x + width) * element_bytes;
-   last_y = (uint64_t)y + height - 1;
-   last_z = (uint64_t)z + depth - 1;
-   if (last_y && row_stride > (SIZE_MAX - end_x) / last_y)
+   records = slot->host;
+   memset(records, 0, bytes);
+   cmds = records + count;
+
+   for (unsigned i = 0; i < count; i++) {
+      const struct ir_hip_clear_cmd *src = &commands[i];
+      struct ir_hip_clear_record *res, *cmd;
+      unsigned r;
+
+      if (!src->width || !src->height || !src->depth)
+         continue;
+      if (!src->dst || !src->element_bytes || src->element_bytes > IR_HIP_MAX_ELEMENT_BYTES ||
+          src->width > UINT_MAX - src->x ||
+          src->height > UINT_MAX - src->y ||
+          src->depth > UINT_MAX - src->z)
+         return false;
+      for (r = 0; r < resources; r++) {
+         if (records[r].dst == (uintptr_t)src->dst)
+            break;
+      }
+      res = &records[r];
+      if (r == resources) {
+         res->dst = (uintptr_t)src->dst;
+         res->row_stride = src->row_stride;
+         res->layer_stride = src->layer_stride;
+         res->element_bytes = src->element_bytes;
+         resources++;
+      } else if (res->row_stride != src->row_stride ||
+                 res->layer_stride != src->layer_stride ||
+                 res->element_bytes != src->element_bytes) {
+         return false;
+      }
+      if (res->width < src->x + src->width)
+         res->width = src->x + src->width;
+      if (res->height < src->y + src->height)
+         res->height = src->y + src->height;
+      if (res->depth < src->z + src->depth)
+         res->depth = src->z + src->depth;
+      cmd = &cmds[active++];
+      cmd->resource = r;
+      cmd->x = src->x;
+      cmd->y = src->y;
+      cmd->z = src->z;
+      cmd->width = src->width;
+      cmd->height = src->height;
+      cmd->depth = src->depth;
+      memcpy(cmd->value, src->value, sizeof(cmd->value));
+      memcpy(cmd->mask, src->mask, sizeof(cmd->mask));
+   }
+   if (!active)
+      return true;
+   for (unsigned i = 0; i < resources; i++) {
+      uint64_t end;
+
+      if (!ir_hip_clear_layout(&records[i], &end) ||
+          records[i].pixels > UINT64_MAX - pixels)
+         return false;
+      /* Different base pointers may still alias the same allocation. */
+      for (unsigned j = 0; j < i; j++) {
+         uint64_t other_end;
+
+         if (!ir_hip_clear_layout(&records[j], &other_end) ||
+             (records[i].dst < other_end && records[j].dst < end))
+            return false;
+      }
+      records[i].first = pixels;
+      pixels += records[i].pixels;
+   }
+   memmove(records + resources, cmds, active * sizeof(*cmds));
+   bytes = ((size_t)resources + active) * sizeof(*records);
+   groups = pixels / IR_HIP_CLEAR_BLOCK_SIZE +
+            (pixels % IR_HIP_CLEAR_BLOCK_SIZE != 0);
+   blocks = groups > IR_HIP_CLEAR_MAX_BLOCKS ? IR_HIP_CLEAR_MAX_BLOCKS :
+            (unsigned)groups;
+   args[0] = &slot->device;
+   args[1] = &resources;
+   args[2] = &active;
+   args[3] = &pixels;
+   /* If submission fails, never reuse storage that may already be in flight. */
+   slot->pending = true;
+   if (!ir_hip_ok(hip->copy(slot->device, slot->host, bytes,
+                           IR_HIP_MEMCPY_H2D, hip->stream),
+                  "hipMemcpyAsync(clear upload)") ||
+       !ir_hip_ok(hip->launch(hip->clear_batch, blocks, 1, 1,
+                             IR_HIP_CLEAR_BLOCK_SIZE, 1, 1, 0, hip->stream,
+                             args, NULL), "hipModuleLaunchKernel(clear batch)") ||
+       !ir_hip_ok(hip->event_record(slot->event, hip->stream),
+                  "hipEventRecord(clear upload)")) {
+      hip->clear_failed = true;
       return false;
-   end_row = last_y * row_stride + end_x;
-   if (last_z && layer_stride > (SIZE_MAX - end_row) / last_z)
-      return false;
-
-   memcpy(value.b, pattern, element_bytes);
-   if (mask)
-      memcpy(bits.b, mask, element_bytes);
-   else
-      memset(bits.b, 255, element_bytes);
-
-   row = row_stride;
-   layer = layer_stride;
-   count = (uint64_t)width * height * depth;
-   blocks_needed = count / IR_HIP_CLEAR_BLOCK_SIZE +
-                   (count % IR_HIP_CLEAR_BLOCK_SIZE != 0);
-   blocks = (unsigned)(blocks_needed > IR_HIP_CLEAR_MAX_BLOCKS ?
-                       IR_HIP_CLEAR_MAX_BLOCKS : blocks_needed);
-
-   args[0] = &dst;
-   args[1] = &row;
-   args[2] = &layer;
-   args[3] = &x;
-   args[4] = &y;
-   args[5] = &z;
-   args[6] = &width;
-   args[7] = &height;
-   args[8] = &count;
-   args[9] = &element_bytes;
-   args[10] = &value;
-   args[11] = &bits;
-
-   return ir_hip_select_device(hip) &&
-          ir_hip_ok(hip->launch(hip->clear, blocks, 1, 1,
-                                IR_HIP_CLEAR_BLOCK_SIZE, 1, 1, 0, hip->stream,
-                                args, NULL),
-                    "hipModuleLaunchKernel(clear)");
+   }
+   hip->next_clear_slot = (hip->next_clear_slot + 1) % 3;
+   return true;
 }
 
 struct ir_hip_event *
