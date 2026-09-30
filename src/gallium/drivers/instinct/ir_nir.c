@@ -384,14 +384,16 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          ir_nir_fail(e, "unsupported IO location/component");
          return;
       }
+      ir_nir_printf(e, "{ unsigned offset = %s;\n", x);
       for (unsigned c = 0; c < n; c++)
          ir_nir_printf(e,
-                       "s%u[%u] = __float_as_uint(((const "
-                       "float*)%s)[4u*(%u+%s)+%u]);\n",
-                       id, c,
+                       "s%u[%u] = offset < %u ? __float_as_uint(((const "
+                       "float*)%s)[4u*(%u+offset)+%u]) : 0u;\n",
+                       id, c, 64 - slot,
                        in->intrinsic == nir_intrinsic_load_output ? "outputs"
                                                                   : "inputs",
-                       slot, x, component + c);
+                       slot, component + c);
+      ir_nir_printf(e, "}\n");
       return;
    }
    case nir_intrinsic_store_output: {
@@ -402,12 +404,15 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          ir_nir_fail(e, "unsupported output location/component");
          return;
       }
+      ir_nir_printf(e, "{ unsigned offset = %s; if (offset < %u) {\n",
+                    y, 64 - slot);
       for (unsigned c = 0; c < in->num_components; c++)
          if (nir_intrinsic_write_mask(in) & (1u << c)) {
             ir_nir_source(x, sizeof(x), in->src[0], c, 'f');
-            ir_nir_printf(e, "((float*)outputs)[4u*(%u+%s)+%u] = %s;\n", slot,
-                          y, component + c, x);
+            ir_nir_printf(e, "((float*)outputs)[4u*(%u+offset)+%u] = %s;\n", slot,
+                          component + c, x);
          }
+      ir_nir_printf(e, "}}\n");
       return;
    }
    case nir_intrinsic_load_ubo:

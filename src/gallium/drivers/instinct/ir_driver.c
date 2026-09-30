@@ -1832,9 +1832,13 @@ ir_create_shader_state(struct pipe_context *pipe,
       unsigned slot = var->data.location;
       unsigned driver = var->data.driver_location;
 
-      if (slot < IR_MAX_SLOTS && driver < IR_MAX_SLOTS) {
-         shader->input_slot[driver] = slot;
-         shader->inputs |= UINT64_C(1) << slot;
+      unsigned count = glsl_count_attribute_slots(var->type, false);
+      if (slot >= IR_MAX_SLOTS || count > IR_MAX_SLOTS - slot ||
+          driver >= IR_MAX_SLOTS || count > IR_MAX_SLOTS - driver)
+         ir_reject("shader input slot range");
+      for (unsigned i = 0; i < count; i++) {
+         shader->input_slot[driver + i] = slot + i;
+         shader->inputs |= UINT64_C(1) << (slot + i);
       }
    }
 
@@ -2219,10 +2223,12 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
    state->active_inputs[0] = (uint32_t)inputs;
    state->active_inputs[1] = inputs >> 32;
    nir_foreach_shader_in_variable(var, ctx->fs->nir) {
-      if (var->data.location < IR_MAX_SLOTS) {
-         state->interpolation[var->data.location] = ir_input_interp(rast, var);
+      unsigned count = glsl_count_attribute_slots(var->type, false);
+      for (unsigned i = 0; i < count; i++) {
+         unsigned slot = var->data.location + i;
+         state->interpolation[slot] = ir_input_interp(rast, var);
          if (var->data.centroid)
-            state->centroid_inputs[var->data.location / 32] |= 1u << (var->data.location % 32);
+            state->centroid_inputs[slot / 32] |= 1u << (slot % 32);
       }
    }
 

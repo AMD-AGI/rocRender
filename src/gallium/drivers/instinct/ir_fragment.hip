@@ -1,3 +1,14 @@
+/* Keep constant components exact without subtracting potentially huge values. */
+static __device__ __forceinline__ float
+ir_fragment_component(float a, float b, float c, float w0, float w1, float w2)
+{
+#pragma clang fp contract(off)
+   if (__float_as_uint(a) == __float_as_uint(b) &&
+       __float_as_uint(a) == __float_as_uint(c))
+      return a;
+   return a * w0 + b * w1 + c * w2;
+}
+
 /* Constant slot indices let LLVM scalarize each variant's shader inputs. */
 template <unsigned slot>
 static __device__ __forceinline__ float4
@@ -33,8 +44,8 @@ ir_fragment_input(const float4 *vertices, const ir_primitive &primitive,
       w1 *= primitive.original_w[1];
       w2 *= primitive.original_w[2];
    }
-   return make_float4(a.x * w0 + b.x * w1 + c.x * w2,
-                      a.y * w0 + b.y * w1 + c.y * w2,
-                      a.z * w0 + b.z * w1 + c.z * w2,
-                      a.w * w0 + b.w * w1 + c.w * w2);
+   return make_float4(ir_fragment_component(a.x, b.x, c.x, w0, w1, w2),
+                      ir_fragment_component(a.y, b.y, c.y, w0, w1, w2),
+                      ir_fragment_component(a.z, b.z, c.z, w0, w1, w2),
+                      ir_fragment_component(a.w, b.w, c.w, w0, w1, w2));
 }
