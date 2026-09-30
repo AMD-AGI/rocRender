@@ -1520,8 +1520,10 @@ ir_upload_shader_resources(struct ir_context *ctx, unsigned stage,
          sampler->lod_bias = state->lod_bias;
          sampler->min_lod = state->min_lod;
          sampler->max_lod = state->max_lod;
-         resources.needs_texture_gradients |= sampler->mip_filter != IR_MIP_NONE ||
-                                             sampler->min_linear != sampler->mag_linear;
+         if ((shader->resources.implicit_samplers & (1u << i)) &&
+             (sampler->mip_filter != IR_MIP_NONE ||
+              sampler->min_linear != sampler->mag_linear))
+            resources.needs_texture_gradients |= 1u << i;
          for (unsigned c = 0; c < 4; c++)
             sampler->border[c] = CLAMP(state->border_color.f[c], 0.0f, 1.0f);
       }

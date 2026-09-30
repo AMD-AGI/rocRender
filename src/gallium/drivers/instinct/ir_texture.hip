@@ -89,10 +89,19 @@ ir_sample_level(const ir_texture &texture, const ir_sampler &sampler,
    return ir_texture_mix(a, b, wy);
 }
 
+static __device__ float
+ir_texture_lod(const ir_texture &texture, float dsdx, float dtdx,
+                float dsdy, float dtdy)
+{
+   const ir_texture_level &base = texture.levels[0];
+   float rho = fmaxf(fmaxf(fabsf(dsdx), fabsf(dsdy)) * base.width,
+                     fmaxf(fabsf(dtdx), fabsf(dtdy)) * base.height);
+   return log2f(rho);
+}
+
 static __device__ float4
 ir_sample_2d(const ir_shader_resources *resources, unsigned texture_index,
-             unsigned sampler_index, float s, float t,
-             float dsdx, float dtdx, float dsdy, float dtdy)
+             unsigned sampler_index, float s, float t, float lod)
 {
    const ir_texture &texture = resources->textures[texture_index];
    const ir_sampler &sampler = resources->samplers[sampler_index];
@@ -102,10 +111,7 @@ ir_sample_2d(const ir_shader_resources *resources, unsigned texture_index,
 
    if (sampler.mip_filter != IR_MIP_NONE ||
        sampler.min_linear != sampler.mag_linear) {
-      const ir_texture_level &base = texture.levels[0];
-      float rho = fmaxf(fmaxf(fabsf(dsdx), fabsf(dsdy)) * base.width,
-                        fmaxf(fabsf(dtdx), fabsf(dtdy)) * base.height);
-      float lod = log2f(rho) + sampler.lod_bias;
+      lod += sampler.lod_bias;
       lod = fmaxf(fminf(lod, sampler.max_lod), sampler.min_lod);
       bool minify = lod > 0.0f;
       linear = minify ? sampler.min_linear : sampler.mag_linear;

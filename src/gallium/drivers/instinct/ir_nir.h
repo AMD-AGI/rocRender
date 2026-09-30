@@ -8,6 +8,7 @@ struct nir_shader;
 struct ir_nir_resources {
    uint32_t textures;
    uint32_t samplers;
+   uint32_t implicit_samplers;
    uint32_t needs_quads;
    uint32_t has_control_flow;
 };
