@@ -17,12 +17,14 @@
 #include "ir_texture_source.h"
 
 #include "compiler/nir/nir.h"
+#include "indices/u_indices.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
 #include "util/simple_mtx.h"
+#include "util/u_call_once.h"
 #include "util/u_dynarray.h"
 #include "util/u_framebuffer.h"
 #include "util/u_helpers.h"
@@ -30,6 +32,7 @@
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/u_pack_color.h"
+#include "util/u_prim.h"
 #include "util/u_screen.h"
 #include "util/u_surface.h"
 #include "util/u_transfer.h"
@@ -1170,58 +1173,46 @@ ir_read_resource(struct pipe_context *pipe, struct ir_resource *res,
 static bool
 ir_prim_is_supported(unsigned mode)
 {
-   return mode == MESA_PRIM_TRIANGLES || mode == MESA_PRIM_TRIANGLE_STRIP ||
-          mode == MESA_PRIM_TRIANGLE_FAN || mode == MESA_PRIM_QUADS;
+   return mode >= MESA_PRIM_TRIANGLES && mode <= MESA_PRIM_POLYGON;
 }
 
 static unsigned
 ir_triangle_count(unsigned mode, unsigned count)
 {
-   switch (mode) {
-   case MESA_PRIM_TRIANGLES:
-      return count / 3;
-   case MESA_PRIM_TRIANGLE_STRIP:
-   case MESA_PRIM_TRIANGLE_FAN:
-      return count > 2 ? count - 2 : 0;
-   case MESA_PRIM_QUADS:
-      return (count / 4) * 2;
-   default:
-      return 0;
-   }
+   uint64_t triangles = u_prims_for_vertices(mode, count);
+   if (mode == MESA_PRIM_QUADS || mode == MESA_PRIM_QUAD_STRIP)
+      triangles *= 2;
+   if (triangles > UINT32_MAX / 3)
+      ir_reject("converted index count overflow");
+   return triangles;
 }
 
-/* Indices are into the draw's vertices, not into the vertex buffers. */
+/* Indices address dense fetched vertices, even for an indexed API draw. */
 static void
-ir_build_triangles(unsigned mode, unsigned num_triangles, uint32_t *indices)
+ir_build_triangles(unsigned mode, unsigned count, unsigned num_triangles,
+                   bool flatshade_first, uint32_t *indices)
 {
-   for (unsigned t = 0; t < num_triangles; t++) {
-      uint32_t *tri = &indices[t * 3];
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+   enum mesa_prim out_prim;
+   unsigned index_size, out_count;
+   unsigned pv = flatshade_first ? PV_FIRST : PV_LAST;
+   u_generate_func generate;
 
-      switch (mode) {
-      case MESA_PRIM_TRIANGLES:
-         tri[0] = t * 3;
-         tri[1] = t * 3 + 1;
-         tri[2] = t * 3 + 2;
-         break;
-      case MESA_PRIM_TRIANGLE_STRIP:
-         tri[0] = t + (t & 1);
-         tri[1] = t + 1 - (t & 1);
-         tri[2] = t + 2;
-         break;
-      case MESA_PRIM_TRIANGLE_FAN:
-         tri[0] = 0;
-         tri[1] = t + 1;
-         tri[2] = t + 2;
-         break;
-      default: {
-         /* Quads split into (0,1,2) and (0,2,3) -style pairs. */
-         unsigned q = (t / 2) * 4;
+   /* Mesa's generated index tables have process-wide initialization. */
+   util_call_once(&once, u_index_init);
+   u_trim_pipe_prim(mode, &count);
+   u_index_generator(BITFIELD_BIT(MESA_PRIM_TRIANGLES), mode, 0, count,
+                     pv, pv, &out_prim, &index_size, &out_count, &generate);
+   assert(out_prim == MESA_PRIM_TRIANGLES && out_count == num_triangles * 3);
+   generate(0, out_count, indices);
 
-         tri[0] = q;
-         tri[1] = q + 1 + (t & 1);
-         tri[2] = q + 2 + (t & 1);
-         break;
-      }
+   /* The raster ABI uses uint32 indices. Widen the small-index result in place. */
+   if (index_size == 2) {
+      for (unsigned i = out_count; i > 0; i--) {
+         uint16_t index;
+         memcpy(&index, (uint8_t *)indices + (i - 1) * sizeof(index),
+                sizeof(index));
+         indices[i - 1] = index;
       }
    }
 }
@@ -1589,7 +1580,8 @@ ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
       ir_reject("draw host arena allocation");
 
    ir_fetch_vertex_ids(pipe, info, range, d.vertex_ids);
-   ir_build_triangles(info->mode, num_triangles, d.indices);
+   ir_build_triangles(info->mode, range->count, num_triangles,
+                      ctx->rasterizer.flatshade_first, d.indices);
 
    for (unsigned i = 0; i < ctx->num_vb; i++) {
       if (!ctx->vb[i].is_user_buffer && ctx->vb[i].buffer.resource)
@@ -1893,8 +1885,11 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->supported_prim_modes = BITFIELD_BIT(MESA_PRIM_TRIANGLES) |
                                 BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP) |
                                 BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN) |
-                                BITFIELD_BIT(MESA_PRIM_QUADS);
+                                BITFIELD_BIT(MESA_PRIM_QUADS) |
+                                BITFIELD_BIT(MESA_PRIM_QUAD_STRIP) |
+                                BITFIELD_BIT(MESA_PRIM_POLYGON);
    caps->supported_prim_modes_with_restart = 0;
+   caps->quads_follow_provoking_vertex_convention = true;
    caps->dithering = false;
    caps->max_line_width = 1;
    caps->min_line_width = 1;
