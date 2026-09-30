@@ -60,6 +60,23 @@ ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
       ((unsigned long long)x * texture.sample_count + sample) * texture.bytes;
    if (texture.format == IR_TEXTURE_R8)
       return make_float4(p[0] * (1.0f / 255.0f), 0.f, 0.f, 1.f);
+   if (texture.format == IR_TEXTURE_B5G6R5 ||
+       texture.format == IR_TEXTURE_B4G4R4A4 ||
+       texture.format == IR_TEXTURE_B5G5R5A1) {
+      unsigned value = p[0] | ((unsigned)p[1] << 8);
+      if (texture.format == IR_TEXTURE_B5G6R5)
+         return make_float4((value >> 11) * (1.f / 31.f),
+                            ((value >> 5) & 63) * (1.f / 63.f),
+                            (value & 31) * (1.f / 31.f), 1.f);
+      if (texture.format == IR_TEXTURE_B4G4R4A4)
+         return make_float4(((value >> 8) & 15) * (1.f / 15.f),
+                            ((value >> 4) & 15) * (1.f / 15.f),
+                            (value & 15) * (1.f / 15.f),
+                            (value >> 12) * (1.f / 15.f));
+      return make_float4(((value >> 10) & 31) * (1.f / 31.f),
+                         ((value >> 5) & 31) * (1.f / 31.f),
+                         (value & 31) * (1.f / 31.f), (float)(value >> 15));
+   }
    if (texture.format >= IR_TEXTURE_Z16) {
       float depth;
       if (texture.format == IR_TEXTURE_Z16)

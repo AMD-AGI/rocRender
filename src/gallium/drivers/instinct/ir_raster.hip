@@ -76,10 +76,21 @@ ir_unorm8(float x)
 __device__ unsigned
 ir_pack_color(float4 c, unsigned format)
 {
-   if (format == IR_COLOR_B5G6R5) {
+   if (format == IR_COLOR_B4G4R4A4) {
+      unsigned r = __float2uint_rn(fminf(fmaxf(c.x, 0.f), 1.f) * 15.f);
+      unsigned g = __float2uint_rn(fminf(fmaxf(c.y, 0.f), 1.f) * 15.f);
+      unsigned b = __float2uint_rn(fminf(fmaxf(c.z, 0.f), 1.f) * 15.f);
+      unsigned a = __float2uint_rn(fminf(fmaxf(c.w, 0.f), 1.f) * 15.f);
+      return (a << 12) | (r << 8) | (g << 4) | b;
+   }
+   if (format == IR_COLOR_B5G6R5 || format == IR_COLOR_B5G5R5A1) {
       unsigned r = __float2uint_rn(fminf(fmaxf(c.x, 0.f), 1.f) * 31.f);
-      unsigned g = __float2uint_rn(fminf(fmaxf(c.y, 0.f), 1.f) * 63.f);
+      unsigned g = __float2uint_rn(fminf(fmaxf(c.y, 0.f), 1.f) *
+                                    (format == IR_COLOR_B5G6R5 ? 63.f : 31.f));
       unsigned b = __float2uint_rn(fminf(fmaxf(c.z, 0.f), 1.f) * 31.f);
+      if (format == IR_COLOR_B5G5R5A1)
+         return (__float2uint_rn(fminf(fmaxf(c.w, 0.f), 1.f)) << 15) |
+                (r << 10) | (g << 5) | b;
       return (r << 11) | (g << 5) | b;
    }
 
@@ -99,6 +110,16 @@ ir_unpack_color(unsigned packed, unsigned format)
       return make_float4((packed >> 11) * (1.f / 31.f),
                          ((packed >> 5) & 63) * (1.f / 63.f),
                          (packed & 31) * (1.f / 31.f), 1.f);
+
+   if (format == IR_COLOR_B4G4R4A4)
+      return make_float4(((packed >> 8) & 15) * (1.f / 15.f),
+                         ((packed >> 4) & 15) * (1.f / 15.f),
+                         (packed & 15) * (1.f / 15.f),
+                         (packed >> 12) * (1.f / 15.f));
+   if (format == IR_COLOR_B5G5R5A1)
+      return make_float4(((packed >> 10) & 31) * (1.f / 31.f),
+                         ((packed >> 5) & 31) * (1.f / 31.f),
+                         (packed & 31) * (1.f / 31.f), (float)(packed >> 15));
 
    unsigned r = packed & 255, b = (packed >> 16) & 255;
    if (format & 1)
@@ -193,6 +214,17 @@ ir_color_write_mask(unsigned color_mask, unsigned format)
              ((color_mask & 2) ? 0x07e0u : 0) |
              ((color_mask & 4) ? 0x001fu : 0);
 
+   if (format == IR_COLOR_B4G4R4A4)
+      return ((color_mask & 1) ? 0x0f00u : 0) |
+             ((color_mask & 2) ? 0x00f0u : 0) |
+             ((color_mask & 4) ? 0x000fu : 0) |
+             ((color_mask & 8) ? 0xf000u : 0);
+   if (format == IR_COLOR_B5G5R5A1)
+      return ((color_mask & 1) ? 0x7c00u : 0) |
+             ((color_mask & 2) ? 0x03e0u : 0) |
+             ((color_mask & 4) ? 0x001fu : 0) |
+             ((color_mask & 8) ? 0x8000u : 0);
+
    bool bgra = format & 1;
    unsigned mask = 0;
    if (color_mask & 1)
@@ -228,7 +260,7 @@ ir_state_valid(const ir_raster_state &state)
 {
    if (state.position_slot >= 64 || state.color_slot >= 64 ||
        state.depth_format > 4 || state.depth_func > 7 ||
-       state.color_format > IR_COLOR_B5G6R5 || state.depth_output > 64 ||
+       state.color_format > IR_COLOR_B5G5R5A1 || state.depth_output > 64 ||
        state.face_slot >= IR_RASTER_SLOTS ||
        (state.sample_count != 1 && state.sample_count != 4) || state.alpha_func > 7 || (state.logicop_enable && state.logicop_func > 15) ||
        (state.stencil_bytes && state.stencil_bytes != 1 &&
@@ -319,7 +351,7 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
 
    unsigned samples = state.sample_count;
    unsigned all_samples = (1u << samples) - 1;
-   bool color16 = state.color_format == IR_COLOR_B5G6R5;
+   bool color16 = state.color_format >= IR_COLOR_B5G6R5;
    unsigned char *color_ptr = live && color ?
       color + y * (size_t)state.color_stride + (size_t)x * samples * (color16 ? 2 : 4) : nullptr;
 

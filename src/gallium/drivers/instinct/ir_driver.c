@@ -331,6 +331,8 @@ ir_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    case PIPE_FORMAT_B8G8R8A8_UNORM:
    case PIPE_FORMAT_B8G8R8X8_UNORM:
    case PIPE_FORMAT_B5G6R5_UNORM:
+   case PIPE_FORMAT_B4G4R4A4_UNORM:
+   case PIPE_FORMAT_B5G5R5A1_UNORM:
    case PIPE_FORMAT_Z16_UNORM:
    case PIPE_FORMAT_Z24_UNORM_S8_UINT:
    case PIPE_FORMAT_Z24X8_UNORM:
@@ -786,7 +788,7 @@ ir_epoch_clear_compatible(struct ir_frame *frame, struct ir_command *clear,
       unsigned bytes = depth ?
          (target->state.stencil_bytes ? target->state.stencil_bytes :
           target->state.depth_format == IR_RASTER_DEPTH_Z16 ? 2 : 4) :
-         (target->state.color_format == IR_COLOR_B5G6R5 ? 2 : 4);
+         (target->state.color_format >= IR_COLOR_B5G6R5 ? 2 : 4);
       if (r->element_bytes != bytes ||
           r->sample_count != target->state.sample_count)
          return false;
@@ -1445,7 +1447,10 @@ ir_blit_color_format(enum pipe_format format)
    return format == PIPE_FORMAT_R8G8B8A8_UNORM ||
           format == PIPE_FORMAT_R8G8B8X8_UNORM ||
           format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-          format == PIPE_FORMAT_B8G8R8X8_UNORM;
+          format == PIPE_FORMAT_B8G8R8X8_UNORM ||
+          format == PIPE_FORMAT_B5G6R5_UNORM ||
+          format == PIPE_FORMAT_B4G4R4A4_UNORM ||
+          format == PIPE_FORMAT_B5G5R5A1_UNORM;
 }
 
 static void
@@ -1460,7 +1465,7 @@ ir_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 
    bool color = !(info->mask & ~PIPE_MASK_RGBA) &&
       ir_blit_color_format(info->src.format) &&
-      (ir_blit_color_format(info->dst.format) || info->dst.format == PIPE_FORMAT_B5G6R5_UNORM);
+      ir_blit_color_format(info->dst.format);
    bool depth = info->mask == PIPE_MASK_Z &&
       util_format_has_depth(util_format_description(info->src.format)) &&
       util_format_has_depth(util_format_description(info->dst.format)) &&
@@ -2233,6 +2238,12 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
       case PIPE_FORMAT_B5G6R5_UNORM:
          state->color_format = IR_COLOR_B5G6R5;
          break;
+      case PIPE_FORMAT_B4G4R4A4_UNORM:
+         state->color_format = IR_COLOR_B4G4R4A4;
+         break;
+      case PIPE_FORMAT_B5G5R5A1_UNORM:
+         state->color_format = IR_COLOR_B5G5R5A1;
+         break;
       default:
          ir_reject("draw color format");
       }
@@ -2415,6 +2426,15 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
             break;
          case PIPE_FORMAT_B8G8R8X8_UNORM:
             texture->format = IR_TEXTURE_BGRX8;
+            break;
+         case PIPE_FORMAT_B5G6R5_UNORM:
+            texture->format = IR_TEXTURE_B5G6R5;
+            break;
+         case PIPE_FORMAT_B4G4R4A4_UNORM:
+            texture->format = IR_TEXTURE_B4G4R4A4;
+            break;
+         case PIPE_FORMAT_B5G5R5A1_UNORM:
+            texture->format = IR_TEXTURE_B5G5R5A1;
             break;
          case PIPE_FORMAT_Z16_UNORM:
             texture->format = IR_TEXTURE_Z16;
