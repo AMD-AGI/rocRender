@@ -228,11 +228,16 @@ ir_texture_lod(const ir_texture &texture, const ir_sampler &sampler,
    float width = sampler.unnormalized ? 1.0f : (float)base.width;
    float height = texture.dimension == 1 ? 0.0f :
                   sampler.unnormalized ? 1.0f : (float)base.height;
-   float rho = fmaxf(fmaxf(fabsf(dsdx), fabsf(dsdy)) * width,
-                     fmaxf(fabsf(dtdx), fabsf(dtdy)) * height);
-   if (texture.dimension == 3)
-      rho = fmaxf(rho, fmaxf(fabsf(drdx), fabsf(drdy)) * base.depth);
-   return log2f(rho);
+   float dxs = dsdx * width, dxt = dtdx * height;
+   float dys = dsdy * width, dyt = dtdy * height;
+   float dx2 = dxs * dxs + dxt * dxt;
+   float dy2 = dys * dys + dyt * dyt;
+   if (texture.dimension == 3) {
+      float dxr = drdx * base.depth, dyr = drdy * base.depth;
+      dx2 += dxr * dxr;
+      dy2 += dyr * dyr;
+   }
+   return 0.5f * log2f(fmaxf(dx2, dy2));
 }
 
 static __device__ float4
