@@ -33,21 +33,6 @@
 #define IR_HIP_CLEAR_MAX_BLOCKS 65535
 #define IR_HIP_MAX_ELEMENT_BYTES 16
 
-struct ir_hip_clear_slot {
-   void *host, *device, *event;
-   size_t capacity;
-   bool pending;
-};
-
-/* One layout shared by host resource records and device command records. */
-struct ir_hip_clear_record {
-   uint64_t dst, row_stride, layer_stride, first, pixels;
-   uint32_t x, y, z, width, height, depth, element_bytes, resource;
-   uint8_t value[16], mask[16];
-};
-
-_Static_assert(sizeof(struct ir_hip_clear_record) == 104, "clear record ABI");
-
 struct ir_hip {
    atomic_uint refs;
    struct disk_cache *cache;
@@ -55,9 +40,6 @@ struct ir_hip {
    void *runtime, *rtc, *stream, *module;
    int device;
    void *clear_batch;
-   struct ir_hip_clear_slot clear_slots[3];
-   unsigned next_clear_slot;
-   bool clear_failed;
 
    int (*set_device)(int);
    int (*mem_alloc)(void **, size_t);
@@ -147,20 +129,6 @@ ir_hip_release(struct ir_hip *hip)
 
    if (hip->set_device)
       hip->set_device(hip->device);
-   for (unsigned i = 0; i < 3; i++) {
-      struct ir_hip_clear_slot *slot = &hip->clear_slots[i];
-
-      /* A failed synchronization cannot establish upload-buffer lifetime. */
-      if (slot->pending && !ir_hip_ok(hip->sync(hip->stream),
-                                      "hipStreamSynchronize(clear cleanup)"))
-         return;
-      if (slot->event)
-         hip->event_destroy(slot->event);
-      if (slot->device)
-         hip->mem_free(slot->device);
-      if (slot->host)
-         hip->host_free(slot->host);
-   }
    disk_cache_destroy(hip->cache);
    if (hip->module && hip->module_unload)
       ir_hip_ok(hip->module_unload(hip->module), "hipModuleUnload");
@@ -525,14 +493,13 @@ fail:
    return NULL;
 }
 
+/* Only use after every command using the module has completed. */
 void
-ir_hip_module_destroy(struct ir_hip_module *module)
+ir_hip_module_destroy_complete(struct ir_hip_module *module)
 {
    if (!module)
       return;
-
-   /* If the sync fails the module may still be in use: leak it. */
-   if (ir_hip_synchronize(module->hip))
+   if (ir_hip_select_device(module->hip))
       ir_hip_ok(module->hip->module_unload(module->module), "hipModuleUnload");
    ir_hip_release(module->hip);
    free(module);
@@ -601,6 +568,23 @@ ir_hip_copy(struct ir_hip *hip, void *dst, const void *src, size_t bytes,
           ir_hip_ok(hip->copy(dst, src, bytes, kind, hip->stream),
                     "hipMemcpyAsync") &&
           ir_hip_synchronize(hip);
+}
+
+/* The caller retains pinned host storage until stream completion. */
+bool
+ir_hip_copy_h2d_async(struct ir_hip *hip, void *dst, const void *src, size_t bytes)
+{
+   return ir_hip_select_device(hip) &&
+          ir_hip_ok(hip->copy(dst, src, bytes, IR_HIP_MEMCPY_H2D, hip->stream),
+                    "hipMemcpyAsync");
+}
+
+bool
+ir_hip_copy_d2h_async(struct ir_hip *hip, void *dst, const void *src, size_t bytes)
+{
+   return ir_hip_select_device(hip) &&
+          ir_hip_ok(hip->copy(dst, src, bytes, IR_HIP_MEMCPY_D2H, hip->stream),
+                    "hipMemcpyAsync");
 }
 
 bool
@@ -710,56 +694,16 @@ ir_hip_clear_layout(struct ir_hip_clear_record *res, uint64_t *end)
 }
 
 bool
-ir_hip_clear_batch(struct ir_hip *hip,
-                   const struct ir_hip_clear_cmd *commands, unsigned count)
+ir_hip_pack_clears(const struct ir_hip_clear_cmd *commands, unsigned count,
+                   struct ir_hip_clear_record *records,
+                   struct ir_hip_clear_batch *batch)
 {
-   struct ir_hip_clear_record *records, *cmds;
-   struct ir_hip_clear_slot *slot;
-   unsigned resources = 0, active = 0, blocks;
-   uint64_t pixels = 0, groups;
-   size_t bytes;
-   void *args[4];
-
-   if (!count)
-      return true;
-   if (!commands || !ir_hip_select_device(hip) || hip->clear_failed ||
-       SIZE_MAX / count < 2 * sizeof(*records))
+   unsigned resources = 0, active = 0;
+   uint64_t pixels = 0;
+   if (!count || !commands || !records || SIZE_MAX / count < 2 * sizeof(*records))
       return false;
-   slot = &hip->clear_slots[hip->next_clear_slot];
-   if (slot->pending) {
-      if (!ir_hip_ok(hip->event_sync(slot->event),
-                     "hipEventSynchronize(clear upload)")) {
-         hip->clear_failed = true;
-         return false;
-      }
-      slot->pending = false;
-   }
-
-   bytes = (size_t)count * 2 * sizeof(*records);
-   if (slot->capacity < bytes) {
-      size_t capacity = bytes <= SIZE_MAX / 2 ? bytes * 2 : bytes;
-      if (slot->device)
-         hip->mem_free(slot->device);
-      if (slot->host)
-         hip->host_free(slot->host);
-      slot->device = slot->host = NULL;
-      slot->capacity = 0;
-      if (!ir_hip_ok(hip->host_alloc(&slot->host, capacity, 0),
-                     "hipHostMalloc(clear upload)") ||
-          !ir_hip_ok(hip->mem_alloc(&slot->device, capacity),
-                     "hipMalloc(clear upload)"))
-         return false;
-      slot->capacity = capacity;
-   }
-   if (!slot->event &&
-       !ir_hip_ok(hip->event_create(&slot->event, IR_HIP_EVENT_DISABLE_TIMING),
-                  "hipEventCreateWithFlags(clear upload)"))
-      return false;
-
-   records = slot->host;
-   memset(records, 0, bytes);
-   cmds = records + count;
-
+   memset(records, 0, (size_t)count * 2 * sizeof(*records));
+   struct ir_hip_clear_record *cmds = records + count;
    for (unsigned i = 0; i < count; i++) {
       const struct ir_hip_clear_cmd *src = &commands[i];
       struct ir_hip_clear_record *res, *cmd;
@@ -805,8 +749,7 @@ ir_hip_clear_batch(struct ir_hip *hip,
       memcpy(cmd->value, src->value, sizeof(cmd->value));
       memcpy(cmd->mask, src->mask, sizeof(cmd->mask));
    }
-   if (!active)
-      return true;
+
    for (unsigned i = 0; i < resources; i++) {
       uint64_t end;
 
@@ -825,30 +768,26 @@ ir_hip_clear_batch(struct ir_hip *hip,
       pixels += records[i].pixels;
    }
    memmove(records + resources, cmds, active * sizeof(*cmds));
-   bytes = ((size_t)resources + active) * sizeof(*records);
-   groups = pixels / IR_HIP_CLEAR_BLOCK_SIZE +
-            (pixels % IR_HIP_CLEAR_BLOCK_SIZE != 0);
-   blocks = groups > IR_HIP_CLEAR_MAX_BLOCKS ? IR_HIP_CLEAR_MAX_BLOCKS :
-            (unsigned)groups;
-   args[0] = &slot->device;
-   args[1] = &resources;
-   args[2] = &active;
-   args[3] = &pixels;
-   /* If submission fails, never reuse storage that may already be in flight. */
-   slot->pending = true;
-   if (!ir_hip_ok(hip->copy(slot->device, slot->host, bytes,
-                           IR_HIP_MEMCPY_H2D, hip->stream),
-                  "hipMemcpyAsync(clear upload)") ||
-       !ir_hip_ok(hip->launch(hip->clear_batch, blocks, 1, 1,
-                             IR_HIP_CLEAR_BLOCK_SIZE, 1, 1, 0, hip->stream,
-                             args, NULL), "hipModuleLaunchKernel(clear batch)") ||
-       !ir_hip_ok(hip->event_record(slot->event, hip->stream),
-                  "hipEventRecord(clear upload)")) {
-      hip->clear_failed = true;
-      return false;
-   }
-   hip->next_clear_slot = (hip->next_clear_slot + 1) % 3;
+   *batch = (struct ir_hip_clear_batch){resources, active, pixels};
    return true;
+}
+
+bool
+ir_hip_clear_batch(struct ir_hip *hip, void *records,
+                   const struct ir_hip_clear_batch *batch)
+{
+   if (!batch->pixels)
+      return true;
+   unsigned resources = batch->resources, commands = batch->commands;
+   uint64_t pixels = batch->pixels;
+   uint64_t groups = pixels / IR_HIP_CLEAR_BLOCK_SIZE +
+                     (pixels % IR_HIP_CLEAR_BLOCK_SIZE != 0);
+   unsigned blocks = groups > IR_HIP_CLEAR_MAX_BLOCKS ? IR_HIP_CLEAR_MAX_BLOCKS : groups;
+   void *args[] = {&records, &resources, &commands, &pixels};
+   return ir_hip_select_device(hip) &&
+          ir_hip_ok(hip->launch(hip->clear_batch, blocks, 1, 1,
+                                IR_HIP_CLEAR_BLOCK_SIZE, 1, 1, 0, hip->stream,
+                                args, NULL), "hipModuleLaunchKernel(clear batch)");
 }
 
 struct ir_hip_event *

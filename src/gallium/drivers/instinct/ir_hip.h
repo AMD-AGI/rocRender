@@ -51,9 +51,6 @@ ir_hip_copy2d_d2h(struct ir_hip *hip, void *dst, size_t dst_pitch,
 struct ir_hip_module *
 ir_hip_compile(struct ir_hip *hip, const char *source, char **error);
 
-void
-ir_hip_module_destroy(struct ir_hip_module *module);
-
 bool
 ir_hip_launch(struct ir_hip_module *module, const char *name,
               unsigned grid_x, unsigned grid_y, unsigned grid_z,
@@ -67,12 +64,37 @@ struct ir_hip_clear_cmd {
    uint8_t value[16], mask[16];
 };
 
-/* Calls on one ir_hip must be serialized. Destinations remain owned by the
- * caller until completion; command data is copied before returning.
- */
+struct ir_hip_clear_record {
+   uint64_t dst, row_stride, layer_stride, first, pixels;
+   uint32_t x, y, z, width, height, depth, element_bytes, resource;
+   uint8_t value[16], mask[16];
+};
+
+struct ir_hip_clear_batch {
+   unsigned resources, commands;
+   uint64_t pixels;
+};
+
+/* records has space for 2 * count records; storage belongs to the caller. */
 bool
-ir_hip_clear_batch(struct ir_hip *hip,
-                   const struct ir_hip_clear_cmd *commands, unsigned count);
+ir_hip_pack_clears(const struct ir_hip_clear_cmd *commands, unsigned count,
+                   struct ir_hip_clear_record *records,
+                   struct ir_hip_clear_batch *batch);
+
+bool
+ir_hip_clear_batch(struct ir_hip *hip, void *records,
+                   const struct ir_hip_clear_batch *batch);
+
+/* Pinned host and device allocations must remain alive until completion. */
+bool
+ir_hip_copy_h2d_async(struct ir_hip *hip, void *dst, const void *src, size_t bytes);
+
+bool
+ir_hip_copy_d2h_async(struct ir_hip *hip, void *dst, const void *src, size_t bytes);
+
+/* All kernels referencing this module must have completed before this call. */
+void
+ir_hip_module_destroy_complete(struct ir_hip_module *module);
 
 bool
 ir_hip_synchronize(struct ir_hip *hip);
