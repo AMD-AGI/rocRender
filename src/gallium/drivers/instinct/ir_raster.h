@@ -37,6 +37,9 @@ struct ir_raster_state {
    unsigned depth_test, depth_write, cull_face, front_ccw;
    unsigned flatshade_first, clip_halfz, scissor_enable, depth_output;
    unsigned scissor_minx, scissor_miny, scissor_maxx, scissor_maxy;
+   /* PIPE_BLEND_* equations and PIPE_BLENDFACTOR_* factors, RGB then alpha. */
+   unsigned blend_enable, blend_func[2], blend_src[2], blend_dst[2];
+   float blend_color[4];
    unsigned needs_quads;
    unsigned active_inputs[2];
    unsigned interpolation[IR_RASTER_SLOTS];

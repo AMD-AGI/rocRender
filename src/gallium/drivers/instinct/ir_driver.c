@@ -120,6 +120,7 @@ struct ir_context {
    struct pipe_rasterizer_state rasterizer;
    struct pipe_depth_stencil_alpha_state dsa;
    struct pipe_blend_state blend;
+   struct pipe_blend_color blend_color;
    struct pipe_framebuffer_state fb;
 
    struct ir_program *programs;
@@ -907,15 +908,16 @@ ir_sampler_view_destroy(struct pipe_context *pipe,
    FREE(view);
 }
 
-/*
- * State that is accepted but has no effect because draws that would depend
- * on it (blending, stencil, alpha test) are rejected in ir_draw_vbo().
- */
 static void
 ir_set_blend_color(struct pipe_context *pipe, const struct pipe_blend_color *color)
 {
+   ir_context(pipe)->blend_color = *color;
 }
 
+/*
+ * State that is accepted but has no effect because draws that would depend
+ * on it (stencil, alpha test) are rejected in ir_draw_vbo().
+ */
 static void
 ir_set_stencil_ref(struct pipe_context *pipe, const struct pipe_stencil_ref ref)
 {
@@ -1287,6 +1289,31 @@ ir_raster_depth_format(enum pipe_format format)
    }
 }
 
+static bool
+ir_blend_factor_supported(unsigned factor)
+{
+   switch (factor) {
+   case PIPE_BLENDFACTOR_ONE:
+   case PIPE_BLENDFACTOR_ZERO:
+   case PIPE_BLENDFACTOR_SRC_COLOR:
+   case PIPE_BLENDFACTOR_INV_SRC_COLOR:
+   case PIPE_BLENDFACTOR_DST_COLOR:
+   case PIPE_BLENDFACTOR_INV_DST_COLOR:
+   case PIPE_BLENDFACTOR_SRC_ALPHA:
+   case PIPE_BLENDFACTOR_INV_SRC_ALPHA:
+   case PIPE_BLENDFACTOR_DST_ALPHA:
+   case PIPE_BLENDFACTOR_INV_DST_ALPHA:
+   case PIPE_BLENDFACTOR_CONST_COLOR:
+   case PIPE_BLENDFACTOR_INV_CONST_COLOR:
+   case PIPE_BLENDFACTOR_CONST_ALPHA:
+   case PIPE_BLENDFACTOR_INV_CONST_ALPHA:
+   case PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static void
 ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
                      void **color, void **depth)
@@ -1309,7 +1336,31 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
    memcpy(state->viewport_translate, ctx->viewport.translate,
           sizeof(state->viewport_translate));
 
-   state->color_mask = ctx->blend.rt[0].colormask;
+   const struct pipe_rt_blend_state *blend = &ctx->blend.rt[0];
+   state->color_mask = blend->colormask;
+   state->blend_enable = blend->blend_enable;
+   if (state->blend_enable) {
+      state->blend_func[0] = blend->rgb_func;
+      state->blend_func[1] = blend->alpha_func;
+      state->blend_src[0] = blend->rgb_src_factor;
+      state->blend_src[1] = blend->alpha_src_factor;
+      state->blend_dst[0] = blend->rgb_dst_factor;
+      state->blend_dst[1] = blend->alpha_dst_factor;
+      for (unsigned i = 0; i < 2; i++) {
+         if (state->blend_func[i] > PIPE_BLEND_MAX)
+            ir_reject("blend equation");
+         if (state->blend_func[i] == PIPE_BLEND_MIN ||
+             state->blend_func[i] == PIPE_BLEND_MAX) {
+            /* Factors are ignored by MIN/MAX, including dual-source factors. */
+            state->blend_src[i] = state->blend_dst[i] = PIPE_BLENDFACTOR_ONE;
+         } else if (!ir_blend_factor_supported(state->blend_src[i]) ||
+                    !ir_blend_factor_supported(state->blend_dst[i])) {
+            ir_reject("blend factor");
+         }
+      }
+      for (unsigned i = 0; i < 4; i++)
+         state->blend_color[i] = CLAMP(ctx->blend_color.color[i], 0.0f, 1.0f);
+   }
    state->depth_test = ctx->dsa.depth_enabled;
    state->depth_write = ctx->dsa.depth_writemask;
    state->depth_func = ctx->dsa.depth_func;
@@ -1707,9 +1758,9 @@ ir_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       ir_reject("indirect/restart draw");
    if (!ctx->elements)
       ir_reject("missing vertex elements");
-   if (ctx->blend.rt[0].blend_enable || ctx->blend.logicop_enable ||
+   if (ctx->blend.logicop_enable || ctx->blend.advanced_blend_func ||
        ctx->dsa.stencil[0].enabled || ctx->dsa.alpha_enabled)
-      ir_reject("blend/stencil/alpha draw state");
+      ir_reject("logicop/stencil/alpha draw state");
 
    if (!ctx->fb.width || !ctx->fb.height)
       return;
@@ -1901,6 +1952,7 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->user_vertex_buffers = false;
    caps->clear_scissored = true;
    caps->clear_masked = true;
+   caps->blend_equation_separate = true;
    caps->max_render_targets = 1;
    caps->mixed_framebuffer_sizes = true;
    caps->mixed_color_depth_bits = true;

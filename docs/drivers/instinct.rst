@@ -70,6 +70,7 @@ draws are not yet deferred or binned.
 Sampling supports fragment-stage normalized 2D RGBA8/BGRA8 (including RGBX),
 nearest/linear image and mip filtering, and LOD clamps/bias. Comparison sampling,
 other texture targets and formats remain pending. Derivatives and mip-dependent
-sampling with general shader control flow are explicitly unsupported. Blending,
-stencil draws, MSAA and the complete deferred frame architecture remain pending.
+sampling with general shader control flow are explicitly unsupported. Single-target
+UNORM blending is supported; logic operations, dual-source blending, stencil draws,
+MSAA and the complete deferred frame architecture remain pending.
 Neither a GL version string nor the initial tests establish conformance.

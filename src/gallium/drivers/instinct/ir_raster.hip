@@ -92,6 +92,75 @@ ir_pack_color(float4 c, unsigned format)
    return r | (g << 8) | (b << 16) | (a << 24);
 }
 
+__device__ float4
+ir_unpack_color(unsigned packed, unsigned format)
+{
+   if (format == IR_COLOR_B5G6R5)
+      return make_float4((packed >> 11) * (1.f / 31.f),
+                         ((packed >> 5) & 63) * (1.f / 63.f),
+                         (packed & 31) * (1.f / 31.f), 1.f);
+
+   unsigned r = packed & 255, b = (packed >> 16) & 255;
+   if (format & 1)
+      ir_swap(r, b);
+   float alpha = format == IR_COLOR_RGBX8 || format == IR_COLOR_BGRX8 ?
+      1.f : (packed >> 24) * (1.f / 255.f);
+   return make_float4(r * (1.f / 255.f), ((packed >> 8) & 255) * (1.f / 255.f),
+                      b * (1.f / 255.f), alpha);
+}
+
+/* PIPE_BLENDFACTOR_* values have a common inversion bit (0x10). */
+__device__ float
+ir_blend_factor(unsigned factor, unsigned c, const float src[4],
+                 const float dst[4], const float constant[4])
+{
+   float value;
+   switch (factor & ~0x10u) {
+   case 1: value = 1.f; break;                         /* ONE */
+   case 2: value = src[c]; break;                      /* SRC_COLOR */
+   case 3: value = src[3]; break;                      /* SRC_ALPHA */
+   case 4: value = dst[3]; break;                      /* DST_ALPHA */
+   case 5: value = dst[c]; break;                      /* DST_COLOR */
+   case 6:                                           /* SRC_ALPHA_SATURATE */
+      value = c == 3 ? 1.f : fminf(src[3], 1.f - dst[3]);
+      break;
+   case 7: value = constant[c]; break;                 /* CONST_COLOR */
+   default: value = constant[3]; break;                /* CONST_ALPHA */
+   }
+   return (factor & 0x10u) ? 1.f - value : value;
+}
+
+__device__ float4
+ir_blend_color(float4 source, unsigned packed, const ir_raster_state &state)
+{
+   float4 dest = ir_unpack_color(packed, state.color_format);
+   float src[4] = {source.x, source.y, source.z, source.w};
+   float dst[4] = {dest.x, dest.y, dest.z, dest.w};
+   float out[4];
+   for (unsigned c = 0; c < 4; c++) {
+      /* UNORM blending clamps the incoming color before applying factors. */
+      src[c] = fminf(fmaxf(src[c], 0.f), 1.f);
+   }
+   for (unsigned c = 0; c < 4; c++) {
+      unsigned i = c == 3;
+      switch (state.blend_func[i]) {
+      case 3: out[c] = fminf(src[c], dst[c]); break;    /* MIN */
+      case 4: out[c] = fmaxf(src[c], dst[c]); break;    /* MAX */
+      default: {
+         float s = src[c] * ir_blend_factor(state.blend_src[i], c, src, dst,
+                                           state.blend_color);
+         float d = dst[c] * ir_blend_factor(state.blend_dst[i], c, src, dst,
+                                           state.blend_color);
+         out[c] = state.blend_func[i] == 1 ? s - d :  /* SUBTRACT */
+                  state.blend_func[i] == 2 ? d - s :  /* REVERSE_SUBTRACT */
+                                             s + d; /* ADD */
+         break;
+      }
+      }
+   }
+   return make_float4(out[0], out[1], out[2], out[3]);
+}
+
 __device__ unsigned
 ir_color_write_mask(unsigned color_mask, unsigned format)
 {
@@ -294,8 +363,10 @@ ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
             continue;
 
          if (color_ptr) {
-            unsigned value =
-                ir_pack_color(output[state.color_slot], state.color_format);
+            float4 source = output[state.color_slot];
+            if (state.blend_enable)
+               source = ir_blend_color(source, dst, state);
+            unsigned value = ir_pack_color(source, state.color_format);
             unsigned mask =
                 ir_color_write_mask(state.color_mask, state.color_format);
             dst = (dst & ~mask) | (value & mask);
