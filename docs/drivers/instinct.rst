@@ -78,4 +78,7 @@ sampling with general shader control flow are explicitly unsupported. Single-tar
 UNORM blending, stencil and legacy alpha testing are supported. Logic operations,
 dual-source blending, MSAA and the complete deferred frame architecture remain
 pending.
-Neither a GL version string nor the initial tests establish conformance.
+Non-power-of-two dimensions are supported by the implemented texture targets.
+Mesa consequently exposes OpenGL 2.0 and OpenGL ES 2.0 contexts; these version
+strings do not establish conformance or support for every feature of those APIs.
+Unsupported rendering operations still fail explicitly.

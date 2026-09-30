@@ -1403,9 +1403,11 @@ ir_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    if ((info->mask & ~PIPE_MASK_RGBA) ||
        info->src.resource->nr_samples > 1 || info->dst.resource->nr_samples > 1 ||
        (info->src.resource->target != PIPE_TEXTURE_2D &&
-        info->src.resource->target != PIPE_TEXTURE_RECT) ||
+        info->src.resource->target != PIPE_TEXTURE_RECT &&
+        info->src.resource->target != PIPE_TEXTURE_CUBE) ||
        (info->dst.resource->target != PIPE_TEXTURE_2D &&
-        info->dst.resource->target != PIPE_TEXTURE_RECT) ||
+        info->dst.resource->target != PIPE_TEXTURE_RECT &&
+        info->dst.resource->target != PIPE_TEXTURE_CUBE) ||
        info->src.box.depth != 1 || info->dst.box.depth != 1 ||
        !ir_blit_color_format(info->src.format) ||
        (!ir_blit_color_format(info->dst.format) &&
@@ -2692,6 +2694,7 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->texture_transfer_modes = 0;
    caps->buffer_map_persistent_coherent = false;
    caps->shareable_shaders = false;
+   caps->npot_textures = true;
    caps->max_texture_2d_size = 4096;
    caps->max_texture_3d_levels = 1;
    caps->max_texture_cube_levels = 13;
