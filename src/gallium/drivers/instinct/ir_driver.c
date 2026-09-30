@@ -2778,6 +2778,7 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->buffer_map_persistent_coherent = false;
    caps->shareable_shaders = false;
    caps->npot_textures = true;
+   caps->clip_halfz = true;
    caps->max_texture_2d_size = 4096;
    caps->max_texture_3d_levels = 1;
    caps->max_texture_cube_levels = 13;
