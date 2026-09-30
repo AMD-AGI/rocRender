@@ -7,6 +7,11 @@
 #define IR_COLOR_BGRX8 3
 #define IR_COLOR_B5G6R5 4
 
+#define IR_PRIMITIVE_TRIANGLE 0
+#define IR_PRIMITIVE_LINE 1
+#define IR_PRIMITIVE_POINT 2
+#define IR_SETUP_FRONT 16u
+
 #define IR_RASTER_SLOTS 64
 #define IR_RASTER_INTERP_SMOOTH 0
 #define IR_RASTER_INTERP_FLAT 1
@@ -53,6 +58,7 @@ struct ir_raster_state {
    struct ir_stencil_state stencil[2];
    unsigned alpha_enable, alpha_func, alpha_unorm8;
    float alpha_ref;
+   unsigned primitive_kind;
    unsigned face_slot;
    unsigned needs_quads;
    unsigned active_inputs[2];
@@ -70,8 +76,8 @@ struct ir_setup_edge {
 struct ir_setup_triangle {
    float sx[3], sy[3], sz[3], iw[3];
    float weight[3][3], denom, depth_bias;
-   struct ir_setup_edge edges[3];
-   unsigned top_left; /* Edge inclusion bits 0..2; front face in bit 3. */
+   struct ir_setup_edge edges[4];
+   unsigned top_left; /* Edge inclusion bits 0..3; front face in bit 4. */
 };
 
 struct ir_primitive {

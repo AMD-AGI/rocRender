@@ -1872,13 +1872,14 @@ ir_get_program(struct ir_context *ctx)
 static bool
 ir_prim_is_supported(unsigned mode)
 {
-   return mode >= MESA_PRIM_TRIANGLES && mode <= MESA_PRIM_POLYGON;
+   return mode <= MESA_PRIM_POLYGON;
 }
 
 static unsigned
 ir_triangle_count(unsigned mode, unsigned count)
 {
-   uint64_t triangles = u_prims_for_vertices(mode, count);
+   uint64_t triangles = mode == MESA_PRIM_LINE_LOOP ? (count >= 2 ? count : 0) :
+                        u_prims_for_vertices(mode, count);
    if (mode == MESA_PRIM_QUADS || mode == MESA_PRIM_QUAD_STRIP)
       triangles *= 2;
    if (triangles > UINT32_MAX / 3)
@@ -1900,9 +1901,14 @@ ir_build_triangles(unsigned mode, unsigned count, unsigned num_triangles,
    /* Mesa's generated index tables have process-wide initialization. */
    util_call_once(&once, u_index_init);
    u_trim_pipe_prim(mode, &count);
-   u_index_generator(BITFIELD_BIT(MESA_PRIM_TRIANGLES), mode, 0, count,
+   unsigned output_mode = mode < MESA_PRIM_TRIANGLES ?
+      (mode == MESA_PRIM_POINTS ? MESA_PRIM_POINTS : MESA_PRIM_LINES) :
+      MESA_PRIM_TRIANGLES;
+   unsigned vertices = output_mode == MESA_PRIM_POINTS ? 1 :
+                       output_mode == MESA_PRIM_LINES ? 2 : 3;
+   u_index_generator(BITFIELD_BIT(output_mode), mode, 0, count,
                      pv, pv, &out_prim, &index_size, &out_count, &generate);
-   assert(out_prim == MESA_PRIM_TRIANGLES && out_count == num_triangles * 3);
+   assert(out_prim == output_mode && out_count == num_triangles * vertices);
    generate(0, out_count, indices);
 
    /* The raster ABI uses uint32 indices. Widen the small-index result in place. */
@@ -1912,6 +1918,15 @@ ir_build_triangles(unsigned mode, unsigned count, unsigned num_triangles,
          memcpy(&index, (uint8_t *)indices + (i - 1) * sizeof(index),
                 sizeof(index));
          indices[i - 1] = index;
+      }
+   }
+   if (vertices < 3) {
+      for (unsigned i = num_triangles; i > 0; i--) {
+         unsigned a = indices[(i - 1) * vertices];
+         unsigned b = indices[(i - 1) * vertices + vertices - 1];
+         indices[(i - 1) * 3] = a;
+         indices[(i - 1) * 3 + 1] = b;
+         indices[(i - 1) * 3 + 2] = b;
       }
    }
 }
@@ -2463,6 +2478,17 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
    d->state.needs_quads |= needs_quads;
    d->state.vertex_count = range->count;
    d->state.triangle_count = num_triangles;
+   d->state.primitive_kind = info->mode == MESA_PRIM_POINTS ? IR_PRIMITIVE_POINT :
+      info->mode < MESA_PRIM_TRIANGLES ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
+   if (d->state.primitive_kind == IR_PRIMITIVE_LINE &&
+       (ctx->rasterizer.line_width != 1.0f || ctx->rasterizer.line_smooth ||
+        ctx->rasterizer.line_stipple_enable || ctx->rasterizer.line_rectangular ||
+        ctx->rasterizer.line_last_pixel))
+      ir_reject("non-unit or non-aliased line state");
+   if (d->state.primitive_kind == IR_PRIMITIVE_POINT &&
+       (ctx->rasterizer.point_size != 1.0f || ctx->rasterizer.point_smooth ||
+        ctx->rasterizer.point_size_per_vertex || ctx->rasterizer.point_quad_rasterization))
+      ir_reject("non-unit or sprite point state");
    for (unsigned i = 0; i < ctx->fb.nr_cbufs; i++)
       ir_frame_reference(frame, ctx->fb.cbufs[i].texture);
    ir_frame_reference(frame, ctx->fb.zsbuf.texture);
@@ -2725,7 +2751,11 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->fs_coord_pixel_center_half_integer = true;
    caps->glsl_feature_level = 120;
    caps->glsl_feature_level_compatibility = 120;
-   caps->supported_prim_modes = BITFIELD_BIT(MESA_PRIM_TRIANGLES) |
+   caps->supported_prim_modes = BITFIELD_BIT(MESA_PRIM_POINTS) |
+                                BITFIELD_BIT(MESA_PRIM_LINES) |
+                                BITFIELD_BIT(MESA_PRIM_LINE_STRIP) |
+                                BITFIELD_BIT(MESA_PRIM_LINE_LOOP) |
+                                BITFIELD_BIT(MESA_PRIM_TRIANGLES) |
                                 BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP) |
                                 BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN) |
                                 BITFIELD_BIT(MESA_PRIM_QUADS) |

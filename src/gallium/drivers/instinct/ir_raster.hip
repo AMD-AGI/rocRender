@@ -394,7 +394,7 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
          int px = x * 256 + 128;
          int py = y * 256 + 128;
          bool covered = draw_live;
-         for (unsigned j = 0; j < 3; j++) {
+         for (unsigned j = 0; j < (state.primitive_kind ? 4u : 3u); j++) {
             const ir_setup_edge &edge = tri.edges[j];
             long long value = (long long)edge.x * px +
                               (long long)edge.y * py + edge.constant;
@@ -411,13 +411,19 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
          float fy = y + .5f;
          float denom = tri.denom;
 
-         float b0 =
-             ((sx[2] - sx[1]) * (fy - sy[1]) - (sy[2] - sy[1]) * (fx - sx[1])) /
-             denom;
-         float b1 =
-             ((sx[0] - sx[2]) * (fy - sy[2]) - (sy[0] - sy[2]) * (fx - sx[2])) /
-             denom;
-         float b2 = 1.f - b0 - b1;
+         float b0, b1, b2;
+         if (state.primitive_kind == IR_PRIMITIVE_POINT) {
+            b0 = 1.f; b1 = b2 = 0.f;
+         } else if (state.primitive_kind == IR_PRIMITIVE_LINE) {
+            float dx = sx[1] - sx[0], dy = sy[1] - sy[0];
+            b1 = fabsf(dx) >= fabsf(dy) ? (fx - sx[0]) / dx : (fy - sy[0]) / dy;
+            b0 = 1.f - b1;
+            b2 = 0.f;
+         } else {
+            b0 = ((sx[2] - sx[1]) * (fy - sy[1]) - (sy[2] - sy[1]) * (fx - sx[1])) / denom;
+            b1 = ((sx[0] - sx[2]) * (fy - sy[2]) - (sy[0] - sy[2]) * (fx - sx[2])) / denom;
+            b2 = 1.f - b0 - b1;
+         }
          float frag_z = sz[0] + b1 * (sz[1] - sz[0]) + b2 * (sz[2] - sz[0]) +
                         tri.depth_bias;
          float z = ir_quantize_depth(frag_z, state.depth_format);
@@ -471,7 +477,7 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
                 a.z * w0 + b.z * w1 + c.z * w2, a.w * w0 + b.w * w1 + c.w * w2);
          }
          input[state.position_slot] = make_float4(fx, fy, frag_z, reciprocal_w);
-         input[state.face_slot].x = __uint_as_float((tri.top_left & 8u) ? ~0u : 0u);
+         input[state.face_slot].x = __uint_as_float((tri.top_left & IR_SETUP_FRONT) ? ~0u : 0u);
 
          /* Helpers execute the same primitive but never commit outputs. */
          bool keep = ir_run_fs(cmd.fs, input, output, ubos, resources, ir_draw_id{}, !covered);
@@ -494,7 +500,7 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
          bool depth_pass = !depth_ptr || !state.depth_test ||
                            ir_depth_compare(z, dst_z, state.depth_func);
          if (stencil_ptr && state.stencil_enable) {
-            unsigned face = (tri.top_left & 8u) ? 0 : 1;
+            unsigned face = (tri.top_left & IR_SETUP_FRONT) ? 0 : 1;
             const ir_stencil_state &stencil = state.stencil[face];
             bool stencil_pass = ir_depth_compare(stencil.ref & stencil.value_mask,
                                                 dst_stencil & stencil.value_mask,
