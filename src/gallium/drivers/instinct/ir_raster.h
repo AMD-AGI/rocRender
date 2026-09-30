@@ -21,8 +21,8 @@
  * BGRA8; color_bgra swaps R/B. All comparisons use PIPE_FUNC_* numeric
  * values. front_ccw describes post-viewport XY coordinates; cull bits are
  * front=1/back=2. active_inputs is a semantic-slot mask. POSITION is filled
- * as gl_FragCoord. Unsupported intersecting clip planes signal ERROR_CLIP,
- * never silent success.
+ * as gl_FragCoord. Canonical clip planes are handled before rasterization;
+ * unsupported numeric ranges signal an error rather than rendering silently.
  */
 struct ir_raster_state {
    uint32_t width, height, color_stride, depth_stride;
