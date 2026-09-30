@@ -1373,14 +1373,29 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
       struct pipe_surface *surf = &ctx->fb.cbufs[0];
       struct ir_resource *res = ir_resource(surf->texture);
 
-      if (util_format_get_blocksize(surf->format) != 4)
+      switch (surf->format) {
+      case PIPE_FORMAT_R8G8B8A8_UNORM:
+         state->color_format = IR_COLOR_RGBA8;
+         break;
+      case PIPE_FORMAT_B8G8R8A8_UNORM:
+         state->color_format = IR_COLOR_BGRA8;
+         break;
+      case PIPE_FORMAT_R8G8B8X8_UNORM:
+         state->color_format = IR_COLOR_RGBX8;
+         break;
+      case PIPE_FORMAT_B8G8R8X8_UNORM:
+         state->color_format = IR_COLOR_BGRX8;
+         break;
+      case PIPE_FORMAT_B5G6R5_UNORM:
+         state->color_format = IR_COLOR_B5G6R5;
+         break;
+      default:
          ir_reject("draw color format");
+      }
 
       *color = (uint8_t *)res->device +
                ir_resource_offset(res, surf->level, 0, 0, surf->first_layer);
       state->color_stride = res->stride[surf->level];
-      state->color_bgra = surf->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-                          surf->format == PIPE_FORMAT_B8G8R8X8_UNORM;
    }
 
    if (ctx->fb.zsbuf.texture) {

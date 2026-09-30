@@ -1,4 +1,12 @@
 enum {
+   IR_COLOR_RGBA8 = 0,
+   IR_COLOR_BGRA8 = 1,
+   IR_COLOR_RGBX8 = 2,
+   IR_COLOR_BGRX8 = 3,
+   IR_COLOR_B5G6R5 = 4,
+};
+
+enum {
    IR_RASTER_ERROR_CLIP = 1,
    IR_RASTER_ERROR_RANGE = 2,
    IR_RASTER_ERROR_INDEX = 4,
@@ -15,7 +23,7 @@ struct ir_raster_state {
    unsigned width, height, color_stride, depth_stride;
    unsigned vertex_count, triangle_count, position_slot, color_slot;
    float viewport_scale[3], viewport_translate[3];
-   unsigned color_bgra, color_mask, depth_format, depth_func;
+   unsigned color_format, color_mask, depth_format, depth_func;
    unsigned depth_test, depth_write, cull_face, front_ccw;
    unsigned flatshade_first, clip_halfz, scissor_enable, reserved;
    unsigned scissor_minx, scissor_miny, scissor_maxx, scissor_maxy;
@@ -273,20 +281,33 @@ ir_unorm8(float x)
 }
 
 __device__ unsigned
-ir_pack_color(float4 c, unsigned bgra)
+ir_pack_color(float4 c, unsigned format)
 {
+   if (format == IR_COLOR_B5G6R5) {
+      unsigned r = __float2uint_rn(fminf(fmaxf(c.x, 0.f), 1.f) * 31.f);
+      unsigned g = __float2uint_rn(fminf(fmaxf(c.y, 0.f), 1.f) * 63.f);
+      unsigned b = __float2uint_rn(fminf(fmaxf(c.z, 0.f), 1.f) * 31.f);
+      return (r << 11) | (g << 5) | b;
+   }
+
    unsigned r = ir_unorm8(c.x);
    unsigned g = ir_unorm8(c.y);
    unsigned b = ir_unorm8(c.z);
    unsigned a = ir_unorm8(c.w);
-   if (bgra)
+   if (format & 1)
       return b | (g << 8) | (r << 16) | (a << 24);
    return r | (g << 8) | (b << 16) | (a << 24);
 }
 
 __device__ unsigned
-ir_color_write_mask(unsigned color_mask, unsigned bgra)
+ir_color_write_mask(unsigned color_mask, unsigned format)
 {
+   if (format == IR_COLOR_B5G6R5)
+      return ((color_mask & 1) ? 0xf800u : 0) |
+             ((color_mask & 2) ? 0x07e0u : 0) |
+             ((color_mask & 4) ? 0x001fu : 0);
+
+   bool bgra = format & 1;
    unsigned mask = 0;
    if (color_mask & 1)
       mask |= bgra ? 0x00ff0000u : 0x000000ffu;
@@ -303,7 +324,8 @@ __device__ bool
 ir_state_valid(const ir_raster_state &state)
 {
    if (state.position_slot >= 64 || state.color_slot >= 64 ||
-       state.depth_format > 4 || state.depth_func > 7)
+       state.depth_format > 4 || state.depth_func > 7 ||
+       state.color_format > IR_COLOR_B5G6R5)
       return false;
 
    for (unsigned slot = 0; slot < 64; slot++) {
@@ -362,17 +384,17 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
          return;
    }
 
-   unsigned *color_ptr = nullptr;
-   if (color)
-      color_ptr =
-          (unsigned *)(color + y * (size_t)state.color_stride + x * 4);
+   bool color16 = state.color_format == IR_COLOR_B5G6R5;
+   unsigned char *color_ptr = color ?
+      color + y * (size_t)state.color_stride + x * (color16 ? 2 : 4) : nullptr;
 
    unsigned char *depth_ptr = nullptr;
    if (depth && state.depth_format)
       depth_ptr = depth + y * (size_t)state.depth_stride +
                   x * (size_t)ir_depth_bytes(state.depth_format);
 
-   unsigned dst = color_ptr ? *color_ptr : 0;
+   unsigned dst = color_ptr ? (color16 ? *(const unsigned short *)color_ptr :
+                                       *(const unsigned *)color_ptr) : 0;
    float dst_z =
        depth_ptr ? ir_load_depth(depth_ptr, state.depth_format) : 1.f;
    bool color_dirty = false;
@@ -522,9 +544,9 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
 
          if (color_ptr) {
             unsigned value =
-                ir_pack_color(output[state.color_slot], state.color_bgra);
+                ir_pack_color(output[state.color_slot], state.color_format);
             unsigned mask =
-                ir_color_write_mask(state.color_mask, state.color_bgra);
+                ir_color_write_mask(state.color_mask, state.color_format);
             dst = (dst & ~mask) | (value & mask);
             color_dirty = true;
          }
@@ -535,8 +557,16 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
       }
    }
 
-   if (color_ptr && color_dirty)
-      *color_ptr = dst;
+   if (color_ptr && color_dirty) {
+      if (color16)
+         *(unsigned short *)color_ptr = dst;
+      else {
+         if (state.color_format == IR_COLOR_RGBX8 ||
+             state.color_format == IR_COLOR_BGRX8)
+            dst |= 0xff000000u;
+         *(unsigned *)color_ptr = dst;
+      }
+   }
    if (depth_ptr && depth_dirty)
       ir_store_depth(depth_ptr, state.depth_format, dst_z);
 }
