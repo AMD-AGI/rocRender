@@ -311,7 +311,8 @@ ir_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
              ir_vertex_format_supported(format);
 
    if (target != PIPE_TEXTURE_1D && target != PIPE_TEXTURE_2D &&
-       target != PIPE_TEXTURE_RECT)
+       target != PIPE_TEXTURE_RECT && target != PIPE_TEXTURE_2D_ARRAY &&
+       target != PIPE_TEXTURE_CUBE)
       return false;
 
    switch (format) {
@@ -2155,6 +2156,9 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
              !isfinite(state->min_lod) || !isfinite(state->max_lod))
             ir_reject("texture sampler state");
 
+         if ((shader->resources.cube_samplers & (1u << i)) &&
+             (state->seamless_cube_map || state->unnormalized_coords))
+            ir_reject("seamless or unnormalized cube sampling");
          struct ir_sampler *sampler = &resources.samplers[i];
          sampler->wrap_s = ir_texture_wrap(state->wrap_s);
          sampler->wrap_t = ir_texture_wrap(state->wrap_t);
@@ -2188,17 +2192,28 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
       }
       if (shader->resources.textures & (1u << i)) {
          const struct pipe_sampler_view *view = ctx->views[stage][i];
-         if (!view || (view->target != PIPE_TEXTURE_2D &&
+         if (!view || (view->target != PIPE_TEXTURE_1D &&
+                       view->target != PIPE_TEXTURE_2D &&
+                       view->target != PIPE_TEXTURE_2D_ARRAY &&
+                       view->target != PIPE_TEXTURE_CUBE &&
                        view->target != PIPE_TEXTURE_RECT) || view->is_tex2d_from_buf ||
              view->texture->target != view->target ||
              (view->target == PIPE_TEXTURE_RECT &&
               (view->u.tex.first_level || view->u.tex.last_level)) ||
-             view->u.tex.first_layer || view->u.tex.last_layer ||
+             view->u.tex.first_layer > view->u.tex.last_layer ||
+             view->u.tex.last_layer >= MAX2(view->texture->array_size, 1) ||
+             (view->target != PIPE_TEXTURE_2D_ARRAY &&
+              view->target != PIPE_TEXTURE_CUBE &&
+              (view->u.tex.first_layer || view->u.tex.last_layer)) ||
              view->u.tex.first_level > view->u.tex.last_level ||
              view->u.tex.last_level > view->texture->last_level ||
              view->u.tex.min_lod_clamp != 0.0f)
             ir_reject("texture view state");
 
+         if (view->target == PIPE_TEXTURE_CUBE &&
+             (view->u.tex.first_layer || view->u.tex.last_layer != 5 ||
+              view->texture->width0 != view->texture->height0))
+            ir_reject("cube texture view");
          ir_frame_reference(frame, view->texture);
          struct ir_texture *texture = &resources.textures[i];
          switch (view->format) {
@@ -2244,15 +2259,19 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
          }
          struct ir_resource *res = ir_resource(view->texture);
          texture->last_level = view->u.tex.last_level - view->u.tex.first_level;
+         texture->layers = view->u.tex.last_layer - view->u.tex.first_layer + 1;
+         texture->dimension = view->target == PIPE_TEXTURE_1D ? 1 : 2;
          if (texture->last_level >= IR_MAX_TEXTURE_LEVELS)
             ir_reject("texture mip level count");
          for (unsigned l = 0; l <= texture->last_level; l++) {
             unsigned level = view->u.tex.first_level + l;
             texture->levels[l] = (struct ir_texture_level) {
-               .address = (uintptr_t)res->device + res->offset[level],
+               .address = (uintptr_t)res->device + res->offset[level] +
+                          (size_t)view->u.tex.first_layer * res->layer[level],
                .width = u_minify(view->texture->width0, level),
                .height = u_minify(view->texture->height0, level),
                .stride = res->stride[level],
+               .layer_stride = res->layer[level],
             };
          }
       }
@@ -2649,8 +2668,8 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->shareable_shaders = false;
    caps->max_texture_2d_size = 4096;
    caps->max_texture_3d_levels = 1;
-   caps->max_texture_cube_levels = 1;
-   caps->max_texture_array_layers = 1;
+   caps->max_texture_cube_levels = 13;
+   caps->max_texture_array_layers = 2048;
    caps->max_viewports = 1;
    caps->fs_coord_origin_upper_left = true;
    caps->fs_coord_pixel_center_half_integer = true;
