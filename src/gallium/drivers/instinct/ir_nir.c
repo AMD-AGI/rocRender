@@ -297,6 +297,10 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
          ir_nir_source(v[0], sizeof(v[0]), a->src[0].src,
                        a->src[0].swizzle[c], 'u');
          snprintf(expr, sizeof(expr), "(0u - %s)", v[0]);
+      } else if (ir_nir_op_is(op, "fsign")) {
+         snprintf(expr, sizeof(expr),
+                  "(isnan(%s) ? 0.0f : (%s == 0.0f ? %s : (%s > 0.0f ? 1.0f : -1.0f)))",
+                  v[0], v[0], v[0], v[0]);
       } else if (ir_nir_op_is(op, "bcsel")) {
          for (unsigned j = 0; j < 3; j++)
             ir_nir_source(v[j], sizeof(v[j]), a->src[j].src,
