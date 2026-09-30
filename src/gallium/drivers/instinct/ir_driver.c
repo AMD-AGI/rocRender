@@ -11,10 +11,14 @@
 #include "ir_hip.h"
 #include "ir_nir.h"
 #include "ir_raster.h"
+#include "ir_raster_header.h"
 #include "ir_raster_source.h"
 #include "ir_texture.h"
 #include "ir_texture_header.h"
 #include "ir_texture_source.h"
+#include "ir_vertex.h"
+#include "ir_vertex_header.h"
+#include "ir_vertex_source.h"
 
 #include "compiler/nir/nir.h"
 #include "indices/u_indices.h"
@@ -137,16 +141,14 @@ struct pipe_fence_handle {
 struct ir_draw {
    unsigned vertex_count;
    unsigned triangle_count;
-   uint32_t *vertex_ids;
    uint32_t *indices;
-   float *attrs;
-   void *vb_host[PIPE_MAX_ATTRIBS];
    void *user_ubo[IR_NUM_STAGES][IR_MAX_CONST_BUFFERS];
    const void *ubo_table[IR_NUM_STAGES][IR_MAX_CONST_BUFFERS];
    void *dev_ubos[IR_NUM_STAGES];
    void *dev_resources[IR_NUM_STAGES];
    void *dev_indices;
-   void *dev_ids;
+   void *dev_vertex_state;
+   void *dev_user_indices;
    void *dev_outputs;
    void *dev_error;
 };
@@ -241,6 +243,28 @@ ir_get_screen_fd(struct pipe_screen *pscreen)
 }
 
 static bool
+ir_vertex_format_supported(enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
+       !desc->block.bits || desc->block.bits > 128)
+      return false;
+   for (unsigned c = 0; c < 4; c++) {
+      const struct util_format_channel_description *ch = &desc->channel[c];
+      if (ch->type == UTIL_FORMAT_TYPE_VOID)
+         continue;
+      if (!ch->size || ch->size > 32 || ch->shift % 8 + ch->size > 32 ||
+          (ch->type == UTIL_FORMAT_TYPE_FLOAT && ch->size != 16 && ch->size != 32) ||
+          (ch->type != UTIL_FORMAT_TYPE_FLOAT &&
+           ch->type != UTIL_FORMAT_TYPE_SIGNED &&
+           ch->type != UTIL_FORMAT_TYPE_UNSIGNED))
+         return false;
+   }
+   return true;
+}
+
+static bool
 ir_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
                        enum pipe_texture_target target, unsigned sample_count,
                        unsigned storage_sample_count, unsigned bindings)
@@ -249,7 +273,8 @@ ir_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
       return false;
 
    if (target == PIPE_BUFFER)
-      return true;
+      return !(bindings & PIPE_BIND_VERTEX_BUFFER) ||
+             ir_vertex_format_supported(format);
 
    if (target != PIPE_TEXTURE_1D && target != PIPE_TEXTURE_2D &&
        target != PIPE_TEXTURE_RECT)
@@ -282,9 +307,10 @@ ir_resource_create(struct pipe_screen *pscreen,
    uint64_t size = 0;
 
    if (templ->last_level >= PIPE_MAX_TEXTURE_LEVELS ||
-       !ir_is_format_supported(pscreen, templ->format, templ->target,
-                               templ->nr_samples, templ->nr_storage_samples,
-                               templ->bind))
+       (templ->target != PIPE_BUFFER &&
+        !ir_is_format_supported(pscreen, templ->format, templ->target,
+                                templ->nr_samples, templ->nr_storage_samples,
+                                templ->bind)))
       return NULL;
 
    res = CALLOC_STRUCT(ir_resource);
@@ -1113,16 +1139,17 @@ ir_get_program(struct ir_context *ctx)
 
    len = strlen(ctx->vs->source) + strlen(ctx->fs->source) +
          strlen(ir_texture_header) + strlen(ir_texture_source) +
-         strlen(ir_raster_source) + 256;
+         strlen(ir_vertex_header) + strlen(ir_vertex_source) +
+         strlen(ir_raster_header) + strlen(ir_raster_source) + 256;
    source = malloc(len);
    if (!source)
       ir_reject("module allocation");
    snprintf(source, len,
-            "%s\n"
-            "#line 1 \"ir_texture.hip\"\n%s\n%s\n%s\n"
+            "%s\n%s\n%s\n#line 1 \"ir_texture.hip\"\n%s\n%s\n%s\n"
+            "#line 1 \"ir_vertex.hip\"\n%s\n"
             "#line 1 \"ir_raster.hip\"\n%s",
-            ir_texture_header, ir_texture_source,
-            ctx->vs->source, ctx->fs->source, ir_raster_source);
+            ir_raster_header, ir_texture_header, ir_vertex_header, ir_texture_source,
+            ctx->vs->source, ctx->fs->source, ir_vertex_source, ir_raster_source);
 
    program = CALLOC_STRUCT(ir_program);
    if (!program)
@@ -1156,18 +1183,6 @@ ir_upload(struct pipe_context *pipe, const void *data, size_t size)
    if (!dev || !ir_hip_copy_h2d(ir_device(pipe), dev, data, size))
       ir_reject("draw upload");
    return dev;
-}
-
-/* Copy a whole device resource back to newly allocated host memory. */
-static void *
-ir_read_resource(struct pipe_context *pipe, struct ir_resource *res,
-                 const char *what)
-{
-   void *host = malloc(res->size);
-
-   if (!host || !ir_hip_copy_d2h(ir_device(pipe), host, res->device, res->size))
-      ir_reject(what);
-   return host;
 }
 
 static bool
@@ -1215,62 +1230,6 @@ ir_build_triangles(unsigned mode, unsigned count, unsigned num_triangles,
          indices[i - 1] = index;
       }
    }
-}
-
-/* Resolve each vertex of the range to the element index used for fetching. */
-static void
-ir_fetch_vertex_ids(struct pipe_context *pipe,
-                    const struct pipe_draw_info *info,
-                    const struct pipe_draw_start_count_bias *draw,
-                    uint32_t *ids)
-{
-   const void *indices = info->has_user_indices ? info->index.user : NULL;
-   void *indices_copy = NULL;
-   size_t index_buffer_size = SIZE_MAX;
-
-   if (draw->count > UINT32_MAX - draw->start)
-      ir_reject("vertex range overflow");
-
-   if (info->index_size != 0 && info->index_size != 1 &&
-       info->index_size != 2 && info->index_size != 4)
-      ir_reject("index size");
-
-   if (info->index_size && !indices) {
-      struct ir_resource *res = ir_resource(info->index.resource);
-
-      indices_copy = ir_read_resource(pipe, res, "index read");
-      indices = indices_copy;
-      index_buffer_size = res->size;
-   }
-
-   for (unsigned j = 0; j < draw->count; j++) {
-      unsigned k = draw->start + j;
-      uint32_t v = k;
-
-      if (info->index_size) {
-         size_t offset = (size_t)k * info->index_size;
-         const uint8_t *ptr;
-
-         if (offset > index_buffer_size ||
-             info->index_size > index_buffer_size - offset)
-            ir_reject("index buffer range");
-         ptr = (const uint8_t *)indices + offset;
-
-         if (info->index_size == 1) {
-            v = *ptr;
-         } else if (info->index_size == 2) {
-            uint16_t v16;
-            memcpy(&v16, ptr, sizeof(v16));
-            v = v16;
-         } else {
-            memcpy(&v, ptr, sizeof(v));
-         }
-         v += draw->index_bias;
-      }
-      ids[j] = v;
-   }
-
-   free(indices_copy);
 }
 
 /* Interpolation mode of one fragment shader input. */
@@ -1416,51 +1375,6 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
    }
 }
 
-/* Unpack one instance worth of vertex attributes into d->attrs. */
-static void
-ir_fetch_attributes(struct ir_context *ctx, struct ir_draw *d,
-                    unsigned instance, unsigned start_instance)
-{
-   for (unsigned a = 0; a < ctx->elements->count; a++) {
-      const struct pipe_vertex_element *elem = &ctx->elements->element[a];
-      unsigned vb_index = elem->vertex_buffer_index;
-      unsigned slot = ctx->vs->input_slot[a];
-      const struct pipe_vertex_buffer *vb;
-      const uint8_t *base;
-      unsigned elem_size;
-
-      if (vb_index >= ctx->num_vb || slot >= IR_MAX_SLOTS)
-         ir_reject("vertex input binding");
-
-      vb = &ctx->vb[vb_index];
-      base = vb->is_user_buffer ? vb->buffer.user : d->vb_host[vb_index];
-      if (!base)
-         ir_reject("missing vertex buffer");
-
-      elem_size = util_format_get_blocksize(elem->src_format);
-      for (unsigned j = 0; j < d->vertex_count; j++) {
-         unsigned v = elem->instance_divisor ?
-                      instance / elem->instance_divisor + start_instance :
-                      d->vertex_ids[j];
-         size_t off = (size_t)vb->buffer_offset + elem->src_offset;
-
-         if (v && elem->src_stride > (SIZE_MAX - off) / v)
-            ir_reject("vertex offset overflow");
-         off += (size_t)v * elem->src_stride;
-         if (!vb->is_user_buffer) {
-            size_t size = ir_resource(vb->buffer.resource)->size;
-
-            if (off > size || elem_size > size - off)
-               ir_reject("vertex buffer range");
-         }
-
-         util_format_unpack_rgba(elem->src_format,
-                                 d->attrs + ((size_t)j * IR_MAX_SLOTS + slot) * 4,
-                                 base + off, 1);
-      }
-   }
-}
-
 static unsigned
 ir_texture_wrap(unsigned wrap)
 {
@@ -1555,13 +1469,87 @@ ir_upload_shader_resources(struct ir_context *ctx, unsigned stage,
    return ir_upload(&ctx->base, &resources, sizeof(resources));
 }
 
+static void *
+ir_upload_vertex_state(struct ir_context *ctx, struct ir_draw *d,
+                       const struct pipe_draw_info *info,
+                       const struct pipe_draw_start_count_bias *range)
+{
+   struct ir_vertex_state state = {
+      .start = range->start,
+      .count = range->count,
+      .index_size = info->index_size,
+      .base_vertex = range->index_bias,
+      .base_instance = info->start_instance,
+      .num_elements = ctx->elements->count,
+   };
+   if (range->count > UINT32_MAX - range->start ||
+       (info->index_size && info->index_size != 1 &&
+        info->index_size != 2 && info->index_size != 4) ||
+       state.num_elements > IR_VERTEX_MAX_ELEMENTS)
+      ir_reject("vertex fetch range");
+
+   if (info->index_size) {
+      if (info->has_user_indices) {
+         size_t bytes = (size_t)range->count * info->index_size;
+         const uint8_t *src = (const uint8_t *)info->index.user +
+                             (size_t)range->start * info->index_size;
+         d->dev_user_indices = ir_upload(&ctx->base, src, bytes);
+         state.indices = (uintptr_t)d->dev_user_indices;
+         state.index_bytes = bytes;
+         state.start = 0;
+      } else {
+         struct ir_resource *res = ir_resource(info->index.resource);
+         state.indices = (uintptr_t)res->device;
+         state.index_bytes = res->size;
+      }
+   }
+   for (unsigned a = 0; a < state.num_elements; a++) {
+      const struct pipe_vertex_element *src = &ctx->elements->element[a];
+      struct ir_vertex_element *dst = &state.elements[a];
+      if (src->vertex_buffer_index >= ctx->num_vb ||
+          ctx->vs->input_slot[a] >= IR_MAX_SLOTS ||
+          !ir_vertex_format_supported(src->src_format))
+         ir_reject("vertex input format or binding");
+      const struct pipe_vertex_buffer *vb = &ctx->vb[src->vertex_buffer_index];
+      if (vb->is_user_buffer || !vb->buffer.resource)
+         ir_reject("unstaged user vertex buffer");
+      const struct ir_resource *res = ir_resource(vb->buffer.resource);
+      size_t offset = (size_t)vb->buffer_offset + src->src_offset;
+      if (offset > res->size)
+         ir_reject("vertex input offset");
+      dst->address = (uintptr_t)res->device + offset;
+      dst->size = res->size - offset;
+      dst->stride = src->src_stride;
+      dst->divisor = src->instance_divisor;
+      dst->slot = ctx->vs->input_slot[a];
+      dst->bytes = util_format_get_blocksize(src->src_format);
+      dst->pure_integer = util_format_is_pure_integer(src->src_format);
+      const struct util_format_description *desc =
+         util_format_description(src->src_format);
+      for (unsigned c = 0; c < 4; c++) {
+         const struct util_format_channel_description *ch = &desc->channel[c];
+         dst->channel[c] = (struct ir_vertex_channel) {
+            .type = ch->type == UTIL_FORMAT_TYPE_FLOAT ? IR_VERTEX_FLOAT :
+                    ch->type == UTIL_FORMAT_TYPE_SIGNED ? IR_VERTEX_SINT :
+                    ch->type == UTIL_FORMAT_TYPE_UNSIGNED ? IR_VERTEX_UINT :
+                    IR_VERTEX_VOID,
+            .size = ch->size,
+            .shift = ch->shift,
+            .normalized = ch->normalized,
+            .pure_integer = ch->pure_integer,
+         };
+         dst->swizzle[c] = desc->swizzle[c] == PIPE_SWIZZLE_NONE ? PIPE_SWIZZLE_0 :
+                           desc->swizzle[c];
+      }
+   }
+   return ir_upload(&ctx->base, &state, sizeof(state));
+}
+
 static void
 ir_draw_fini(struct pipe_context *pipe, struct ir_draw *d)
 {
    struct ir_hip *hip = ir_device(pipe);
 
-   for (unsigned i = 0; i < PIPE_MAX_ATTRIBS; i++)
-      free(d->vb_host[i]);
    for (unsigned s = 0; s < IR_NUM_STAGES; s++) {
       for (unsigned i = 0; i < IR_MAX_CONST_BUFFERS; i++)
          ir_hip_free(hip, d->user_ubo[s][i]);
@@ -1569,12 +1557,11 @@ ir_draw_fini(struct pipe_context *pipe, struct ir_draw *d)
       ir_hip_free(hip, d->dev_resources[s]);
    }
    ir_hip_free(hip, d->dev_indices);
-   ir_hip_free(hip, d->dev_ids);
+   ir_hip_free(hip, d->dev_vertex_state);
+   ir_hip_free(hip, d->dev_user_indices);
    ir_hip_free(hip, d->dev_outputs);
    ir_hip_free(hip, d->dev_error);
-   free(d->attrs);
    free(d->indices);
-   free(d->vertex_ids);
 }
 
 /* Draw one start/count range for all instances. */
@@ -1593,21 +1580,12 @@ ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
 
    d.vertex_count = range->count;
    d.triangle_count = num_triangles;
-   d.vertex_ids = malloc((size_t)d.vertex_count * sizeof(*d.vertex_ids));
    d.indices = malloc((size_t)num_triangles * 3 * sizeof(*d.indices));
-   d.attrs = calloc((size_t)d.vertex_count * IR_MAX_SLOTS * 4, sizeof(float));
-   if (!d.vertex_ids || !d.indices || !d.attrs)
+   if (!d.indices)
       ir_reject("draw host arena allocation");
 
-   ir_fetch_vertex_ids(pipe, info, range, d.vertex_ids);
    ir_build_triangles(info->mode, range->count, num_triangles,
                       ctx->rasterizer.flatshade_first, d.indices);
-
-   for (unsigned i = 0; i < ctx->num_vb; i++) {
-      if (!ctx->vb[i].is_user_buffer && ctx->vb[i].buffer.resource)
-         d.vb_host[i] = ir_read_resource(pipe, ir_resource(ctx->vb[i].buffer.resource),
-                                         "vertex read");
-   }
 
    /* Constant buffers: bound resources are used in place, user memory is uploaded. */
    for (unsigned s = 0; s < IR_NUM_STAGES; s++) {
@@ -1629,8 +1607,7 @@ ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
 
    d.dev_indices = ir_upload(pipe, d.indices,
                              (size_t)num_triangles * 3 * sizeof(*d.indices));
-   d.dev_ids = ir_upload(pipe, d.vertex_ids,
-                         d.vertex_count * sizeof(*d.vertex_ids));
+   d.dev_vertex_state = ir_upload_vertex_state(ctx, &d, info, range);
    d.dev_outputs = ir_hip_alloc(hip, (size_t)d.vertex_count * IR_MAX_SLOTS * 16);
    if (!d.dev_outputs)
       ir_reject("draw output allocation");
@@ -1641,18 +1618,9 @@ ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
    state.triangle_count = num_triangles;
 
    for (unsigned instance = 0; instance < info->instance_count; instance++) {
-      unsigned instance_id = info->start_instance + instance;
-      unsigned vertex_count = d.vertex_count;
-      void *dev_attrs;
-
-      ir_fetch_attributes(ctx, &d, instance, info->start_instance);
-      dev_attrs = ir_upload(pipe, d.attrs,
-                            (size_t)d.vertex_count * IR_MAX_SLOTS * 16);
-
       void *vs_args[] = {
-         &dev_attrs, &d.dev_outputs, &d.dev_ubos[IR_STAGE_VERTEX],
-         &d.dev_resources[IR_STAGE_VERTEX], &vertex_count, &d.dev_ids,
-         &instance_id, &d.dev_error,
+         &d.dev_vertex_state, &d.dev_outputs, &d.dev_ubos[IR_STAGE_VERTEX],
+         &d.dev_resources[IR_STAGE_VERTEX], &instance, &d.dev_error,
       };
       if (!ir_hip_launch(module, "ir_vertex_kernel",
                          (d.vertex_count + 255) / 256, 1, 1, 256, 1, 1, 0,
@@ -1675,8 +1643,6 @@ ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
          fprintf(stderr, "instinct raster status=%x\n", error);
          ir_reject("unsupported raster state");
       }
-
-      ir_hip_free(hip, dev_attrs);
    }
 
    ir_draw_fini(pipe, &d);
@@ -1887,6 +1853,7 @@ instinct_create_screen(struct sw_winsys *winsys)
    u_init_pipe_screen_caps(pscreen, 1);
 
    caps = (struct pipe_caps *)&pscreen->caps;
+   caps->user_vertex_buffers = false;
    caps->clear_scissored = true;
    caps->clear_masked = true;
    caps->max_render_targets = 1;

@@ -328,15 +328,19 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       }
       return;
    case nir_intrinsic_load_vertex_id:
+      ir_nir_printf(e, "s%u[0] = draw_id.vertex;\n", id);
+      return;
    case nir_intrinsic_load_vertex_id_zero_base:
-      ir_nir_printf(e, "s%u[0] = vertex_id;\n", id);
+      ir_nir_printf(e, "s%u[0] = draw_id.vertex_zero_base;\n", id);
       return;
    case nir_intrinsic_load_instance_id:
-      ir_nir_printf(e, "s%u[0] = instance_id;\n", id);
+      ir_nir_printf(e, "s%u[0] = draw_id.instance;\n", id);
       return;
    case nir_intrinsic_load_base_vertex:
+      ir_nir_printf(e, "s%u[0] = draw_id.base_vertex;\n", id);
+      return;
    case nir_intrinsic_load_base_instance:
-      ir_nir_fail(e, "%s requires a draw-parameter ABI", op);
+      ir_nir_printf(e, "s%u[0] = draw_id.base_instance;\n", id);
       return;
    case nir_intrinsic_load_front_face:
       ir_nir_fail(e, "front-face requires rasterizer ABI support");
@@ -501,8 +505,8 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
    ir_nir_printf(&e,
                  "__device__ bool %s(const float4 *inputs, float4 *outputs, "
                  "const unsigned char *const *ubos, "
-                 "const struct ir_shader_resources *resources, unsigned vertex_id, "
-                 "unsigned instance_id) {\nunsigned pred=~0u;\n",
+                 "const struct ir_shader_resources *resources, "
+                 "struct ir_draw_id draw_id) {\nunsigned pred=~0u;\n",
                  name);
    nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
    {

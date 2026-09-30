@@ -1,55 +1,3 @@
-enum {
-   IR_COLOR_RGBA8 = 0,
-   IR_COLOR_BGRA8 = 1,
-   IR_COLOR_RGBX8 = 2,
-   IR_COLOR_BGRX8 = 3,
-   IR_COLOR_B5G6R5 = 4,
-};
-
-enum {
-   IR_RASTER_ERROR_CLIP = 1,
-   IR_RASTER_ERROR_RANGE = 2,
-   IR_RASTER_ERROR_INDEX = 4,
-   IR_RASTER_ERROR_STATE = 8,
-};
-
-enum {
-   IR_RASTER_INTERP_SMOOTH = 0,
-   IR_RASTER_INTERP_FLAT = 1,
-   IR_RASTER_INTERP_LINEAR = 2,
-};
-
-struct ir_raster_state {
-   unsigned width, height, color_stride, depth_stride;
-   unsigned vertex_count, triangle_count, position_slot, color_slot;
-   float viewport_scale[3], viewport_translate[3];
-   unsigned color_format, color_mask, depth_format, depth_func;
-   unsigned depth_test, depth_write, cull_face, front_ccw;
-   unsigned flatshade_first, clip_halfz, scissor_enable, depth_output;
-   unsigned scissor_minx, scissor_miny, scissor_maxx, scissor_maxy;
-   unsigned active_inputs[2];
-   unsigned interpolation[64];
-};
-
-extern "C" __global__ void
-ir_vertex_kernel(const float4 *attrs, float4 *outputs,
-                 const unsigned char *const *ubos,
-                 const ir_shader_resources *resources, unsigned count,
-                 const unsigned *ids, unsigned instance_id, unsigned *error)
-{
-   unsigned v = blockIdx.x * blockDim.x + threadIdx.x;
-   if (v >= count)
-      return;
-
-   float4 out[64] = {};
-   unsigned vertex_id = ids ? ids[v] : v;
-   if (!ir_vs(attrs + (size_t)v * 64, out, ubos, resources, vertex_id, instance_id))
-      atomicOr(error, IR_RASTER_ERROR_STATE);
-
-   for (unsigned slot = 0; slot < 64; slot++)
-      outputs[(size_t)v * 64 + slot] = out[slot];
-}
-
 template <typename T>
 __device__ void
 ir_swap(T &a, T &b)
@@ -539,7 +487,7 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
          }
          input[state.position_slot] = make_float4(fx, fy, frag_z, reciprocal_w);
 
-         if (!ir_fs(input, output, ubos, resources, 0, 0))
+         if (!ir_fs(input, output, ubos, resources, ir_draw_id{}))
             continue;
 
          if (state.depth_output) {

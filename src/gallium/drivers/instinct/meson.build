@@ -1,3 +1,10 @@
+ir_raster_header_h = custom_target(
+  'ir_raster_header.h',
+  input : [files_xxd, 'ir_raster.h'],
+  output : 'ir_raster_header.h',
+  command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_raster_header'],
+)
+
 ir_raster_source_h = custom_target(
   'ir_raster_source.h',
   input : [files_xxd, 'ir_raster.hip'],
@@ -26,13 +33,30 @@ ir_texture_source_h = custom_target(
   command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_texture_source'],
 )
 
+ir_vertex_header_h = custom_target(
+  'ir_vertex_header.h',
+  input : [files_xxd, 'ir_vertex.h'],
+  output : 'ir_vertex_header.h',
+  command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_vertex_header'],
+)
+
+ir_vertex_source_h = custom_target(
+  'ir_vertex_source.h',
+  input : [files_xxd, 'ir_vertex.hip'],
+  output : 'ir_vertex_source.h',
+  command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_vertex_source'],
+)
+
 libinstinct = static_library(
   'instinct',
   files('ir_driver.c', 'ir_hip.c', 'ir_nir.c'),
+  ir_raster_header_h,
   ir_raster_source_h,
   ir_clear_source_h,
   ir_texture_header_h,
   ir_texture_source_h,
+  ir_vertex_header_h,
+  ir_vertex_source_h,
   include_directories : [inc_gallium_aux, inc_gallium, inc_include, inc_src],
   gnu_symbol_visibility : 'hidden',
   dependencies : [idep_nir, idep_mesautil, dep_dl],

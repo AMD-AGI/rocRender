@@ -61,10 +61,11 @@ Run them with ``PIGLIT_PLATFORM=surfaceless_egl PIGLIT_NO_WINDOW=1``.
 Current limitations
 -------------------
 
-Vertex attributes are staged and converted on the CPU. Vertex and fragment
-shaders and rasterization execute on the GPU, but draws synchronize individually
-and each tile walks all submitted triangles. Clears use ordered batches with
-three reusable frame slots; draws are not yet deferred or binned.
+Resource-backed vertex and index data are fetched on the GPU. Mesa stages client
+arrays and translates uncommon vertex formats; common formats are decoded in the
+vertex kernel. Draws still synchronize individually and each tile walks all
+submitted triangles. Clears use ordered batches with three reusable frame slots;
+draws are not yet deferred or binned.
 
 Sampling is limited to fragment-stage normalized 2D RGBA8/BGRA8 (including RGBX),
 nearest or linear filtering with equal minification and magnification filters,

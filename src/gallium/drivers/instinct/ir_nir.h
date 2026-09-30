@@ -15,7 +15,7 @@ struct ir_nir_resources {
  *   __device__ bool NAME(const float4 *inputs, float4 *outputs,
  *                        const unsigned char *const *ubos,
  *                        const struct ir_shader_resources *resources,
- *                        unsigned vertex_id, unsigned instance_id);
+ *                        struct ir_draw_id draw_id);
  * 64 input/output vec4 slots use Mesa semantic locations (data.location),
  * including VERT_ATTRIB_*, VARYING_SLOT_* and FRAG_RESULT_* as appropriate.
  * UBO offsets are bytes. true = completed, false = discarded fragment.
