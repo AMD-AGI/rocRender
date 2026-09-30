@@ -1,160 +1,5 @@
-template <typename T>
-__device__ void
-ir_swap(T &a, T &b)
-{
-   T tmp = a;
-   a = b;
-   b = tmp;
-}
-
-/* Coefficients refer to the three original vertices, not shader slots. */
-struct ir_clip_vertex {
-   float4 position;
-   float3 weight;
-};
-
-__device__ float
-ir_clip_distance(float4 p, unsigned plane, unsigned halfz)
-{
-   switch (plane) {
-   case 0: return p.w - p.x;
-   case 1: return p.w + p.x;
-   case 2: return p.w - p.y;
-   case 3: return p.w + p.y;
-   case 4: return halfz ? p.z : p.w + p.z;
-   default: return p.w - p.z;
-   }
-}
-
-__device__ ir_clip_vertex
-ir_clip_intersect(ir_clip_vertex a, ir_clip_vertex b, float da, float db)
-{
-   /* Start at the closer endpoint, as draw_pipe_clip does.  Choosing the
-    * same endpoint in either traversal direction keeps shared edges equal.
-    */
-   if (fabsf(db) < fabsf(da) || (fabsf(db) == fabsf(da) && db < 0.f)) {
-      ir_swap(a, b);
-      ir_swap(da, db);
-   }
-   float t = da / (da - db);
-   ir_clip_vertex v;
-   v.position = make_float4(
-      a.position.x + t * (b.position.x - a.position.x),
-      a.position.y + t * (b.position.y - a.position.y),
-      a.position.z + t * (b.position.z - a.position.z),
-      a.position.w + t * (b.position.w - a.position.w));
-   v.weight = make_float3(a.weight.x + t * (b.weight.x - a.weight.x),
-                         a.weight.y + t * (b.weight.y - a.weight.y),
-                         a.weight.z + t * (b.weight.z - a.weight.z));
-
-   return v;
-}
-
-__device__ unsigned
-ir_clip_triangle(const float4 p[3], ir_clip_vertex polygon[9],
-                  const ir_raster_state &state, unsigned *error)
-{
-   ir_clip_vertex scratch[9];
-   ir_clip_vertex *in = polygon, *out = scratch;
-   unsigned count = 3;
-   bool guard_band = !state.depth_format;
-
-   for (unsigned i = 0; i < 3; i++) {
-      if (!isfinite(p[i].x) || !isfinite(p[i].y) ||
-          !isfinite(p[i].z) || !isfinite(p[i].w)) {
-         atomicOr(error, IR_RASTER_ERROR_RANGE);
-         return 0;
-      }
-      in[i] = {p[i], make_float3(i == 0, i == 1, i == 2)};
-      float sx = p[i].x / p[i].w * state.viewport_scale[0] +
-                 state.viewport_translate[0];
-      float sy = p[i].y / p[i].w * state.viewport_scale[1] +
-                 state.viewport_translate[1];
-      guard_band &= p[i].w > 0.f && isfinite(sx) && isfinite(sy) &&
-                    fabsf(sx) <= 1048576.f && fabsf(sy) <= 1048576.f;
-   }
-
-   /* Positive-w clipping cannot leave the projected vertex bounds. */
-   unsigned first_plane = guard_band ? 4 : 0;
-   unsigned clipmask = 0;
-   for (unsigned plane = first_plane; plane < 6; plane++) {
-      unsigned outside = 0;
-      for (unsigned i = 0; i < 3; i++)
-         outside += ir_clip_distance(p[i], plane, state.clip_halfz) < 0.f;
-      if (outside == 3)
-         return 0;
-      if (outside)
-         clipmask |= 1u << plane;
-   }
-
-   /* A convex triangle gains at most one vertex per clipping plane. */
-   for (unsigned plane = first_plane; plane < 6 && count >= 3; plane++) {
-      if (!(clipmask & (1u << plane)))
-         continue;
-      unsigned n = 0;
-      for (unsigned i = 0; i < count; i++) {
-         ir_clip_vertex a = in[i], b = in[(i + 1) % count];
-         float da = ir_clip_distance(a.position, plane, state.clip_halfz);
-         float db = ir_clip_distance(b.position, plane, state.clip_halfz);
-         if (!isfinite(da) || !isfinite(db)) {
-            atomicOr(error, IR_RASTER_ERROR_RANGE);
-            return 0;
-         }
-         if (da >= 0.f) {
-            if (n == 9) {
-               atomicOr(error, IR_RASTER_ERROR_CLIP);
-               return 0;
-            }
-            out[n++] = a;
-         }
-         if ((da < 0.f && db > 0.f) || (da > 0.f && db < 0.f)) {
-            if (n == 9) {
-               atomicOr(error, IR_RASTER_ERROR_CLIP);
-               return 0;
-            }
-            if (!isfinite(da - db)) {
-               atomicOr(error, IR_RASTER_ERROR_RANGE);
-               return 0;
-            }
-            out[n++] = ir_clip_intersect(a, b, da, db);
-         }
-      }
-      count = n;
-      ir_swap(in, out);
-   }
-
-   unsigned n = 0;
-   for (unsigned i = 0; i < count; i++) {
-      /* The homogeneous origin projects to no area; do not divide by zero. */
-      if (in[i].position.w == 0.f)
-         continue;
-      if (in[i].position.w < 0.f) {
-         atomicOr(error, IR_RASTER_ERROR_RANGE);
-         return 0;
-      }
-      polygon[n++] = in[i];
-   }
-   return n;
-}
-
-__device__ long long
-ir_edge(int ax, int ay, int bx, int by, int px, int py)
-{
-   return ((long long)bx - ax) * ((long long)py - ay) -
-          ((long long)by - ay) * ((long long)px - ax);
-}
-
-__device__ bool
-ir_top_left(int ax, int ay, int bx, int by)
-{
-   return by < ay || (by == ay && bx > ax);
-}
-
-__device__ bool
-ir_edge_covers(long long edge, int ax, int ay, int bx, int by)
-{
-   return edge > 0 || (edge == 0 && ir_top_left(ax, ay, bx, by));
-}
+/* Keep intermediate rounding stable across setup/raster kernel boundaries. */
+#pragma clang fp contract(off)
 
 __device__ bool
 ir_depth_compare(float a, float b, unsigned func)
@@ -285,7 +130,7 @@ ir_state_valid(const ir_raster_state &state)
 }
 
 extern "C" __global__ void
-ir_raster_kernel(const float4 *vertices, const unsigned *indices,
+ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
                  const unsigned char *const *ubos,
                  const ir_shader_resources *resources, unsigned char *color,
                  unsigned char *depth, ir_raster_state state, unsigned *error)
@@ -350,78 +195,21 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
    bool depth_dirty = false;
 
    for (unsigned t = 0; t < state.triangle_count; t++) {
-      size_t first = (size_t)t * 3;
-      unsigned ids[3] = { indices[first], indices[first + 1],
-                          indices[first + 2] };
-      if (ids[0] >= state.vertex_count || ids[1] >= state.vertex_count ||
-          ids[2] >= state.vertex_count) {
-         atomicOr(error, IR_RASTER_ERROR_INDEX);
-         continue;
-      }
-
-      unsigned provoking = ids[state.flatshade_first ? 0 : 2];
-      float4 original[3];
-      for (unsigned j = 0; j < 3; j++)
-         original[j] = vertices[(size_t)ids[j] * 64 + state.position_slot];
-
-      ir_clip_vertex polygon[9];
-      unsigned count = ir_clip_triangle(original, polygon, state, error);
-      for (unsigned k = 1; k + 1 < count; k++) {
-         ir_clip_vertex v[3] = {polygon[0], polygon[k], polygon[k + 1]};
-         float4 p[3] = {v[0].position, v[1].position, v[2].position};
-         float sx[3], sy[3], sz[3], iw[3];
-         int ix[3], iy[3];
-         bool out_of_range = false;
-         for (unsigned j = 0; j < 3; j++) {
-            iw[j] = 1.f / p[j].w;
-            sx[j] = p[j].x * iw[j] * state.viewport_scale[0] +
-                    state.viewport_translate[0];
-            sy[j] = p[j].y * iw[j] * state.viewport_scale[1] +
-                    state.viewport_translate[1];
-            sz[j] = p[j].z * iw[j] * state.viewport_scale[2] +
-                    state.viewport_translate[2];
-            if (!isfinite(iw[j]) || !isfinite(sx[j]) ||
-                !isfinite(sy[j]) || !isfinite(sz[j]) ||
-                fabsf(sx[j]) > 1048576.f || fabsf(sy[j]) > 1048576.f) {
-               out_of_range = true;
-               break;
-            }
-            ix[j] = __float2int_rn(sx[j] * 256.f);
-            iy[j] = __float2int_rn(sy[j] * 256.f);
-         }
-         if (out_of_range) {
-            atomicOr(error, IR_RASTER_ERROR_RANGE);
-            continue;
-         }
-
-         long long area = ir_edge(ix[0], iy[0], ix[1], iy[1], ix[2], iy[2]);
-         if (!area)
-            continue;
-
-         bool front = (area > 0) == (state.front_ccw != 0);
-         if ((front && (state.cull_face & 1)) ||
-             (!front && (state.cull_face & 2)))
-            continue;
-
-         if (area < 0) {
-            ir_swap(v[1], v[2]);
-            ir_swap(ix[1], ix[2]);
-            ir_swap(iy[1], iy[2]);
-            ir_swap(sx[1], sx[2]);
-            ir_swap(sy[1], sy[2]);
-            ir_swap(sz[1], sz[2]);
-            ir_swap(iw[1], iw[2]);
-         }
-
+      const ir_primitive &primitive = primitives[t];
+      const unsigned *ids = primitive.ids;
+      unsigned provoking = primitive.provoking;
+      for (unsigned k = 0; k < primitive.count; k++) {
+         const ir_setup_triangle &tri = primitive.triangles[k];
+         const float *sx = tri.sx, *sy = tri.sy, *sz = tri.sz, *iw = tri.iw;
          int px = x * 256 + 128;
          int py = y * 256 + 128;
-         long long e0 = ir_edge(ix[1], iy[1], ix[2], iy[2], px, py);
-         long long e1 = ir_edge(ix[2], iy[2], ix[0], iy[0], px, py);
-         long long e2 = ir_edge(ix[0], iy[0], ix[1], iy[1], px, py);
-         bool covered = live &&
-            ir_edge_covers(e0, ix[1], iy[1], ix[2], iy[2]) &&
-            ir_edge_covers(e1, ix[2], iy[2], ix[0], iy[0]) &&
-            ir_edge_covers(e2, ix[0], iy[0], ix[1], iy[1]);
+         bool covered = live;
+         for (unsigned j = 0; j < 3; j++) {
+            const ir_setup_edge &edge = tri.edges[j];
+            long long value = (long long)edge.x * px +
+                              (long long)edge.y * py + edge.constant;
+            covered &= value > 0 || (value == 0 && (tri.top_left & (1u << j)));
+         }
          if (state.needs_quads) {
             if (!(__ballot(covered) & quad))
                continue;
@@ -431,10 +219,7 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
 
          float fx = x + .5f;
          float fy = y + .5f;
-         float denom = (sx[1] - sx[0]) * (sy[2] - sy[0]) -
-                       (sy[1] - sy[0]) * (sx[2] - sx[0]);
-         if (denom == 0.f)
-            continue;
+         float denom = tri.denom;
 
          float b0 =
              ((sx[2] - sx[1]) * (fy - sy[1]) - (sy[2] - sy[1]) * (fx - sx[1])) /
@@ -457,12 +242,12 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
             continue;
          }
          float3 weight = make_float3(
-            b0 * iw[0] * v[0].weight.x + b1 * iw[1] * v[1].weight.x +
-            b2 * iw[2] * v[2].weight.x,
-            b0 * iw[0] * v[0].weight.y + b1 * iw[1] * v[1].weight.y +
-            b2 * iw[2] * v[2].weight.y,
-            b0 * iw[0] * v[0].weight.z + b1 * iw[1] * v[1].weight.z +
-            b2 * iw[2] * v[2].weight.z);
+            b0 * iw[0] * tri.weight[0][0] + b1 * iw[1] * tri.weight[1][0] +
+            b2 * iw[2] * tri.weight[2][0],
+            b0 * iw[0] * tri.weight[0][1] + b1 * iw[1] * tri.weight[1][1] +
+            b2 * iw[2] * tri.weight[2][1],
+            b0 * iw[0] * tri.weight[0][2] + b1 * iw[1] * tri.weight[1][2] +
+            b2 * iw[2] * tri.weight[2][2]);
          float4 input[64] = {};
          float4 output[64] = {};
          for (unsigned slot = 0; slot < 64; slot++) {
@@ -486,9 +271,9 @@ ir_raster_kernel(const float4 *vertices, const unsigned *indices,
                /* Screen-linear clipping weights are homogeneous weights times
                 * the original w divided by the generated vertex w.
                 */
-               w0 *= original[0].w;
-               w1 *= original[1].w;
-               w2 *= original[2].w;
+               w0 *= primitive.original_w[0];
+               w1 *= primitive.original_w[1];
+               w2 *= primitive.original_w[2];
             }
             input[slot] = make_float4(
                 a.x * w0 + b.x * w1 + c.x * w2, a.y * w0 + b.y * w1 + c.y * w2,

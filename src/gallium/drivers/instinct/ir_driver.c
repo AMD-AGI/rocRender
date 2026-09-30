@@ -13,6 +13,7 @@
 #include "ir_raster.h"
 #include "ir_raster_header.h"
 #include "ir_raster_source.h"
+#include "ir_setup_source.h"
 #include "ir_texture.h"
 #include "ir_texture_header.h"
 #include "ir_texture_source.h"
@@ -150,6 +151,7 @@ struct ir_draw {
    void *dev_vertex_state;
    void *dev_user_indices;
    void *dev_outputs;
+   void *dev_primitives;
    void *dev_error;
 };
 
@@ -1140,16 +1142,19 @@ ir_get_program(struct ir_context *ctx)
    len = strlen(ctx->vs->source) + strlen(ctx->fs->source) +
          strlen(ir_texture_header) + strlen(ir_texture_source) +
          strlen(ir_vertex_header) + strlen(ir_vertex_source) +
-         strlen(ir_raster_header) + strlen(ir_raster_source) + 256;
+         strlen(ir_raster_header) + strlen(ir_setup_source) +
+         strlen(ir_raster_source) + 256;
    source = malloc(len);
    if (!source)
       ir_reject("module allocation");
    snprintf(source, len,
             "%s\n%s\n%s\n#line 1 \"ir_texture.hip\"\n%s\n%s\n%s\n"
             "#line 1 \"ir_vertex.hip\"\n%s\n"
+            "#line 1 \"ir_setup.hip\"\n%s\n"
             "#line 1 \"ir_raster.hip\"\n%s",
             ir_raster_header, ir_texture_header, ir_vertex_header, ir_texture_source,
-            ctx->vs->source, ctx->fs->source, ir_vertex_source, ir_raster_source);
+            ctx->vs->source, ctx->fs->source, ir_vertex_source,
+            ir_setup_source, ir_raster_source);
 
    program = CALLOC_STRUCT(ir_program);
    if (!program)
@@ -1583,6 +1588,7 @@ ir_draw_fini(struct pipe_context *pipe, struct ir_draw *d)
    ir_hip_free(hip, d->dev_vertex_state);
    ir_hip_free(hip, d->dev_user_indices);
    ir_hip_free(hip, d->dev_outputs);
+   ir_hip_free(hip, d->dev_primitives);
    ir_hip_free(hip, d->dev_error);
    free(d->indices);
 }
@@ -1635,6 +1641,12 @@ ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
    d.dev_outputs = ir_hip_alloc(hip, (size_t)d.vertex_count * IR_MAX_SLOTS * 16);
    if (!d.dev_outputs)
       ir_reject("draw output allocation");
+   if (num_triangles > SIZE_MAX / sizeof(struct ir_primitive))
+      ir_reject("setup allocation overflow");
+   d.dev_primitives = ir_hip_alloc(hip, (size_t)num_triangles *
+                                       sizeof(struct ir_primitive));
+   if (!d.dev_primitives)
+      ir_reject("setup allocation");
    d.dev_error = ir_upload(pipe, &error, sizeof(error));
 
    ir_fill_raster_state(ctx, &state, &color, &depth);
@@ -1652,8 +1664,16 @@ ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
                          vs_args))
          ir_reject("vertex launch");
 
+      void *setup_args[] = {
+         &d.dev_outputs, &d.dev_indices, &d.dev_primitives, &state, &d.dev_error,
+      };
+      if (!ir_hip_launch(module, "ir_setup_kernel",
+                         (num_triangles + 255) / 256, 1, 1, 256, 1, 1, 0,
+                         setup_args))
+         ir_reject("setup launch");
+
       void *fs_args[] = {
-         &d.dev_outputs, &d.dev_indices, &d.dev_ubos[IR_STAGE_FRAGMENT],
+         &d.dev_outputs, &d.dev_primitives, &d.dev_ubos[IR_STAGE_FRAGMENT],
          &d.dev_resources[IR_STAGE_FRAGMENT], &color, &depth, &state, &d.dev_error,
       };
       if (!ir_hip_launch(module, "ir_raster_kernel",

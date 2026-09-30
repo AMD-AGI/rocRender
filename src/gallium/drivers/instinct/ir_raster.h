@@ -42,14 +42,36 @@ struct ir_raster_state {
    unsigned interpolation[IR_RASTER_SLOTS];
 };
 
+/* Fixed slots preserve primitive/fan order without atomics or compaction. */
+#define IR_SETUP_MAX_TRIANGLES 7
+
+struct ir_setup_edge {
+   long long constant;
+   int x, y;
+};
+
+struct ir_setup_triangle {
+   float sx[3], sy[3], sz[3], iw[3];
+   float weight[3][3], denom;
+   struct ir_setup_edge edges[3];
+   unsigned top_left;
+};
+
+struct ir_primitive {
+   unsigned ids[3], provoking;
+   float original_w[3];
+   unsigned count;
+   struct ir_setup_triangle triangles[IR_SETUP_MAX_TRIANGLES];
+};
+
 /* Shared verbatim with HIP source; float4/builtins come from hipRTC.
  *
  * ir_vertex_kernel(vertex_state, outputs, ubos, resources, instance, error)
  * outputs: float4[vertex_count][IR_RASTER_SLOTS].
  *
- * ir_raster_kernel(outputs, uint32_indices, ubos, resources, color, depth,
+ * ir_raster_kernel(outputs, primitives, ubos, resources, color, depth,
  *                  state, error)
- * indices: triangle_count*3 dense indices into outputs. color/depth may be
+ * primitives: triangle_count ordered setup records. color/depth may be
  * NULL when their attachment is absent. error: zeroed device uint32, checked
  * after completion. Launch raster with grid ceil(width/16),ceil(height/16),
  * block256.
