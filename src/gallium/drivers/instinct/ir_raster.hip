@@ -227,11 +227,10 @@ ir_state_valid(const ir_raster_state &state)
 }
 
 extern "C" __global__ void
-ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
-                 ir_bins bins,
-                 const unsigned char *const *ubos,
-                 const ir_shader_resources *resources, unsigned char *color,
-                 unsigned char *depth, ir_raster_state state, unsigned *error)
+ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
+                 const ir_epoch_command *commands, const ir_primitive *primitives,
+                 ir_bins bins, unsigned char *color, unsigned char *depth,
+                 ir_raster_state state, unsigned *error)
 {
    unsigned x = blockIdx.x * 16 + threadIdx.x % 16;
    unsigned y = blockIdx.y * 16 + threadIdx.x / 16;
@@ -242,38 +241,6 @@ ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
    if (!ir_state_valid(state)) {
       atomicOr(error, IR_RASTER_ERROR_STATE);
       return;
-   }
-
-   if (state.scissor_enable &&
-       (x < state.scissor_minx || y < state.scissor_miny ||
-        x >= state.scissor_maxx || y >= state.scissor_maxy))
-      live = false;
-
-   if (state.width > 32768 || state.height > 32768) {
-      atomicOr(error, IR_RASTER_ERROR_RANGE);
-      return;
-   }
-
-   /* llvmpipe replaces XY clipping with a viewport scissor for its no-depth
-    * guard band.  Preserve its half-pixel rounding, including negative y scale.
-    */
-   if (!state.depth_format && !state.stencil_bytes) {
-      float half_height = fabsf(state.viewport_scale[1]);
-      float x0 = state.viewport_translate[0] - state.viewport_scale[0];
-      float y0 = state.viewport_translate[1] - half_height;
-      float bounds[4] = {x0 + .499f, y0 + .499f,
-                        state.viewport_scale[0] * 2.f + x0 - .501f,
-                        half_height * 2.f + y0 - .501f};
-      for (unsigned i = 0; i < 4; i++) {
-         if (!isfinite(bounds[i])) {
-            atomicOr(error, IR_RASTER_ERROR_RANGE);
-            return;
-         }
-         bounds[i] = fminf(fmaxf(bounds[i], -1048576.f), 1048576.f);
-      }
-      if ((int)x < (int)bounds[0] || (int)y < (int)bounds[1] ||
-          (int)x > (int)bounds[2] || (int)y > (int)bounds[3])
-         live = false;
    }
 
    bool color16 = state.color_format == IR_COLOR_B5G6R5;
@@ -294,8 +261,6 @@ ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
    }
    unsigned dst_stencil = stencil_ptr ? *stencil_ptr : 0;
    bool stencil_dirty = false;
-   bool late_tests = state.needs_quads || state.depth_output ||
-                     state.alpha_enable || (stencil_ptr && state.stencil_enable);
 
    unsigned dst = color_ptr ? (color16 ? *(const unsigned short *)color_ptr :
                                        *(const unsigned *)color_ptr) : 0;
@@ -322,6 +287,81 @@ ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
       if (!ir_bin_contains(bins.bounds[t - bins.first], blockIdx.x, blockIdx.y))
          continue;
       const ir_primitive &primitive = primitives[t];
+      const ir_epoch_command &cmd = commands[primitive.command];
+      if (cmd.clear) {
+         const ir_epoch_clear &c = cmd.c;
+         if (live && x >= c.x && x - c.x < c.width &&
+             y >= c.y && y - c.y < c.height) {
+            alignas(8) unsigned char value[8] = {};
+            if (!c.depth) {
+               for (unsigned b = 0; b < c.bytes; b++)
+                  value[b] = dst >> (8 * b);
+            } else {
+               if (depth_ptr)
+                  ir_store_depth(value, state.depth_format, dst_z);
+               if (stencil_ptr)
+                  value[state.stencil_bytes == 4 ? 3 : state.stencil_bytes == 8 ? 4 : 0] = dst_stencil;
+            }
+            for (unsigned b = 0; b < c.bytes; b++)
+               value[b] = (value[b] & ~c.mask[b]) | (c.value[b] & c.mask[b]);
+            if (!c.depth) {
+               dst = 0;
+               for (unsigned b = 0; b < c.bytes; b++)
+                  dst |= (unsigned)value[b] << (8 * b);
+               color_dirty = true;
+            } else {
+               if (depth_ptr) {
+                  dst_z = ir_load_depth(value, state.depth_format);
+                  depth_dirty = true;
+               }
+               if (stencil_ptr) {
+                  dst_stencil = value[state.stencil_bytes == 4 ? 3 : state.stencil_bytes == 8 ? 4 : 0];
+                  stencil_dirty = true;
+               }
+            }
+         }
+         continue;
+      }
+      state = cmd.state;
+      const float4 *vertices = (const float4 *)(scratch + cmd.output);
+      const unsigned char *const *ubos = (const unsigned char *const *)(arena + cmd.ubos[1]);
+      const ir_shader_resources *resources = cmd.resources[1] ?
+         (const ir_shader_resources *)(arena + cmd.resources[1]) : nullptr;
+      bool draw_live = live;
+      if (state.scissor_enable &&
+          (x < state.scissor_minx || y < state.scissor_miny ||
+           x >= state.scissor_maxx || y >= state.scissor_maxy))
+         draw_live = false;
+
+      if (state.width > 32768 || state.height > 32768) {
+         atomicOr(error, IR_RASTER_ERROR_RANGE);
+         return;
+      }
+
+      /* llvmpipe replaces XY clipping with a viewport scissor for its no-depth
+       * guard band.  Preserve its half-pixel rounding, including negative y scale.
+       */
+      if (!state.depth_format && !state.stencil_bytes) {
+         float half_height = fabsf(state.viewport_scale[1]);
+         float x0 = state.viewport_translate[0] - state.viewport_scale[0];
+         float y0 = state.viewport_translate[1] - half_height;
+         float bounds[4] = {x0 + .499f, y0 + .499f,
+                           state.viewport_scale[0] * 2.f + x0 - .501f,
+                           half_height * 2.f + y0 - .501f};
+         for (unsigned i = 0; i < 4; i++) {
+            if (!isfinite(bounds[i])) {
+               atomicOr(error, IR_RASTER_ERROR_RANGE);
+               return;
+            }
+            bounds[i] = fminf(fmaxf(bounds[i], -1048576.f), 1048576.f);
+         }
+         if ((int)x < (int)bounds[0] || (int)y < (int)bounds[1] ||
+             (int)x > (int)bounds[2] || (int)y > (int)bounds[3])
+            draw_live = false;
+      }
+
+      bool late_tests = state.needs_quads || state.depth_output ||
+                        state.alpha_enable || (stencil_ptr && state.stencil_enable);
       const unsigned *ids = primitive.ids;
       unsigned provoking = primitive.provoking;
       for (unsigned k = 0; k < primitive.count; k++) {
@@ -329,7 +369,7 @@ ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
          const float *sx = tri.sx, *sy = tri.sy, *sz = tri.sz, *iw = tri.iw;
          int px = x * 256 + 128;
          int py = y * 256 + 128;
-         bool covered = live;
+         bool covered = draw_live;
          for (unsigned j = 0; j < 3; j++) {
             const ir_setup_edge &edge = tri.edges[j];
             long long value = (long long)edge.x * px +
@@ -409,7 +449,7 @@ ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
          input[state.face_slot].x = __uint_as_float((tri.top_left & 8u) ? ~0u : 0u);
 
          /* Helpers execute the same primitive but never commit outputs. */
-         bool keep = ir_fs(input, output, ubos, resources, ir_draw_id{}, !covered);
+         bool keep = ir_run_fs(cmd.fs, input, output, ubos, resources, ir_draw_id{}, !covered);
          if (!covered || !keep)
             continue;
 

@@ -14,6 +14,8 @@
 #include "ir_raster_header.h"
 #include "ir_raster_source.h"
 #include "ir_setup_source.h"
+#include "ir_epoch.h"
+#include "ir_epoch_header.h"
 #include "ir_bin.h"
 #include "ir_bin_header.h"
 #include "ir_bin_source.h"
@@ -31,6 +33,7 @@
 #include "util/format/u_format.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
+#include "util/mesa-blake3.h"
 #include "util/simple_mtx.h"
 #include "util/u_call_once.h"
 #include "util/u_dynarray.h"
@@ -87,12 +90,15 @@ struct ir_frame {
    void *host, *device, *scratch;
    size_t capacity, scratch_capacity, scratch_bytes;
    struct pipe_fence_handle *fence;
+   struct ir_hip_module *module;
+   unsigned char module_key[BLAKE3_OUT_LEN];
 };
 
 struct ir_shader {
    unsigned refs;
    nir_shader *nir;
    char *source;
+   char name[BLAKE3_HEX_LEN + 8];
    unsigned input_slot[IR_MAX_SLOTS];
    uint64_t inputs;
    struct ir_nir_resources resources;
@@ -108,7 +114,6 @@ struct ir_program {
    unsigned refs;
    struct ir_shader *vs;
    struct ir_shader *fs;
-   struct ir_hip_module *module;
    struct ir_program *next;
 };
 
@@ -164,9 +169,8 @@ struct ir_draw {
    unsigned vertex_state, indices;
    unsigned ubos[IR_NUM_STAGES], resources[IR_NUM_STAGES];
    unsigned instances;
-   size_t primitive_offset;
-   struct ir_bins bins;
-   size_t bin_offsets[6];
+   unsigned read_start, read_end;
+   struct pipe_resource *color_resource, *depth_resource;
 };
 
 struct ir_command {
@@ -564,12 +568,333 @@ ir_finish_clears(struct ir_frame *frame)
    util_dynarray_clear(&frame->clears);
 }
 
+struct ir_epoch {
+   struct ir_draw *target;
+   struct ir_command *clear;
+   unsigned commands, vertex_work, setup_work;
+   unsigned vertex_groups, setup_groups, primitives;
+   size_t primitive_offset, bin_offsets[6];
+   struct ir_bins bins;
+};
+
+static void
+ir_source_append(struct util_dynarray *source, const char *text)
+{
+   size_t bytes = strlen(text);
+   void *dst = util_dynarray_grow_bytes(source, bytes, 1);
+   if (!dst)
+      ir_reject("frame module source allocation");
+   memcpy(dst, text, bytes);
+}
+
+static int
+ir_variant_compare(const void *a, const void *b)
+{
+   return strcmp((*(struct ir_shader *const *)a)->name,
+                 (*(struct ir_shader *const *)b)->name);
+}
+
+static unsigned
+ir_variant_id(struct util_dynarray *variants, struct ir_shader *shader)
+{
+   unsigned n = util_dynarray_num_elements(variants, struct ir_shader *);
+   for (unsigned i = 0; i < n; i++) {
+      struct ir_shader *v = *util_dynarray_element(variants, struct ir_shader *, i);
+      if (!strcmp(v->name, shader->name))
+         return i;
+   }
+   ir_reject("missing frame variant");
+}
+
+static void
+ir_frame_module(struct ir_context *ctx, struct ir_frame *frame,
+                struct util_dynarray *variants)
+{
+   util_dynarray_foreach(&frame->commands, struct ir_command, cmd) {
+      if (!cmd->draw)
+         continue;
+      struct ir_shader *shaders[] = {cmd->d.program->vs, cmd->d.program->fs};
+      for (unsigned s = 0; s < 2; s++) {
+         struct ir_shader **v = util_dynarray_grow(variants, struct ir_shader *, 1);
+         if (!v)
+            ir_reject("frame variants");
+         *v = shaders[s];
+      }
+   }
+   unsigned n = util_dynarray_num_elements(variants, struct ir_shader *);
+   qsort(variants->data, n, sizeof(struct ir_shader *), ir_variant_compare);
+   unsigned count = 0;
+   for (unsigned i = 0; i < n; i++) {
+      struct ir_shader *v = *util_dynarray_element(variants, struct ir_shader *, i);
+      if (!count || strcmp(v->name,
+            (*util_dynarray_element(variants, struct ir_shader *, count - 1))->name))
+         *util_dynarray_element(variants, struct ir_shader *, count++) = v;
+   }
+   variants->size = count * sizeof(struct ir_shader *);
+   if (!count)
+      return;
+   blake3_hasher hash;
+   unsigned char key[BLAKE3_OUT_LEN];
+   _mesa_blake3_init(&hash);
+   util_dynarray_foreach(variants, struct ir_shader *, v)
+      _mesa_blake3_update(&hash, (*v)->name, strlen((*v)->name) + 1);
+   _mesa_blake3_final(&hash, key);
+   if (frame->module && !memcmp(key, frame->module_key, sizeof(key)))
+      return;
+
+   struct util_dynarray source = UTIL_DYNARRAY_INIT;
+   ir_source_append(&source, ir_raster_header);
+   ir_source_append(&source, ir_epoch_header);
+   ir_source_append(&source, ir_bin_header);
+   ir_source_append(&source, ir_texture_header);
+   ir_source_append(&source, ir_vertex_header);
+   ir_source_append(&source, ir_texture_source);
+   util_dynarray_foreach(variants, struct ir_shader *, v)
+      ir_source_append(&source, (*v)->source);
+   for (unsigned s = 0; s < 2; s++) {
+      ir_source_append(&source, s ?
+         "\n__device__ bool ir_run_fs(" : "\n__device__ bool ir_run_vs(");
+      ir_source_append(&source,
+         "unsigned variant, const float4 *input, float4 *output, "
+         "const unsigned char *const *ubos, const ir_shader_resources *resources, "
+         "ir_draw_id ids, bool helper) { switch (variant) {\n");
+      for (unsigned i = 0; i < count; i++) {
+         struct ir_shader *v = *util_dynarray_element(variants, struct ir_shader *, i);
+         if (v->nir->info.stage != (s ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX))
+            continue;
+         char call[256];
+         snprintf(call, sizeof(call),
+                  "case %u: return %s(input, output, ubos, resources, ids, helper);\n",
+                  i, v->name);
+         ir_source_append(&source, call);
+      }
+      ir_source_append(&source, "default: return false; } }\n");
+   }
+   ir_source_append(&source, ir_vertex_source);
+   ir_source_append(&source, ir_setup_source);
+   ir_source_append(&source, ir_bin_source);
+   ir_source_append(&source, ir_raster_source);
+   {
+      char *zero = util_dynarray_grow(&source, char, 1);
+      if (!zero)
+         ir_reject("frame source terminator");
+      *zero = 0;
+      char *error = NULL;
+      struct ir_hip_module *module = ir_hip_compile(ir_device(&ctx->base), source.data, &error);
+      if (!module) {
+         fprintf(stderr, "instinct frame module: %s\n", error ? error : "unknown failure");
+         free(error);
+         ir_reject("frame module compilation");
+      }
+      ir_hip_module_destroy_complete(frame->module);
+      frame->module = module;
+      memcpy(frame->module_key, key, sizeof(key));
+   }
+   util_dynarray_fini(&source);
+}
+
+static bool
+ir_epoch_target_equal(const struct ir_draw *a, const struct ir_draw *b)
+{
+   return a->color == b->color && a->depth == b->depth &&
+          a->state.width == b->state.width && a->state.height == b->state.height &&
+          a->state.color_format == b->state.color_format &&
+          a->state.color_stride == b->state.color_stride &&
+          a->state.depth_format == b->state.depth_format &&
+          a->state.depth_stride == b->state.depth_stride &&
+          a->state.stencil_bytes == b->state.stencil_bytes;
+}
+
+static bool
+ir_epoch_dependency(struct ir_frame *frame, const struct ir_draw *target,
+                    const struct ir_draw *draw)
+{
+   for (unsigned i = draw->read_start; i < draw->read_end; i++) {
+      struct pipe_resource *res =
+         *util_dynarray_element(&frame->resources, struct pipe_resource *, i);
+      if (res == target->color_resource || res == target->depth_resource)
+         return true;
+   }
+   return false;
+}
+
+static bool
+ir_epoch_clear_compatible(struct ir_frame *frame, struct ir_command *clear,
+                          const struct ir_draw *target)
+{
+   const struct ir_hip_clear_record *records =
+      (const void *)((const uint8_t *)frame->upload.data + clear->clear.offset);
+   for (unsigned i = 0; i < clear->clear.batch.commands; i++) {
+      const struct ir_hip_clear_record *c = &records[clear->clear.batch.resources + i];
+      const struct ir_hip_clear_record *r = &records[c->resource];
+      bool depth = r->dst == (uintptr_t)target->depth;
+      unsigned bytes = depth ?
+         (target->state.stencil_bytes ? target->state.stencil_bytes :
+          target->state.depth_format == IR_RASTER_DEPTH_Z16 ? 2 : 4) :
+         (target->state.color_format == IR_COLOR_B5G6R5 ? 2 : 4);
+      if (r->element_bytes != bytes)
+         return false;
+      if ((!depth && r->dst != (uintptr_t)target->color) || c->z || c->depth != 1 ||
+          c->x > target->state.width || c->width > target->state.width - c->x ||
+          c->y > target->state.height || c->height > target->state.height - c->y ||
+          r->element_bytes > 8 ||
+          r->row_stride != (depth ? target->state.depth_stride : target->state.color_stride))
+         return false;
+   }
+   return true;
+}
+
+static size_t
+ir_scratch_alloc(size_t *size, size_t bytes)
+{
+   if (*size > SIZE_MAX - 255 || bytes > SIZE_MAX - align64(*size, 256))
+      ir_reject("epoch scratch overflow");
+   size_t offset = align64(*size, 256);
+   *size = offset + bytes;
+   return offset;
+}
+
+static void
+ir_epoch_append_command(struct util_dynarray *commands,
+                        const struct ir_epoch_command *command)
+{
+   struct ir_epoch_command *c = util_dynarray_grow(commands, struct ir_epoch_command, 1);
+   if (!c)
+      ir_reject("epoch command allocation");
+   *c = *command;
+}
+
+static void
+ir_epoch_work_append(struct util_dynarray *work, unsigned command, unsigned count)
+{
+   for (unsigned first = 0; first < count;) {
+      struct ir_epoch_work *w = util_dynarray_grow(work, struct ir_epoch_work, 1);
+      if (!w)
+         ir_reject("epoch work allocation");
+      *w = (struct ir_epoch_work){command, first};
+      first += MIN2(count - first, 256);
+   }
+}
+
+static void
+ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
+                  struct util_dynarray *variants)
+{
+   unsigned total = util_dynarray_num_elements(&frame->commands, struct ir_command);
+   for (unsigned first = 0; first < total;) {
+      struct ir_command *head = util_dynarray_element(&frame->commands, struct ir_command, first);
+      struct ir_draw *target = head->draw ? &head->d : NULL;
+      if (!target && first + 1 < total) {
+         struct ir_command *next = util_dynarray_element(&frame->commands, struct ir_command, first + 1);
+         if (next->draw && ir_epoch_clear_compatible(frame, head, &next->d) &&
+             !ir_epoch_dependency(frame, &next->d, &next->d))
+            target = &next->d;
+      }
+      struct ir_epoch *epoch = util_dynarray_grow(epochs, struct ir_epoch, 1);
+      if (!epoch)
+         ir_reject("epoch allocation");
+      *epoch = (struct ir_epoch){.target = target};
+      if (!target) {
+         epoch->clear = head;
+         first++;
+         continue;
+      }
+      struct util_dynarray commands = UTIL_DYNARRAY_INIT;
+      struct util_dynarray vertex_work = UTIL_DYNARRAY_INIT;
+      struct util_dynarray setup_work = UTIL_DYNARRAY_INIT;
+      size_t scratch = 0;
+      unsigned end = first;
+      for (; end < total; end++) {
+         struct ir_command *cmd = util_dynarray_element(&frame->commands, struct ir_command, end);
+         if (cmd->draw) {
+            struct ir_draw *d = &cmd->d;
+            if (!ir_epoch_target_equal(target, d) ||
+                (end != first && ir_epoch_dependency(frame, target, d)))
+               break;
+            for (unsigned instance = 0; instance < d->instances; instance++) {
+               if (d->state.triangle_count > UINT_MAX - epoch->primitives)
+                  ir_reject("epoch primitive count");
+               unsigned index = util_dynarray_num_elements(&commands, struct ir_epoch_command);
+               struct ir_epoch_command c = {
+                  .state = d->state, .vertex_state = d->vertex_state, .indices = d->indices,
+                  .ubos = {d->ubos[0], d->ubos[1]},
+                  .resources = {d->resources[0], d->resources[1]},
+                  .vs = ir_variant_id(variants, d->program->vs),
+                  .fs = ir_variant_id(variants, d->program->fs),
+                  .instance = instance, .first = epoch->primitives,
+                  .count = d->state.triangle_count,
+                  .output = ir_scratch_alloc(&scratch,
+                     (size_t)d->state.vertex_count * IR_MAX_SLOTS * 16),
+               };
+               epoch->primitives += c.count;
+               ir_epoch_append_command(&commands, &c);
+               ir_epoch_work_append(&vertex_work, index, d->state.vertex_count);
+               ir_epoch_work_append(&setup_work, index, c.count);
+            }
+         } else {
+            if (!ir_epoch_clear_compatible(frame, cmd, target))
+               break;
+            const struct ir_hip_clear_record *records =
+               (const void *)((const uint8_t *)frame->upload.data + cmd->clear.offset);
+            for (unsigned i = 0; i < cmd->clear.batch.commands; i++) {
+               const struct ir_hip_clear_record *c = &records[cmd->clear.batch.resources + i];
+               const struct ir_hip_clear_record *r = &records[c->resource];
+               unsigned index = util_dynarray_num_elements(&commands, struct ir_epoch_command);
+               if (epoch->primitives == UINT_MAX)
+                  ir_reject("epoch clear count");
+               struct ir_epoch_command command = {
+                  .state = target->state, .first = epoch->primitives++, .count = 1,
+                  .clear = true,
+                  .c = {.x = c->x, .y = c->y, .width = c->width, .height = c->height,
+                        .bytes = r->element_bytes, .depth = r->dst == (uintptr_t)target->depth},
+               };
+               memcpy(command.c.value, c->value, sizeof(command.c.value));
+               memcpy(command.c.mask, c->mask, sizeof(command.c.mask));
+               ir_epoch_append_command(&commands, &command);
+               ir_epoch_work_append(&setup_work, index, 1);
+            }
+         }
+      }
+      epoch->commands = ir_frame_alloc(frame, commands.data, commands.size);
+      epoch->vertex_groups = util_dynarray_num_elements(&vertex_work, struct ir_epoch_work);
+      epoch->setup_groups = util_dynarray_num_elements(&setup_work, struct ir_epoch_work);
+      epoch->vertex_work = ir_frame_alloc(frame, vertex_work.data, vertex_work.size);
+      epoch->setup_work = ir_frame_alloc(frame, setup_work.data, setup_work.size);
+      epoch->primitive_offset = ir_scratch_alloc(&scratch,
+         (size_t)epoch->primitives * sizeof(struct ir_primitive));
+      struct ir_bins *bins = &epoch->bins;
+      bins->count = MIN2(epoch->primitives, IR_BIN_BATCH);
+      bins->chunks = DIV_ROUND_UP(bins->count, IR_BIN_CHUNK);
+      bins->tiles_x = DIV_ROUND_UP(target->state.width, 16);
+      bins->tiles_y = DIV_ROUND_UP(target->state.height, 16);
+      bins->regions_x = DIV_ROUND_UP(bins->tiles_x, 8);
+      bins->regions_y = DIV_ROUND_UP(bins->tiles_y, 8);
+      size_t regions = (size_t)bins->regions_x * bins->regions_y;
+      size_t tiles = (size_t)bins->tiles_x * bins->tiles_y;
+      size_t histogram = (regions + 1) * bins->chunks;
+      size_t sizes[] = {
+         bins->count * sizeof(*bins->bounds), histogram * sizeof(*bins->counts),
+         (histogram + 1) * sizeof(*bins->offsets), (tiles + 1) * sizeof(*bins->tiles),
+         (size_t)bins->count * (IR_BIN_MAX_REGIONS + 1) * sizeof(*bins->coarse),
+         (size_t)bins->count * MIN2(tiles, IR_BIN_MAX_REGIONS * 64u) * sizeof(*bins->fine),
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++)
+         epoch->bin_offsets[i] = ir_scratch_alloc(&scratch, sizes[i]);
+      frame->scratch_bytes = MAX2(frame->scratch_bytes, scratch);
+      util_dynarray_fini(&commands);
+      util_dynarray_fini(&vertex_work);
+      util_dynarray_fini(&setup_work);
+      first = end;
+   }
+}
+
 static void
 ir_bins_build(struct ir_hip_module *module, struct ir_bins *bins,
-              void *primitives, void *error, const struct ir_raster_state *state)
+              void *primitives, void *commands, void *error,
+              const struct ir_raster_state *state)
 {
    bool scatter = false, fine = false;
-   void *bounds_args[] = {&primitives, bins, (void *)state};
+   void *bounds_args[] = {&primitives, &commands, bins, (void *)state};
    void *coarse_args[] = {bins, &scatter, &error};
    void *prefix_args[] = {bins, &fine, &error};
    void *fine_args[] = {bins, &scatter, &error};
@@ -610,7 +935,11 @@ ir_submit(struct ir_context *ctx, struct pipe_fence_handle **fence)
    bool pending = !frame->fence && frame->commands.size;
    if (!pending && !fence)
       return;
+   struct util_dynarray epochs = UTIL_DYNARRAY_INIT;
+   struct util_dynarray variants = UTIL_DYNARRAY_INIT;
    if (pending) {
+      ir_frame_module(ctx, frame, &variants);
+      ir_prepare_epochs(frame, &epochs, &variants);
       if (frame->capacity < frame->upload.size) {
          ir_hip_free(hip, frame->device);
          ir_hip_free_pinned(hip, frame->host);
@@ -635,67 +964,52 @@ ir_submit(struct ir_context *ctx, struct pipe_fence_handle **fence)
       if (!ir_hip_copy_h2d_async(hip, frame->device, frame->host, frame->upload.size))
          ir_reject("frame upload");
       void *error = frame->device;
-      util_dynarray_foreach(&frame->commands, struct ir_command, cmd) {
-         if (!cmd->draw) {
-            void *records = (uint8_t *)frame->device + cmd->clear.offset;
-            if (!ir_hip_clear_batch(hip, records, &cmd->clear.batch))
+      util_dynarray_foreach(&epochs, struct ir_epoch, epoch) {
+         if (epoch->clear) {
+            void *records = (uint8_t *)frame->device + epoch->clear->clear.offset;
+            if (!ir_hip_clear_batch(hip, records, &epoch->clear->clear.batch))
                ir_reject("clear submission");
             continue;
          }
-         struct ir_draw *d = &cmd->d;
-         void *vertex_state = (uint8_t *)frame->device + d->vertex_state;
-         void *indices = (uint8_t *)frame->device + d->indices;
-         void *outputs = frame->scratch;
-         void *primitives = (uint8_t *)frame->scratch + d->primitive_offset;
-         struct ir_bins bins = d->bins;
-         bins.bounds = (void *)((uint8_t *)frame->scratch + d->bin_offsets[0]);
-         bins.counts = (void *)((uint8_t *)frame->scratch + d->bin_offsets[1]);
-         bins.offsets = (void *)((uint8_t *)frame->scratch + d->bin_offsets[2]);
-         bins.tiles = (void *)((uint8_t *)frame->scratch + d->bin_offsets[3]);
-         bins.coarse = (void *)((uint8_t *)frame->scratch + d->bin_offsets[4]);
-         bins.fine = (void *)((uint8_t *)frame->scratch + d->bin_offsets[5]);
-         void *ubos[IR_NUM_STAGES], *resources[IR_NUM_STAGES];
-         for (unsigned s = 0; s < IR_NUM_STAGES; s++) {
-            ubos[s] = (uint8_t *)frame->device + d->ubos[s];
-            resources[s] = d->resources[s] ?
-               (uint8_t *)frame->device + d->resources[s] : NULL;
-         }
-         for (unsigned instance = 0; instance < d->instances; instance++) {
-            void *vs_args[] = {
-               &vertex_state, &outputs, &ubos[IR_STAGE_VERTEX],
-               &resources[IR_STAGE_VERTEX], &instance, &error,
-            };
-            void *setup_args[] = {
-               &outputs, &indices, &primitives, &d->state, &error,
-            };
-            if (!ir_hip_launch(d->program->module, "ir_vertex_kernel",
-                               (d->state.vertex_count + 255) / 256, 1, 1,
-                               256, 1, 1, 0, vs_args) ||
-                !ir_hip_launch(d->program->module, "ir_setup_kernel",
-                               (d->state.triangle_count + 255) / 256, 1, 1,
-                               256, 1, 1, 0, setup_args))
-               ir_reject("draw submission");
-            for (unsigned first = 0; first < d->state.triangle_count;) {
-               bins.first = first;
-               bins.count = MIN2(d->state.triangle_count - first, IR_BIN_BATCH);
-               bins.chunks = DIV_ROUND_UP(bins.count, IR_BIN_CHUNK);
-               ir_bins_build(d->program->module, &bins, primitives, error, &d->state);
-               void *fs_args[] = {
-                  &outputs, &primitives, &bins,
-                  &ubos[IR_STAGE_FRAGMENT], &resources[IR_STAGE_FRAGMENT],
-                  &d->color, &d->depth, &d->state, &error,
-               };
-               if (!ir_hip_launch(d->program->module, "ir_raster_kernel",
-                                  bins.tiles_x, bins.tiles_y, 1,
-                                  256, 1, 1, 0, fs_args))
-                  ir_reject("binned raster submission");
-               first += bins.count;
-            }
+         void *commands = (uint8_t *)frame->device + epoch->commands;
+         void *vertex_work = (uint8_t *)frame->device + epoch->vertex_work;
+         void *setup_work = (uint8_t *)frame->device + epoch->setup_work;
+         void *primitives = (uint8_t *)frame->scratch + epoch->primitive_offset;
+         void *vs_args[] = {&frame->device, &frame->scratch, &commands, &vertex_work, &error};
+         void *setup_args[] = {&frame->device, &frame->scratch, &commands, &setup_work,
+                               &primitives, &error};
+         if (epoch->vertex_groups && !ir_hip_launch(frame->module, "ir_vertex_kernel",
+               epoch->vertex_groups, 1, 1, 256, 1, 1, 0, vs_args))
+            ir_reject("epoch vertex submission");
+         if (!ir_hip_launch(frame->module, "ir_setup_kernel",
+               epoch->setup_groups, 1, 1, 256, 1, 1, 0, setup_args))
+            ir_reject("epoch setup submission");
+         struct ir_bins bins = epoch->bins;
+         bins.bounds = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[0]);
+         bins.counts = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[1]);
+         bins.offsets = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[2]);
+         bins.tiles = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[3]);
+         bins.coarse = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[4]);
+         bins.fine = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[5]);
+         struct ir_draw *target = epoch->target;
+         for (unsigned first = 0; first < epoch->primitives;) {
+            bins.first = first;
+            bins.count = MIN2(epoch->primitives - first, IR_BIN_BATCH);
+            bins.chunks = DIV_ROUND_UP(bins.count, IR_BIN_CHUNK);
+            ir_bins_build(frame->module, &bins, primitives, commands, error, &target->state);
+            void *fs_args[] = {&frame->device, &frame->scratch, &commands, &primitives,
+                              &bins, &target->color, &target->depth, &target->state, &error};
+            if (!ir_hip_launch(frame->module, "ir_raster_kernel", bins.tiles_x,
+                              bins.tiles_y, 1, 256, 1, 1, 0, fs_args))
+               ir_reject("epoch raster submission");
+            first += bins.count;
          }
       }
       if (!ir_hip_copy_d2h_async(hip, frame->host, error, sizeof(uint32_t)))
          ir_reject("frame status submission");
    }
+   util_dynarray_fini(&variants);
+   util_dynarray_fini(&epochs);
    struct pipe_fence_handle *f = CALLOC_STRUCT(pipe_fence_handle);
    if (!f)
       ir_reject("fence allocation");
@@ -1350,7 +1664,6 @@ ir_program_release(struct ir_program *program)
 {
    if (--program->refs)
       return;
-   ir_hip_module_destroy_complete(program->module);
    ir_shader_release(program->vs);
    ir_shader_release(program->fs);
    FREE(program);
@@ -1412,6 +1725,16 @@ ir_shader_emit(struct ir_shader *shader, const char *name, const char *label,
       free(error);
       ir_reject(reject);
    }
+   unsigned char digest[BLAKE3_OUT_LEN];
+   char hex[BLAKE3_HEX_LEN];
+   _mesa_blake3_compute(shader->source, strlen(shader->source), digest);
+   _mesa_blake3_format(hex, digest);
+   snprintf(shader->name, sizeof(shader->name), "%s_%s", name, hex);
+   free(shader->source);
+   shader->source = ir_nir_emit(shader->nir, shader->name, &shader->resources, &error);
+   if (!shader->source)
+      ir_reject("named shader emission");
+
 }
 
 /* Find or build the module for the currently bound shader pair. */
@@ -1419,8 +1742,6 @@ static struct ir_program *
 ir_get_program(struct ir_context *ctx)
 {
    struct ir_program *program;
-   char *source, *error = NULL;
-   size_t len;
 
    if (!ctx->vs || !ctx->fs)
       ir_reject("draw without shaders");
@@ -1432,39 +1753,9 @@ ir_get_program(struct ir_context *ctx)
 
    ir_shader_emit(ctx->vs, "ir_vs", "VS", "vertex shader compilation");
    ir_shader_emit(ctx->fs, "ir_fs", "FS", "fragment shader compilation");
-
-   len = strlen(ctx->vs->source) + strlen(ctx->fs->source) +
-         strlen(ir_texture_header) + strlen(ir_texture_source) +
-         strlen(ir_vertex_header) + strlen(ir_vertex_source) +
-         strlen(ir_raster_header) + strlen(ir_setup_source) +
-         strlen(ir_bin_header) + strlen(ir_bin_source) +
-         strlen(ir_raster_source) + 256;
-   source = malloc(len);
-   if (!source)
-      ir_reject("module allocation");
-   snprintf(source, len,
-            "%s\n%s\n%s\n%s\n#line 1 \"ir_texture.hip\"\n%s\n%s\n%s\n"
-            "#line 1 \"ir_vertex.hip\"\n%s\n"
-            "#line 1 \"ir_setup.hip\"\n%s\n"
-            "#line 1 \"ir_bin.hip\"\n%s\n"
-            "#line 1 \"ir_raster.hip\"\n%s",
-            ir_raster_header, ir_bin_header, ir_texture_header, ir_vertex_header,
-            ir_texture_source,
-            ctx->vs->source, ctx->fs->source, ir_vertex_source,
-            ir_setup_source, ir_bin_source, ir_raster_source);
-
    program = CALLOC_STRUCT(ir_program);
    if (!program)
       ir_reject("program allocation");
-
-   program->module = ir_hip_compile(ir_device(&ctx->base), source, &error);
-   free(source);
-   if (!program->module) {
-      fprintf(stderr, "instinct hipRTC: %s\n", error ? error : "out of memory");
-      free(error);
-      ir_reject("frame module compilation");
-   }
-   free(error);
 
    program->refs = 1;
    ctx->vs->refs++;
@@ -1974,6 +2265,7 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
    d->program = program;
    program->refs++;
    d->instances = info->instance_count;
+   d->read_start = util_dynarray_num_elements(&frame->resources, struct pipe_resource *);
    d->indices = ir_frame_alloc(frame, NULL, (size_t)num_triangles * 3 * sizeof(uint32_t));
    ir_build_triangles(info->mode, range->count, num_triangles,
                       ctx->rasterizer.flatshade_first,
@@ -2000,6 +2292,9 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
       d->resources[s] = ir_record_shader_resources(ctx, frame, s,
          s == IR_STAGE_VERTEX ? ctx->vs : ctx->fs, &needs_quads);
    }
+   d->read_end = util_dynarray_num_elements(&frame->resources, struct pipe_resource *);
+   d->color_resource = ctx->fb.nr_cbufs ? ctx->fb.cbufs[0].texture : NULL;
+   d->depth_resource = ctx->fb.zsbuf.texture;
    ir_fill_raster_state(ctx, &d->state, &d->color, &d->depth);
    d->state.needs_quads |= needs_quads;
    d->state.vertex_count = range->count;
@@ -2007,39 +2302,7 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
    for (unsigned i = 0; i < ctx->fb.nr_cbufs; i++)
       ir_frame_reference(frame, ctx->fb.cbufs[i].texture);
    ir_frame_reference(frame, ctx->fb.zsbuf.texture);
-   uint64_t outputs = (uint64_t)range->count * IR_MAX_SLOTS * 16;
-   uint64_t primitives = (uint64_t)num_triangles * sizeof(struct ir_primitive);
-   if (outputs > SIZE_MAX - 255 || primitives > SIZE_MAX - align64(outputs, 256))
-      ir_reject("draw scratch size");
-   d->primitive_offset = align64(outputs, 256);
-   if (d->state.width > 32768 || d->state.height > 32768)
-      ir_reject("tile bin dimensions");
-   struct ir_bins *bins = &d->bins;
-   bins->count = MIN2(num_triangles, IR_BIN_BATCH);
-   bins->chunks = DIV_ROUND_UP(bins->count, IR_BIN_CHUNK);
-   bins->tiles_x = DIV_ROUND_UP(d->state.width, 16);
-   bins->tiles_y = DIV_ROUND_UP(d->state.height, 16);
-   bins->regions_x = DIV_ROUND_UP(bins->tiles_x, 8);
-   bins->regions_y = DIV_ROUND_UP(bins->tiles_y, 8);
-   size_t regions = (size_t)bins->regions_x * bins->regions_y;
-   size_t tiles = (size_t)bins->tiles_x * bins->tiles_y;
-   size_t histogram = (regions + 1) * bins->chunks;
-   size_t sizes[] = {
-      bins->count * sizeof(*bins->bounds),
-      histogram * sizeof(*bins->counts),
-      (histogram + 1) * sizeof(*bins->offsets),
-      (tiles + 1) * sizeof(*bins->tiles),
-      (size_t)bins->count * (IR_BIN_MAX_REGIONS + 1) * sizeof(*bins->coarse),
-      (size_t)bins->count * MIN2(tiles, IR_BIN_MAX_REGIONS * 64u) * sizeof(*bins->fine),
-   };
-   size_t end = d->primitive_offset + primitives;
-   for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
-      if (end > SIZE_MAX - 255 || sizes[i] > SIZE_MAX - align64(end, 256))
-         ir_reject("bin scratch size");
-      d->bin_offsets[i] = align64(end, 256);
-      end = d->bin_offsets[i] + sizes[i];
-   }
-   frame->scratch_bytes = MAX2(frame->scratch_bytes, end);
+
 }
 
 static void
@@ -2135,6 +2398,7 @@ ir_context_destroy(struct pipe_context *pipe)
       util_dynarray_fini(&ctx->frames[i].relocations);
       ir_hip_free(ir_device(pipe), ctx->frames[i].device);
       ir_hip_free(ir_device(pipe), ctx->frames[i].scratch);
+      ir_hip_module_destroy_complete(ctx->frames[i].module);
       ir_hip_free_pinned(ir_device(pipe), ctx->frames[i].host);
    }
    FREE(ctx);

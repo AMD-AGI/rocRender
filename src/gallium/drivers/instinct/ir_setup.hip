@@ -154,15 +154,26 @@ ir_top_left(int ax, int ay, int bx, int by)
 }
 
 extern "C" __global__ void
-ir_setup_kernel(const float4 *vertices, const unsigned *indices,
-                ir_primitive *primitives, ir_raster_state state, unsigned *error)
+ir_setup_kernel(const unsigned char *arena, const unsigned char *scratch,
+                const ir_epoch_command *commands, const ir_epoch_work *work,
+                ir_primitive *primitives, unsigned *error)
 {
-   unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+   const ir_epoch_work &job = work[blockIdx.x];
+   const ir_epoch_command &cmd = commands[job.command];
+   ir_raster_state state = cmd.state;
+   unsigned t = job.first + threadIdx.x;
+   if (t >= cmd.count)
+      return;
+   ir_primitive &primitive = primitives[cmd.first + t];
+   primitive.command = job.command;
+   primitive.count = 0;
+   if (cmd.clear)
+      return;
+   const float4 *vertices = (const float4 *)(scratch + cmd.output);
+   const unsigned *indices = (const unsigned *)(arena + cmd.indices);
    if (t >= state.triangle_count)
       return;
 
-   ir_primitive &primitive = primitives[t];
-   primitive.count = 0;
    if (state.position_slot >= IR_RASTER_SLOTS) {
       atomicOr(error, IR_RASTER_ERROR_STATE);
       return;

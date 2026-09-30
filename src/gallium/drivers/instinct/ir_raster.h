@@ -72,6 +72,7 @@ struct ir_setup_triangle {
 };
 
 struct ir_primitive {
+   unsigned command;
    unsigned ids[3], provoking;
    float original_w[3];
    unsigned count;

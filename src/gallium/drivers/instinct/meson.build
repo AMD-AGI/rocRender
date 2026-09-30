@@ -1,3 +1,10 @@
+ir_epoch_header_h = custom_target(
+  'ir_epoch_header.h',
+  input : [files_xxd, 'ir_epoch.h'],
+  output : 'ir_epoch_header.h',
+  command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_epoch_header'],
+)
+
 ir_raster_header_h = custom_target(
   'ir_raster_header.h',
   input : [files_xxd, 'ir_raster.h'],
@@ -71,6 +78,7 @@ ir_bin_source_h = custom_target(
 libinstinct = static_library(
   'instinct',
   files('ir_driver.c', 'ir_hip.c', 'ir_nir.c'),
+  ir_epoch_header_h,
   ir_raster_header_h,
   ir_raster_source_h,
   ir_setup_source_h,

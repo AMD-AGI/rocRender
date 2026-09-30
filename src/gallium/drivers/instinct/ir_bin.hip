@@ -35,13 +35,21 @@ ir_bin_rank(bool hit, unsigned *scan)
 }
 
 extern "C" __global__ void
-ir_bin_bounds_kernel(const ir_primitive *primitives, ir_bins bins,
-                      ir_raster_state state)
+ir_bin_bounds_kernel(const ir_primitive *primitives, const ir_epoch_command *commands,
+                      ir_bins bins, ir_raster_state epoch_state)
 {
    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
    if (i >= bins.count)
       return;
    const ir_primitive &p = primitives[bins.first + i];
+   const ir_epoch_command &cmd = commands[p.command];
+   const ir_raster_state &state = cmd.state;
+   if (cmd.clear) {
+      const ir_epoch_clear &c = cmd.c;
+      bins.bounds[i] = {c.x / 16, c.y / 16,
+                        (c.x + c.width + 15) / 16, (c.y + c.height + 15) / 16};
+      return;
+   }
    float minx = state.width, miny = state.height, maxx = 0.f, maxy = 0.f;
    for (unsigned t = 0; t < p.count; t++) {
       for (unsigned j = 0; j < 3; j++) {

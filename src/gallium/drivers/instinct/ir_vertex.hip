@@ -52,12 +52,19 @@ ir_vertex_channel_value(const unsigned char *p, const ir_vertex_channel &c)
 }
 
 extern "C" __global__ void
-ir_vertex_kernel(const ir_vertex_state *state, float4 *outputs,
-                 const unsigned char *const *ubos,
-                 const ir_shader_resources *resources,
-                 unsigned instance, unsigned *error)
+ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
+                 const ir_epoch_command *commands, const ir_epoch_work *work,
+                 unsigned *error)
 {
-   unsigned v = blockIdx.x * blockDim.x + threadIdx.x;
+   const ir_epoch_work &job = work[blockIdx.x];
+   const ir_epoch_command &cmd = commands[job.command];
+   const ir_vertex_state *state = (const ir_vertex_state *)(arena + cmd.vertex_state);
+   float4 *outputs = (float4 *)(scratch + cmd.output);
+   const unsigned char *const *ubos = (const unsigned char *const *)(arena + cmd.ubos[0]);
+   const ir_shader_resources *resources = cmd.resources[0] ?
+      (const ir_shader_resources *)(arena + cmd.resources[0]) : nullptr;
+   unsigned instance = cmd.instance;
+   unsigned v = job.first + threadIdx.x;
    if (v >= state->count)
       return;
 
@@ -103,7 +110,7 @@ ir_vertex_kernel(const ir_vertex_state *state, float4 *outputs,
          __uint_as_float(channels[elem.swizzle[2]]),
          __uint_as_float(channels[elem.swizzle[3]]));
    }
-   if (!ir_vs(input, output, ubos, resources, ids, false))
+   if (!ir_run_vs(cmd.vs, input, output, ubos, resources, ids, false))
       atomicOr(error, IR_RASTER_ERROR_STATE);
    for (unsigned slot = 0; slot < IR_RASTER_SLOTS; slot++)
       outputs[(unsigned long long)v * IR_RASTER_SLOTS + slot] = output[slot];

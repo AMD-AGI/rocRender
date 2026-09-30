@@ -65,9 +65,11 @@ Resource-backed vertex and index data are fetched on the GPU. Mesa stages client
 arrays and translates uncommon vertex formats; common formats are decoded in the
 vertex kernel. Clipping/setup run once per primitive; ordered coarse/fine bins
 restrict each tile's primitive list. Large primitives are merged in order, and
-contiguous bounded batches limit reference storage. Draws still synchronize
-individually. Clears use ordered batches with three reusable frame slots; draws
-are not yet deferred.
+contiguous bounded batches limit reference storage. Mixed draw/clear commands are
+recorded into three reusable frame slots, with one arena upload per submission.
+A canonical shader module executes compatible commands in aggregate framebuffer
+epochs. Framebuffer changes and resource dependencies split epochs; bounded bin
+ranges add launches for large scenes. The complete performance gates remain open.
 
 Sampling supports fragment-stage normalized 2D RGBA8/BGRA8 (including RGBX),
 nearest/linear image and mip filtering, and LOD clamps/bias. Comparison sampling,
