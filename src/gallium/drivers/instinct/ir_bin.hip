@@ -59,11 +59,13 @@ ir_bin_bounds_kernel(const ir_primitive *primitives, const ir_epoch_command *com
          maxy = fmaxf(maxy, p.triangles[t].sy[j]);
       }
    }
-   /* Expand by one pixel before rounding: coverage uses snapped subpixels. */
-   int x0 = max(0, (int)floorf(minx) - 1);
-   int y0 = max(0, (int)floorf(miny) - 1);
-   int x1 = min((int)state.width, (int)ceilf(maxx) + 1);
-   int y1 = min((int)state.height, (int)ceilf(maxy) + 1);
+   /* Include snapped coverage and the width of native lines/points. */
+   int margin = state.primitive_kind == IR_PRIMITIVE_TRIANGLE ? 1 :
+                (int)ceilf(state.primitive_size * 0.5f) + 1;
+   int x0 = max(0, (int)floorf(minx) - margin);
+   int y0 = max(0, (int)floorf(miny) - margin);
+   int x1 = min((int)state.width, (int)ceilf(maxx) + margin);
+   int y1 = min((int)state.height, (int)ceilf(maxy) + margin);
    if (state.scissor_enable) {
       x0 = max(x0, (int)state.scissor_minx);
       y0 = max(y0, (int)state.scissor_miny);

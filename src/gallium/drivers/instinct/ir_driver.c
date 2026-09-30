@@ -2516,15 +2516,21 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
    d->state.triangle_count = num_triangles;
    d->state.primitive_kind = info->mode == MESA_PRIM_POINTS ? IR_PRIMITIVE_POINT :
       info->mode < MESA_PRIM_TRIANGLES ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
+   d->state.primitive_size = d->state.primitive_kind == IR_PRIMITIVE_LINE ?
+      ctx->rasterizer.line_width : ctx->rasterizer.point_size;
+   if (d->state.primitive_kind != IR_PRIMITIVE_TRIANGLE &&
+       (!isfinite(d->state.primitive_size) || d->state.primitive_size < 1.0f ||
+        d->state.primitive_size > 8.0f))
+      ir_reject("primitive size outside supported range");
    if (d->state.primitive_kind == IR_PRIMITIVE_LINE &&
-       (ctx->rasterizer.line_width != 1.0f || ctx->rasterizer.line_smooth ||
+       (ctx->rasterizer.line_smooth ||
         ctx->rasterizer.line_stipple_enable || ctx->rasterizer.line_rectangular ||
         ctx->rasterizer.line_last_pixel))
-      ir_reject("non-unit or non-aliased line state");
+      ir_reject("non-aliased line state");
    if (d->state.primitive_kind == IR_PRIMITIVE_POINT &&
-       (ctx->rasterizer.point_size != 1.0f || ctx->rasterizer.point_smooth ||
+       (ctx->rasterizer.point_smooth ||
         ctx->rasterizer.point_size_per_vertex || ctx->rasterizer.point_quad_rasterization))
-      ir_reject("non-unit or sprite point state");
+      ir_reject("smooth or sprite point state");
    for (unsigned i = 0; i < ctx->fb.nr_cbufs; i++)
       ir_frame_reference(frame, ctx->fb.cbufs[i].texture);
    ir_frame_reference(frame, ctx->fb.zsbuf.texture);
@@ -2801,9 +2807,9 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->supported_prim_modes_with_restart = 0;
    caps->quads_follow_provoking_vertex_convention = true;
    caps->dithering = false;
-   caps->max_line_width = 1;
+   caps->max_line_width = 8;
    caps->min_line_width = 1;
-   caps->max_point_size = 1;
+   caps->max_point_size = 8;
    caps->min_point_size = 1;
 
    for (unsigned s = 0; s < IR_NUM_STAGES; s++) {

@@ -171,7 +171,7 @@ ir_line_frac(float value)
 
 /* Endpoint adjustment follows llvmpipe lp_setup_line's diamond-exit rule. */
 static __device__ void
-ir_line_edges(ir_setup_triangle &tri)
+ir_line_edges(ir_setup_triangle &tri, float width)
 {
    float a[1][4] = {{tri.sx[0], tri.sy[0], 0.f, 0.f}};
    float b[1][4] = {{tri.sx[1], tri.sy[1], 0.f, 0.f}};
@@ -187,7 +187,7 @@ ir_line_edges(ir_setup_triangle &tri)
    float x2diff = v2[0][0] - floorf(v2[0][0]) - 0.5f;
    float y2diff = v2[0][1] - floorf(v2[0][1]) - 0.5f;
 
-   int fixed_width = 256;
+   int fixed_width = __float2int_rn(width) * 256;
 
    bool draw_start;
    bool draw_end;
@@ -422,16 +422,25 @@ ir_setup_small(const float4 original[3], ir_primitive &primitive,
    tri.sx[2] = tri.sx[1]; tri.sy[2] = tri.sy[1];
    tri.sz[2] = tri.sz[1]; tri.iw[2] = tri.iw[1];
    if (point) {
-      int x = ir_line_snap(tri.sx[0]) >> 8;
-      int y = (ir_line_snap(tri.sy[0]) - 1) >> 8;
+      /* Legacy points round half-size ties down, then snap odd/even centers. */
+      int width = max(1, (ir_line_snap(state.primitive_size) + 127) >> 8);
+      int x = ir_line_snap(tri.sx[0]);
+      int y = ir_line_snap(tri.sy[0]) - 1;
+      if (width & 1) {
+         x = (x >> 8) - (width - 1) / 2;
+         y = (y >> 8) - (width - 1) / 2;
+      } else {
+         x = ((x + 128) >> 8) - width / 2;
+         y = ((y + 128) >> 8) - width / 2;
+      }
       tri.edges[0] = {-(long long)x * 256, 1, 0};
-      tri.edges[1] = {(long long)(x + 1) * 256, -1, 0};
+      tri.edges[1] = {(long long)(x + width) * 256, -1, 0};
       tri.edges[2] = {-(long long)y * 256, 0, 1};
-      tri.edges[3] = {(long long)(y + 1) * 256, 0, -1};
+      tri.edges[3] = {(long long)(y + width) * 256, 0, -1};
    } else {
       if (tri.sx[0] == tri.sx[1] && tri.sy[0] == tri.sy[1])
          return;
-      ir_line_edges(tri);
+      ir_line_edges(tri, state.primitive_size);
    }
    primitive.triangles[0] = tri;
    primitive.count = 1;
