@@ -161,6 +161,30 @@ ir_blend_color(float4 source, unsigned packed, const ir_raster_state &state)
    return make_float4(out[0], out[1], out[2], out[3]);
 }
 
+/* PIPE_LOGICOP_* values, not the GL API enum values. */
+__device__ unsigned
+ir_logicop(unsigned src, unsigned dst, unsigned op)
+{
+   switch (op) {
+   case 0: return 0;               /* CLEAR */
+   case 1: return ~(src | dst);    /* NOR */
+   case 2: return ~src & dst;      /* AND_INVERTED */
+   case 3: return ~src;            /* COPY_INVERTED */
+   case 4: return src & ~dst;      /* AND_REVERSE */
+   case 5: return ~dst;            /* INVERT */
+   case 6: return src ^ dst;       /* XOR */
+   case 7: return ~(src & dst);    /* NAND */
+   case 8: return src & dst;       /* AND */
+   case 9: return ~(src ^ dst);    /* EQUIV */
+   case 10: return dst;            /* NOOP */
+   case 11: return ~src | dst;     /* OR_INVERTED */
+   case 12: return src;            /* COPY */
+   case 13: return src | ~dst;     /* OR_REVERSE */
+   case 14: return src | dst;      /* OR */
+   default: return ~0u;            /* SET */
+   }
+}
+
 __device__ unsigned
 ir_color_write_mask(unsigned color_mask, unsigned format)
 {
@@ -206,7 +230,7 @@ ir_state_valid(const ir_raster_state &state)
        state.depth_format > 4 || state.depth_func > 7 ||
        state.color_format > IR_COLOR_B5G6R5 || state.depth_output > 64 ||
        state.face_slot >= IR_RASTER_SLOTS ||
-       state.alpha_func > 7 ||
+       state.alpha_func > 7 || (state.logicop_enable && state.logicop_func > 15) ||
        (state.stencil_bytes && state.stencil_bytes != 1 &&
         state.stencil_bytes != 4 && state.stencil_bytes != 8))
       return false;
@@ -487,9 +511,11 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
 
          if (color_ptr) {
             float4 source = output[state.color_slot];
-            if (state.blend_enable)
+            if (state.blend_enable && !state.logicop_enable)
                source = ir_blend_color(source, dst, state);
             unsigned value = ir_pack_color(source, state.color_format);
+            if (state.logicop_enable)
+               value = ir_logicop(value, dst, state.logicop_func);
             unsigned mask =
                 ir_color_write_mask(state.color_mask, state.color_format);
             dst = (dst & ~mask) | (value & mask);

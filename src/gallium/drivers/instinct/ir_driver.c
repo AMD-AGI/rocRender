@@ -2015,7 +2015,11 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
 
    const struct pipe_rt_blend_state *blend = &ctx->blend.rt[0];
    state->color_mask = blend->colormask;
-   state->blend_enable = blend->blend_enable;
+   state->logicop_enable = ctx->blend.logicop_enable;
+   state->logicop_func = ctx->blend.logicop_func;
+   if (state->logicop_enable && state->logicop_func > PIPE_LOGICOP_SET)
+      ir_reject("logic operation");
+   state->blend_enable = blend->blend_enable && !state->logicop_enable;
    if (state->blend_enable) {
       state->blend_func[0] = blend->rgb_func;
       state->blend_func[1] = blend->alpha_func;
@@ -2479,8 +2483,8 @@ ir_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       ir_reject("indirect/restart draw");
    if (!ctx->elements)
       ir_reject("missing vertex elements");
-   if (ctx->blend.logicop_enable || ctx->blend.advanced_blend_func)
-      ir_reject("logicop/advanced blend draw state");
+   if (ctx->blend.advanced_blend_func && !ctx->blend.logicop_enable)
+      ir_reject("advanced blend draw state");
    if (ctx->dsa.depth_bounds_test)
       ir_reject("depth bounds test");
 
