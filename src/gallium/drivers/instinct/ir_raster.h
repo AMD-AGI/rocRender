@@ -41,6 +41,8 @@ struct ir_raster_state {
    float viewport_scale[3], viewport_translate[3];
    unsigned color_format, color_mask, depth_format, depth_func;
    unsigned depth_test, depth_write, cull_face, front_ccw;
+   float offset_units, offset_scale, offset_clamp;
+   unsigned offset_float;
    unsigned flatshade_first, clip_halfz, scissor_enable, depth_output;
    unsigned scissor_minx, scissor_miny, scissor_maxx, scissor_maxy;
    /* PIPE_BLEND_* equations and PIPE_BLENDFACTOR_* factors, RGB then alpha. */
@@ -66,7 +68,7 @@ struct ir_setup_edge {
 
 struct ir_setup_triangle {
    float sx[3], sy[3], sz[3], iw[3];
-   float weight[3][3], denom;
+   float weight[3][3], denom, depth_bias;
    struct ir_setup_edge edges[3];
    unsigned top_left; /* Edge inclusion bits 0..2; front face in bit 3. */
 };

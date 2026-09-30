@@ -394,7 +394,8 @@ ir_raster_kernel(const unsigned char *arena, const unsigned char *scratch,
              ((sx[0] - sx[2]) * (fy - sy[2]) - (sy[0] - sy[2]) * (fx - sx[2])) /
              denom;
          float b2 = 1.f - b0 - b1;
-         float frag_z = b0 * sz[0] + b1 * sz[1] + b2 * sz[2];
+         float frag_z = sz[0] + b1 * (sz[1] - sz[0]) + b2 * (sz[2] - sz[0]) +
+                        tri.depth_bias;
          float z = ir_quantize_depth(frag_z, state.depth_format);
          if (!late_tests && depth_ptr &&
              state.depth_test && !ir_depth_compare(z, dst_z, state.depth_func))

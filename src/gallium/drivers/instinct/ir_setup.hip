@@ -241,6 +241,27 @@ ir_setup_kernel(const unsigned char *arena, const unsigned char *scratch,
                   (tri.sy[1] - tri.sy[0]) * (tri.sx[2] - tri.sx[0]);
       if (tri.denom == 0.f)
          continue;
+
+      if (state.offset_scale != 0.f || state.offset_units != 0.f) {
+         float dx1 = tri.sx[1] - tri.sx[0], dx2 = tri.sx[2] - tri.sx[0];
+         float dy1 = tri.sy[1] - tri.sy[0], dy2 = tri.sy[2] - tri.sy[0];
+         float dz1 = tri.sz[1] - tri.sz[0], dz2 = tri.sz[2] - tri.sz[0];
+         float dzdx = (dz1 * dy2 - dz2 * dy1) / tri.denom;
+         float dzdy = (dx1 * dz2 - dx2 * dz1) / tri.denom;
+         float units = state.offset_units;
+         if (state.offset_float) {
+            float maxz = fmaxf(fabsf(tri.sz[0]),
+                              fmaxf(fabsf(tri.sz[1]), fabsf(tri.sz[2])));
+            int exponent = (int)(__float_as_uint(maxz) & 0x7f800000u);
+            /* One float32 mantissa step, matching llvmpipe for tiny depths. */
+            units *= __uint_as_float((unsigned)max(exponent - (23 << 23), 0));
+         }
+         tri.depth_bias = units + state.offset_scale * fmaxf(fabsf(dzdx), fabsf(dzdy));
+         if (state.offset_clamp > 0.f)
+            tri.depth_bias = fminf(tri.depth_bias, state.offset_clamp);
+         else if (state.offset_clamp < 0.f)
+            tri.depth_bias = fmaxf(tri.depth_bias, state.offset_clamp);
+      }
       for (unsigned j = 0; j < 3; j++) {
          tri.weight[j][0] = v[j].weight.x;
          tri.weight[j][1] = v[j].weight.y;

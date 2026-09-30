@@ -2135,6 +2135,23 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
          state->depth_stride = res->stride[surf->level];
       }
    }
+
+   if (rast->offset_tri) {
+      state->offset_scale = rast->offset_scale;
+      state->offset_clamp = rast->offset_clamp;
+      state->offset_units = rast->offset_units;
+      state->offset_float = !rast->offset_units_unscaled &&
+         (state->depth_format == IR_RASTER_DEPTH_Z32F ||
+          state->depth_format == IR_RASTER_DEPTH_Z32FS8);
+      if (!rast->offset_units_unscaled && !state->offset_float &&
+          rast->offset_units != 0.0f) {
+         /* Match llvmpipe's rounding adjustment for normalized depth. */
+         double maximum = state->depth_format == IR_RASTER_DEPTH_Z16 ?
+                          65535.0 : 16777215.0;
+         float adjustment = rast->offset_units > 0.0f ? 0.5f : -0.5f;
+         state->offset_units = (rast->offset_units + adjustment) / maximum;
+      }
+   }
 }
 
 static unsigned
