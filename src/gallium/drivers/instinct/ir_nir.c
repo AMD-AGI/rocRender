@@ -164,12 +164,83 @@ ir_alu_expression(const char *op, char src[4][160], char *dst, size_t size)
    return false;
 }
 
+/* Local unsigned operands preserve wrapping semantics without signed overflow.
+ * Division guards match NIR constant folding; invalid bit ranges return zero.
+ */
+static bool
+ir_nir_emit_integer(struct ir_nir_emitter *e, nir_alu_instr *a)
+{
+   static const struct ir_alu_expression expressions[] = {
+      { "iabs", "(int)x < 0 ? 0u - x : x" },
+      { "isign", "x == 0 ? 0u : (int)x < 0 ? ~0u : 1u" },
+      { "udiv", "y == 0 ? 0u : x / y" },
+      { "umod", "y == 0 ? 0u : x % y" },
+      { "idiv", "y == 0 || (x == 0x80000000u && y == ~0u) ? 0u : "
+                "(unsigned)((int)x / (int)y)" },
+      { "irem", "y == 0 || (x == 0x80000000u && y == ~0u) ? 0u : "
+                "(unsigned)((int)x % (int)y)" },
+      { "imod", "y == 0 || (x == 0x80000000u && y == ~0u) ? 0u : "
+                "(unsigned)((int)x % (int)y) + "
+                "(((int)x % (int)y != 0 && ((x ^ y) >> 31)) ? y : 0u)" },
+      { "bit_count", "__popc(x)" },
+      { "bitfield_reverse", "__brev(x)" },
+      { "find_lsb", "(unsigned)(__ffs((int)x) - 1)" },
+      { "ufind_msb", "x ? 31u - __clz(x) : ~0u" },
+      { "ifind_msb", "(x ^ ((int)x < 0 ? ~0u : 0u)) ? "
+                     "31u - __clz(x ^ ((int)x < 0 ? ~0u : 0u)) : ~0u" },
+      { "uclz", "x ? (unsigned)__clz(x) : 32u" },
+      { "bitfield_select", "(x & y) | (~x & z)" },
+      { "ubitfield_extract", "z == 0 || y >= 32 || z > 32 - y ? 0u : "
+                             "(x >> y) & (~0u >> (32 - z))" },
+      { "ibitfield_extract", "z == 0 || y >= 32 || z > 32 - y ? 0u : "
+                             "(unsigned)((int)(x << (32 - y - z)) >> (32 - z))" },
+      { "bitfield_insert", "w == 0 ? x : z >= 32 || w > 32 - z ? 0u : "
+                           "(x & ~((~0u >> (32 - w)) << z)) | "
+                           "((y << z) & ((~0u >> (32 - w)) << z))" },
+      { "uadd_carry", "(x + y) < x" },
+      { "usub_borrow", "x < y" },
+      { "umul_high", "(unsigned)(((unsigned long long)x * y) >> 32)" },
+   };
+   const nir_op_info *info = &nir_op_infos[a->op];
+
+   for (unsigned i = 0; i < ARRAY_SIZE(expressions); i++) {
+      if (strcmp(info->name, expressions[i].name))
+         continue;
+      if (a->def.bit_size != 32) {
+         ir_nir_fail(e, "%s requires 32-bit operands", info->name);
+         return true;
+      }
+      for (unsigned j = 0; j < info->num_inputs; j++) {
+         if (a->src[j].src.ssa->bit_size != 32) {
+            ir_nir_fail(e, "%s requires 32-bit operands", info->name);
+            return true;
+         }
+      }
+      for (unsigned c = 0; c < a->def.num_components; c++) {
+         ir_nir_printf(e, "{\n");
+         for (unsigned j = 0; j < info->num_inputs; j++) {
+            char src[160];
+            ir_nir_source(src, sizeof(src), a->src[j].src,
+                          a->src[j].swizzle[c], 'u');
+            ir_nir_printf(e, "unsigned %c = %s;\n", "xyzw"[j], src);
+         }
+         ir_nir_printf(e, "s%u[%u] = %s;\n}\n", a->def.index, c,
+                       expressions[i].format);
+      }
+      return true;
+   }
+   return false;
+}
+
 static void
 ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
 {
    const nir_op_info *info = &nir_op_infos[a->op];
    const char *op = info->name;
    unsigned size = a->def.bit_size;
+
+   if (ir_nir_emit_integer(e, a))
+      return;
 
    if (size != 32 && size != 1) {
       ir_nir_fail(e, "ALU %s: unsupported %u-bit result", op, size);
