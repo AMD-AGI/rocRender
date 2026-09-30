@@ -200,6 +200,7 @@ ir_state_valid(const ir_raster_state &state)
 
 extern "C" __global__ void
 ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
+                 ir_bins bins,
                  const unsigned char *const *ubos,
                  const ir_shader_resources *resources, unsigned char *color,
                  unsigned char *depth, ir_raster_state state, unsigned *error)
@@ -263,7 +264,23 @@ ir_raster_kernel(const float4 *vertices, const ir_primitive *primitives,
    bool color_dirty = false;
    bool depth_dirty = false;
 
-   for (unsigned t = 0; t < state.triangle_count; t++) {
+   if (*error)
+      return;
+   unsigned tile = blockIdx.y * bins.tiles_x + blockIdx.x;
+   unsigned long long at = bins.tiles[tile], end = bins.tiles[tile + 1];
+   unsigned regions = bins.regions_x * bins.regions_y;
+   unsigned long long large = bins.offsets[regions * bins.chunks];
+   unsigned long long large_end = bins.offsets[(regions + 1) * bins.chunks];
+   while (at < end || large < large_end) {
+      unsigned a = at < end ? bins.fine[at] : ~0u;
+      unsigned b = large < large_end ? bins.coarse[large] : ~0u;
+      unsigned t = min(a, b);
+      if (a < b)
+         at++;
+      else
+         large++;
+      if (!ir_bin_contains(bins.bounds[t - bins.first], blockIdx.x, blockIdx.y))
+         continue;
       const ir_primitive &primitive = primitives[t];
       const unsigned *ids = primitive.ids;
       unsigned provoking = primitive.provoking;

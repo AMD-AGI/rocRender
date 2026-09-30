@@ -54,12 +54,28 @@ ir_setup_source_h = custom_target(
   command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_setup_source'],
 )
 
+ir_bin_header_h = custom_target(
+  'ir_bin_header.h',
+  input : [files_xxd, 'ir_bin.h'],
+  output : 'ir_bin_header.h',
+  command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_bin_header'],
+)
+
+ir_bin_source_h = custom_target(
+  'ir_bin_source.h',
+  input : [files_xxd, 'ir_bin.hip'],
+  output : 'ir_bin_source.h',
+  command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_bin_source'],
+)
+
 libinstinct = static_library(
   'instinct',
   files('ir_driver.c', 'ir_hip.c', 'ir_nir.c'),
   ir_raster_header_h,
   ir_raster_source_h,
   ir_setup_source_h,
+  ir_bin_header_h,
+  ir_bin_source_h,
   ir_clear_source_h,
   ir_texture_header_h,
   ir_texture_source_h,

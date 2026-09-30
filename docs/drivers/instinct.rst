@@ -63,9 +63,11 @@ Current limitations
 
 Resource-backed vertex and index data are fetched on the GPU. Mesa stages client
 arrays and translates uncommon vertex formats; common formats are decoded in the
-vertex kernel. Draws still synchronize individually and each tile walks all
-submitted triangles. Clears use ordered batches with three reusable frame slots;
-draws are not yet deferred or binned.
+vertex kernel. Clipping/setup run once per primitive; ordered coarse/fine bins
+restrict each tile's primitive list. Large primitives are merged in order, and
+contiguous bounded batches limit reference storage. Draws still synchronize
+individually. Clears use ordered batches with three reusable frame slots; draws
+are not yet deferred.
 
 Sampling supports fragment-stage normalized 2D RGBA8/BGRA8 (including RGBX),
 nearest/linear image and mip filtering, and LOD clamps/bias. Comparison sampling,

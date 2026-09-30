@@ -14,6 +14,9 @@
 #include "ir_raster_header.h"
 #include "ir_raster_source.h"
 #include "ir_setup_source.h"
+#include "ir_bin.h"
+#include "ir_bin_header.h"
+#include "ir_bin_source.h"
 #include "ir_texture.h"
 #include "ir_texture_header.h"
 #include "ir_texture_source.h"
@@ -153,6 +156,7 @@ struct ir_draw {
    void *dev_user_indices;
    void *dev_outputs;
    void *dev_primitives;
+   struct ir_bins bins;
    void *dev_error;
 };
 
@@ -1145,18 +1149,21 @@ ir_get_program(struct ir_context *ctx)
          strlen(ir_texture_header) + strlen(ir_texture_source) +
          strlen(ir_vertex_header) + strlen(ir_vertex_source) +
          strlen(ir_raster_header) + strlen(ir_setup_source) +
+         strlen(ir_bin_header) + strlen(ir_bin_source) +
          strlen(ir_raster_source) + 256;
    source = malloc(len);
    if (!source)
       ir_reject("module allocation");
    snprintf(source, len,
-            "%s\n%s\n%s\n#line 1 \"ir_texture.hip\"\n%s\n%s\n%s\n"
+            "%s\n%s\n%s\n%s\n#line 1 \"ir_texture.hip\"\n%s\n%s\n%s\n"
             "#line 1 \"ir_vertex.hip\"\n%s\n"
             "#line 1 \"ir_setup.hip\"\n%s\n"
+            "#line 1 \"ir_bin.hip\"\n%s\n"
             "#line 1 \"ir_raster.hip\"\n%s",
-            ir_raster_header, ir_texture_header, ir_vertex_header, ir_texture_source,
+            ir_raster_header, ir_bin_header, ir_texture_header, ir_vertex_header,
+            ir_texture_source,
             ctx->vs->source, ctx->fs->source, ir_vertex_source,
-            ir_setup_source, ir_raster_source);
+            ir_setup_source, ir_bin_source, ir_raster_source);
 
    program = CALLOC_STRUCT(ir_program);
    if (!program)
@@ -1625,6 +1632,68 @@ ir_upload_vertex_state(struct ir_context *ctx, struct ir_draw *d,
 }
 
 static void
+ir_bins_alloc(struct ir_hip *hip, struct ir_bins *bins,
+              unsigned triangles, unsigned width, unsigned height)
+{
+   bins->count = MIN2(triangles, IR_BIN_BATCH);
+   bins->chunks = DIV_ROUND_UP(bins->count, IR_BIN_CHUNK);
+   bins->tiles_x = DIV_ROUND_UP(width, 16);
+   bins->tiles_y = DIV_ROUND_UP(height, 16);
+   bins->regions_x = DIV_ROUND_UP(bins->tiles_x, 8);
+   bins->regions_y = DIV_ROUND_UP(bins->tiles_y, 8);
+   size_t regions = (size_t)bins->regions_x * bins->regions_y;
+   size_t tiles = (size_t)bins->tiles_x * bins->tiles_y;
+   size_t histogram = (regions + 1) * bins->chunks;
+
+   bins->bounds = ir_hip_alloc(hip, bins->count * sizeof(*bins->bounds));
+   bins->counts = ir_hip_alloc(hip, histogram * sizeof(*bins->counts));
+   bins->offsets = ir_hip_alloc(hip, (histogram + 1) * sizeof(*bins->offsets));
+   bins->tiles = ir_hip_alloc(hip, (tiles + 1) * sizeof(*bins->tiles));
+   bins->coarse = ir_hip_alloc(hip, (size_t)bins->count *
+                              (IR_BIN_MAX_REGIONS + 1) * sizeof(*bins->coarse));
+   bins->fine = ir_hip_alloc(hip, (size_t)bins->count *
+                            MIN2(tiles, IR_BIN_MAX_REGIONS * 64u) * sizeof(*bins->fine));
+   if (!bins->bounds || !bins->counts || !bins->offsets ||
+       !bins->tiles || !bins->coarse || !bins->fine)
+      ir_reject("tile bin allocation");
+}
+
+static void
+ir_bins_build(struct ir_hip_module *module, struct ir_draw *draw,
+              const struct ir_raster_state *state)
+{
+   struct ir_bins *bins = &draw->bins;
+   bool scatter = false, fine = false;
+   void *bounds_args[] = {&draw->dev_primitives, bins, (void *)state};
+   void *coarse_args[] = {bins, &scatter, &draw->dev_error};
+   void *prefix_args[] = {bins, &fine, &draw->dev_error};
+   void *fine_args[] = {bins, &scatter, &draw->dev_error};
+   unsigned regions = bins->regions_x * bins->regions_y + 1;
+   unsigned tiles = bins->tiles_x * bins->tiles_y;
+
+   if (!ir_hip_launch(module, "ir_bin_bounds_kernel", bins->chunks, 1, 1,
+                      IR_BIN_CHUNK, 1, 1, 0, bounds_args) ||
+       !ir_hip_launch(module, "ir_bin_coarse_kernel", regions * bins->chunks, 1, 1,
+                      IR_BIN_CHUNK, 1, 1, 0, coarse_args) ||
+       !ir_hip_launch(module, "ir_bin_prefix_kernel", 1, 1, 1, 1, 1, 1, 0, prefix_args))
+      ir_reject("coarse bin count");
+   scatter = true;
+   if (!ir_hip_launch(module, "ir_bin_coarse_kernel", regions * bins->chunks, 1, 1,
+                      IR_BIN_CHUNK, 1, 1, 0, coarse_args))
+      ir_reject("coarse bin scatter");
+   scatter = false;
+   fine = true;
+   if (!ir_hip_launch(module, "ir_bin_fine_kernel", tiles, 1, 1,
+                      IR_BIN_CHUNK, 1, 1, 0, fine_args) ||
+       !ir_hip_launch(module, "ir_bin_prefix_kernel", 1, 1, 1, 1, 1, 1, 0, prefix_args))
+      ir_reject("fine bin count");
+   scatter = true;
+   if (!ir_hip_launch(module, "ir_bin_fine_kernel", tiles, 1, 1,
+                      IR_BIN_CHUNK, 1, 1, 0, fine_args))
+      ir_reject("fine bin scatter");
+}
+
+static void
 ir_draw_fini(struct pipe_context *pipe, struct ir_draw *d)
 {
    struct ir_hip *hip = ir_device(pipe);
@@ -1640,6 +1709,12 @@ ir_draw_fini(struct pipe_context *pipe, struct ir_draw *d)
    ir_hip_free(hip, d->dev_user_indices);
    ir_hip_free(hip, d->dev_outputs);
    ir_hip_free(hip, d->dev_primitives);
+   ir_hip_free(hip, d->bins.bounds);
+   ir_hip_free(hip, d->bins.counts);
+   ir_hip_free(hip, d->bins.offsets);
+   ir_hip_free(hip, d->bins.tiles);
+   ir_hip_free(hip, d->bins.coarse);
+   ir_hip_free(hip, d->bins.fine);
    ir_hip_free(hip, d->dev_error);
    free(d->indices);
 }
@@ -1704,6 +1779,9 @@ ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
    state.needs_quads |= needs_quads;
    state.vertex_count = d.vertex_count;
    state.triangle_count = num_triangles;
+   if (state.width > 32768 || state.height > 32768)
+      ir_reject("tile bin dimensions");
+   ir_bins_alloc(hip, &d.bins, num_triangles, state.width, state.height);
 
    for (unsigned instance = 0; instance < info->instance_count; instance++) {
       void *vs_args[] = {
@@ -1723,15 +1801,25 @@ ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
                          setup_args))
          ir_reject("setup launch");
 
-      void *fs_args[] = {
-         &d.dev_outputs, &d.dev_primitives, &d.dev_ubos[IR_STAGE_FRAGMENT],
-         &d.dev_resources[IR_STAGE_FRAGMENT], &color, &depth, &state, &d.dev_error,
-      };
-      if (!ir_hip_launch(module, "ir_raster_kernel",
-                         (state.width + 15) / 16, (state.height + 15) / 16, 1,
-                         256, 1, 1, 0, fs_args) ||
-          !ir_hip_synchronize(hip))
-         ir_reject("raster launch");
+      /* Contiguous batches bound references, preserving framebuffer order. */
+      for (unsigned first = 0; first < num_triangles;) {
+         d.bins.first = first;
+         d.bins.count = MIN2(num_triangles - first, IR_BIN_BATCH);
+         d.bins.chunks = DIV_ROUND_UP(d.bins.count, IR_BIN_CHUNK);
+         ir_bins_build(module, &d, &state);
+         void *fs_args[] = {
+            &d.dev_outputs, &d.dev_primitives, &d.bins,
+            &d.dev_ubos[IR_STAGE_FRAGMENT], &d.dev_resources[IR_STAGE_FRAGMENT],
+            &color, &depth, &state, &d.dev_error,
+         };
+         if (!ir_hip_launch(module, "ir_raster_kernel",
+                            d.bins.tiles_x, d.bins.tiles_y, 1,
+                            256, 1, 1, 0, fs_args))
+            ir_reject("binned raster launch");
+         first += d.bins.count;
+      }
+      if (!ir_hip_synchronize(hip))
+         ir_reject("binned raster completion");
 
       if (!ir_hip_copy_d2h(hip, &error, d.dev_error, sizeof(error)))
          ir_reject("raster status");
