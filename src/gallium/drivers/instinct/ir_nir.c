@@ -232,6 +232,30 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
                           a->src[j].swizzle[c], 'u');
          snprintf(expr, sizeof(expr), "(%s ? %s : %s)", v[0], v[1], v[2]);
          float_result = false;
+      } else if ((strncmp(op, "ball_iequal", 11) == 0 ||
+                  strncmp(op, "bany_inequal", 12) == 0 ||
+                  strncmp(op, "ball_fequal", 11) == 0 ||
+                  strncmp(op, "bany_fnequal", 12) == 0) &&
+                 info->num_inputs == 2) {
+         unsigned n = info->input_sizes[0];
+         bool all = op[1] == 'a' && op[2] == 'l';
+         char type = nir_alu_type_get_base_type(info->input_types[0]) ==
+                     nir_type_float ? 'f' : 'u';
+         if (!n || n > 4) {
+            ir_nir_fail(e, "unsupported vector comparison %s", op);
+            return;
+         }
+         size_t len = snprintf(expr, sizeof(expr), "-(unsigned)(");
+         for (unsigned j = 0; j < n; j++) {
+            ir_nir_source(v[0], sizeof(v[0]), a->src[0].src,
+                          a->src[0].swizzle[j], type);
+            ir_nir_source(v[1], sizeof(v[1]), a->src[1].src,
+                          a->src[1].swizzle[j], type);
+            len += snprintf(expr + len, sizeof(expr) - len, "%s(%s %s %s)",
+                            j ? (all ? " && " : " || ") : "",
+                            v[0], all ? "==" : "!=", v[1]);
+         }
+         snprintf(expr + len, sizeof(expr) - len, ")");
       } else if (strncmp(op, "fdot", 4) == 0 && info->num_inputs == 2) {
          unsigned n = info->input_sizes[0];
          size_t len = 0;
@@ -423,14 +447,19 @@ static void
 ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
 {
    bool implicit = tex->op == nir_texop_tex || tex->op == nir_texop_txb;
+   bool fetch = tex->op == nir_texop_txf;
+   bool size_query = tex->op == nir_texop_txs;
+   bool sampler = !fetch && !size_query;
    if (e->nir->info.stage != MESA_SHADER_FRAGMENT ||
-       (!implicit && tex->op != nir_texop_txl && tex->op != nir_texop_txd) ||
+       (!implicit && tex->op != nir_texop_txl && tex->op != nir_texop_txd &&
+        !fetch && !size_query) ||
        tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
        tex->is_shadow || tex->is_sparse || tex->embedded_sampler ||
-       tex->dest_type != nir_type_float32 || tex->def.num_components != 4 ||
-       tex->def.bit_size != 32 || tex->coord_components != 2 ||
+       tex->dest_type != (size_query ? nir_type_int32 : nir_type_float32) ||
+       tex->def.num_components != (size_query ? 2 : 4) ||
+       tex->def.bit_size != 32 || (!size_query && tex->coord_components != 2) ||
        tex->texture_index >= IR_MAX_SAMPLERS ||
-       tex->sampler_index >= IR_MAX_SAMPLERS) {
+       (sampler && tex->sampler_index >= IR_MAX_SAMPLERS)) {
       ir_nir_fail(e, "unsupported texture operation %u", tex->op);
       return;
    }
@@ -441,7 +470,8 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
       unsigned components = 1;
       switch (tex->src[i].src_type) {
       case nir_tex_src_coord:
-         index = &coord;
+         if (!size_query)
+            index = &coord;
          components = 2;
          break;
       case nir_tex_src_bias:
@@ -449,7 +479,7 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
             index = &lod;
          break;
       case nir_tex_src_lod:
-         if (tex->op == nir_texop_txl)
+         if (tex->op == nir_texop_txl || fetch || size_query)
             index = &lod;
          break;
       case nir_tex_src_ddx:
@@ -469,19 +499,45 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
       }
       *index = i;
    }
-   if (coord < 0 ||
-       ((tex->op == nir_texop_txb || tex->op == nir_texop_txl) && lod < 0) ||
+   if ((!size_query && coord < 0) ||
+       ((tex->op == nir_texop_txb || tex->op == nir_texop_txl || fetch || size_query) &&
+        lod < 0) ||
        (tex->op == nir_texop_txd && (dx < 0 || dy < 0))) {
       ir_nir_fail(e, "missing texture source");
       return;
    }
 
+   e->resources.textures |= 1u << tex->texture_index;
+   if (size_query) {
+      char level[160];
+      ir_nir_source(level, sizeof(level), tex->src[lod].src, 0, 'i');
+      ir_nir_printf(e, "{ int lod = %s; const ir_texture &texture = "
+                       "resources->textures[%u];\n", level, tex->texture_index);
+      for (unsigned c = 0; c < 2; c++)
+         ir_nir_printf(e, "s%u[%u] = lod >= 0 && (unsigned)lod <= texture.last_level ? "
+                          "texture.levels[lod].%s : 0u;\n",
+                       tex->def.index, c, c ? "height" : "width");
+      ir_nir_printf(e, "}\n");
+      return;
+   }
+
    char s[160], t[160], level[160] = "0.0f";
+   if (fetch) {
+      ir_nir_source(s, sizeof(s), tex->src[coord].src, 0, 'i');
+      ir_nir_source(t, sizeof(t), tex->src[coord].src, 1, 'i');
+      ir_nir_source(level, sizeof(level), tex->src[lod].src, 0, 'i');
+      ir_nir_printf(e, "{ float4 texel = ir_texel_fetch_2d(resources->textures[%u], "
+                       "%s, %s, %s);\n", tex->texture_index, s, t, level);
+      for (unsigned c = 0; c < 4; c++)
+         ir_nir_printf(e, "s%u[%u] = __float_as_uint(texel.%c);\n",
+                       tex->def.index, c, "xyzw"[c]);
+      ir_nir_printf(e, "}\n");
+      return;
+   }
    ir_nir_source(s, sizeof(s), tex->src[coord].src, 0, 'f');
    ir_nir_source(t, sizeof(t), tex->src[coord].src, 1, 'f');
    if (lod >= 0)
       ir_nir_source(level, sizeof(level), tex->src[lod].src, 0, 'f');
-   e->resources.textures |= 1u << tex->texture_index;
    e->resources.samplers |= 1u << tex->sampler_index;
    if (implicit)
       e->resources.implicit_samplers |= 1u << tex->sampler_index;

@@ -38,6 +38,26 @@ ir_texture_index(int i, unsigned size, unsigned wrap, bool linear)
 }
 
 static __device__ float4
+ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
+                int x, int y)
+{
+   const unsigned char *p = (const unsigned char *)level.address +
+      (unsigned long long)y * level.stride + (unsigned long long)x * 4;
+   return make_float4(p[texture.bgra ? 2 : 0] * (1.0f / 255.0f),
+                     p[1] * (1.0f / 255.0f),
+                     p[texture.bgra ? 0 : 2] * (1.0f / 255.0f),
+                     texture.opaque ? 1.0f : p[3] * (1.0f / 255.0f));
+}
+
+static __device__ float4
+ir_texture_swizzle(const ir_texture &texture, float4 value)
+{
+   float channels[6] = {value.x, value.y, value.z, value.w, 0.0f, 1.0f};
+   return make_float4(channels[texture.swizzle[0]], channels[texture.swizzle[1]],
+                     channels[texture.swizzle[2]], channels[texture.swizzle[3]]);
+}
+
+static __device__ float4
 ir_texture_fetch(const ir_texture &texture, const ir_sampler &sampler,
                  const ir_texture_level &level, bool linear, int x, int y)
 {
@@ -46,13 +66,18 @@ ir_texture_fetch(const ir_texture &texture, const ir_sampler &sampler,
    if (x < 0 || y < 0 || x >= level.width || y >= level.height)
       return make_float4(sampler.border[0], sampler.border[1],
                          sampler.border[2], sampler.border[3]);
+   return ir_texture_load(texture, level, x, y);
+}
 
-   const unsigned char *p = (const unsigned char *)level.address +
-      (unsigned long long)y * level.stride + (unsigned long long)x * 4;
-   return make_float4(p[texture.bgra ? 2 : 0] * (1.0f / 255.0f),
-                     p[1] * (1.0f / 255.0f),
-                     p[texture.bgra ? 0 : 2] * (1.0f / 255.0f),
-                     texture.opaque ? 1.0f : p[3] * (1.0f / 255.0f));
+static __device__ float4
+ir_texel_fetch_2d(const ir_texture &texture, int x, int y, int lod)
+{
+   if (lod < 0 || (unsigned)lod > texture.last_level)
+      return make_float4(0.f, 0.f, 0.f, 0.f);
+   const ir_texture_level &level = texture.levels[lod];
+   if (x < 0 || y < 0 || (unsigned)x >= level.width || (unsigned)y >= level.height)
+      return make_float4(0.f, 0.f, 0.f, 0.f);
+   return ir_texture_swizzle(texture, ir_texture_load(texture, level, x, y));
 }
 
 static __device__ float4
@@ -132,7 +157,5 @@ ir_sample_2d(const ir_shader_resources *resources, unsigned texture_index,
       value = ir_texture_mix(value,
          ir_sample_level(texture, sampler, level + 1, linear, s, t), weight);
 
-   float channels[6] = {value.x, value.y, value.z, value.w, 0.0f, 1.0f};
-   return make_float4(channels[texture.swizzle[0]], channels[texture.swizzle[1]],
-                     channels[texture.swizzle[2]], channels[texture.swizzle[3]]);
+   return ir_texture_swizzle(texture, value);
 }

@@ -2299,6 +2299,7 @@ instinct_create_screen(struct sw_winsys *winsys)
          (struct pipe_shader_caps *)&pscreen->shader_caps[stage];
 
       pscreen->nir_options[stage] = &ir_nir_options;
+      scaps->integers = true;
       scaps->max_instructions = 16384;
       scaps->max_alu_instructions = 16384;
       scaps->max_inputs = 16;
