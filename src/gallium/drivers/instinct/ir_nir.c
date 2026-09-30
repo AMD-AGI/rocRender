@@ -393,7 +393,8 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       return;
    case nir_intrinsic_terminate:
       if (!e->derivatives) {
-         ir_nir_printf(e, "return false;\n");
+         ir_nir_printf(e, "if (!resources || !resources->needs_texture_gradients) "
+                          "return false;\ndemoted = true;\n");
          return;
       }
       FALLTHROUGH;
@@ -403,7 +404,8 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
    case nir_intrinsic_terminate_if:
       if (!e->derivatives) {
          ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
-         ir_nir_printf(e, "if (%s) return false;\n", x);
+         ir_nir_printf(e, "if (%s) { if (!resources || !resources->needs_texture_gradients) "
+                          "return false; demoted = true; }\n", x);
          return;
       }
       FALLTHROUGH;
@@ -438,8 +440,23 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
    ir_nir_source(t, sizeof(t), tex->src[0].src, 1, 'f');
    e->resources.textures |= 1u << tex->texture_index;
    e->resources.samplers |= 1u << tex->sampler_index;
-   ir_nir_printf(e, "{ float4 texel = ir_sample_2d(resources, %u, %u, %s, %s);\n",
-                 tex->texture_index, tex->sampler_index, s, t);
+   ir_nir_printf(e, "{ float s = %s, t = %s;\n"
+                    "float dsdx = 0, dtdx = 0, dsdy = 0, dtdy = 0;\n"
+                    "if (resources->needs_texture_gradients) {\n"
+                    "unsigned lane = threadIdx.x & 63u;\n"
+                    "float sx = __shfl_xor(s, 1, 64), tx = __shfl_xor(t, 1, 64);\n"
+                    "float sy = __shfl_xor(s, 16, 64), ty = __shfl_xor(t, 16, 64);\n"
+                    "dsdx = (lane & 1u) ? s - sx : sx - s;\n"
+                    "dtdx = (lane & 1u) ? t - tx : tx - t;\n"
+                    "dsdy = (lane & 16u) ? s - sy : sy - s;\n"
+                    "dtdy = (lane & 16u) ? t - ty : ty - t;\n"
+                    "unsigned base = lane & ~17u;\n"
+                    "dsdx = __shfl(dsdx, base, 64); dtdx = __shfl(dtdx, base, 64);\n"
+                    "dsdy = __shfl(dsdy, base, 64); dtdy = __shfl(dtdy, base, 64);\n"
+                    "}\n"
+                    "float4 texel = ir_sample_2d(resources, %u, %u, s, t, "
+                    "dsdx, dtdx, dsdy, dtdy);\n",
+                 s, t, tex->texture_index, tex->sampler_index);
    for (unsigned c = 0; c < 4; c++)
       ir_nir_printf(e, "s%u[%u] = __float_as_uint(texel.%c);\n",
                     tex->def.index, c, "xyzw"[c]);

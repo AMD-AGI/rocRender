@@ -39,16 +39,16 @@ ir_texture_index(int i, unsigned size, unsigned wrap, bool linear)
 
 static __device__ float4
 ir_texture_fetch(const ir_texture &texture, const ir_sampler &sampler,
-                 int x, int y)
+                 const ir_texture_level &level, bool linear, int x, int y)
 {
-   x = ir_texture_index(x, texture.width, sampler.wrap_s, sampler.linear);
-   y = ir_texture_index(y, texture.height, sampler.wrap_t, sampler.linear);
-   if (x < 0 || y < 0 || x >= texture.width || y >= texture.height)
+   x = ir_texture_index(x, level.width, sampler.wrap_s, linear);
+   y = ir_texture_index(y, level.height, sampler.wrap_t, linear);
+   if (x < 0 || y < 0 || x >= level.width || y >= level.height)
       return make_float4(sampler.border[0], sampler.border[1],
                          sampler.border[2], sampler.border[3]);
 
-   const unsigned char *p = (const unsigned char *)texture.address +
-      (unsigned long long)y * texture.stride + (unsigned long long)x * 4;
+   const unsigned char *p = (const unsigned char *)level.address +
+      (unsigned long long)y * level.stride + (unsigned long long)x * 4;
    return make_float4(p[texture.bgra ? 2 : 0] * (1.0f / 255.0f),
                      p[1] * (1.0f / 255.0f),
                      p[texture.bgra ? 0 : 2] * (1.0f / 255.0f),
@@ -65,28 +65,66 @@ ir_texture_mix(float4 a, float4 b, float w)
 }
 
 static __device__ float4
+ir_sample_level(const ir_texture &texture, const ir_sampler &sampler,
+                unsigned lod, bool linear, float s, float t)
+{
+   const ir_texture_level &level = texture.levels[lod];
+   float u = ir_texture_coord(s, sampler.wrap_s) * level.width;
+   float v = ir_texture_coord(t, sampler.wrap_t) * level.height;
+
+   if (!linear)
+      return ir_texture_fetch(texture, sampler, level, false,
+                              (int)floorf(u), (int)floorf(v));
+
+   u -= 0.5f;
+   v -= 0.5f;
+   int x = (int)floorf(u), y = (int)floorf(v);
+   float wx = u - floorf(u), wy = v - floorf(v);
+   float4 a = ir_texture_mix(
+      ir_texture_fetch(texture, sampler, level, true, x, y),
+      ir_texture_fetch(texture, sampler, level, true, x + 1, y), wx);
+   float4 b = ir_texture_mix(
+      ir_texture_fetch(texture, sampler, level, true, x, y + 1),
+      ir_texture_fetch(texture, sampler, level, true, x + 1, y + 1), wx);
+   return ir_texture_mix(a, b, wy);
+}
+
+static __device__ float4
 ir_sample_2d(const ir_shader_resources *resources, unsigned texture_index,
-             unsigned sampler_index, float s, float t)
+             unsigned sampler_index, float s, float t,
+             float dsdx, float dtdx, float dsdy, float dtdy)
 {
    const ir_texture &texture = resources->textures[texture_index];
    const ir_sampler &sampler = resources->samplers[sampler_index];
-   float u = ir_texture_coord(s, sampler.wrap_s) * texture.width;
-   float v = ir_texture_coord(t, sampler.wrap_t) * texture.height;
-   float4 value;
+   bool linear = sampler.min_linear;
+   unsigned level = 0;
+   float weight = 0.0f;
 
-   if (sampler.linear) {
-      u -= 0.5f;
-      v -= 0.5f;
-      int x = (int)floorf(u), y = (int)floorf(v);
-      float wx = u - floorf(u), wy = v - floorf(v);
-      float4 a = ir_texture_mix(ir_texture_fetch(texture, sampler, x, y),
-                               ir_texture_fetch(texture, sampler, x + 1, y), wx);
-      float4 b = ir_texture_mix(ir_texture_fetch(texture, sampler, x, y + 1),
-                               ir_texture_fetch(texture, sampler, x + 1, y + 1), wx);
-      value = ir_texture_mix(a, b, wy);
-   } else {
-      value = ir_texture_fetch(texture, sampler, (int)floorf(u), (int)floorf(v));
+   if (sampler.mip_filter != IR_MIP_NONE ||
+       sampler.min_linear != sampler.mag_linear) {
+      const ir_texture_level &base = texture.levels[0];
+      float rho = fmaxf(fmaxf(fabsf(dsdx), fabsf(dsdy)) * base.width,
+                        fmaxf(fabsf(dtdx), fabsf(dtdy)) * base.height);
+      float lod = log2f(rho) + sampler.lod_bias;
+      lod = fmaxf(fminf(lod, sampler.max_lod), sampler.min_lod);
+      bool minify = lod > 0.0f;
+      linear = minify ? sampler.min_linear : sampler.mag_linear;
+      if (minify && sampler.mip_filter != IR_MIP_NONE) {
+         lod = fminf(fmaxf(lod, 0.0f), (float)texture.last_level);
+         if (sampler.mip_filter == IR_MIP_NEAREST) {
+            /* The lower level wins the half-integer tie. */
+            level = (unsigned)fmaxf(ceilf(lod + 0.5f) - 1.0f, 0.0f);
+         } else {
+            level = (unsigned)floorf(lod);
+            weight = lod - level;
+         }
+      }
    }
+
+   float4 value = ir_sample_level(texture, sampler, level, linear, s, t);
+   if (weight > 0.0f && level < texture.last_level)
+      value = ir_texture_mix(value,
+         ir_sample_level(texture, sampler, level + 1, linear, s, t), weight);
 
    float channels[6] = {value.x, value.y, value.z, value.w, 0.0f, 1.0f};
    return make_float4(channels[texture.swizzle[0]], channels[texture.swizzle[1]],

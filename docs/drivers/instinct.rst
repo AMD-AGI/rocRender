@@ -67,8 +67,9 @@ vertex kernel. Draws still synchronize individually and each tile walks all
 submitted triangles. Clears use ordered batches with three reusable frame slots;
 draws are not yet deferred or binned.
 
-Sampling is limited to fragment-stage normalized 2D RGBA8/BGRA8 (including RGBX),
-nearest or linear filtering with equal minification and magnification filters,
-and no mipmapping or comparison. Other formats, derivatives, blending/stencil
-draws, MSAA and the complete deferred frame architecture remain pending.
+Sampling supports fragment-stage normalized 2D RGBA8/BGRA8 (including RGBX),
+nearest/linear image and mip filtering, and LOD clamps/bias. Comparison sampling,
+other texture targets and formats remain pending. Derivatives and mip-dependent
+sampling with general shader control flow are explicitly unsupported. Blending,
+stencil draws, MSAA and the complete deferred frame architecture remain pending.
 Neither a GL version string nor the initial tests establish conformance.

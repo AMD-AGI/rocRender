@@ -1397,7 +1397,7 @@ ir_texture_wrap(unsigned wrap)
 
 static void *
 ir_upload_shader_resources(struct ir_context *ctx, unsigned stage,
-                            const struct ir_shader *shader)
+                            const struct ir_shader *shader, unsigned *needs_quads)
 {
    struct ir_shader_resources resources = {0};
 
@@ -1407,21 +1407,33 @@ ir_upload_shader_resources(struct ir_context *ctx, unsigned stage,
       if (shader->resources.samplers & (1u << i)) {
          const struct pipe_sampler_state *state = &ctx->samplers[stage][i];
          if (!(ctx->sampler_mask[stage] & (1u << i)) ||
-             state->min_mip_filter != PIPE_TEX_MIPFILTER_NONE ||
-             state->min_img_filter != state->mag_img_filter ||
+             (state->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
+              state->min_mip_filter != PIPE_TEX_MIPFILTER_NEAREST &&
+              state->min_mip_filter != PIPE_TEX_MIPFILTER_LINEAR) ||
+             (state->mag_img_filter != PIPE_TEX_FILTER_NEAREST &&
+              state->mag_img_filter != PIPE_TEX_FILTER_LINEAR) ||
              (state->min_img_filter != PIPE_TEX_FILTER_NEAREST &&
               state->min_img_filter != PIPE_TEX_FILTER_LINEAR) ||
              state->compare_mode != PIPE_TEX_COMPARE_NONE ||
              state->unnormalized_coords || state->max_anisotropy > 1 ||
              state->reduction_mode != PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE ||
-             state->border_color_is_integer || state->lod_bias != 0.0f ||
-             !(state->min_lod <= 0.0f) || !(state->max_lod >= 0.0f))
+             state->border_color_is_integer || !isfinite(state->lod_bias) ||
+             !isfinite(state->min_lod) || !isfinite(state->max_lod))
             ir_reject("texture sampler state");
 
          struct ir_sampler *sampler = &resources.samplers[i];
          sampler->wrap_s = ir_texture_wrap(state->wrap_s);
          sampler->wrap_t = ir_texture_wrap(state->wrap_t);
-         sampler->linear = state->min_img_filter == PIPE_TEX_FILTER_LINEAR;
+         sampler->min_linear = state->min_img_filter == PIPE_TEX_FILTER_LINEAR;
+         sampler->mag_linear = state->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
+         sampler->mip_filter = state->min_mip_filter == PIPE_TEX_MIPFILTER_NONE ?
+            IR_MIP_NONE : state->min_mip_filter == PIPE_TEX_MIPFILTER_NEAREST ?
+            IR_MIP_NEAREST : IR_MIP_LINEAR;
+         sampler->lod_bias = state->lod_bias;
+         sampler->min_lod = state->min_lod;
+         sampler->max_lod = state->max_lod;
+         resources.needs_texture_gradients |= sampler->mip_filter != IR_MIP_NONE ||
+                                             sampler->min_linear != sampler->mag_linear;
          for (unsigned c = 0; c < 4; c++)
             sampler->border[c] = CLAMP(state->border_color.f[c], 0.0f, 1.0f);
       }
@@ -1460,13 +1472,23 @@ ir_upload_shader_resources(struct ir_context *ctx, unsigned stage,
                ir_reject("texture swizzle");
          }
          struct ir_resource *res = ir_resource(view->texture);
-         unsigned level = view->u.tex.first_level;
-         texture->address = (uintptr_t)res->device + res->offset[level];
-         texture->width = u_minify(view->texture->width0, level);
-         texture->height = u_minify(view->texture->height0, level);
-         texture->stride = res->stride[level];
+         texture->last_level = view->u.tex.last_level - view->u.tex.first_level;
+         if (texture->last_level >= IR_MAX_TEXTURE_LEVELS)
+            ir_reject("texture mip level count");
+         for (unsigned l = 0; l <= texture->last_level; l++) {
+            unsigned level = view->u.tex.first_level + l;
+            texture->levels[l] = (struct ir_texture_level) {
+               .address = (uintptr_t)res->device + res->offset[level],
+               .width = u_minify(view->texture->width0, level),
+               .height = u_minify(view->texture->height0, level),
+               .stride = res->stride[level],
+            };
+         }
       }
    }
+   if (resources.needs_texture_gradients && shader->resources.has_control_flow)
+      ir_reject("implicit texture derivatives in control flow");
+   *needs_quads |= resources.needs_texture_gradients;
    return ir_upload(&ctx->base, &resources, sizeof(resources));
 }
 
@@ -1577,6 +1599,7 @@ ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
    struct ir_raster_state state;
    struct ir_draw d = {0};
    uint32_t error = 0;
+   unsigned needs_quads = 0;
    void *color, *depth;
 
    d.vertex_count = range->count;
@@ -1603,7 +1626,7 @@ ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
       }
       d.dev_ubos[s] = ir_upload(pipe, d.ubo_table[s], sizeof(d.ubo_table[s]));
       d.dev_resources[s] = ir_upload_shader_resources(ctx, s,
-         s == IR_STAGE_VERTEX ? ctx->vs : ctx->fs);
+         s == IR_STAGE_VERTEX ? ctx->vs : ctx->fs, &needs_quads);
    }
 
    d.dev_indices = ir_upload(pipe, d.indices,
@@ -1615,6 +1638,7 @@ ir_draw_range(struct ir_context *ctx, struct ir_hip_module *module,
    d.dev_error = ir_upload(pipe, &error, sizeof(error));
 
    ir_fill_raster_state(ctx, &state, &color, &depth);
+   state.needs_quads |= needs_quads;
    state.vertex_count = d.vertex_count;
    state.triangle_count = num_triangles;
 

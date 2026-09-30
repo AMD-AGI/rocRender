@@ -2,6 +2,7 @@
 #define IR_TEXTURE_H
 
 #define IR_MAX_SAMPLERS 16
+#define IR_MAX_TEXTURE_LEVELS 16
 
 enum ir_wrap_mode {
    IR_WRAP_REPEAT,
@@ -11,29 +12,43 @@ enum ir_wrap_mode {
    IR_WRAP_MIRROR,
 };
 
+enum ir_mip_filter {
+   IR_MIP_NONE,
+   IR_MIP_NEAREST,
+   IR_MIP_LINEAR,
+};
+
 /* Shared verbatim by the host and runtime-compiled HIP source. */
-struct ir_texture {
+struct ir_texture_level {
    unsigned long long address;
    unsigned width, height, stride;
+};
+
+struct ir_texture {
+   struct ir_texture_level levels[IR_MAX_TEXTURE_LEVELS];
+   unsigned last_level;
    unsigned bgra, opaque;
    unsigned swizzle[4];
 };
 
 struct ir_sampler {
-   unsigned wrap_s, wrap_t, linear;
+   unsigned wrap_s, wrap_t, min_linear, mag_linear, mip_filter;
+   float lod_bias, min_lod, max_lod;
    float border[4];
 };
 
 struct ir_shader_resources {
    struct ir_texture textures[IR_MAX_SAMPLERS];
    struct ir_sampler samplers[IR_MAX_SAMPLERS];
+   unsigned needs_texture_gradients;
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(ir_texture) == 48 && sizeof(ir_sampler) == 28,
-              "texture descriptor ABI");
+static_assert(sizeof(ir_texture_level) == 24 && sizeof(ir_texture) == 416 &&
+              sizeof(ir_sampler) == 48, "texture descriptor ABI");
 #else
-_Static_assert(sizeof(struct ir_texture) == 48 && sizeof(struct ir_sampler) == 28,
+_Static_assert(sizeof(struct ir_texture_level) == 24 &&
+               sizeof(struct ir_texture) == 416 && sizeof(struct ir_sampler) == 48,
                "texture descriptor ABI");
 #endif
 
