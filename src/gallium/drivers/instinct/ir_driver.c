@@ -23,6 +23,7 @@
 #include "ir_texture.h"
 #include "ir_texture_header.h"
 #include "ir_texture_source.h"
+#include "ir_format_source.h"
 #include "ir_vertex.h"
 #include "ir_vertex_header.h"
 #include "ir_vertex_source.h"
@@ -324,6 +325,12 @@ ir_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
       return false;
 
    switch (format) {
+   case PIPE_FORMAT_R16_FLOAT:
+   case PIPE_FORMAT_R16G16_FLOAT:
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R32_FLOAT:
+   case PIPE_FORMAT_R32G32_FLOAT:
+   case PIPE_FORMAT_R32G32B32A32_FLOAT:
    case PIPE_FORMAT_R8_UNORM:
       return samples == 1 && !(bindings & ~PIPE_BIND_SAMPLER_VIEW);
    case PIPE_FORMAT_R8G8B8A8_UNORM:
@@ -667,6 +674,7 @@ ir_frame_module(struct ir_context *ctx, struct ir_frame *frame,
    ir_source_append(&source, ir_bin_header);
    ir_source_append(&source, ir_texture_header);
    ir_source_append(&source, ir_vertex_header);
+   ir_source_append(&source, ir_format_source);
    ir_source_append(&source, ir_texture_source);
    util_dynarray_foreach(variants, struct ir_shader *, v)
       ir_source_append(&source, (*v)->source);
@@ -2412,6 +2420,25 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
                view->u.tex.last_level)))
             ir_reject("multisample texture view");
          switch (view->format) {
+         case PIPE_FORMAT_R16_FLOAT:
+            texture->format = IR_TEXTURE_R16F;
+            break;
+         case PIPE_FORMAT_R16G16_FLOAT:
+            texture->format = IR_TEXTURE_RG16F;
+            break;
+         case PIPE_FORMAT_R16G16B16A16_FLOAT:
+            texture->format = IR_TEXTURE_RGBA16F;
+            break;
+         case PIPE_FORMAT_R32_FLOAT:
+            texture->format = IR_TEXTURE_R32F;
+            break;
+         case PIPE_FORMAT_R32G32_FLOAT:
+            texture->format = IR_TEXTURE_RG32F;
+            break;
+         case PIPE_FORMAT_R32G32B32A32_FLOAT:
+            texture->format = IR_TEXTURE_RGBA32F;
+            break;
+
          case PIPE_FORMAT_R8_UNORM:
             texture->format = IR_TEXTURE_R8;
             break;
@@ -2897,6 +2924,8 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->buffer_map_persistent_coherent = false;
    caps->shareable_shaders = false;
    caps->npot_textures = true;
+   caps->texture_float_linear = true;
+   caps->texture_half_float_linear = true;
    caps->clip_halfz = true;
    caps->max_texture_2d_size = 4096;
    caps->max_texture_3d_levels = 9;

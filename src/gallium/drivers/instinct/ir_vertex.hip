@@ -22,16 +22,7 @@ ir_vertex_channel_value(const unsigned char *p, const ir_vertex_channel &c)
    if (c.type == IR_VERTEX_FLOAT) {
       if (c.size == 32)
          return value;
-      /* Exact half expansion, including subnormals, signed zero and NaNs. */
-      unsigned sign = (value & 0x8000u) << 16;
-      unsigned exponent = (value >> 10) & 31;
-      unsigned mantissa = value & 1023;
-      if (!exponent) {
-         float f = (float)mantissa * 0x1p-24f;
-         return __float_as_uint(f) | sign;
-      }
-      return sign | ((exponent == 31 ? 255 : exponent + 112) << 23) |
-             (mantissa << 13);
+      return __float_as_uint(ir_half_to_float(value));
    }
    if (c.type == IR_VERTEX_SINT) {
       int signed_value = c.size == 32 ? (int)value :

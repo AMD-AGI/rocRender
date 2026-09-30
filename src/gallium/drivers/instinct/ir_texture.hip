@@ -50,6 +50,13 @@ ir_texture_index(int i, unsigned size, unsigned wrap, bool linear)
    return i;
 }
 
+static __device__ bool
+ir_texture_float(unsigned format)
+{
+   return (format >= IR_TEXTURE_R16F && format <= IR_TEXTURE_RGBA32F) ||
+          format == IR_TEXTURE_Z32F;
+}
+
 static __device__ float4
 ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
                 int x, int y, unsigned layer, unsigned sample = 0)
@@ -58,6 +65,15 @@ ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
       (unsigned long long)layer * level.layer_stride +
       (unsigned long long)y * level.stride +
       ((unsigned long long)x * texture.sample_count + sample) * texture.bytes;
+   if (texture.format >= IR_TEXTURE_R16F && texture.format <= IR_TEXTURE_RGBA32F) {
+      bool half = texture.format <= IR_TEXTURE_RGBA16F;
+      unsigned components = texture.bytes / (half ? 2 : 4);
+      float value[4] = {0.f, 0.f, 0.f, 1.f};
+      for (unsigned c = 0; c < components; c++)
+         value[c] = half ? ir_half_to_float(((const unsigned short *)p)[c]) :
+                           ((const float *)p)[c];
+      return make_float4(value[0], value[1], value[2], value[3]);
+   }
    if (texture.format == IR_TEXTURE_R8)
       return make_float4(p[0] * (1.0f / 255.0f), 0.f, 0.f, 1.f);
    if (texture.format == IR_TEXTURE_B5G6R5 ||
@@ -136,7 +152,7 @@ ir_texture_fetch(const ir_texture &texture, const ir_sampler &sampler,
        (texture.dimension == 3 && (layer < 0 || (unsigned)layer >= level.depth))) {
       float border[4];
       for (unsigned c = 0; c < 4; c++)
-         border[c] = texture.format == IR_TEXTURE_Z32F ? sampler.border[c] :
+         border[c] = ir_texture_float(texture.format) ? sampler.border[c] :
                      fminf(fmaxf(sampler.border[c], 0.f), 1.f);
       value = make_float4(border[0], border[1], border[2], border[3]);
    } else {
