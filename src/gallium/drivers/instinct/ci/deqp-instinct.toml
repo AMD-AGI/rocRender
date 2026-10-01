@@ -1,0 +1,86 @@
+# Adapted from src/gallium/drivers/llvmpipe/ci/deqp-llvmpipe.toml.
+# prepare-suite.py selects gl41 or gl45 and relocates canonical CI paths.
+# Same-source llvmpipe baseline required. No version overrides or new xfails.
+# X11/Wayland dEQP-EGL coverage is intentionally not represented here.
+
+[[deqp]]
+deqp = "/deqp-gles/modules/gles2/deqp-gles2"
+caselists = ["/deqp-gles/mustpass/gles2-main.txt"]
+deqp_args = [
+    "--deqp-surface-width=256",
+    "--deqp-surface-height=256",
+    "--deqp-surface-type=pbuffer",
+    "--deqp-gl-config-name=rgba8888d24s8ms0",
+    "--deqp-visibility=hidden"
+]
+renderer_check = "instinct"
+version_check = '^(OpenGL ES|GL ES) (3[.][2-9]|[4-9][.][0-9]+)([^0-9]|$)'
+
+[[deqp]]
+deqp = "/deqp-gles/modules/gles3/deqp-gles3"
+caselists = ["/deqp-gles/mustpass/gles3-main.txt"]
+deqp_args = [
+    "--deqp-surface-width=256",
+    "--deqp-surface-height=256",
+    "--deqp-surface-type=pbuffer",
+    "--deqp-gl-config-name=rgba8888d24s8ms0",
+    "--deqp-visibility=hidden"
+]
+renderer_check = "instinct"
+version_check = '^(OpenGL ES|GL ES) (3[.][2-9]|[4-9][.][0-9]+)([^0-9]|$)'
+
+[[deqp]]
+deqp = "/deqp-gles/modules/gles31/deqp-gles31"
+caselists = ["/deqp-gles/mustpass/gles31-main.txt"]
+deqp_args = [
+    "--deqp-surface-width=256",
+    "--deqp-surface-height=256",
+    "--deqp-surface-type=pbuffer",
+    "--deqp-gl-config-name=rgba8888d24s8ms0",
+    "--deqp-visibility=hidden"
+]
+renderer_check = "instinct"
+version_check = '^(OpenGL ES|GL ES) (3[.][2-9]|[4-9][.][0-9]+)([^0-9]|$)'
+  [deqp.env]
+  NIR_DEBUG = "clone,serialize"
+
+[[deqp]]
+deqp = "/deqp-gles/external/openglcts/modules/glcts"
+caselists = [
+    "/deqp-gles/mustpass/gles2-khr-main.txt",
+    "/deqp-gles/mustpass/gles3-khr-main.txt",
+    "/deqp-gles/mustpass/gles31-khr-main.txt",
+    "/deqp-gles/mustpass/gles32-khr-main.txt",
+]
+deqp_args = [
+    "--deqp-surface-width=256",
+    "--deqp-surface-height=256",
+    "--deqp-surface-type=pbuffer",
+    "--deqp-gl-config-name=rgba8888d24s8ms0",
+    "--deqp-visibility=hidden"
+]
+renderer_check = "instinct"
+version_check = '^(OpenGL ES|GL ES) (3[.][2-9]|[4-9][.][0-9]+)([^0-9]|$)'
+
+[[deqp]]
+deqp = "/deqp-gl/external/openglcts/modules/glcts"
+caselists = [
+    "/deqp-gl/mustpass/gl45-main.txt",
+    "/deqp-gl/mustpass/gl45-khr-single.txt",
+]
+deqp_args = [
+    "--deqp-surface-width=256",
+    "--deqp-surface-height=256",
+    "--deqp-surface-type=pbuffer",
+    "--deqp-gl-config-name=rgba8888d24s8ms0",
+    "--deqp-visibility=hidden"
+]
+renderer_check = "instinct"
+version_check = '^(OpenGL |GL )?(4[.][5-9]|[5-9][.][0-9]+)([^0-9]|$)'
+
+[[piglit]]
+piglit_folder = "/piglit"
+profile = "gpu"
+process_isolation = true
+  [piglit.env]
+  PIGLIT_PLATFORM = "surfaceless_egl"
