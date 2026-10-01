@@ -677,8 +677,17 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
       bool late_tests = state.writes_memory || state.needs_quads || state.depth_output ||
                         state.alpha_enable || (stencil_ptr && state.stencil_enable);
       for (unsigned k = 0; k < primitive.count; k++) {
-         ir_setup_triangle shader_tri = primitive.triangles[k];
-         const ir_setup_triangle &tri = shader_tri;
+         /* Only stippled line segments change interpolation coordinates.
+          * Keep the ordinary setup record immutable instead of copying it
+          * into every pixel's private storage. */
+         ir_setup_triangle shader_tri;
+         bool override_triangle = state.line_stipple_factor &&
+            state.line_stipple_pattern != 0xffffu &&
+            state.primitive_kind == IR_PRIMITIVE_LINE;
+         if (override_triangle)
+            shader_tri = primitive.triangles[k];
+         const ir_setup_triangle &tri = override_triangle ?
+            shader_tri : primitive.triangles[k];
          if (state.primitive_kind == IR_PRIMITIVE_POINT) overlay.primitive_size = tri.point_size;
          const float *sx = tri.sx, *sy = tri.sy, *sz = tri.sz, *iw = tri.iw;
          unsigned geometric = 0;
