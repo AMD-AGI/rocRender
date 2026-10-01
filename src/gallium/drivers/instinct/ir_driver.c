@@ -679,7 +679,17 @@ static bool
 ir_can_create_resource(struct pipe_screen *pscreen,
                        const struct pipe_resource *templ)
 {
-   struct pipe_resource *resource = ir_resource_layout(pscreen, templ);
+   struct pipe_resource proxy = *templ;
+   /* Mesa checks requested MSAA counts here before st_texture_storage rounds
+    * them to supported physical counts. Keep ordinary 0/1-sample templates
+    * unchanged; the bound also avoids overflow when rounding arbitrary input.
+    */
+   if (proxy.nr_samples > 1 && proxy.nr_samples <= 8 &&
+       proxy.nr_storage_samples == proxy.nr_samples) {
+      proxy.nr_samples = util_next_power_of_two(proxy.nr_samples);
+      proxy.nr_storage_samples = proxy.nr_samples;
+   }
+   struct pipe_resource *resource = ir_resource_layout(pscreen, &proxy);
    if (!resource)
       return false;
    FREE(ir_resource(resource));
