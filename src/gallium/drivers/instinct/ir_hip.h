@@ -4,13 +4,36 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "util/simple_mtx.h"
 
 struct ir_hip;
 struct ir_hip_event;
 struct ir_hip_module;
+struct ir_hip_graph;
+
+simple_mtx_t *
+ir_hip_submission_mutex(struct ir_hip *hip);
+
+struct ir_context;
+struct ir_context **
+ir_hip_context_list(struct ir_hip *hip);
 
 struct ir_hip *
 ir_hip_create(void);
+
+/* Sticky device-loss observation; ordinary API/compile errors do not set it. */
+bool
+ir_hip_device_reset(struct ir_hip *hip);
+
+/* Nonblocking queue probe; NOT_READY is normal, device faults are sticky. */
+bool
+ir_hip_poll_reset(struct ir_hip *hip);
+
+uint64_t
+ir_hip_safe_timestamp(struct ir_hip *hip);
+
+bool
+ir_hip_event_device_reset(struct ir_hip_event *event);
 
 void
 ir_hip_destroy(struct ir_hip *hip);
@@ -34,22 +57,43 @@ ir_hip_copy_d2d_async(struct ir_hip *hip, void *dst, const void *src,
 void *
 ir_hip_alloc_pinned(struct ir_hip *hip, size_t bytes);
 
+/* CPU/GPU share coherent storage. Free the host pointer with free_pinned;
+ * the device alias is borrowed for the lifetime of the host allocation.
+ */
+void *
+ir_hip_alloc_coherent(struct ir_hip *hip, size_t bytes, void **device);
+
 void
 ir_hip_free_pinned(struct ir_hip *hip, void *ptr);
 
+/* All transfers referencing ptr must have completed. */
+void
+ir_hip_free_pinned_complete(struct ir_hip *hip, void *ptr);
+
+/* Caller retains source and destination until stream completion. */
 bool
-ir_hip_copy2d_h2d(struct ir_hip *hip, void *dst, size_t dst_pitch,
+ir_hip_copy2d_h2d_async(struct ir_hip *hip, void *dst, size_t dst_pitch,
                   const void *src, size_t src_pitch, size_t width_bytes,
                   size_t height);
 
 bool
-ir_hip_copy2d_d2h(struct ir_hip *hip, void *dst, size_t dst_pitch,
+ir_hip_copy2d_d2h_async(struct ir_hip *hip, void *dst, size_t dst_pitch,
                   const void *src, size_t src_pitch, size_t width_bytes,
                   size_t height);
+
+/* Compilation jobs retain the runtime binding independently of the screen. */
+void ir_hip_reference(struct ir_hip *hip);
+void ir_hip_release(struct ir_hip *hip);
+void ir_hip_module_reference(struct ir_hip_module *module);
 
 /* The caller frees *error on compile failure. It may be NULL on OOM. */
 struct ir_hip_module *
 ir_hip_compile(struct ir_hip *hip, const char *source, char **error);
+
+/* Resource admission only; non-admitted shaders retain HIP specialization. */
+bool
+ir_hip_kernel_admitted(struct ir_hip_module *module, const char *name,
+                       unsigned block_threads, unsigned shared_bytes);
 
 bool
 ir_hip_launch(struct ir_hip_module *module, const char *name,
@@ -85,6 +129,21 @@ bool
 ir_hip_clear_batch(struct ir_hip *hip, void *records,
                    const struct ir_hip_clear_batch *batch);
 
+/* Nearest stencil blits share the clear module and only touch stencil bytes.
+ * Pointers already select the first layer and stencil component. */
+struct ir_hip_stencil_blit {
+   uint64_t src, dst, src_row, dst_row, src_layer, dst_layer;
+   int32_t src_x, src_y, src_width, src_height;
+   int32_t dst_x, dst_y, dst_width, dst_height;
+   int32_t x, y, width, height;
+   uint32_t depth, src_bytes, dst_bytes, src_samples, dst_samples;
+   uint32_t src_bound_width, src_bound_height;
+};
+
+/* Caller retains both resources until stream completion. */
+bool
+ir_hip_blit_stencil(struct ir_hip *hip, const struct ir_hip_stencil_blit *blit);
+
 /* Pinned host and device allocations must remain alive until completion. */
 bool
 ir_hip_copy_h2d_async(struct ir_hip *hip, void *dst, const void *src, size_t bytes);
@@ -96,11 +155,53 @@ ir_hip_copy_d2h_async(struct ir_hip *hip, void *dst, const void *src, size_t byt
 void
 ir_hip_module_destroy_complete(struct ir_hip_module *module);
 
+/* Graphs capture kernels only; callers serialize capture on the HIP stream. */
+bool
+ir_hip_graph_supported(struct ir_hip *hip);
+
+bool
+ir_hip_graph_begin(struct ir_hip *hip);
+
+struct ir_hip_graph *
+ir_hip_graph_end(struct ir_hip *hip);
+
+bool
+ir_hip_graph_launch(struct ir_hip_graph *graph);
+
+/* All launches must have completed before destroying their executable graph. */
+void
+ir_hip_graph_destroy_complete(struct ir_hip_graph *graph);
+
 bool
 ir_hip_synchronize(struct ir_hip *hip);
 
 struct ir_hip_event *
 ir_hip_event_record(struct ir_hip *hip);
+
+/* Optional KFD/GPU steady clock in nanoseconds; now never waits for GPU. */
+bool
+ir_hip_timestamp_supported(struct ir_hip *hip);
+
+bool
+ir_hip_timestamp_now(struct ir_hip *hip, uint64_t *nanoseconds);
+
+uint64_t *
+ir_hip_timestamp_alloc(struct ir_hip *hip);
+
+/* Caller retains the mapped sample until its following event completes. */
+bool
+ir_hip_timestamp_record(struct ir_hip *hip, uint64_t *sample);
+
+bool
+ir_hip_timestamp_result(struct ir_hip *hip, uint64_t ticks,
+                         uint64_t *nanoseconds);
+
+struct ir_hip_event *
+ir_hip_event_record_timed(struct ir_hip *hip);
+
+bool
+ir_hip_event_elapsed(struct ir_hip_event *start, struct ir_hip_event *end,
+                      uint64_t *nanoseconds);
 
 bool
 ir_hip_event_wait(struct ir_hip_event *event, uint64_t timeout_ns);
@@ -110,5 +211,42 @@ ir_hip_event_ready(struct ir_hip_event *event);
 
 void
 ir_hip_event_destroy(struct ir_hip_event *event);
+
+struct ir_hip_memory;
+
+bool
+ir_hip_memory_supported(struct ir_hip *hip);
+
+struct ir_hip_memory *
+ir_hip_memory_import(struct ir_hip *hip, int fd);
+
+void
+ir_hip_memory_destroy(struct ir_hip_memory *memory);
+
+void *
+ir_hip_memory_address(struct ir_hip_memory *memory, size_t *size);
+
+int
+ir_hip_memory_export(struct ir_hip_memory *memory);
+
+void
+ir_hip_device_uuid(struct ir_hip *hip, void *uuid);
+
+bool
+ir_hip_stream_valid(struct ir_hip *hip, void *stream, const void *runtime_id);
+
+/* The stream must first pass ir_hip_stream_valid. */
+bool
+ir_hip_external_stream(struct ir_hip *hip, void *stream, bool acquire);
+
+bool
+ir_hip_copy2d_h2d(struct ir_hip *hip, void *dst, size_t dst_pitch,
+                  const void *src, size_t src_pitch, size_t width_bytes,
+                  size_t height);
+
+bool
+ir_hip_copy2d_d2h(struct ir_hip *hip, void *dst, size_t dst_pitch,
+                  const void *src, size_t src_pitch, size_t width_bytes,
+                  size_t height);
 
 #endif

@@ -89,6 +89,18 @@ ir_fragment_source_h = custom_target(
   command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_fragment_source'],
 )
 
+if not cc.has_function('posix_spawn_file_actions_addclosefrom_np',
+                       prefix : '#define _GNU_SOURCE\n#include <spawn.h>')
+  error('Instinct requires posix_spawn_file_actions_addclosefrom_np')
+endif
+
+instinct_compiler = executable(
+  'instinct-compiler', 'ir_compiler.c',
+  dependencies : [dep_dl],
+  install : true,
+  install_dir : get_option('libexecdir'),
+)
+
 libinstinct = static_library(
   'instinct',
   files('ir_driver.c', 'ir_hip.c', 'ir_nir.c'),
@@ -107,6 +119,7 @@ libinstinct = static_library(
   ir_vertex_source_h,
   include_directories : [inc_gallium_aux, inc_gallium, inc_include, inc_src],
   gnu_symbol_visibility : 'hidden',
+  c_args : ['-DIR_COMPILER_PATH="' + join_paths(get_option('prefix'), get_option('libexecdir'), 'instinct-compiler') + '"'],
   dependencies : [idep_nir, idep_mesautil, dep_dl],
 )
 

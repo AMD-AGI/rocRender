@@ -10,8 +10,27 @@
 #include "util/disk_cache.h"
 #include "util/macros.h"
 #include "util/os_file.h"
+#include "util/simple_mtx.h"
+#include "util/u_queue.h"
 
 #include <dlfcn.h>
+#include <spawn.h>
+#include <signal.h>
+#include <poll.h>
+#include <time.h>
+#include <sys/wait.h>
+#include <sys/socket.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__linux__) && defined(__has_include)
+#if __has_include(<linux/kfd_ioctl.h>)
+#include <linux/kfd_ioctl.h>
+#include <sys/ioctl.h>
+#define IR_HAVE_KFD_CLOCK 1
+#endif
+#endif
 #include <glob.h>
 #include <limits.h>
 #include <link.h>
@@ -20,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
 
 /* HIP constants used by this file. */
 #define IR_HIP_MEMCPY_H2D          1
@@ -33,15 +53,70 @@
 #define IR_HIP_CLEAR_MAX_BLOCKS 65535
 #define IR_HIP_MAX_ELEMENT_BYTES 16
 
+#define IR_HIP_WALL_CLOCK_RATE 10017 /* kHz */
+#define IR_HIP_HOST_MAPPED 2
+#define IR_HIP_HOST_COHERENT 0x40000000u
+
+/* Linux HIP VMM ABI. This is not the CUDA opaque-fd calling convention. */
+struct ir_hip_location { int type, id; };
+struct ir_hip_access { struct ir_hip_location location; int flags; };
+struct ir_hip_properties {
+   int type, handles;
+   struct ir_hip_location location;
+   void *win32;
+   struct { unsigned char compression, rdma; unsigned short usage; } flags;
+};
+
+struct ir_retired_allocation {
+   struct ir_retired_allocation *next;
+   void *address;
+   bool host;
+};
+
 struct ir_hip {
    atomic_uint refs;
+   simple_mtx_t retired_mutex;
+   struct ir_retired_allocation *retired;
+   struct ir_hip_memory *retired_memory;
+   struct ir_hip *registry_next;
+   bool registered, quarantined;
+   simple_mtx_t submit_mutex;
+   struct ir_context *contexts;
+   atomic_bool reset;
+   atomic_uint_fast64_t timestamp_last;
    struct disk_cache *cache;
    char device_lib_option[PATH_MAX];
-   void *runtime, *rtc, *stream, *module;
+   char rtc_path[PATH_MAX];
+   char comgr_path[PATH_MAX];
+   void *runtime, *stream, *module;
    int device;
-   void *clear_batch;
+   int runtime_version;
+   void *primary_context;
+   bool preserve_current;
+   int (*primary_release)(int);
+   void *clear_batch, *stencil_blit, *timestamp;
+   int timestamp_fd;
+   uint32_t timestamp_gpu;
+   uint64_t timestamp_frequency;
+   int (*host_device_pointer)(void **, void *, unsigned);
 
    int (*set_device)(int);
+   int (*device_uuid)(void *, int);
+   int (*vm_import)(void **, void *, int);
+   int (*vm_export)(void *, void *, int, unsigned long long);
+   int (*vm_properties)(struct ir_hip_properties *, void *);
+   int (*vm_granularity)(size_t *, const struct ir_hip_properties *, int);
+   int (*vm_reserve)(void **, size_t, size_t, void *, unsigned long long);
+   int (*vm_address_free)(void *, size_t);
+   int (*vm_map)(void *, size_t, size_t, void *, unsigned long long);
+   int (*vm_unmap)(void *, size_t);
+   int (*vm_access)(void *, size_t, const struct ir_hip_access *, size_t);
+   int (*vm_release)(void *);
+   int (*stream_wait_event)(void *, void *, unsigned);
+   int (*stream_device)(void *, int *);
+   void *runtime_id;
+   size_t vm_grain;
+   unsigned char uuid[16];
    int (*mem_alloc)(void **, size_t);
    int (*mem_free)(void *);
    int (*host_alloc)(void **, size_t, unsigned);
@@ -51,26 +126,39 @@ struct ir_hip {
                  void *);
    int (*module_load)(void **, const void *);
    int (*module_function)(void **, void *, const char *);
+   int (*module_occupancy)(int *, void *, int, size_t);
    int (*module_unload)(void *);
    int (*launch)(void *, unsigned, unsigned, unsigned, unsigned, unsigned,
                  unsigned, unsigned, void *, void **, void **);
 
-   int (*rtc_create)(void **, const char *, const char *, int, const char **,
-                     const char **);
-   int (*rtc_compile)(void *, int, const char **);
-   int (*rtc_destroy)(void **);
-   int (*rtc_code_size)(void *, size_t *);
-   int (*rtc_get_code)(void *, char *);
-   int (*rtc_log_size)(void *, size_t *);
-   int (*rtc_get_log)(void *, char *);
-
    int (*sync)(void *);
+   int (*stream_query)(void *);
    int (*stream_destroy)(void *);
    int (*event_create)(void **, unsigned);
    int (*event_record)(void *, void *);
    int (*event_query)(void *);
    int (*event_sync)(void *);
    int (*event_destroy)(void *);
+   int (*capture_begin)(void *, int);
+   int (*capture_end)(void *, void **);
+   int (*graph_instantiate)(void **, void *, void **, char *, size_t);
+   int (*graph_launch)(void *, void *);
+   int (*graph_destroy)(void *);
+   int (*graph_exec_destroy)(void *);
+   int (*event_elapsed)(float *, void *, void *);
+};
+
+struct ir_hip_graph {
+   struct ir_hip *hip;
+   void *exec;
+};
+
+struct ir_hip_memory {
+   struct ir_hip *hip;
+   struct ir_hip_memory *retired_next;
+   void *handle, *address;
+   size_t size;
+   bool mapped;
 };
 
 struct ir_hip_event {
@@ -79,6 +167,7 @@ struct ir_hip_event {
 };
 
 struct ir_hip_module {
+   atomic_uint refs;
    struct ir_hip *hip;
    void *module;
 };
@@ -89,17 +178,46 @@ struct ir_hip_runtime_path {
 };
 
 static bool
-ir_hip_ok(int result, const char *call)
+ir_hip_ok(struct ir_hip *hip, int result, const char *call)
 {
+   /* Runtime device faults are sticky. HIPRTC errors use a separate enum and
+    * must never be mistaken for a device reset. Do not turn argument/resource
+    * errors (or NOT_READY) into loss notifications.
+    * Values verified against hip_runtime_api.h: deinitialized4, ECC214,
+    * illegaladdress700, timeout702, destroyed709, assert710, launchfailure719.
+    */
+   if (hip && strncmp(call, "hiprtc", 6) &&
+       (result == 4 || result == 214 || result == 700 || result == 702 ||
+        result == 709 || result == 710 || result == 719))
+      atomic_store_explicit(&hip->reset, true, memory_order_release);
    if (result)
       fprintf(stderr, "instinct: %s failed (HIP status %d)\n", call, result);
    return result == 0;
 }
 
+bool
+ir_hip_device_reset(struct ir_hip *hip)
+{
+   return hip && atomic_load_explicit(&hip->reset, memory_order_acquire);
+}
+
 static bool
 ir_hip_select_device(struct ir_hip *hip)
 {
-   return hip && ir_hip_ok(hip->set_device(hip->device), "hipSetDevice");
+   return hip && !ir_hip_device_reset(hip) && ir_hip_ok(hip, hip->set_device(hip->device), "hipSetDevice");
+}
+
+bool
+ir_hip_poll_reset(struct ir_hip *hip)
+{
+   if (!hip || ir_hip_device_reset(hip))
+      return hip && ir_hip_device_reset(hip);
+   if (!ir_hip_select_device(hip))
+      return ir_hip_device_reset(hip);
+   int status = hip->stream_query(hip->stream);
+   if (status != IR_HIP_ERROR_NOT_READY)
+      ir_hip_ok(hip, status, "hipStreamQuery(reset)");
+   return ir_hip_device_reset(hip);
 }
 
 /* Counts loaded libamdhip64.so[.*] objects and remembers the last path. */
@@ -120,25 +238,115 @@ ir_hip_find_runtime(struct dl_phdr_info *info, size_t size, void *data)
    return 0;
 }
 
-/* Drop one reference; the last one tears the runtime binding down. */
-static void
+/* Registry membership owns no reference. Lookup and last-reference removal
+ * share this lock, so a screen can never acquire a retiring runtime owner.
+ * Initialization is serialized separately because compilation retains refs.
+ */
+static simple_mtx_t ir_hip_registry_mutex = SIMPLE_MTX_INITIALIZER;
+static simple_mtx_t ir_hip_init_mutex = SIMPLE_MTX_INITIALIZER;
+static struct ir_hip *ir_hip_registry;
+
+simple_mtx_t *
+ir_hip_submission_mutex(struct ir_hip *hip)
+{
+   return &hip->submit_mutex;
+}
+
+/* The driver accesses this head only while holding the submission mutex. */
+struct ir_context **
+ir_hip_context_list(struct ir_hip *hip)
+{
+   return &hip->contexts;
+}
+
+/* Drop one reference; last-reference teardown remains under the registry lock
+ * until all runtime operations have succeeded. A newly discovered fatal fault
+ * therefore cannot remove the identity and allow a poisoned owner to revive. */
+void
 ir_hip_release(struct ir_hip *hip)
 {
-   if (atomic_fetch_sub(&hip->refs, 1) != 1)
+   simple_mtx_lock(&ir_hip_registry_mutex);
+   bool last = atomic_fetch_sub(&hip->refs, 1) == 1;
+   if (!last) {
+      simple_mtx_unlock(&ir_hip_registry_mutex);
       return;
+   }
+   if (hip->registered && (hip->quarantined || ir_hip_device_reset(hip)))
+      goto quarantine;
+   if (hip->set_device && !hip->preserve_current &&
+       !ir_hip_ok(hip, hip->set_device(hip->device), "hipSetDevice(release)"))
+      goto quarantine;
 
-   if (hip->set_device)
-      hip->set_device(hip->device);
+   /* Failed nonfatal releases are retried only after the queue has drained.
+    * Keep each allocation record until the corresponding release succeeds. */
+   if (hip->retired && hip->sync &&
+       !ir_hip_ok(hip, hip->sync(hip->stream), "hipStreamSynchronize(retired)"))
+      goto quarantine;
+   while (hip->retired) {
+      struct ir_retired_allocation *allocation = hip->retired;
+      int status = allocation->host ? hip->host_free(allocation->address) :
+                                     hip->mem_free(allocation->address);
+      if (!ir_hip_ok(hip, status, allocation->host ? "hipHostFree(retired)" : "hipFree(retired)"))
+         goto quarantine;
+      hip->retired = allocation->next;
+      free(allocation);
+   }
+   if (hip->module && hip->module_unload) {
+      if (!ir_hip_ok(hip, hip->module_unload(hip->module), "hipModuleUnload"))
+         goto quarantine;
+      hip->module = NULL;
+   }
+   if (hip->stream && hip->stream_destroy) {
+      if (!ir_hip_ok(hip, hip->stream_destroy(hip->stream), "hipStreamDestroy"))
+         goto quarantine;
+      hip->stream = NULL;
+   }
+   if (hip->primary_context && hip->primary_release) {
+      if (!ir_hip_ok(hip, hip->primary_release(hip->device), "hipDevicePrimaryCtxRelease"))
+         goto quarantine;
+      hip->primary_context = NULL;
+   }
+   if (hip->registered) {
+      struct ir_hip **link = &ir_hip_registry;
+      while (*link != hip)
+         link = &(*link)->registry_next;
+      *link = hip->registry_next;
+   }
+   simple_mtx_unlock(&ir_hip_registry_mutex);
    disk_cache_destroy(hip->cache);
-   if (hip->module && hip->module_unload)
-      ir_hip_ok(hip->module_unload(hip->module), "hipModuleUnload");
-   if (hip->stream && hip->stream_destroy)
-      ir_hip_ok(hip->stream_destroy(hip->stream), "hipStreamDestroy");
-   if (hip->rtc)
-      dlclose(hip->rtc);
+   if (hip->timestamp_fd >= 0)
+      close(hip->timestamp_fd);
    if (hip->runtime)
       dlclose(hip->runtime);
+   simple_mtx_destroy(&hip->submit_mutex);
+   simple_mtx_destroy(&hip->retired_mutex);
    free(hip);
+   return;
+quarantine:
+   /* Never reset a shared primary context owned by external HIP clients. A
+    * registered failed owner is retained until process teardown; new screen
+    * creation refuses it. Host/device allocations are not prematurely reused.
+    * An initialization candidate is not registered and has no outstanding work. */
+   if (hip->registered) {
+      hip->quarantined = true;
+      atomic_store_explicit(&hip->refs, 1, memory_order_release);
+      simple_mtx_unlock(&ir_hip_registry_mutex);
+      return;
+   }
+   simple_mtx_unlock(&ir_hip_registry_mutex);
+   disk_cache_destroy(hip->cache);
+   if (hip->timestamp_fd >= 0)
+      close(hip->timestamp_fd);
+   if (hip->runtime) dlclose(hip->runtime);
+   simple_mtx_destroy(&hip->submit_mutex);
+   simple_mtx_destroy(&hip->retired_mutex);
+   free(hip);
+}
+
+void
+ir_hip_reference(struct ir_hip *hip)
+{
+   atomic_fetch_add(&hip->refs, 1);
 }
 
 /* Resolve one symbol into the function pointer at dst. */
@@ -181,143 +389,222 @@ ir_hip_open_runtime(void)
    return runtime;
 }
 
-/* Load hipRTC from the directory of the HIP runtime. */
-static void *
-ir_hip_open_rtc(struct ir_hip *hip)
+/* Keep compiler DSOs out of the renderer. Identify their files for the child
+ * and cache fingerprint without loading compiler globals into this process. */
+static bool
+ir_hip_compiler_paths(struct ir_hip *hip)
 {
-   struct ir_hip_runtime_path loaded = {0};
-   char rtc_path[PATH_MAX];
-   const char *slash;
    Dl_info location;
-   void *rtc;
-
-   if (!dladdr((void *)hip->mem_alloc, &location))
-      return NULL;
-   slash = strrchr(location.dli_fname, '/');
-   if (!slash)
-      return NULL;
-   if (snprintf(rtc_path, sizeof(rtc_path), "%.*s/libhiprtc.so",
-                (int)(slash - location.dli_fname), location.dli_fname) >=
-       (int)sizeof(rtc_path))
-      return NULL;
-
-   rtc = dlopen(rtc_path, RTLD_NOW | RTLD_LOCAL);
-   if (!rtc)
-      return NULL;
-
-   /* hipRTC must reuse the runtime we already bound to. */
-   dl_iterate_phdr(ir_hip_find_runtime, &loaded);
-   if (loaded.count != 1) {
-      fprintf(stderr, "instinct: hipRTC introduced another HIP runtime\n");
-      dlclose(rtc);
-      return NULL;
-   }
-   return rtc;
-}
-
-static int
-ir_hip_find_comgr(struct dl_phdr_info *info, size_t size, void *data)
-{
-   struct ir_hip_runtime_path *found = data;
-   const char *name = strrchr(info->dlpi_name, '/');
-
-   (void)size;
-   name = name ? name + 1 : info->dlpi_name;
-   if (!strncmp(name, "libamd_comgr.so", 15) &&
-       (!name[15] || name[15] == '.')) {
-      found->count++;
-      snprintf(found->path, sizeof(found->path), "%s", info->dlpi_name);
-   }
-   return 0;
-}
-
-/* Cache only a uniquely identified compiler and explicitly selected bitcode.
- * RTC injects its own builtin header; generated sources need no disk headers.
- */
-static void
-ir_hip_init_cache(struct ir_hip *hip)
-{
-   struct ir_hip_runtime_path found = {0};
-   glob_t dirs = {0}, files = {0};
+   const char *slash;
    char path[PATH_MAX], pattern[PATH_MAX], driver_id[BLAKE3_HEX_LEN];
+   glob_t dirs = {0}, files = {0};
    blake3_hasher hash;
    cache_key id;
-   void *program = NULL, *comgr = NULL;
-
-   if (getenv("HIPRTC_COMPILE_OPTIONS_APPEND") ||
-       getenv("HIPRTC_LINK_OPTIONS_APPEND") || getenv("HIP_DEVICE_LIB_PATH") ||
-       getenv("ROCM_PATH"))
-      return;
-
-   /* CreateProgram loads COMGR; dlopen/Version alone do not. No compilation. */
-   if (hip->rtc_create(&program, ir_hip_clear_source,
-                       "instinct.hip", 0, NULL, NULL))
-      return;
-   hip->rtc_destroy(&program);
-   dl_iterate_phdr(ir_hip_find_comgr, &found);
-   if (found.count != 1 || !realpath(found.path, path))
-      return;
-   comgr = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
-   if (!comgr)
-      return;
-
+   if (!dladdr((void *)hip->mem_alloc, &location) ||
+       !(slash = strrchr(location.dli_fname, '/')) ||
+       snprintf(hip->rtc_path, sizeof(hip->rtc_path), "%.*s/libhiprtc.so",
+                (int)(slash - location.dli_fname), location.dli_fname) >= (int)sizeof(hip->rtc_path))
+      return false;
+   if (!realpath(hip->rtc_path, path)) return false;
    _mesa_blake3_init(&hash);
-   void *action = dlsym(comgr, "amd_comgr_do_action");
-   if (!action || !disk_cache_get_function_identifier(action, &hash) ||
-       !disk_cache_get_function_identifier(ir_hip_create, &hash) ||
-       !disk_cache_get_function_identifier(hip->module_load, &hash) ||
-       !disk_cache_get_function_identifier(hip->rtc_compile, &hash))
-      goto out;
-
-   *strrchr(path, '/') = '\0';
-   if (snprintf(pattern, sizeof(pattern),
-                "%s/../llvm/lib/clang/*/lib/amdgcn/bitcode/", path) >=
-       (int)sizeof(pattern) || glob(pattern, 0, NULL, &dirs) ||
-       dirs.gl_pathc != 1 || !realpath(dirs.gl_pathv[0], path))
-      goto out;
-   if (snprintf(pattern, sizeof(pattern), "%s/*.bc", path) >=
-       (int)sizeof(pattern) || glob(pattern, 0, NULL, &files) ||
-       !files.gl_pathc)
-      goto out;
+   snprintf(hip->comgr_path, sizeof(hip->comgr_path), "%.*s/libamd_comgr.so.3",
+            (int)(slash - location.dli_fname), location.dli_fname);
+   const char *helper = getenv("INSTINCT_COMPILER_PATH");
+   helper = helper && helper[0] ? helper : IR_COMPILER_PATH;
+   size_t helper_bytes; char *helper_data = os_read_file(helper, &helper_bytes);
+   if (!helper_data) return true;
+   _mesa_blake3_update(&hash, "isolated-compiler-protocol-1", 28);
+   _mesa_blake3_update(&hash, helper_data, helper_bytes); free(helper_data);
+   const char *names[] = {"libhiprtc.so", "libamd_comgr.so.3", "libamdhip64.so"};
+   for (unsigned i = 0; i < 3; i++) {
+      snprintf(pattern, sizeof(pattern), "%.*s/%s", (int)(slash - location.dli_fname), location.dli_fname, names[i]);
+      size_t bytes; char *data = os_read_file(pattern, &bytes);
+      if (!data) return true; /* No unsafe cache reuse if fingerprints unavailable. */
+      _mesa_blake3_update(&hash, data, bytes); free(data);
+   }
+   if (getenv("HIPRTC_COMPILE_OPTIONS_APPEND") || getenv("HIPRTC_LINK_OPTIONS_APPEND") ||
+       getenv("HIP_DEVICE_LIB_PATH") || getenv("ROCM_PATH")) return true;
+   if (snprintf(pattern, sizeof(pattern), "%.*s/../llvm/lib/clang/*/lib/amdgcn/bitcode/",
+                (int)(slash - location.dli_fname), location.dli_fname) >= (int)sizeof(pattern) ||
+       glob(pattern, 0, NULL, &dirs) || dirs.gl_pathc != 1 || !realpath(dirs.gl_pathv[0], path)) goto out;
+   snprintf(pattern, sizeof(pattern), "%s/*.bc", path);
+   if (glob(pattern, 0, NULL, &files) || !files.gl_pathc) goto out;
    for (size_t i = 0; i < files.gl_pathc; i++) {
-      size_t bytes;
-      char *data = os_read_file(files.gl_pathv[i], &bytes);
-      if (!data)
-         goto out;
-      _mesa_blake3_update(&hash, files.gl_pathv[i], strlen(files.gl_pathv[i]) + 1);
-      _mesa_blake3_update(&hash, &bytes, sizeof(bytes));
-      _mesa_blake3_update(&hash, data, bytes);
-      free(data);
+      size_t bytes; char *data = os_read_file(files.gl_pathv[i], &bytes);
+      if (!data) goto out;
+      _mesa_blake3_update(&hash, data, bytes); free(data);
    }
-   if (snprintf(hip->device_lib_option, sizeof(hip->device_lib_option),
-                "--hip-device-lib-path=%s", path) >=
-       (int)sizeof(hip->device_lib_option)) {
-      hip->device_lib_option[0] = '\0';
-      goto out;
-   }
-   _mesa_blake3_final(&hash, id);
-   _mesa_blake3_format(driver_id, id);
+   snprintf(hip->device_lib_option, sizeof(hip->device_lib_option), "--hip-device-lib-path=%s", path);
+   if (!disk_cache_get_function_identifier(ir_hip_create, &hash)) goto out;
+   _mesa_blake3_final(&hash, id); _mesa_blake3_format(driver_id, id);
    hip->cache = disk_cache_create("instinct-gfx950", driver_id, 0);
 out:
-   globfree(&files);
-   globfree(&dirs);
-   dlclose(comgr);
+   globfree(&dirs); globfree(&files);
+   return true;
 }
+
+/* KFD's public clock ioctl reads the GPU steady counter, not a correlated host
+ * clock estimate. It neither queues GPU work nor waits for the render stream.
+ */
+
+
+
+
+
+
+
+
+
+
+
+
+
+static bool
+ir_parse_pci(const char *pci, unsigned *domain, unsigned *bdf)
+{
+   unsigned fields[4], digits[4] = {4, 2, 2, 1};
+   const char separators[4] = {':', ':', '.', '\0'};
+   for (unsigned i = 0; i < 4; i++) {
+      fields[i] = 0;
+      for (unsigned j = 0; j < digits[i]; j++) {
+         unsigned char c = *pci++;
+         if (!isxdigit(c))
+            return false;
+         fields[i] = fields[i] * 16 + (isdigit(c) ? c - '0' : tolower(c) - 'a' + 10);
+      }
+      if (*pci++ != separators[i])
+         return false;
+   }
+   if (fields[2] > 31 || fields[3] > 7)
+      return false;
+   *domain = fields[0];
+   *bdf = (fields[1] << 8) | (fields[2] << 3) | fields[3];
+   return true;
+}
+
+static bool
+ir_parse_kfd_properties(FILE *file, uint64_t values[4])
+{
+   const char *required[] = {"domain", "location_id", "vendor_id", "gfx_target_version"};
+   char line[256], key[64], number[128];
+   unsigned seen = 0;
+   while (fgets(line, sizeof(line), file)) {
+      int consumed = 0;
+      if (!strchr(line, '\n') && !feof(file))
+         return false;
+      if (sscanf(line, "%63s %127s %n", key, number, &consumed) != 2 || line[consumed])
+         return false;
+      char *end;
+      errno = 0;
+      if (number[0] == '-' || number[0] == '+')
+         return false;
+      unsigned long long value = strtoull(number, &end, 10);
+      if (errno || !number[0] || *end)
+         return false;
+      for (unsigned i = 0; i < 4; i++) {
+         if (!strcmp(key, required[i])) {
+            if (seen & (1u << i))
+               return false;
+            seen |= 1u << i;
+            values[i] = value;
+         }
+      }
+   }
+   return !ferror(file) && seen == 15;
+}
+
+static bool
+ir_parse_kfd_gpu_id(FILE *file, unsigned *gpu)
+{
+   char line[64], *end;
+   if (!fgets(line, sizeof(line), file) || line[0] == '-' || line[0] == '+')
+      return false;
+   errno = 0;
+   unsigned long long value = strtoull(line, &end, 10);
+   while (*end && isspace((unsigned char)*end)) end++;
+   if (errno || end == line || *end || !value || value > UINT_MAX ||
+       fgetc(file) != EOF || ferror(file))
+      return false;
+   *gpu = value;
+   return true;
+}
+
+struct ir_kfd_device {
+   unsigned gpu_id;
+   uint64_t vendor_id, gfx_target_version;
+};
+
+/* Match the selected HIP device by full physical PCI identity. HIP ordinals
+ * may be renumbered and marketing strings may change between runtime versions.
+ */
+static bool
+ir_hip_kfd_device(struct ir_hip *hip, struct ir_kfd_device *result)
+{
+   int (*pci_id)(char *, int, int) = dlsym(hip->runtime, "hipDeviceGetPCIBusId");
+   char pci[32], path[PATH_MAX];
+   unsigned domain, bdf, matches = 0;
+   glob_t nodes = {0};
+   if (!pci_id ||
+       !ir_hip_ok(hip, pci_id(pci, sizeof(pci), hip->device), "hipDeviceGetPCIBusId") ||
+       !ir_parse_pci(pci, &domain, &bdf))
+      return false;
+   if (!glob("/sys/class/kfd/kfd/topology/nodes/*/properties", 0, NULL, &nodes)) {
+      for (size_t i = 0; i < nodes.gl_pathc; i++) {
+         uint64_t values[4] = {0};
+         struct ir_kfd_device found = {0};
+         FILE *file = fopen(nodes.gl_pathv[i], "r");
+         if (!file)
+            continue;
+         bool valid = ir_parse_kfd_properties(file, values);
+         fclose(file);
+         if (!valid || values[0] != domain || values[1] != bdf)
+            continue;
+         found.vendor_id = values[2];
+         found.gfx_target_version = values[3];
+         const char *slash = strrchr(nodes.gl_pathv[i], '/');
+         if (snprintf(path, sizeof(path), "%.*s/gpu_id",
+                      (int)(slash - nodes.gl_pathv[i]), nodes.gl_pathv[i]) >= (int)sizeof(path))
+            continue;
+         file = fopen(path, "r");
+         if (file) {
+            if (ir_parse_kfd_gpu_id(file, &found.gpu_id)) {
+               *result = found;
+               matches++;
+            }
+            fclose(file);
+         }
+      }
+   }
+   globfree(&nodes);
+   return matches == 1;
+}
+
+
 
 struct ir_hip *
 ir_hip_create(void)
 {
    int (*get_device)(int *);
    int (*get_name)(char *, int, int);
+   int (*primary_retain)(void **, int);
+   int (*context_current)(void **);
    int (*stream_create)(void **, unsigned);
    struct ir_hip_module *module;
    char device_name[256];
    char *error = NULL;
+   simple_mtx_lock(&ir_hip_init_mutex);
    struct ir_hip *hip = calloc(1, sizeof(*hip));
 
-   if (!hip)
+   if (!hip) {
+      simple_mtx_unlock(&ir_hip_init_mutex);
       return NULL;
+   }
+   simple_mtx_init(&hip->submit_mutex, mtx_plain);
+   simple_mtx_init(&hip->retired_mutex, mtx_plain);
    atomic_init(&hip->refs, 1);
+   atomic_init(&hip->reset, false);
+   atomic_init(&hip->timestamp_last, 0);
+   hip->timestamp_fd = -1;
 
    hip->runtime = ir_hip_open_runtime();
    if (!hip->runtime)
@@ -328,9 +615,11 @@ ir_hip_create(void)
    IR_HIP_LOAD(hip->runtime, hip->mem_free, "hipFree");
    IR_HIP_LOAD(hip->runtime, hip->host_alloc, "hipHostMalloc");
    IR_HIP_LOAD(hip->runtime, hip->host_free, "hipHostFree");
+   hip->host_device_pointer = dlsym(hip->runtime, "hipHostGetDevicePointer");
    IR_HIP_LOAD(hip->runtime, hip->copy, "hipMemcpyAsync");
    IR_HIP_LOAD(hip->runtime, hip->copy2d, "hipMemcpy2DAsync");
    IR_HIP_LOAD(hip->runtime, hip->sync, "hipStreamSynchronize");
+   IR_HIP_LOAD(hip->runtime, hip->stream_query, "hipStreamQuery");
    IR_HIP_LOAD(hip->runtime, hip->stream_destroy, "hipStreamDestroy");
    IR_HIP_LOAD(hip->runtime, hip->module_unload, "hipModuleUnload");
    IR_HIP_LOAD(hip->runtime, hip->launch, "hipModuleLaunchKernel");
@@ -339,35 +628,57 @@ ir_hip_create(void)
    IR_HIP_LOAD(hip->runtime, hip->event_query, "hipEventQuery");
    IR_HIP_LOAD(hip->runtime, hip->event_sync, "hipEventSynchronize");
    IR_HIP_LOAD(hip->runtime, hip->event_destroy, "hipEventDestroy");
+   hip->runtime_id = dlsym(hip->runtime, "hipGetDevice");
    IR_HIP_LOAD(hip->runtime, get_device, "hipGetDevice");
+   IR_HIP_LOAD(hip->runtime, primary_retain, "hipDevicePrimaryCtxRetain");
+   IR_HIP_LOAD(hip->runtime, hip->primary_release, "hipDevicePrimaryCtxRelease");
+   IR_HIP_LOAD(hip->runtime, context_current, "hipCtxGetCurrent");
    IR_HIP_LOAD(hip->runtime, get_name, "hipDeviceGetName");
    IR_HIP_LOAD(hip->runtime, stream_create, "hipStreamCreateWithFlags");
    IR_HIP_LOAD(hip->runtime, hip->module_load, "hipModuleLoadData");
    IR_HIP_LOAD(hip->runtime, hip->module_function, "hipModuleGetFunction");
 
-   if (!ir_hip_ok(get_device(&hip->device), "hipGetDevice") ||
-       !ir_hip_ok(get_name(device_name, sizeof(device_name), hip->device),
+   if (!ir_hip_ok(hip, get_device(&hip->device), "hipGetDevice") ||
+       !ir_hip_ok(hip, get_name(device_name, sizeof(device_name), hip->device),
                   "hipDeviceGetName"))
       goto fail;
-   if (!strstr(device_name, "MI355")) {
-      fprintf(stderr, "instinct: gfx950 bridge requires MI355, got %s\n",
+   void *current = NULL;
+   if (!ir_hip_ok(hip, context_current(&current), "hipCtxGetCurrent") ||
+       !ir_hip_ok(hip, primary_retain(&hip->primary_context, hip->device), "hipDevicePrimaryCtxRetain"))
+      goto fail;
+   if (!hip->primary_context || (current && current != hip->primary_context)) {
+      hip->preserve_current = true;
+      fprintf(stderr, "instinct: a non-primary HIP context cannot share the submission owner\n");
+      goto fail;
+   }
+   simple_mtx_lock(&ir_hip_registry_mutex);
+   for (struct ir_hip *owner = ir_hip_registry; owner; owner = owner->registry_next) {
+      if (owner->runtime_id == hip->runtime_id && owner->device == hip->device &&
+          owner->primary_context == hip->primary_context) {
+         if (owner->quarantined || ir_hip_device_reset(owner)) {
+            simple_mtx_unlock(&ir_hip_registry_mutex);
+            ir_hip_release(hip);
+            simple_mtx_unlock(&ir_hip_init_mutex);
+            return NULL;
+         }
+         ir_hip_reference(owner);
+         simple_mtx_unlock(&ir_hip_registry_mutex);
+         ir_hip_release(hip);
+         simple_mtx_unlock(&ir_hip_init_mutex);
+         return owner;
+      }
+   }
+   simple_mtx_unlock(&ir_hip_registry_mutex);
+   struct ir_kfd_device selected;
+   if (!ir_hip_kfd_device(hip, &selected) || selected.vendor_id != 0x1002 ||
+       selected.gfx_target_version != 90500) {
+      fprintf(stderr, "instinct: gfx950 bridge requires verified AMD gfx950, got %s\n",
               device_name);
       goto fail;
    }
 
-   hip->rtc = ir_hip_open_rtc(hip);
-   if (!hip->rtc)
+   if (!ir_hip_compiler_paths(hip))
       goto fail;
-
-   IR_HIP_LOAD(hip->rtc, hip->rtc_create, "hiprtcCreateProgram");
-   IR_HIP_LOAD(hip->rtc, hip->rtc_compile, "hiprtcCompileProgram");
-   IR_HIP_LOAD(hip->rtc, hip->rtc_destroy, "hiprtcDestroyProgram");
-   IR_HIP_LOAD(hip->rtc, hip->rtc_code_size, "hiprtcGetCodeSize");
-   IR_HIP_LOAD(hip->rtc, hip->rtc_get_code, "hiprtcGetCode");
-   IR_HIP_LOAD(hip->rtc, hip->rtc_log_size, "hiprtcGetProgramLogSize");
-   IR_HIP_LOAD(hip->rtc, hip->rtc_get_log, "hiprtcGetProgramLog");
-
-   ir_hip_init_cache(hip);
 
    /*
     * The clear module is owned by hip itself, so take it out of the
@@ -384,12 +695,18 @@ ir_hip_create(void)
    free(module);
    atomic_fetch_sub(&hip->refs, 1);
 
-   if (!ir_hip_ok(hip->module_function(&hip->clear_batch, hip->module,
+   if (!ir_hip_ok(hip, hip->module_function(&hip->clear_batch, hip->module,
                                        "ir_clear_batch"),
                   "hipModuleGetFunction(clear batch)") ||
-       !ir_hip_ok(stream_create(&hip->stream, IR_HIP_STREAM_NON_BLOCKING),
+       !ir_hip_ok(hip, stream_create(&hip->stream, IR_HIP_STREAM_NON_BLOCKING),
                   "hipStreamCreateWithFlags"))
       goto fail;
+   simple_mtx_lock(&ir_hip_registry_mutex);
+   hip->registry_next = ir_hip_registry;
+   hip->registered = true;
+   ir_hip_registry = hip;
+   simple_mtx_unlock(&ir_hip_registry_mutex);
+   simple_mtx_unlock(&ir_hip_init_mutex);
    return hip;
 
 fail:
@@ -400,17 +717,127 @@ fail:
               dl_error ? ": " : "", dl_error ? dl_error : "");
    }
    ir_hip_release(hip);
+   simple_mtx_unlock(&ir_hip_init_mutex);
    return NULL;
 }
 
-struct ir_hip_module *
-ir_hip_compile(struct ir_hip *hip, const char *source, char **error)
+static simple_mtx_t ir_rtc_mutex = SIMPLE_MTX_INITIALIZER;
+/* Compile helpers are serialized without holding the render submission lock. */
+
+
+struct ir_compile_response { uint64_t status, code_size, log_size; };
+extern char **environ;
+#ifndef IR_COMPILER_PATH
+#error "Meson must define the installed compiler helper path"
+#endif
+static int64_t
+ir_compile_now(void)
+{
+   struct timespec now;
+   clock_gettime(CLOCK_MONOTONIC, &now);
+   return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+static bool
+ir_compile_io(int fd, void *data, size_t size, bool writing, int64_t deadline)
+{
+   char *p = data;
+   while (size) {
+      int64_t left = deadline - ir_compile_now();
+      if (left <= 0) return false;
+      struct pollfd pollfd = {.fd = fd, .events = writing ? POLLOUT : POLLIN};
+      int ready = poll(&pollfd, 1, (int)left);
+      if (ready < 0 && errno == EINTR) continue;
+      if (ready <= 0) return false;
+      ssize_t n = writing ? send(fd, p, size, MSG_NOSIGNAL | MSG_DONTWAIT) : recv(fd, p, size, MSG_DONTWAIT);
+      if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+      if (n <= 0) return false;
+      p += n; size -= n;
+   }
+   return true;
+}
+static bool
+ir_compile_child(struct ir_hip *hip, const char *source, char **code, size_t *bytes, char **log)
+{
+   int input[2] = {-1,-1}, output[2] = {-1,-1};
+   posix_spawn_file_actions_t actions;
+   pid_t pid = -1; int status = 0; bool ok = false;
+   int64_t deadline = ir_compile_now() + 120000;
+   uint64_t size = strlen(source);
+   if (!size || size > 64u * 1024u * 1024u ||
+       socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, input) ||
+       socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, output)) goto out;
+   if (posix_spawn_file_actions_init(&actions)) goto out;
+   /* Fixed child descriptors are duplicated through high-numbered temporary
+    * descriptors so collisions with existing parent sockets cannot matter. */
+   int read_fd = fcntl(input[1], F_DUPFD_CLOEXEC, 10);
+   int write_fd = fcntl(output[1], F_DUPFD_CLOEXEC, 10);
+   if (read_fd < 0 || write_fd < 0) {
+      if (read_fd >= 0) close(read_fd);
+      if (write_fd >= 0) close(write_fd);
+      posix_spawn_file_actions_destroy(&actions); goto out;
+   }
+   if (posix_spawn_file_actions_adddup2(&actions, read_fd, 3) ||
+       posix_spawn_file_actions_adddup2(&actions, write_fd, 4) ||
+       posix_spawn_file_actions_addclosefrom_np(&actions, 5)) {
+      posix_spawn_file_actions_destroy(&actions); close(read_fd); close(write_fd);
+      goto out;
+   }
+   const char *override = getenv("INSTINCT_COMPILER_PATH");
+   char *argv[] = {(char *)(override && override[0] ? override : IR_COMPILER_PATH), hip->rtc_path, hip->device_lib_option, hip->comgr_path, NULL};
+   /* A compiler child must not inherit application interposers or render DSOs. */
+   unsigned env_count = 0;
+   while (environ[env_count]) env_count++;
+   char **env = calloc(env_count + 1, sizeof(*env));
+   int spawned = ENOMEM;
+   if (env) {
+      unsigned n = 0;
+      for (unsigned i = 0; i < env_count; i++)
+         if (strncmp(environ[i], "LD_PRELOAD=", 11) && strncmp(environ[i], "LD_AUDIT=", 9))
+            env[n++] = environ[i];
+      spawned = posix_spawn(&pid, argv[0], &actions, NULL, argv, env);
+      free(env);
+   }
+   posix_spawn_file_actions_destroy(&actions); close(read_fd); close(write_fd);
+   if (spawned) { pid = -1; goto out; }
+   close(input[1]); input[1] = -1; close(output[1]); output[1] = -1;
+
+   if (!ir_compile_io(input[0], &size, sizeof(size), true, deadline) ||
+       !ir_compile_io(input[0], (void *)source, size, true, deadline)) goto wait;
+   shutdown(input[0], SHUT_WR);
+   struct ir_compile_response response;
+   if (!ir_compile_io(output[0], &response, sizeof(response), false, deadline) ||
+       response.code_size > 256u * 1024u * 1024u || response.log_size > 16u * 1024u * 1024u) goto wait;
+   if (response.code_size) { *code = malloc(response.code_size); if (!*code || !ir_compile_io(output[0], *code, response.code_size, false, deadline)) goto wait; }
+   if (response.log_size) { *log = calloc(response.log_size + 1, 1); if (!*log || !ir_compile_io(output[0], *log, response.log_size, false, deadline)) goto wait; }
+   *bytes = response.code_size; ok = !response.status && *bytes;
+wait:
+   close(input[0]); input[0] = -1; close(output[0]); output[0] = -1;
+   for (;;) {
+      pid_t done = waitpid(pid, &status, WNOHANG);
+      if (done == pid) break;
+      if (done < 0 && errno != EINTR) { ok = false; break; }
+      if (!ok || ir_compile_now() >= deadline) {
+         ok = false;
+         kill(pid, SIGKILL);
+         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+         break;
+      }
+      /* Bounded wait; deadline also covers a helper that hangs after reply. */
+      poll(NULL, 0, 5);
+   }
+   if (!WIFEXITED(status) || WEXITSTATUS(status)) ok = false;
+out:
+   for (unsigned i = 0; i < 2; i++) { if (input[i] >= 0) close(input[i]); if (output[i] >= 0) close(output[i]); }
+   return ok;
+}
+
+static struct ir_hip_module *
+ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error)
 {
    const char *options[] = {"--gpu-architecture=gfx950", "-O3", "-nogpuinc",
                             hip ? hip->device_lib_option : NULL};
    unsigned num_options = hip && hip->device_lib_option[0] ? 4 : 3;
    struct ir_hip_module *module = NULL;
-   void *program = NULL;
    char *code = NULL, *log = NULL;
    cache_key key;
    size_t bytes = 0;
@@ -434,7 +861,7 @@ ir_hip_compile(struct ir_hip *hip, const char *source, char **error)
       disk_cache_compute_key(hip->cache, key, sizeof(key), key);
       code = disk_cache_get(hip->cache, key, &bytes);
       if (code) {
-         if (bytes && hip->module_load(&module->module, code) == 0)
+         if (bytes && ir_hip_ok(hip, hip->module_load(&module->module, code), "hipModuleLoadData(cache)"))
             goto loaded;
          free(code);
          code = NULL;
@@ -443,43 +870,19 @@ ir_hip_compile(struct ir_hip *hip, const char *source, char **error)
       disk_cache_remove(hip->cache, key);
    }
 
-   if (!ir_hip_ok(hip->rtc_create(&program, source, "instinct.hip", 0, NULL,
-                                  NULL),
-                  "hiprtcCreateProgram"))
+   if (!ir_compile_child(hip, source, &code, &bytes, &log) ||
+       !ir_hip_ok(hip, hip->module_load(&module->module, code), "hipModuleLoadData"))
       goto fail;
-
-   if (hip->rtc_compile(program, num_options, options)) {
-      if (!hip->rtc_log_size(program, &bytes) && bytes < SIZE_MAX) {
-         log = calloc(bytes + 1, 1);
-         if (log)
-            hip->rtc_get_log(program, log);
-      }
-      goto fail;
-   }
-
-   if (!ir_hip_ok(hip->rtc_code_size(program, &bytes), "hiprtcGetCodeSize") ||
-       !bytes)
-      goto fail;
-
-   code = malloc(bytes);
-   if (!code ||
-       !ir_hip_ok(hip->rtc_get_code(program, code), "hiprtcGetCode") ||
-       !ir_hip_ok(hip->module_load(&module->module, code),
-                  "hipModuleLoadData"))
-      goto fail;
-
-   if (hip->cache)
-      disk_cache_put(hip->cache, key, code, bytes, NULL);
-   hip->rtc_destroy(&program);
+   if (hip->cache) disk_cache_put(hip->cache, key, code, bytes, NULL);
 loaded:
    free(code);
+   free(log);
    module->hip = hip;
+   atomic_init(&module->refs, 1);
    atomic_fetch_add(&hip->refs, 1);
    return module;
 
 fail:
-   if (program)
-      hip->rtc_destroy(&program);
    free(code);
    free(module);
    if (!log)
@@ -493,17 +896,36 @@ fail:
    return NULL;
 }
 
+/* Keep helper launches and cache loading serialized, independently of the
+ * render submission lock; asynchronous shader queues remain enabled. */
+struct ir_hip_module *
+ir_hip_compile(struct ir_hip *hip, const char *source, char **error)
+{
+   simple_mtx_lock(&ir_rtc_mutex);
+   struct ir_hip_module *module = ir_hip_compile_serialized(hip, source, error);
+   simple_mtx_unlock(&ir_rtc_mutex);
+   return module;
+}
+
+void
+ir_hip_module_reference(struct ir_hip_module *module)
+{
+   atomic_fetch_add(&module->refs, 1);
+}
+
 /* Only use after every command using the module has completed. */
 void
 ir_hip_module_destroy_complete(struct ir_hip_module *module)
 {
-   if (!module)
+   if (!module || atomic_fetch_sub(&module->refs, 1) != 1)
       return;
    if (ir_hip_select_device(module->hip))
-      ir_hip_ok(module->hip->module_unload(module->module), "hipModuleUnload");
+      ir_hip_ok(module->hip, module->hip->module_unload(module->module), "hipModuleUnload");
    ir_hip_release(module->hip);
    free(module);
 }
+
+
 
 bool
 ir_hip_launch(struct ir_hip_module *module, const char *name,
@@ -518,28 +940,39 @@ ir_hip_launch(struct ir_hip_module *module, const char *name,
       return false;
 
    hip = module->hip;
-   return ir_hip_ok(hip->module_function(&function, module->module, name),
+   return ir_hip_ok(hip, hip->module_function(&function, module->module, name),
                     "hipModuleGetFunction") &&
-          ir_hip_ok(hip->launch(function, grid_x, grid_y, grid_z, block_x,
+          ir_hip_ok(hip, hip->launch(function, grid_x, grid_y, grid_z, block_x,
                                 block_y, block_z, shared_bytes, hip->stream,
                                 args, NULL),
                     "hipModuleLaunchKernel");
 }
 
+
+
+
+
+
+
+
+
+
+
 bool
 ir_hip_synchronize(struct ir_hip *hip)
 {
    return ir_hip_select_device(hip) &&
-          ir_hip_ok(hip->sync(hip->stream), "hipStreamSynchronize");
+          ir_hip_ok(hip, hip->sync(hip->stream), "hipStreamSynchronize");
 }
+
 
 void
 ir_hip_destroy(struct ir_hip *hip)
 {
    if (!hip)
       return;
-   ir_hip_synchronize(hip);
-   ir_hip_release(hip);
+   if (ir_hip_synchronize(hip))
+      ir_hip_release(hip);
 }
 
 void *
@@ -548,16 +981,42 @@ ir_hip_alloc(struct ir_hip *hip, size_t bytes)
    void *ptr = NULL;
 
    if (!ir_hip_select_device(hip) || !bytes ||
-       !ir_hip_ok(hip->mem_alloc(&ptr, bytes), "hipMalloc"))
+       !ir_hip_ok(hip, hip->mem_alloc(&ptr, bytes), "hipMalloc"))
       return NULL;
    return ptr;
+}
+
+static void
+ir_hip_retire_allocation(struct ir_hip *hip, void *ptr, bool host)
+{
+   if (!ptr)
+      return;
+   struct ir_retired_allocation *allocation = malloc(sizeof(*allocation));
+   if (!allocation) {
+      /* The failed queue must not observe reclaimed/reused storage even when
+       * bookkeeping allocation itself fails. Process teardown still owns ptr. */
+      fprintf(stderr, "instinct: retaining faulted allocation without metadata\n");
+      return;
+   }
+   allocation->address = ptr;
+   allocation->host = host;
+   simple_mtx_lock(&hip->retired_mutex);
+   allocation->next = hip->retired;
+   hip->retired = allocation;
+   simple_mtx_unlock(&hip->retired_mutex);
 }
 
 void
 ir_hip_free(struct ir_hip *hip, void *ptr)
 {
-   if (ptr && ir_hip_synchronize(hip))
-      ir_hip_ok(hip->mem_free(ptr), "hipFree");
+   if (!ptr)
+      return;
+   if (!ir_hip_synchronize(hip)) {
+      ir_hip_retire_allocation(hip, ptr, false);
+      return;
+   }
+   if (!ir_hip_ok(hip, hip->mem_free(ptr), "hipFree"))
+      ir_hip_retire_allocation(hip, ptr, false);
 }
 
 static bool
@@ -565,7 +1024,7 @@ ir_hip_copy(struct ir_hip *hip, void *dst, const void *src, size_t bytes,
             int kind)
 {
    return ir_hip_select_device(hip) &&
-          ir_hip_ok(hip->copy(dst, src, bytes, kind, hip->stream),
+          ir_hip_ok(hip, hip->copy(dst, src, bytes, kind, hip->stream),
                     "hipMemcpyAsync") &&
           ir_hip_synchronize(hip);
 }
@@ -575,7 +1034,7 @@ bool
 ir_hip_copy_h2d_async(struct ir_hip *hip, void *dst, const void *src, size_t bytes)
 {
    return ir_hip_select_device(hip) &&
-          ir_hip_ok(hip->copy(dst, src, bytes, IR_HIP_MEMCPY_H2D, hip->stream),
+          ir_hip_ok(hip, hip->copy(dst, src, bytes, IR_HIP_MEMCPY_H2D, hip->stream),
                     "hipMemcpyAsync");
 }
 
@@ -583,7 +1042,7 @@ bool
 ir_hip_copy_d2h_async(struct ir_hip *hip, void *dst, const void *src, size_t bytes)
 {
    return ir_hip_select_device(hip) &&
-          ir_hip_ok(hip->copy(dst, src, bytes, IR_HIP_MEMCPY_D2H, hip->stream),
+          ir_hip_ok(hip, hip->copy(dst, src, bytes, IR_HIP_MEMCPY_D2H, hip->stream),
                     "hipMemcpyAsync");
 }
 
@@ -604,7 +1063,7 @@ ir_hip_copy_d2d_async(struct ir_hip *hip, void *dst, const void *src,
                       size_t bytes)
 {
    return ir_hip_select_device(hip) &&
-          ir_hip_ok(hip->copy(dst, src, bytes, IR_HIP_MEMCPY_D2D, hip->stream),
+          ir_hip_ok(hip, hip->copy(dst, src, bytes, IR_HIP_MEMCPY_D2D, hip->stream),
                     "hipMemcpyAsync(D2D)");
 }
 
@@ -614,16 +1073,36 @@ ir_hip_alloc_pinned(struct ir_hip *hip, size_t bytes)
    void *ptr = NULL;
 
    if (!bytes || !ir_hip_select_device(hip) ||
-       !ir_hip_ok(hip->host_alloc(&ptr, bytes, 0), "hipHostMalloc"))
+       !ir_hip_ok(hip, hip->host_alloc(&ptr, bytes, 0), "hipHostMalloc"))
       return NULL;
    return ptr;
+}
+
+/* Fine-grained shared storage, not a pinned mirror requiring copies. Explicit
+ * coherence overrides HIP_HOST_COHERENT=0. Use the device alias returned by HIP;
+ * unified addressing does not require the two virtual addresses to be equal.
+ */
+
+
+void
+ir_hip_free_pinned_complete(struct ir_hip *hip, void *ptr)
+{
+   if (!ptr)
+      return;
+   if (!ir_hip_select_device(hip) ||
+       !ir_hip_ok(hip, hip->host_free(ptr), "hipHostFree"))
+      ir_hip_retire_allocation(hip, ptr, true);
 }
 
 void
 ir_hip_free_pinned(struct ir_hip *hip, void *ptr)
 {
-   if (ptr && ir_hip_synchronize(hip))
-      ir_hip_ok(hip->host_free(ptr), "hipHostFree");
+   if (!ptr)
+      return;
+   if (ir_hip_synchronize(hip))
+      ir_hip_free_pinned_complete(hip, ptr);
+   else
+      ir_hip_retire_allocation(hip, ptr, true);
 }
 
 static bool
@@ -646,10 +1125,27 @@ ir_hip_copy2d(struct ir_hip *hip, void *dst, size_t dst_pitch,
    }
 
    return ir_hip_select_device(hip) &&
-          ir_hip_ok(hip->copy2d(dst, dst_pitch, src, src_pitch, width_bytes,
+          ir_hip_ok(hip, hip->copy2d(dst, dst_pitch, src, src_pitch, width_bytes,
                                 height, kind, hip->stream),
-                    "hipMemcpy2DAsync") &&
-          ir_hip_synchronize(hip);
+                    "hipMemcpy2DAsync");
+}
+
+bool
+ir_hip_copy2d_h2d_async(struct ir_hip *hip, void *dst, size_t dst_pitch,
+                  const void *src, size_t src_pitch, size_t width_bytes,
+                  size_t height)
+{
+   return ir_hip_copy2d(hip, dst, dst_pitch, src, src_pitch, width_bytes,
+                        height, IR_HIP_MEMCPY_H2D);
+}
+
+bool
+ir_hip_copy2d_d2h_async(struct ir_hip *hip, void *dst, size_t dst_pitch,
+                  const void *src, size_t src_pitch, size_t width_bytes,
+                  size_t height)
+{
+   return ir_hip_copy2d(hip, dst, dst_pitch, src, src_pitch, width_bytes,
+                        height, IR_HIP_MEMCPY_D2H);
 }
 
 bool
@@ -715,7 +1211,8 @@ ir_hip_pack_clears(const struct ir_hip_clear_cmd *commands, unsigned count,
       if (!src->width || !src->height || !src->depth)
          continue;
       if (!src->dst || !src->element_bytes || src->element_bytes > IR_HIP_MAX_ELEMENT_BYTES ||
-          (src->sample_count != 1 && src->sample_count != 4) ||
+          (src->sample_count != 1 && src->sample_count != 2 &&
+           src->sample_count != 4 && src->sample_count != 8) ||
           src->width > UINT_MAX - src->x ||
           src->height > UINT_MAX - src->y ||
           src->depth > UINT_MAX - src->z)
@@ -791,13 +1288,15 @@ ir_hip_clear_batch(struct ir_hip *hip, void *records,
    unsigned blocks = groups > IR_HIP_CLEAR_MAX_BLOCKS ? IR_HIP_CLEAR_MAX_BLOCKS : groups;
    void *args[] = {&records, &resources, &commands, &pixels};
    return ir_hip_select_device(hip) &&
-          ir_hip_ok(hip->launch(hip->clear_batch, blocks, 1, 1,
+          ir_hip_ok(hip, hip->launch(hip->clear_batch, blocks, 1, 1,
                                 IR_HIP_CLEAR_BLOCK_SIZE, 1, 1, 0, hip->stream,
                                 args, NULL), "hipModuleLaunchKernel(clear batch)");
 }
 
-struct ir_hip_event *
-ir_hip_event_record(struct ir_hip *hip)
+
+
+static struct ir_hip_event *
+ir_hip_event_record_flags(struct ir_hip *hip, unsigned flags)
 {
    struct ir_hip_event *event;
 
@@ -808,15 +1307,15 @@ ir_hip_event_record(struct ir_hip *hip)
    if (!event)
       return NULL;
 
-   if (!ir_hip_ok(hip->event_create(&event->event,
-                                    IR_HIP_EVENT_DISABLE_TIMING),
+   if (!ir_hip_ok(hip, hip->event_create(&event->event,
+                                    flags),
                   "hipEventCreateWithFlags")) {
       free(event);
       return NULL;
    }
-   if (!ir_hip_ok(hip->event_record(event->event, hip->stream),
+   if (!ir_hip_ok(hip, hip->event_record(event->event, hip->stream),
                   "hipEventRecord")) {
-      hip->event_destroy(event->event);
+      ir_hip_ok(hip, hip->event_destroy(event->event), "hipEventDestroy");
       free(event);
       return NULL;
    }
@@ -826,18 +1325,36 @@ ir_hip_event_record(struct ir_hip *hip)
    return event;
 }
 
+struct ir_hip_event *
+ir_hip_event_record(struct ir_hip *hip)
+{
+   return ir_hip_event_record_flags(hip, IR_HIP_EVENT_DISABLE_TIMING);
+}
+
+
+
+
+
+bool
+ir_hip_event_device_reset(struct ir_hip_event *event)
+{
+   return event && ir_hip_device_reset(event->hip);
+}
+
 bool
 ir_hip_event_ready(struct ir_hip_event *event)
 {
    int status;
 
+   if (event && ir_hip_device_reset(event->hip))
+      return false;
    if (!event || !ir_hip_select_device(event->hip))
       return false;
 
    status = event->hip->event_query(event->event);
    if (status == IR_HIP_ERROR_NOT_READY)
       return false;
-   return ir_hip_ok(status, "hipEventQuery");
+   return ir_hip_ok(event->hip, status, "hipEventQuery");
 }
 
 static uint64_t
@@ -854,11 +1371,13 @@ ir_hip_event_wait(struct ir_hip_event *event, uint64_t timeout_ns)
 {
    uint64_t start;
 
+   if (event && ir_hip_device_reset(event->hip))
+      return false;
    if (!event || !ir_hip_select_device(event->hip))
       return false;
 
    if (timeout_ns == UINT64_MAX)
-      return ir_hip_ok(event->hip->event_sync(event->event),
+      return ir_hip_ok(event->hip, event->hip->event_sync(event->event),
                        "hipEventSynchronize");
 
    start = ir_hip_monotonic_ns();
@@ -868,7 +1387,7 @@ ir_hip_event_wait(struct ir_hip_event *event, uint64_t timeout_ns)
       struct timespec wait;
 
       if (status != IR_HIP_ERROR_NOT_READY)
-         return ir_hip_ok(status, "hipEventQuery");
+         return ir_hip_ok(event->hip, status, "hipEventQuery");
 
       elapsed = ir_hip_monotonic_ns() - start;
       if (elapsed >= timeout_ns)
@@ -891,7 +1410,12 @@ ir_hip_event_destroy(struct ir_hip_event *event)
       return;
 
    if (ir_hip_select_device(event->hip))
-      ir_hip_ok(event->hip->event_destroy(event->event), "hipEventDestroy");
+      ir_hip_ok(event->hip, event->hip->event_destroy(event->event), "hipEventDestroy");
    ir_hip_release(event->hip);
    free(event);
 }
+
+static bool ir_hip_memory_release_storage(struct ir_hip_memory *memory);
+static void ir_hip_retire_memory(struct ir_hip_memory *memory);
+
+/* Import only the HIP VMM POSIX-fd contract; the caller retains the fd. */

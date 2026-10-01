@@ -71,8 +71,7 @@ enum ir_stage {
 struct ir_screen {
    struct pipe_screen base;
    struct ir_hip *hip;
-   simple_mtx_t submit_mutex;
-   struct ir_context *contexts;
+   simple_mtx_t *submit_mutex;
 };
 
 /* Device memory laid out as levels of (layers x rows x stride) bytes. */
@@ -201,6 +200,12 @@ static inline struct ir_context *
 ir_context(struct pipe_context *pipe)
 {
    return (struct ir_context *)pipe;
+}
+
+static struct ir_context **
+ir_context_list(struct ir_screen *screen)
+{
+   return ir_hip_context_list(screen->hip);
 }
 
 static inline struct ir_resource *
@@ -432,6 +437,12 @@ ir_fence_reference(struct pipe_screen *pscreen,
    *ptr = fence;
 }
 
+static bool
+ir_context_device_lost(struct ir_context *ctx)
+{
+   return ir_hip_device_reset(ir_screen(ctx->base.screen)->hip);
+}
+
 static void
 ir_check_frame(struct ir_frame *frame)
 {
@@ -447,7 +458,7 @@ ir_check_frame(struct ir_frame *frame)
 static void
 ir_check_completed(struct ir_screen *screen)
 {
-   for (struct ir_context *ctx = screen->contexts; ctx; ctx = ctx->next) {
+   for (struct ir_context *ctx = *ir_context_list(screen); ctx; ctx = ctx->next) {
       for (unsigned i = 0; i < ARRAY_SIZE(ctx->frames); i++)
          ir_check_frame(&ctx->frames[i]);
    }
@@ -457,12 +468,14 @@ static bool
 ir_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
                 struct pipe_fence_handle *fence, uint64_t timeout)
 {
+   if (ir_hip_device_reset(ir_screen(pscreen)->hip))
+      return false;
    if (fence && !ir_hip_event_wait(fence->event, timeout))
       return false;
    struct ir_screen *screen = ir_screen(pscreen);
-   simple_mtx_lock(&screen->submit_mutex);
+   simple_mtx_lock(screen->submit_mutex);
    ir_check_completed(screen);
-   simple_mtx_unlock(&screen->submit_mutex);
+   simple_mtx_unlock(screen->submit_mutex);
    return true;
 }
 
@@ -475,18 +488,17 @@ ir_flush_frontbuffer(struct pipe_screen *pscreen, struct pipe_context *pipe,
    if (pipe)
       pipe->flush(pipe, NULL, 0);
    struct ir_screen *screen = ir_screen(pscreen);
-   simple_mtx_lock(&screen->submit_mutex);
+   simple_mtx_lock(screen->submit_mutex);
    if (!ir_hip_synchronize(screen->hip))
       ir_reject("frontbuffer completion");
    ir_check_completed(screen);
-   simple_mtx_unlock(&screen->submit_mutex);
+   simple_mtx_unlock(screen->submit_mutex);
 }
 
 static void
 ir_screen_destroy(struct pipe_screen *pscreen)
 {
    ir_hip_destroy(ir_screen(pscreen)->hip);
-   simple_mtx_destroy(&ir_screen(pscreen)->submit_mutex);
    FREE(pscreen);
 }
 
@@ -1123,9 +1135,9 @@ ir_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
          unsigned flags)
 {
    struct ir_screen *screen = ir_screen(pipe->screen);
-   simple_mtx_lock(&screen->submit_mutex);
+   simple_mtx_lock(screen->submit_mutex);
    ir_submit(ir_context(pipe), fence);
-   simple_mtx_unlock(&screen->submit_mutex);
+   simple_mtx_unlock(screen->submit_mutex);
 }
 
 /* Conservatively order mutations against every context's recorded users. */
@@ -1133,7 +1145,7 @@ static void
 ir_submit_users(struct ir_screen *screen, struct pipe_resource *a,
                 struct pipe_resource *b)
 {
-   for (struct ir_context *ctx = screen->contexts; ctx; ctx = ctx->next) {
+   for (struct ir_context *ctx = *ir_context_list(screen); ctx; ctx = ctx->next) {
       struct ir_frame *frame = &ctx->frames[ctx->current_frame];
       if (frame->fence)
          continue;
@@ -1154,7 +1166,7 @@ ir_record_clear(struct pipe_context *pipe, struct pipe_resource *pres,
    if (!pres || box->width <= 0 || box->height <= 0 || box->depth <= 0)
       return;
    struct ir_screen *screen = ir_screen(pipe->screen);
-   simple_mtx_lock(&screen->submit_mutex);
+   simple_mtx_lock(screen->submit_mutex);
    struct ir_frame *frame = ir_recording_frame(ir_context(pipe));
    struct ir_resource *res = ir_resource(pres);
    unsigned bytes = ir_bytes_per_element(pres);
@@ -1177,7 +1189,7 @@ ir_record_clear(struct pipe_context *pipe, struct pipe_resource *pres,
       ir_reject("clear record allocation");
    *cmd = clear;
    ir_frame_reference(frame, pres);
-   simple_mtx_unlock(&screen->submit_mutex);
+   simple_mtx_unlock(screen->submit_mutex);
 }
 
 /*
@@ -1330,14 +1342,14 @@ ir_transfer_map(struct pipe_context *pipe, struct pipe_resource *pres,
       return NULL;
 
    struct ir_screen *screen = ir_screen(pipe->screen);
-   simple_mtx_lock(&screen->submit_mutex);
+   simple_mtx_lock(screen->submit_mutex);
    if (!(usage & PIPE_MAP_UNSYNCHRONIZED))
       ir_submit_users(screen, pres, NULL);
    bool ready = (usage & PIPE_MAP_UNSYNCHRONIZED) ||
                 ir_hip_synchronize(screen->hip);
    if (ready)
       ir_check_completed(screen);
-   simple_mtx_unlock(&screen->submit_mutex);
+   simple_mtx_unlock(screen->submit_mutex);
    if (!ready)
       return NULL;
 
@@ -1388,7 +1400,7 @@ ir_transfer_unmap(struct pipe_context *pipe, struct pipe_transfer *ptrans)
    const struct pipe_box *box = &ptrans->box;
 
    struct ir_screen *screen = ir_screen(pipe->screen);
-   simple_mtx_lock(&screen->submit_mutex);
+   simple_mtx_lock(screen->submit_mutex);
    if (!(ptrans->usage & PIPE_MAP_UNSYNCHRONIZED))
       ir_submit_users(screen, ptrans->resource, NULL);
    if (ptrans->usage & PIPE_MAP_WRITE) {
@@ -1406,7 +1418,7 @@ ir_transfer_unmap(struct pipe_context *pipe, struct pipe_transfer *ptrans)
       }
    }
 
-   simple_mtx_unlock(&screen->submit_mutex);
+   simple_mtx_unlock(screen->submit_mutex);
    pipe_resource_reference(&ptrans->resource, NULL);
    ir_hip_free_pinned(ir_device(pipe), trans->data);
    FREE(trans);
@@ -1426,7 +1438,7 @@ ir_resource_copy_region(struct pipe_context *pipe, struct pipe_resource *dst,
       ir_reject("multisample resource_copy_region");
 
    struct ir_screen *screen = ir_screen(pipe->screen);
-   simple_mtx_lock(&screen->submit_mutex);
+   simple_mtx_lock(screen->submit_mutex);
    ir_submit_users(screen, dst, src);
 
    if (bpp != ir_bytes_per_element(dst))
@@ -1446,7 +1458,7 @@ ir_resource_copy_region(struct pipe_context *pipe, struct pipe_resource *dst,
             ir_reject("device copy");
       }
    }
-   simple_mtx_unlock(&screen->submit_mutex);
+   simple_mtx_unlock(screen->submit_mutex);
 }
 
 static bool
@@ -1873,7 +1885,7 @@ ir_delete_shader_state(struct pipe_context *pipe, void *state)
    if (!shader)
       return;
    struct ir_screen *screen = ir_screen(pipe->screen);
-   simple_mtx_lock(&screen->submit_mutex);
+   simple_mtx_lock(screen->submit_mutex);
    struct ir_program **link = &ctx->programs;
    while (*link) {
       struct ir_program *program = *link;
@@ -1889,7 +1901,7 @@ ir_delete_shader_state(struct pipe_context *pipe, void *state)
    if (ctx->fs == shader)
       ctx->fs = NULL;
    ir_shader_release(shader);
-   simple_mtx_unlock(&screen->submit_mutex);
+   simple_mtx_unlock(screen->submit_mutex);
 }
 
 static void
@@ -2702,7 +2714,7 @@ ir_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       return;
 
    struct ir_screen *screen = ir_screen(pipe->screen);
-   simple_mtx_lock(&screen->submit_mutex);
+   simple_mtx_lock(screen->submit_mutex);
    program = ir_get_program(ctx);
 
    for (unsigned i = 0; i < num_draws; i++) {
@@ -2720,7 +2732,7 @@ ir_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
 
       ir_record_draw(ctx, program, info, &draws[i], num_triangles);
    }
-   simple_mtx_unlock(&screen->submit_mutex);
+   simple_mtx_unlock(screen->submit_mutex);
 }
 
 /*
@@ -2733,16 +2745,16 @@ ir_context_destroy(struct pipe_context *pipe)
    struct ir_context *ctx = ir_context(pipe);
 
    struct ir_screen *screen = ir_screen(pipe->screen);
-   simple_mtx_lock(&screen->submit_mutex);
+   simple_mtx_lock(screen->submit_mutex);
    ir_submit(ctx, NULL);
    if (!ir_hip_synchronize(screen->hip))
       ir_reject("context completion");
    ir_check_completed(screen);
-   struct ir_context **link = &screen->contexts;
+   struct ir_context **link = &*ir_context_list(screen);
    while (*link != ctx)
       link = &(*link)->next;
    *link = ctx->next;
-   simple_mtx_unlock(&screen->submit_mutex);
+   simple_mtx_unlock(screen->submit_mutex);
 
    util_blitter_destroy(ctx->blitter);
    util_unreference_framebuffer_state(&ctx->fb);
@@ -2779,6 +2791,15 @@ ir_context_destroy(struct pipe_context *pipe)
    FREE(ctx);
 }
 
+static enum pipe_reset_status
+ir_get_device_reset_status(struct pipe_context *pipe)
+{
+   /* The HIP device/queue is screen-shared; a device fault cannot reliably be
+    * attributed to an individual context, so report UNKNOWN, never GUILTY.
+    */
+   return ir_hip_poll_reset(ir_device(pipe)) ? PIPE_UNKNOWN_CONTEXT_RESET : PIPE_NO_RESET;
+}
+
 static struct pipe_context *
 ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
 {
@@ -2793,6 +2814,7 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    pipe->screen = pscreen;
    pipe->priv = priv;
    pipe->destroy = ir_context_destroy;
+   pipe->get_device_reset_status = ir_get_device_reset_status;
 
    pipe->flush = ir_flush;
    pipe->memory_barrier = ir_memory_barrier;
@@ -2869,10 +2891,10 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    /* Internal resolve shaders can fetch samples without exposing the full API. */
    util_blitter_set_texture_multisample(ctx->blitter, true);
    struct ir_screen *screen = ir_screen(pscreen);
-   simple_mtx_lock(&screen->submit_mutex);
-   ctx->next = screen->contexts;
-   screen->contexts = ctx;
-   simple_mtx_unlock(&screen->submit_mutex);
+   simple_mtx_lock(screen->submit_mutex);
+   ctx->next = *ir_context_list(screen);
+   *ir_context_list(screen) = ctx;
+   simple_mtx_unlock(screen->submit_mutex);
    return pipe;
 }
 
@@ -2900,7 +2922,7 @@ instinct_create_screen(struct sw_winsys *winsys)
       return NULL;
    }
 
-   simple_mtx_init(&screen->submit_mutex, mtx_plain);
+   screen->submit_mutex = ir_hip_submission_mutex(screen->hip);
    pscreen = &screen->base;
    pscreen->destroy = ir_screen_destroy;
    pscreen->get_name = ir_get_name;
@@ -2919,6 +2941,7 @@ instinct_create_screen(struct sw_winsys *winsys)
    u_init_pipe_screen_caps(pscreen, 1);
 
    caps = (struct pipe_caps *)&pscreen->caps;
+   caps->device_reset_status_query = true;
    caps->user_vertex_buffers = false;
    caps->clear_scissored = true;
    caps->clear_masked = true;
