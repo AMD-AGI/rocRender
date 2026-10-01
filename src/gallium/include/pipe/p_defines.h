@@ -1178,6 +1178,9 @@ struct pipe_caps {
    float conservative_raster_dilate_granularity;
 
    struct pipe_mesh_caps mesh;
+
+   /* Opt in to primitive restart on patches; default false for other drivers. */
+   bool primitive_restart_for_patches;
 };
 
 /**

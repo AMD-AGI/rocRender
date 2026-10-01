@@ -171,24 +171,24 @@ _mesa_update_valid_to_render_state(struct gl_context *ctx)
       }
    }
 
-   /**
-    * OVR_multiview
-
-      INVALID_OPERATION is generated if a rendering command is issued and the the
-      number of views in the current draw framebuffer is not equal to the number
-      of views declared in the currently bound program.
+   /* OVR_multiview requires matching framebuffer/program view counts and
+    * forbids tessellation, geometry shaders and active, unpaused transform
+    * feedback. Include depth-only framebuffers and ignore detached attachments.
     */
-   struct gl_program *vp = ctx->_Shader->CurrentProgram[MESA_SHADER_VERTEX];
-   if (vp) {
-      unsigned num_views = util_bitcount(vp->info.view_mask);
-      for (int i = 0; i < ctx->DrawBuffer->_NumColorDrawBuffers; i++) {
-         gl_buffer_index buf = ctx->DrawBuffer->_ColorDrawBufferIndexes[i];
-         if (buf != BUFFER_NONE) {
-            struct gl_renderbuffer *rb = ctx->DrawBuffer->Attachment[buf].Renderbuffer;
-            if (rb && rb->rtt_numviews != num_views)
-               return;
-         }
-      }
+   struct gl_program *vp = shader->CurrentProgram[MESA_SHADER_VERTEX];
+   unsigned num_views = vp ? util_bitcount(vp->info.view_mask) : 0;
+   bool multiview_forbidden = shader->CurrentProgram[MESA_SHADER_TESS_CTRL] ||
+                             shader->CurrentProgram[MESA_SHADER_TESS_EVAL] ||
+                             shader->CurrentProgram[MESA_SHADER_GEOMETRY] ||
+                             _mesa_is_xfb_active_and_unpaused(ctx);
+   for (unsigned i = 0; i < BUFFER_COUNT; i++) {
+      const struct gl_renderbuffer_attachment *att =
+         &ctx->DrawBuffer->Attachment[i];
+      if (att->Type == GL_NONE)
+         continue;
+      unsigned views = att->Type == GL_TEXTURE ? att->NumViews : 0;
+      if ((vp && views != num_views) || (views && multiview_forbidden))
+         return;
    }
 
    /* DrawPixels/CopyPixels/Bitmap is valid after this point. */

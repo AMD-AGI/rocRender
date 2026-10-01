@@ -379,7 +379,9 @@ Capability about the features and limits of the driver/GPU.
   :ext:`GL_ARB_cull_distance` extension and thus implements proper support for
   culling planes.
 * ``pipe_caps.primitive_restart_for_patches``: Whether primitive restart is
-  supported for patch primitives.
+  supported for patch primitives. This is an explicit opt-in; it defaults to
+  false and also requires the patch bit in
+  ``pipe_caps.supported_prim_modes_with_restart``.
 * ``pipe_caps.shader_group_vote``: Whether the ``VOTE_*`` ops can be used in
   shaders.
 * ``pipe_caps.max_window_rectangles``: The maximum number of window rectangles

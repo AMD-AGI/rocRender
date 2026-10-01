@@ -344,7 +344,8 @@ void st_init_limits(struct pipe_screen *screen,
       screen->caps.prefer_imm_arrays_as_constbuf;
    c->GLSLTessLevelsAsInputs =
       screen->caps.glsl_tess_levels_as_inputs;
-   c->PrimitiveRestartForPatches = false;
+   c->PrimitiveRestartForPatches = screen->caps.primitive_restart_for_patches &&
+      (screen->caps.supported_prim_modes_with_restart & BITFIELD_BIT(MESA_PRIM_PATCHES));
 
    unsigned vertex_pipeline_max_combined_texture_image_units =
       c->Program[MESA_SHADER_VERTEX].MaxTextureImageUnits +

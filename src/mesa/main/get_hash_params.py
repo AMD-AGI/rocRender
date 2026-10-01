@@ -411,7 +411,10 @@ descriptor=[
 # GL_EXT_texture_lod_bias
   [ "MAX_TEXTURE_LOD_BIAS_EXT", "CONTEXT_FLOAT(Const.MaxTextureLodBias), NO_EXTRA" ],
 
-# GL_ARB_timer_query, GL_EXT_disjoint_timer_query
+]},
+
+{ "apis": ["GL", "GLES", "GLES2", "GL_CORE"], "params": [
+# GL_ARB_timer_query, GL_EXT_disjoint_timer_query (including ES 2.0)
   [ "TIMESTAMP", "LOC_CUSTOM, TYPE_INT64, 0, extra_ARB_timer_query_or_EXT_disjoint_timer_query" ],
 ]},
 
