@@ -1019,7 +1019,9 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
    }
 }
 
-extern "C" __global__ void
+/* Host tile selection only reduces this shared maximum. Avoid reserving
+ * registers for a 1024-thread group that this executor never launches. */
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
 ir_raster_kernel(const ir_frame_plane *planes)
 {
    const ir_frame_plane &p = planes[blockIdx.z];

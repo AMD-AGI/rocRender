@@ -2120,7 +2120,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
       for (unsigned rt = 0; rt < target->state.nr_cbufs; rt++)
          color_words += MAX2(target->state.cbufs[rt].bytes / 4, 1);
       bins->tile_words = (color_words + 2) * target->state.sample_count + target->state.nr_cbufs;
-      bins->tile_height = 16;
+      bins->tile_height = IR_RASTER_TILE_HEIGHT;
       while (bins->tile_height > 2 &&
              bins->tile_words * 16 * bins->tile_height * sizeof(uint32_t) > 48 * 1024)
          bins->tile_height /= 2;
@@ -2709,7 +2709,7 @@ ir_batch_eligible(struct ir_context *ctx, struct ir_bins *shape)
    unsigned words = 0;
    for (unsigned rt = 0; rt < target->state.nr_cbufs; rt++)
       words += MAX2(target->state.cbufs[rt].bytes / 4, 1);
-   *shape = (struct ir_bins){.tile_height = 16,
+   *shape = (struct ir_bins){.tile_height = IR_RASTER_TILE_HEIGHT,
       .tile_words = (words + 2) * target->state.sample_count + target->state.nr_cbufs};
    while (shape->tile_height > 2 &&
           shape->tile_words * 16 * shape->tile_height * sizeof(uint32_t) > 48 * 1024)
