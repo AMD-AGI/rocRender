@@ -3874,15 +3874,62 @@ ir_shader_emit(struct ir_shader *shader, const char *name, const char *label,
    atomic_store_explicit(&shader->emitted, true, memory_order_release);
 }
 
+static void *
+ir_create_compute_state(struct pipe_context *pipe, const struct pipe_compute_state *templ)
+{
+   if (templ->ir_type != PIPE_SHADER_IR_NIR)
+      ir_reject("compute shader IR");
+   struct pipe_shader_state shader = {.type = PIPE_SHADER_IR_NIR};
+   shader.ir.nir = (nir_shader *)templ->prog;
+   return ir_create_shader_state(pipe, &shader);
+}
 
+static void
+ir_bind_compute_state(struct pipe_context *pipe, void *state)
+{
+   ir_context(pipe)->cs = state;
+}
 
+static void
+ir_get_compute_state_info(struct pipe_context *pipe, void *state,
+                          struct pipe_compute_state_object_info *info)
+{
+   *info = (struct pipe_compute_state_object_info){
+      .max_threads = 1024, .preferred_simd_size = 64,
+   };
+}
 
+static void
+ir_set_shader_buffers(struct pipe_context *pipe, mesa_shader_stage stage,
+                      unsigned start, unsigned count,
+                      const struct pipe_shader_buffer *buffers, unsigned writable)
+{
+   if ((stage != MESA_SHADER_COMPUTE && stage != MESA_SHADER_FRAGMENT &&
+        stage != MESA_SHADER_VERTEX) || start > IR_MAX_SHADER_BUFFERS ||
+       count > IR_MAX_SHADER_BUFFERS - start)
+      ir_reject("shader buffer binding");
+   struct ir_context *ctx = ir_context(pipe);
+   for (unsigned i = 0; i < count; i++) {
+      struct pipe_shader_buffer *dst = &ctx->buffers[ir_stage_index(stage)][start + i];
+      util_copy_shader_buffer(dst, buffers ? &buffers[i] : NULL);
+   }
+}
 
-
-
-
-
-
+static void
+ir_set_shader_images(struct pipe_context *pipe, mesa_shader_stage stage,
+                     unsigned start, unsigned count, unsigned unbind,
+                     const struct pipe_image_view *images)
+{
+   if ((stage != MESA_SHADER_COMPUTE && stage != MESA_SHADER_FRAGMENT) || start > IR_MAX_IMAGES ||
+       count > IR_MAX_IMAGES - start || unbind > IR_MAX_IMAGES - start - count)
+      ir_reject("images require compute-only binding within image limits");
+   struct ir_context *ctx = ir_context(pipe);
+   for (unsigned i = 0; i < count + unbind; i++) {
+      struct pipe_image_view *dst = &ctx->images[ir_stage_index(stage)][start + i];
+      const struct pipe_image_view *src = i < count && images ? &images[i] : NULL;
+      util_copy_image_view(dst, src);
+   }
+}
 
 static unsigned
 ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsigned stage,
@@ -3914,7 +3961,87 @@ ir_record_uniforms(struct ir_context *ctx, struct ir_frame *frame, unsigned stag
    return offset;
 }
 
+static void
+ir_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
+{
+   struct ir_context *ctx = ir_context(pipe);
+   if (ir_context_device_lost(ctx))
+      return;
+   if (!ctx->cs || info->variable_shared_mem)
+      ir_reject("missing shader or variable-memory compute dispatch");
+   unsigned threads = 1;
+   for (unsigned i = 0; i < 3; i++) {
+      if (!info->block[i] || info->block[i] > (i == 2 ? 64 : 1024) ||
+          (!info->indirect && info->grid[i] > 65535) || info->last_block[i])
+         ir_reject("compute grid limits");
+      if (!info->indirect && !info->grid[i])
+         return;
+      if (!ctx->cs->nir->info.workgroup_size_variable &&
+          info->block[i] != ctx->cs->nir->info.workgroup_size[i])
+         ir_reject("compute local size mismatch");
+      threads *= info->block[i];
+   }
+   if (threads > 1024)
+      ir_reject("compute block size");
+   ir_shader_emit(ctx->cs, "ir_cs", "CS", "compute shader compilation");
+   if (ctx->cs->resources.shared_size > 32768)
+      ir_reject("compute shared memory limit");
 
+   struct ir_screen *screen = ir_screen(pipe->screen);
+   simple_mtx_lock(screen->submit_mutex);
+   /* A dispatch is a write boundary for every bound SSBO, including other
+    * contexts' deferred users. Ordered epochs handle subsequent local work.
+    */
+   for (unsigned i = 0; i < IR_MAX_SHADER_BUFFERS; i++) {
+      if (ctx->buffers[IR_STAGE_COMPUTE][i].buffer)
+         ir_submit_users_except(screen, ctx->buffers[IR_STAGE_COMPUTE][i].buffer, NULL, ctx);
+   }
+   for (unsigned i = 0; i < IR_MAX_IMAGES; i++) {
+      if (ctx->images[IR_STAGE_COMPUTE][i].resource)
+         ir_submit_users_except(screen, ctx->images[IR_STAGE_COMPUTE][i].resource, NULL, ctx);
+   }
+   if (info->indirect)
+      ir_submit_users_except(screen, info->indirect, NULL, ctx);
+   if (ir_context_device_lost(ctx)) {
+      simple_mtx_unlock(screen->submit_mutex);
+      return;
+   }
+   struct ir_frame *frame = ir_recording_frame(ctx);
+   ir_finish_clears(frame);
+   struct ir_compute cs = {.shader = ctx->cs};
+   cs.ubos = ir_record_uniforms(ctx, frame, IR_STAGE_COMPUTE);
+   unsigned needs_quads = 0;
+   cs.resources = ir_record_shader_resources(ctx, frame, IR_STAGE_COMPUTE, ctx->cs, &needs_quads);
+   struct ir_shader_resources *resources =
+      (void *)((uint8_t *)frame->upload.data + cs.resources);
+   memcpy(resources->grid_base, info->grid_base, sizeof(resources->grid_base));
+   if (info->indirect) {
+      struct ir_resource *res = ir_resource(info->indirect);
+      if (info->indirect->target != PIPE_BUFFER || (info->indirect_offset & 3) ||
+          info->indirect_offset > res->size || res->size - info->indirect_offset < 12)
+         ir_reject("indirect compute argument bounds/alignment");
+      resources->indirect_grid = (struct ir_shader_buffer){
+         .address = (uintptr_t)res->device + info->indirect_offset, .size = 12,
+      };
+      ir_frame_reference(frame, info->indirect);
+   }
+   memcpy(cs.block, info->block, sizeof(cs.block));
+   if (info->indirect) {
+      /* Bounded physical launch; GPU scheduler covers every logical group. */
+      cs.grid[0] = 256;
+      cs.grid[1] = cs.grid[2] = 1;
+   } else {
+      memcpy(cs.grid, info->grid, sizeof(cs.grid));
+   }
+   struct ir_command *cmd = util_dynarray_grow(&frame->commands, struct ir_command, 1);
+   if (!cmd)
+      ir_reject("compute command allocation");
+   *cmd = (struct ir_command){.compute = true, .cs = cs};
+   cs.shader->refs++;
+   if (frame->profile.enabled)
+      frame->profile.dispatches++;
+   simple_mtx_unlock(screen->submit_mutex);
+}
 
 /* Find or build the module for the currently bound shader pair. */
 static struct ir_program *
@@ -5403,7 +5530,14 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    pipe->set_sampler_views = ir_set_sampler_views;
    pipe->sampler_view_destroy = ir_sampler_view_destroy;
    pipe->sampler_view_release = u_default_sampler_view_release;
+
+   pipe->create_compute_state = ir_create_compute_state;
+   pipe->bind_compute_state = ir_bind_compute_state;
    pipe->delete_compute_state = ir_delete_shader_state;
+   pipe->launch_grid = ir_launch_grid;
+   pipe->set_shader_buffers = ir_set_shader_buffers;
+   pipe->set_shader_images = ir_set_shader_images;
+   pipe->get_compute_state_info = ir_get_compute_state_info;
 
    pipe->create_vs_state = ir_create_shader_state;
    pipe->bind_vs_state = ir_bind_vs_state;
@@ -5710,7 +5844,7 @@ instinct_create_screen(struct sw_winsys *winsys)
     */
    caps->shader_buffer_offset_alignment = 4;
    caps->image_store_formatted = true;
-   caps->compute = false;
+   caps->compute = true;
 
    for (mesa_shader_stage stage = MESA_SHADER_TESS_CTRL;
         stage <= MESA_SHADER_TESS_EVAL; stage++) {
