@@ -617,10 +617,20 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
          }
          continue;
       }
-      ir_raster_state state = cmd.state;
-      state.primitive_kind = primitive.raster_kind;
-      if (state.primitive_kind != cmd.state.primitive_kind)
-         state.primitive_size = state.primitive_kind == IR_PRIMITIVE_LINE ? state.polygon_line_width : primitive.point_size;
+      /* Ordinary primitives consume the immutable command directly. Only
+       * setup-generated polygon lines/points and per-triangle point sizes need
+       * an overlay; do not materialize the large descriptor in every pixel. */
+      ir_raster_state overlay;
+      bool override_state = primitive.raster_kind != cmd.state.primitive_kind ||
+                            primitive.raster_kind == IR_PRIMITIVE_POINT;
+      if (override_state) {
+         overlay = cmd.state;
+         overlay.primitive_kind = primitive.raster_kind;
+         if (overlay.primitive_kind != cmd.state.primitive_kind)
+            overlay.primitive_size = overlay.primitive_kind == IR_PRIMITIVE_LINE ?
+               overlay.polygon_line_width : primitive.point_size;
+      }
+      const ir_raster_state &state = override_state ? overlay : cmd.state;
       const float4 *vertices = (const float4 *)(scratch + cmd.output);
       const unsigned char *const *ubos = (const unsigned char *const *)(arena + cmd.ubos[1]);
       const ir_shader_resources *resources = cmd.resources[1] ?
@@ -669,7 +679,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
       for (unsigned k = 0; k < primitive.count; k++) {
          ir_setup_triangle shader_tri = primitive.triangles[k];
          const ir_setup_triangle &tri = shader_tri;
-         if (state.primitive_kind == IR_PRIMITIVE_POINT) state.primitive_size = tri.point_size;
+         if (state.primitive_kind == IR_PRIMITIVE_POINT) overlay.primitive_size = tri.point_size;
          const float *sx = tri.sx, *sy = tri.sy, *sz = tri.sz, *iw = tri.iw;
          unsigned geometric = 0;
          if (draw_live) {
