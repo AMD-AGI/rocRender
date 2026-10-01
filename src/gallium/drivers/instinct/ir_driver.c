@@ -1865,7 +1865,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                   ir_reject("epoch primitive count");
                unsigned index = util_dynarray_num_elements(&commands, struct ir_epoch_command);
                unsigned gs_output_per_primitive = d->program->gs ?
-                  d->program->gs->nir->info.gs.vertices_out *
+                  MAX2(d->program->gs->nir->info.gs.vertices_out, 1) *
                   d->program->gs->nir->info.gs.invocations : 1;
                unsigned output_capacity = d->state.vertex_count;
                unsigned primitive_capacity = d->state.triangle_count;
@@ -1911,7 +1911,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                              : 0,
                    .gs_vertices =
                        d->program->gs
-                           ? d->program->gs->nir->info.gs.vertices_out
+                           ? MAX2(d->program->gs->nir->info.gs.vertices_out, 1)
                            : 0,
                    .gs_inputs = d->program->gs
                                     ? d->program->gs->nir->info.gs.vertices_in
@@ -6194,9 +6194,12 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
               ? IR_PRIMITIVE_LINE
               : IR_PRIMITIVE_TRIANGLE;
    if (ctx->gs) {
-      unsigned vertices = ctx->gs->nir->info.gs.vertices_out;
+      /* Capacity stays nonzero even when the shader emits no vertices.
+       * Keep its declared NIR limit at zero and still run each invocation.
+       */
+      unsigned vertices = MAX2(ctx->gs->nir->info.gs.vertices_out, 1);
       unsigned invocations = ctx->gs->nir->info.gs.invocations;
-      if (!vertices || vertices > IR_GS_MAX_VERTICES || !invocations ||
+      if (vertices > IR_GS_MAX_VERTICES || !invocations ||
           invocations > IR_GS_MAX_INVOCATIONS || num_triangles > UINT_MAX / (vertices * invocations))
          ir_reject("unsupported geometry input draw");
       unsigned input_primitives = num_triangles;

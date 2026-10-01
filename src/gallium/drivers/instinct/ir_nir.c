@@ -2156,7 +2156,7 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
           (!e.nir->info.gs.invocations || e.nir->info.gs.invocations > IR_GS_MAX_INVOCATIONS) ||
           (e.nir->info.gs.active_stream_mask & ~15u) ||
           ((e.nir->info.gs.active_stream_mask & ~1u) && e.nir->info.gs.output_primitive != MESA_PRIM_POINTS) ||
-          !e.nir->info.gs.vertices_out || e.nir->info.gs.vertices_out > IR_GS_MAX_VERTICES ||
+          e.nir->info.gs.vertices_out > IR_GS_MAX_VERTICES ||
           (e.nir->info.gs.output_primitive != MESA_PRIM_POINTS &&
            e.nir->info.gs.output_primitive != MESA_PRIM_LINE_STRIP &&
            e.nir->info.gs.output_primitive != MESA_PRIM_TRIANGLE_STRIP)) {
