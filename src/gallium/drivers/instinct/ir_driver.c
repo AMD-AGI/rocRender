@@ -1843,6 +1843,10 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
       size_t scratch = 0;
       unsigned end = first;
       for (; end < total; end++) {
+         /* Attachment reads must complete before later draws or clears can
+          * overwrite those targets, even when the framebuffer is unchanged. */
+         if (end != first && ir_epoch_dependency(frame, target, target))
+            break;
          struct ir_command *cmd = util_dynarray_element(&frame->commands, struct ir_command, end);
          if (cmd->compute)
             break;
