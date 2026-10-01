@@ -2324,10 +2324,11 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
        "const struct ir_shader_resources *resources, "
        "struct ir_draw_id draw_id, bool helper%s) {\nunsigned pred=~0u;\n"
        "bool demoted = false;\n",
-       /* Avoid a gfx950 compiler failure observed when multiple vertex
-        * variants are inlined into the fetch kernel. Keep the ordinary shared
-        * module and variant dispatch, with a call boundary for each VS. */
-       e.nir->info.stage == MESA_SHADER_VERTEX
+       /* Avoid gfx950 compiler failures when vertex variants are inlined
+        * into the fetch kernel or TES output stores into the domain kernel.
+        * Keep the shared module and dispatch, with a call boundary per shader.
+        */
+       (e.nir->info.stage == MESA_SHADER_VERTEX)
            ? "__attribute__((noinline)) " : "",
        name,
        e.nir->info.stage == MESA_SHADER_COMPUTE
@@ -2418,7 +2419,7 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
       ir_nir_emit_compute_kernel(&e, name, name);
 done:
    if (!e.failed && e.generic_output)
-      *e.generic_output = NULL;
+      *e.generic_output = ir_generic_serialize(&e);
    if (e.nir)
       ralloc_free(e.nir);
    if (e.failed) {
@@ -2514,23 +2515,914 @@ fail:
 
 /* Componentwise ops only: vector operations are lowered by the shared Mesa
  * pipeline before generic admission. Half packing consumes scalar operands. */
+static bool
+ir_generic_alu(nir_op op)
+{
+   const nir_op_info *info = &nir_op_infos[op];
+   if (op == nir_op_pack_half_2x16_split)
+      return true;
+   if (info->num_inputs > 4 || info->output_size ||
+       nir_alu_type_get_type_size(info->output_type) == 64)
+      return false;
+   for (unsigned j = 0; j < info->num_inputs; j++)
+      if (info->input_sizes[j] ||
+          nir_alu_type_get_type_size(info->input_types[j]) == 64)
+         return false;
+   /* mov and bcsel use special emitter handling, still componentwise. */
+   return true;
+}
 
-
-
+static nir_alu_instr *
+ir_generic_make_alu(nir_shader *nir, nir_op op)
+{
+   nir_alu_instr *a = nir_alu_instr_create(nir, op);
+   nir_def_init(&a->instr, &a->def, 1, 32);
+   a->def.index = 0;
+   for (unsigned j = 0; j < nir_op_infos[op].num_inputs; j++) {
+      nir_undef_instr *u = nir_undef_instr_create(nir, 1, 32);
+      u->def.index = j + 1;
+      a->src[j].src = nir_src_for_ssa(&u->def);
+   }
+   return a;
+}
 
 /* A wide value occupies two words in the bounded 32-bit register file.
  * Bit width is per instruction; ordinary ALU storage and helpers stay 32-bit.
  */
+static unsigned
+ir_generic_width(nir_alu_instr *a)
+{
+   unsigned width = a->def.bit_size == 64 ? 1u : 0u;
+   for (unsigned j = 0; j < nir_op_infos[a->op].num_inputs; j++)
+      if (a->src[j].src.ssa->bit_size == 64) width |= 2u << j;
+   return width;
+}
 
+static nir_alu_instr *
+ir_generic_make_wide_alu(nir_shader *nir, nir_op op)
+{
+   const nir_op_info *info = &nir_op_infos[op];
+   if (info->num_inputs > 4 || info->output_size) return NULL;
+   unsigned output_bits = nir_alu_type_get_type_size(info->output_type);
+   if (!output_bits) output_bits = nir_alu_type_get_base_type(info->output_type) == nir_type_bool ? 32 : 64;
+   nir_alu_instr *a = ir_generic_make_alu(nir, op);
+   a->def.bit_size = output_bits == 1 ? 32 : output_bits;
+   for (unsigned j = 0; j < info->num_inputs; j++) {
+      if (info->input_sizes[j]) return NULL;
+      unsigned bits = nir_alu_type_get_type_size(info->input_types[j]);
+      if (!bits) bits = (op == nir_op_bcsel && j == 0) ||
+         ((op == nir_op_ishl || op == nir_op_ishr || op == nir_op_ushr) && j == 1) ||
+         nir_alu_type_get_base_type(info->input_types[j]) == nir_type_bool ? 32 :
+         (op == nir_op_f2f64 || op == nir_op_i2f64 || op == nir_op_u2f64 ||
+          op == nir_op_i2i64 || op == nir_op_u2u64 || op == nir_op_b2f64 || op == nir_op_b2i64) ? 32 : 64;
+      a->src[j].src.ssa->bit_size = bits == 1 ? 32 : bits;
+   }
+   return ir_generic_width(a) ? a : NULL;
+}
 
+static bool
+ir_generic_wide_supported(nir_shader *nir, nir_op op, unsigned width)
+{
+   nir_alu_instr *a = ir_generic_make_wide_alu(nir, op);
+   if (!a || ir_generic_width(a) != width) return false;
+   struct ir_nir_emitter probe = {0};
+   ir_nir_emit_alu(&probe, a);
+   bool supported = !probe.failed;
+   free(probe.text); free(probe.error);
+   return supported;
+}
 
+static bool
+ir_generic_alu_supported(nir_shader *nir, nir_op op)
+{
+   if (!ir_generic_alu(op))
+      return false;
+   struct ir_nir_emitter probe = {0};
+   ir_nir_emit_alu(&probe, ir_generic_make_alu(nir, op));
+   bool supported = !probe.failed;
+   free(probe.text);
+   free(probe.error);
+   return supported;
+}
 
-
-
-
-
-
+static int
+ir_generic_intrinsic(nir_intrinsic_op op)
+{
+   switch (op) {
+   case nir_intrinsic_load_per_vertex_input: return IR_GENERIC_GS_INPUT;
+   case nir_intrinsic_emit_vertex_with_counter: return IR_GENERIC_GS_EMIT_POINT;
+   case nir_intrinsic_load_primitive_id: return IR_GENERIC_GS_PRIMITIVE;
+   case nir_intrinsic_load_invocation_id: return IR_GENERIC_GS_INVOCATION;
+   case nir_intrinsic_end_primitive_with_counter:
+   case nir_intrinsic_set_vertex_and_primitive_count: return IR_GENERIC_GS_COUNTER;
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap: return IR_GENERIC_CS_ATOMIC;
+   case nir_intrinsic_load_shared: return IR_GENERIC_CS_SHARED_LOAD;
+   case nir_intrinsic_store_shared: return IR_GENERIC_CS_SHARED_STORE;
+   case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_swap: return IR_GENERIC_CS_SHARED_ATOMIC;
+   case nir_intrinsic_barrier: return IR_GENERIC_CS_MEMORY_BARRIER;
+   case nir_intrinsic_load_ssbo: return IR_GENERIC_CS_LOAD;
+   case nir_intrinsic_store_ssbo: return IR_GENERIC_CS_STORE;
+   case nir_intrinsic_get_ssbo_size: return IR_GENERIC_CS_SIZE;
+   case nir_intrinsic_load_local_invocation_id: return IR_GENERIC_CS_LOCAL_ID;
+   case nir_intrinsic_load_workgroup_id: return IR_GENERIC_CS_GROUP_ID;
+   case nir_intrinsic_load_num_workgroups: return IR_GENERIC_CS_GROUP_COUNT;
+   case nir_intrinsic_load_workgroup_size: return IR_GENERIC_CS_GROUP_SIZE;
+   case nir_intrinsic_load_base_workgroup_id: return IR_GENERIC_CS_BASE_GROUP;
+   case nir_intrinsic_load_local_invocation_index: return IR_GENERIC_CS_LOCAL_INDEX;
+   case nir_intrinsic_load_input: return IR_GENERIC_INPUT;
+   /* Explicit interpolation needs primitive context; never drop barycentrics. */
+   case nir_intrinsic_load_interpolated_input: return -1;
+   case nir_intrinsic_load_output: return IR_GENERIC_OUTPUT_LOAD;
+   case nir_intrinsic_store_output: return IR_GENERIC_OUTPUT_STORE;
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ubo_vec4: return IR_GENERIC_UBO;
+   case nir_intrinsic_load_vertex_id: return IR_GENERIC_VERTEX_ID;
+   case nir_intrinsic_load_vertex_id_zero_base: return IR_GENERIC_VERTEX_ZERO_ID;
+   case nir_intrinsic_load_instance_id: return IR_GENERIC_INSTANCE_ID;
+   case nir_intrinsic_load_base_vertex: return IR_GENERIC_BASE_VERTEX;
+   case nir_intrinsic_load_base_instance: return IR_GENERIC_BASE_INSTANCE;
+   case nir_intrinsic_load_sample_id: return IR_GENERIC_SAMPLE_ID;
+   case nir_intrinsic_load_sample_pos: return IR_GENERIC_SAMPLE_POS;
+   case nir_intrinsic_load_sample_mask_in: return IR_GENERIC_SAMPLE_MASK;
+   case nir_intrinsic_load_front_face: return IR_GENERIC_FRONT;
+   case nir_intrinsic_load_point_coord: return IR_GENERIC_POINT;
+   case nir_intrinsic_load_barycentric_sample:
+   case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_centroid: return IR_GENERIC_ZERO;
+   case nir_intrinsic_load_helper_invocation:
+   case nir_intrinsic_is_helper_invocation: return IR_GENERIC_HELPER;
+   case nir_intrinsic_demote: return IR_GENERIC_DEMOTE;
+   case nir_intrinsic_demote_if: return IR_GENERIC_DEMOTE_IF;
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddx_fine: return IR_GENERIC_DDX;
+   case nir_intrinsic_ddy:
+   case nir_intrinsic_ddy_fine: return IR_GENERIC_DDY;
+   case nir_intrinsic_ddx_coarse: return IR_GENERIC_DDX_COARSE;
+   case nir_intrinsic_ddy_coarse: return IR_GENERIC_DDY_COARSE;
+   default: return -1;
+   }
+}
 
 /* Texture operands occupy two following records: sixteen scalar register
  * indices. All three records count toward the existing instruction budget. */
 #define IR_GENERIC_TEXTURE_RECORDS 2
+
+static unsigned
+ir_generic_texture_key(nir_texop op, enum glsl_sampler_dim dim, bool array, bool offset, bool shadow)
+{
+   return IR_GENERIC_TEXTURE + op + ((unsigned)dim << 8) +
+          ((unsigned)array << 12) + ((unsigned)offset << 13) + ((unsigned)shadow << 14);
+}
+
+static nir_tex_instr *
+ir_generic_make_texture(nir_shader *nir, nir_texop op,
+                        enum glsl_sampler_dim dim, bool array, bool offset, bool shadow)
+{
+   bool size = op == nir_texop_txs, levels = op == nir_texop_query_levels;
+   bool query = op == nir_texop_lod;
+   bool has_lod = dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_MS &&
+      (op == nir_texop_txb || op == nir_texop_txl || op == nir_texop_txf || size);
+   bool samples = op == nir_texop_texture_samples;
+   bool has_coord = !size && !levels && !samples;
+   bool compare = shadow && has_coord && !query;
+   unsigned dimension = dim == GLSL_SAMPLER_DIM_1D || dim == GLSL_SAMPLER_DIM_BUF ? 1 : dim == GLSL_SAMPLER_DIM_3D ? 3 : 2;
+   unsigned coordinates = (dim == GLSL_SAMPLER_DIM_CUBE ? 3 : dimension) + (array && !query);
+   unsigned count = has_coord + has_lod + 2 * (op == nir_texop_txd) + offset + compare +
+                    (dim == GLSL_SAMPLER_DIM_MS && op == nir_texop_txf_ms);
+   nir_tex_instr *tex = nir_tex_instr_create(nir, count);
+   tex->op = op; tex->sampler_dim = dim; tex->is_array = array;
+   tex->is_shadow = shadow; tex->is_new_style_shadow = shadow;
+   tex->is_gather_implicit_lod = false;
+   tex->instr.block = nir_block_create(nir_function_impl_create_bare(nir));
+   tex->coord_components = has_coord ? coordinates : 0;
+   tex->dest_type = size || levels || samples ? nir_type_int32 : nir_type_float32;
+   nir_def_init(&tex->instr, &tex->def, size ? dimension + array : levels || samples ? 1 : query ? 2 : op == nir_texop_tg4 ? 4 : shadow ? 1 : 4, 32);
+   tex->def.index = 0;
+   unsigned src = 0;
+   const nir_tex_src_type types[] = {nir_tex_src_coord, op == nir_texop_txb ? nir_tex_src_bias : nir_tex_src_lod,
+      nir_tex_src_ddx, nir_tex_src_ddy, nir_tex_src_offset, nir_tex_src_comparator, nir_tex_src_ms_index};
+   unsigned components[] = {coordinates, 1, dim == GLSL_SAMPLER_DIM_CUBE ? 3 : dimension,
+      dim == GLSL_SAMPLER_DIM_CUBE ? 3 : dimension, dimension, 1, 1};
+   bool enabled[] = {has_coord, has_lod, op == nir_texop_txd, op == nir_texop_txd, offset, compare,
+      dim == GLSL_SAMPLER_DIM_MS && op == nir_texop_txf_ms};
+   for (unsigned j = 0; j < 7; j++) {
+      if (!enabled[j]) continue;
+      nir_undef_instr *u = nir_undef_instr_create(nir, components[j], 32);
+      u->def.index = j + 1;
+      tex->src[src].src_type = types[j];
+      tex->src[src++].src = nir_src_for_ssa(&u->def);
+   }
+   return tex;
+}
+
+static bool
+ir_generic_texture_shape(nir_texop op, enum glsl_sampler_dim dim, bool array, bool offset, bool shadow)
+{
+   if (op == nir_texop_tg4 && dim != GLSL_SAMPLER_DIM_2D && dim != GLSL_SAMPLER_DIM_CUBE) return false;
+   if (dim == GLSL_SAMPLER_DIM_BUF) return !array && !offset && !shadow && (op == nir_texop_txf || op == nir_texop_txs);
+   if (dim == GLSL_SAMPLER_DIM_MS) return !offset && !shadow && (op == nir_texop_txf_ms || op == nir_texop_txs || op == nir_texop_texture_samples);
+   if (shadow && (dim == GLSL_SAMPLER_DIM_3D || op == nir_texop_txf)) return false;
+   if (dim != GLSL_SAMPLER_DIM_1D && dim != GLSL_SAMPLER_DIM_2D &&
+       dim != GLSL_SAMPLER_DIM_3D && dim != GLSL_SAMPLER_DIM_CUBE) return false;
+   if (array && dim == GLSL_SAMPLER_DIM_3D) return false;
+   if (offset && (dim == GLSL_SAMPLER_DIM_CUBE || op == nir_texop_txs ||
+       op == nir_texop_query_levels || op == nir_texop_lod)) return false;
+   if (op == nir_texop_txf && dim == GLSL_SAMPLER_DIM_CUBE) return false;
+   return op == nir_texop_tex || op == nir_texop_txb || op == nir_texop_txl ||
+          op == nir_texop_txd || op == nir_texop_txf || op == nir_texop_txs ||
+          op == nir_texop_query_levels || op == nir_texop_lod || op == nir_texop_tg4;
+}
+
+static bool
+ir_generic_texture(nir_shader *nir, nir_tex_instr *tex, const unsigned *regs,
+                   struct ir_generic_instruction *out, unsigned operands[16])
+{
+   bool offset = nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0;
+   if (nir_tex_instr_has_explicit_tg4_offsets(tex) ||
+       !ir_generic_texture_shape(tex->op, tex->sampler_dim, tex->is_array, offset, tex->is_shadow) ||
+       (tex->is_shadow && !tex->is_new_style_shadow) || tex->is_gather_implicit_lod || tex->is_sparse || tex->embedded_sampler ||
+       tex->texture_index >= IR_MAX_SAMPLERS ||
+       (nir_tex_instr_need_sampler(tex) && tex->sampler_index >= IR_MAX_SAMPLERS) ||
+       tex->def.bit_size != 32) return false;
+   nir_tex_instr *shape = ir_generic_make_texture(nir,
+       tex->op, tex->sampler_dim, tex->is_array, offset, tex->is_shadow);
+   if (tex->def.num_components != shape->def.num_components ||
+       tex->coord_components != shape->coord_components) return false;
+   bool seen[7] = {false};
+   static const unsigned base[] = {0,4,5,8,11,14,15};
+   for (unsigned j = 0; j < tex->num_srcs; j++) {
+      nir_tex_src *src = &tex->src[j];
+      /* Shared emitter ignores the canonical query_levels LOD source. */
+      if (tex->op == nir_texop_query_levels && src->src_type == nir_tex_src_lod) continue;
+      if (tex->sampler_dim == GLSL_SAMPLER_DIM_MS && src->src_type == nir_tex_src_lod &&
+          nir_src_is_const(src->src) && nir_src_as_uint(src->src) == 0) continue;
+      if (!nir_tex_instr_need_sampler(tex) && src->src_type == nir_tex_src_sampler_offset) continue;
+      int k = -1;
+      for (unsigned i = 0; i < shape->num_srcs; i++)
+         if (shape->src[i].src_type == src->src_type) {
+            k = shape->src[i].src.ssa->index - 1;
+            if (src->src.ssa->num_components != shape->src[i].src.ssa->num_components) return false;
+         }
+      if (k < 0 || seen[k] || src->src.ssa->bit_size != 32) return false;
+      seen[k] = true;
+      for (unsigned c = 0; c < src->src.ssa->num_components; c++)
+         operands[base[k] + c] = regs[src->src.ssa->index] + c;
+   }
+   for (unsigned i = 0; i < shape->num_srcs; i++)
+      if (!seen[shape->src[i].src.ssa->index - 1]) return false;
+   out->op = ir_generic_texture_key(tex->op, tex->sampler_dim, tex->is_array, offset, tex->is_shadow);
+   out->imm[0] = tex->texture_index; out->imm[1] = tex->sampler_index;
+   out->imm[2] = tex->def.num_components;
+   out->imm[3] = tex->component;
+   return true;
+}
+
+static nir_intrinsic_instr *
+ir_generic_make_image(nir_shader *nir, nir_intrinsic_op op, enum glsl_sampler_dim dim, bool array)
+{
+   nir_intrinsic_instr *in=nir_intrinsic_instr_create(nir,op);
+   nir_intrinsic_set_image_dim(in,dim);nir_intrinsic_set_image_array(in,array);
+   unsigned count=op==nir_intrinsic_image_size ? (dim==GLSL_SAMPLER_DIM_1D?1:dim==GLSL_SAMPLER_DIM_BUF?1:dim==GLSL_SAMPLER_DIM_3D?3:2)+array : op==nir_intrinsic_image_samples?1:4;
+   in->num_components=count;nir_def_init(&in->instr,&in->def,count,32);in->def.index=0;
+   for(unsigned j=0;j<nir_intrinsic_infos[op].num_srcs;j++) {
+      unsigned components=j==1?4:j==3?4:1;
+      nir_undef_instr *u=nir_undef_instr_create(nir,components,32);u->def.index=j+1;in->src[j]=nir_src_for_ssa(&u->def);
+   }
+   unsigned lod=op==nir_intrinsic_image_store?4:3;
+   if(op==nir_intrinsic_image_load || op==nir_intrinsic_image_store) {
+      nir_load_const_instr *constant=nir_load_const_instr_create(nir,1,32);constant->value[0].u32=0;constant->def.index=lod+1;in->src[lod]=nir_src_for_ssa(&constant->def);
+   }
+   return in;
+}
+
+static bool
+ir_generic_image(struct ir_nir_emitter *e, nir_intrinsic_instr *in,const unsigned *regs,
+                 struct ir_generic_instruction *out,unsigned operands[16])
+{
+   nir_intrinsic_op op=in->intrinsic;
+   if(e->nir->info.stage!=MESA_SHADER_COMPUTE ||
+      (op!=nir_intrinsic_image_load && op!=nir_intrinsic_image_store && op!=nir_intrinsic_image_size && op!=nir_intrinsic_image_samples))return false;
+   enum glsl_sampler_dim dim=nir_intrinsic_image_dim(in);bool array=nir_intrinsic_image_array(in);
+   if(dim!=GLSL_SAMPLER_DIM_1D && dim!=GLSL_SAMPLER_DIM_2D && dim!=GLSL_SAMPLER_DIM_3D && dim!=GLSL_SAMPLER_DIM_CUBE && dim!=GLSL_SAMPLER_DIM_BUF && dim!=GLSL_SAMPLER_DIM_RECT && dim!=GLSL_SAMPLER_DIM_MS)return false;
+   if(array&&(dim==GLSL_SAMPLER_DIM_3D||dim==GLSL_SAMPLER_DIM_BUF||dim==GLSL_SAMPLER_DIM_RECT))return false;
+   if(op==nir_intrinsic_image_load||op==nir_intrinsic_image_store) {
+      unsigned lod=op==nir_intrinsic_image_store?4:3;
+      if(!nir_src_is_const(in->src[lod])||nir_src_as_uint(in->src[lod])!=0)return false;
+   }
+   for(unsigned j=0;j<nir_intrinsic_infos[op].num_srcs;j++) {
+      if(in->src[j].ssa->bit_size!=32)return false;
+      if(j==1 && (op==nir_intrinsic_image_load || op==nir_intrinsic_image_store) &&
+         in->src[j].ssa->num_components < nir_image_intrinsic_coord_components(in))return false;
+      if(j!=1 && j<3 && in->src[j].ssa->num_components!=1)return false;
+      if(j>=3)continue;
+      out->src[j]=regs[in->src[j].ssa->index];
+   }
+   if(op==nir_intrinsic_image_store) {
+      if(in->src[3].ssa->num_components!=4||in->src[3].ssa->bit_size!=32)return false;
+      out->src[3]=regs[in->src[3].ssa->index];
+   }
+   if(op!=nir_intrinsic_image_store&&(in->def.bit_size!=32||in->def.num_components>4))return false;
+   out->op=IR_GENERIC_IMAGE+op+((unsigned)dim<<10)+((unsigned)array<<14);
+   out->imm[0]=nir_intrinsic_range_base(in);out->imm[1]=(op==nir_intrinsic_image_load || op==nir_intrinsic_image_store)?nir_image_intrinsic_coord_components(in):0;
+   out->imm[2]=op==nir_intrinsic_image_store?0:in->def.num_components;
+   return true;
+}
+
+static bool
+ir_generic_append(struct util_dynarray *code, struct ir_generic_instruction instruction)
+{
+   if (util_dynarray_num_elements(code, struct ir_generic_instruction) >= IR_GENERIC_INSTRUCTIONS) return false;
+   util_dynarray_append(code, instruction);
+   return true;
+}
+
+static bool
+ir_generic_tess(struct ir_nir_emitter *e, nir_intrinsic_instr *in, unsigned c,
+                const unsigned *regs, struct ir_generic_instruction *out)
+{
+   if (e->generic_external_global || (e->nir->info.stage != MESA_SHADER_TESS_CTRL &&
+       e->nir->info.stage != MESA_SHADER_TESS_EVAL)) return false;
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_tess_param_buffer_poly: out->op=IR_GENERIC_TESS_PARAM; break;
+   case nir_intrinsic_load_vertex_param_buffer_poly: out->op=IR_GENERIC_TESS_VERTEX_PARAM; break;
+   case nir_intrinsic_load_vs_outputs_poly: out->op=IR_GENERIC_TESS_VS_OUTPUTS; break;
+   case nir_intrinsic_load_global: out->op=IR_GENERIC_TESS_GLOBAL_LOAD; break;
+   case nir_intrinsic_load_global_constant: out->op=IR_GENERIC_TESS_GLOBAL_CONSTANT; break;
+   case nir_intrinsic_store_global: out->op=IR_GENERIC_TESS_GLOBAL_STORE; break;
+   case nir_intrinsic_load_workgroup_id:
+      if(e->nir->info.stage!=MESA_SHADER_TESS_CTRL) return false;
+      out->op=IR_GENERIC_TESS_PATCH_ID; break;
+   case nir_intrinsic_load_base_workgroup_id: out->op=IR_GENERIC_TESS_BASE_PATCH; break;
+   case nir_intrinsic_load_vertex_id:
+   case nir_intrinsic_load_global_invocation_id:
+      if(e->nir->info.stage!=MESA_SHADER_TESS_EVAL) return false;
+      out->op=IR_GENERIC_TESS_DOMAIN_ID; break;
+   case nir_intrinsic_barrier:
+      if(e->nir->info.stage!=MESA_SHADER_TESS_CTRL ||
+         nir_intrinsic_memory_scope(in) > SCOPE_SUBGROUP ||
+         (nir_intrinsic_memory_modes(in) & ~nir_var_mem_global) ||
+         (nir_intrinsic_execution_scope(in)!=SCOPE_NONE && nir_intrinsic_execution_scope(in)!=SCOPE_SUBGROUP)) return false;
+      out->op=nir_intrinsic_execution_scope(in)==SCOPE_NONE?IR_GENERIC_TESS_MEMORY_BARRIER:IR_GENERIC_TESS_SUBGROUP_BARRIER; break;
+   default: return false;
+   }
+   bool store=in->intrinsic==nir_intrinsic_store_global;
+   bool memory=out->op>=IR_GENERIC_TESS_GLOBAL_LOAD && out->op<=IR_GENERIC_TESS_GLOBAL_STORE;
+   for(unsigned j=0;j<nir_intrinsic_infos[in->intrinsic].num_srcs;j++) out->src[j]=regs[in->src[j].ssa->index];
+   if(memory) {
+      unsigned bits=store?in->src[0].ssa->bit_size:in->def.bit_size;
+      if((bits!=32 && bits!=64) || (nir_intrinsic_access(in)&ACCESS_VOLATILE) ||
+         in->src[store?1:0].ssa->bit_size!=64 || in->src[store?1:0].ssa->num_components!=1) return false;
+      out->imm[1]=c*(bits/8);out->imm[3]=bits==64?2:0;
+      if(store) out->src[0]+=c*(bits==64?2:1);
+   } else if(out->op<=IR_GENERIC_TESS_VS_OUTPUTS) {
+      if(in->def.num_components!=1 || in->def.bit_size!=64) return false;
+      out->imm[3]=2;
+   } else out->imm[1]=c;
+   return true;
+}
+
+static bool
+ir_generic_block(struct ir_nir_emitter *e, nir_block *block, const unsigned *regs,
+                 const unsigned *temps, struct util_dynarray *code, unsigned loops)
+{
+   if (!ir_generic_append(code, (struct ir_generic_instruction){.op=IR_GENERIC_BLOCK,.imm={block->index}})) return false;
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_phi) break;
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      nir_foreach_phi_src(src, phi) {
+         for (unsigned c = 0; c < phi->def.num_components * (phi->def.bit_size == 64 ? 2 : 1); c++)
+            if (!ir_generic_append(code, (struct ir_generic_instruction){.op=IR_GENERIC_PHI,
+                  .dst=temps[phi->def.index]+c,.src={regs[src->src.ssa->index]+c},.imm={src->pred->index}})) return false;
+      }
+   }
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_phi) break;
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      for (unsigned c = 0; c < phi->def.num_components * (phi->def.bit_size == 64 ? 2 : 1); c++)
+         if (!ir_generic_append(code, (struct ir_generic_instruction){.op=IR_GENERIC_PHI_COMMIT,
+               .dst=regs[phi->def.index]+c,.src={temps[phi->def.index]+c}})) return false;
+   }
+   nir_foreach_instr(instr, block) {
+      if (instr->type == nir_instr_type_phi) continue;
+      if (instr->type == nir_instr_type_jump) {
+         nir_jump_type jump = nir_instr_as_jump(instr)->type;
+         unsigned op = jump == nir_jump_break ? IR_GENERIC_BREAK : jump == nir_jump_continue ? IR_GENERIC_CONTINUE : jump == nir_jump_return || jump == nir_jump_halt ? IR_GENERIC_RETURN : 0;
+         if (!op || ((op == IR_GENERIC_BREAK || op == IR_GENERIC_CONTINUE) && !loops) || !ir_generic_append(code, (struct ir_generic_instruction){.op=op})) return false;
+         continue;
+      }
+      nir_def *def = nir_instr_def(instr);
+      unsigned components = def ? def->num_components : 1;
+      if (instr->type == nir_instr_type_intrinsic &&
+          (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_output ||
+           nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_ssbo ||
+           nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_shared ||
+           nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_global))
+         components = nir_instr_as_intrinsic(instr)->num_components;
+      if (instr->type == nir_instr_type_tex || (instr->type==nir_instr_type_intrinsic &&
+          (nir_instr_as_intrinsic(instr)->intrinsic==nir_intrinsic_image_load || nir_instr_as_intrinsic(instr)->intrinsic==nir_intrinsic_image_store || nir_instr_as_intrinsic(instr)->intrinsic==nir_intrinsic_image_size || nir_instr_as_intrinsic(instr)->intrinsic==nir_intrinsic_image_samples)))
+         components = 1;
+      for (unsigned c = 0; c < components; c++) {
+         struct ir_generic_instruction out = {.dst = def ? regs[def->index] + c * (def->bit_size == 64 ? 2 : 1) : 0};
+         unsigned operands[16] = {0};
+         unsigned texture_offset = ~0u, sampler_offset = ~0u;
+         if (instr->type == nir_instr_type_load_const) {
+            out.op = IR_GENERIC_CONST;
+            if (def->bit_size == 64) {
+               out.imm[0] = (unsigned)nir_instr_as_load_const(instr)->value[c].u64;
+               if (!ir_generic_append(code, out)) return false;
+               out.dst++; out.imm[0] = nir_instr_as_load_const(instr)->value[c].u64 >> 32;
+            } else out.imm[0] = nir_instr_as_load_const(instr)->value[c].u32;
+         } else if (instr->type == nir_instr_type_undef) {
+            out.op = IR_GENERIC_CONST;
+            if (def->bit_size == 64) { if (!ir_generic_append(code, out)) return false; out.dst++; }
+         } else if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *a = nir_instr_as_alu(instr);
+            out.imm[2] = (nir_alu_instr_no_contract(a) ? 1u : 0u) |
+                         (nir_alu_instr_no_reassoc(a) ? 2u : 0u);
+            if (a->op == nir_op_vec2 || a->op == nir_op_vec3 || a->op == nir_op_vec4) {
+               out.op = IR_GENERIC_ALU + nir_op_mov;
+               out.src[0] = regs[a->src[c].src.ssa->index] + a->src[c].swizzle[0] * (a->def.bit_size == 64 ? 2 : 1);
+               out.imm[1] = a->def.bit_size == 64 ? 3 : 0;
+            } else {
+               unsigned width = ir_generic_width(a);
+               if (width ? !ir_generic_wide_supported(e->nir,a->op,width) : !ir_generic_alu_supported(e->nir,a->op)) return false;
+               out.imm[1] = width;
+            out.op = IR_GENERIC_ALU + a->op;
+            out.imm[3] = a->def.bit_size == 1;
+            for (unsigned j = 0; j < nir_op_infos[a->op].num_inputs; j++) {
+               out.src[j] = regs[a->src[j].src.ssa->index] + a->src[j].swizzle[c] * (a->src[j].src.ssa->bit_size == 64 ? 2 : 1);
+            }
+            }
+         } else if (instr->type == nir_instr_type_tex) {
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            /* Invalid non-fragment implicit LOD is normally lowered by Mesa.
+             * Do not reinterpret residual VS implicit ops as fragment quads. */
+            if (e->nir->info.stage != MESA_SHADER_FRAGMENT &&
+                (tex->op == nir_texop_tex || tex->op == nir_texop_txb)) return false;
+            if (e->nir->info.stage != MESA_SHADER_FRAGMENT && tex->op == nir_texop_lod) return false;
+            if (!ir_generic_texture(e->nir, tex, regs, &out, operands)) return false;
+            struct hash_entry *entry = _mesa_hash_table_search(e->generic_descriptors, tex);
+            if (entry) {
+               struct ir_generic_descriptors *saved = entry->data;
+               if (saved->texture) texture_offset = regs[saved->texture->index];
+               if (saved->sampler) sampler_offset = regs[saved->sampler->index];
+            }
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (ir_generic_tess(e,in,c,regs,&out)) {
+               if(in->intrinsic==nir_intrinsic_store_global && !(nir_intrinsic_write_mask(in)&(1u<<c))) continue;
+               if(!ir_generic_append(code,out)) return false;
+               continue;
+            }
+            int op = ir_generic_intrinsic(in->intrinsic);
+            if(op<0) {
+               if(!ir_generic_image(e,in,regs,&out,operands))return false;
+               if(!ir_generic_append(code,out))return false;
+               continue;
+            }
+            if (op >= IR_GENERIC_CS_LOAD && op <= IR_GENERIC_CS_SHARED_ATOMIC && e->nir->info.stage != MESA_SHADER_COMPUTE &&
+                !(op==IR_GENERIC_CS_LOCAL_ID && e->nir->info.stage==MESA_SHADER_TESS_CTRL) &&
+                !(e->nir->info.stage == MESA_SHADER_VERTEX &&
+                  ((op >= IR_GENERIC_CS_LOAD && op <= IR_GENERIC_CS_SIZE) ||
+                   op == IR_GENERIC_CS_ATOMIC ||
+                   (op == IR_GENERIC_CS_MEMORY_BARRIER && nir_intrinsic_execution_scope(in) == SCOPE_NONE)))) return false;
+            if (op >= IR_GENERIC_GS_INPUT && op <= IR_GENERIC_GS_COUNTER && e->nir->info.stage != MESA_SHADER_GEOMETRY) return false;
+            if (op == IR_GENERIC_GS_EMIT_POINT) {
+               op = e->nir->info.gs.output_primitive == MESA_PRIM_POINTS ? IR_GENERIC_GS_EMIT_POINT :
+                    e->nir->info.gs.output_primitive == MESA_PRIM_LINE_STRIP ? IR_GENERIC_GS_EMIT_LINE : IR_GENERIC_GS_EMIT_TRIANGLE;
+            }
+            if (op == IR_GENERIC_CS_ATOMIC || op == IR_GENERIC_CS_SHARED_ATOMIC) out.op = op + nir_intrinsic_atomic_op(in);
+            else if (op == IR_GENERIC_CS_MEMORY_BARRIER) out.op = nir_intrinsic_execution_scope(in) == SCOPE_NONE ? IR_GENERIC_CS_MEMORY_BARRIER : IR_GENERIC_CS_WORKGROUP_BARRIER;
+            else out.op = op;
+            for (unsigned j = 0; j < nir_intrinsic_infos[in->intrinsic].num_srcs; j++) {
+               if (in->src[j].ssa->bit_size == 64 && !((op == IR_GENERIC_CS_STORE || op == IR_GENERIC_CS_SHARED_STORE) && j == 0)) return false;
+               out.src[j] = regs[in->src[j].ssa->index];
+            }
+            if (op == IR_GENERIC_CS_LOAD || op == IR_GENERIC_CS_STORE || op == IR_GENERIC_CS_SHARED_LOAD || op == IR_GENERIC_CS_SHARED_STORE) {
+               unsigned bits = (op == IR_GENERIC_CS_STORE || op == IR_GENERIC_CS_SHARED_STORE) ? in->src[0].ssa->bit_size : in->def.bit_size;
+               if (bits != 32 && bits != 64) return false;
+               if(bits==64) out.imm[3]=2;
+               out.imm[1] = c * (bits / 8) + ((op == IR_GENERIC_CS_SHARED_LOAD || op == IR_GENERIC_CS_SHARED_STORE) ? nir_intrinsic_base(in) : 0);
+               if (op == IR_GENERIC_CS_STORE || op == IR_GENERIC_CS_SHARED_STORE) {
+                  if (!(nir_intrinsic_write_mask(in) & (1u<<c))) continue;
+                  out.src[0] += c * (bits == 64 ? 2 : 1);
+               }
+            } else if (op == IR_GENERIC_CS_SHARED_ATOMIC) out.imm[1] = nir_intrinsic_base(in);
+            else if (op >= IR_GENERIC_CS_LOCAL_ID && op <= IR_GENERIC_CS_BASE_GROUP) out.imm[1] = c;
+            else if (op == IR_GENERIC_GS_INPUT) {
+               out.imm[0] = nir_intrinsic_io_semantics(in).location;
+               out.imm[1] = nir_intrinsic_component(in) + c;
+               out.imm[2] = e->nir->info.gs.vertices_in;
+            } else if (op >= IR_GENERIC_GS_EMIT_POINT && op <= IR_GENERIC_GS_EMIT_TRIANGLE) {
+               out.imm[0] = e->nir->info.gs.vertices_out;
+               out.imm[1] = nir_intrinsic_stream_id(in);
+            } else if (op == IR_GENERIC_INPUT || op == IR_GENERIC_OUTPUT_LOAD || op == IR_GENERIC_OUTPUT_STORE) {
+               unsigned slot = nir_intrinsic_io_semantics(in).location;
+               if (nir_intrinsic_io_semantics(in).high_dvec2) return false;
+               if (nir_intrinsic_io_semantics(in).dual_source_blend_index)
+                  slot = FRAG_RESULT_DUAL_SRC_BLEND;
+               out.imm[0] = slot;
+               out.imm[1] = nir_intrinsic_component(in) + c;
+               if (op == IR_GENERIC_INPUT && in->intrinsic == nir_intrinsic_load_interpolated_input)
+                  out.src[0] = out.src[1];
+               if (op == IR_GENERIC_OUTPUT_STORE) {
+                  if (!(nir_intrinsic_write_mask(in) & (1u << c))) continue;
+                  out.src[0] += c;
+               }
+            } else if (op == IR_GENERIC_UBO) {
+               if (in->intrinsic == nir_intrinsic_load_ubo_vec4) {
+                  out.imm[0] = nir_intrinsic_base(in);
+                  out.imm[1] = (def->bit_size / 8) * (nir_intrinsic_component(in) + c);
+                  out.imm[2] = 1;
+               } else out.imm[1] = (def->bit_size / 8) * c;
+            } else if (op == IR_GENERIC_POINT || op == IR_GENERIC_SAMPLE_POS)
+               out.imm[1] = c;
+            else if (op >= IR_GENERIC_DDX && op <= IR_GENERIC_DDY_COARSE)
+               out.src[0] += c;
+            if (def && def->bit_size == 64) {
+               if (op != IR_GENERIC_UBO && op != IR_GENERIC_CS_LOAD && op != IR_GENERIC_CS_SHARED_LOAD) return false;
+               out.imm[3] = 2;
+            } else if (!((op==IR_GENERIC_CS_STORE || op==IR_GENERIC_CS_SHARED_STORE) && in->src[0].ssa->bit_size==64)) out.imm[3] = def && def->bit_size == 1;
+         } else return false;
+         if (util_dynarray_num_elements(code, struct ir_generic_instruction) +
+             (instr->type == nir_instr_type_tex ? 4 : 1) > IR_GENERIC_INSTRUCTIONS)
+            return false;
+         util_dynarray_append(code, out);
+         if (instr->type == nir_instr_type_tex) {
+            for (unsigned record = 0; record < IR_GENERIC_TEXTURE_RECORDS; record++) {
+               struct ir_generic_instruction data = {0};
+               if (record == 0) { data.op = texture_offset; data.dst = sampler_offset; }
+               memcpy(data.src, operands + record * 8, 4 * sizeof(unsigned));
+               memcpy(data.imm, operands + record * 8 + 4, 4 * sizeof(unsigned));
+               util_dynarray_append(code, data);
+            }
+         }
+      }
+   }
+   return true;
+}
+
+static bool
+ir_generic_cf(struct ir_nir_emitter *e, struct exec_list *list, const unsigned *regs,
+              const unsigned *temps, struct util_dynarray *code, unsigned depth, unsigned loops)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         if (!ir_generic_block(e, nir_cf_node_as_block(node), regs, temps, code, loops)) return false;
+      } else if (node->type == nir_cf_node_if) {
+         if (depth == IR_GENERIC_STACK) return false;
+         nir_if *if_node = nir_cf_node_as_if(node);
+         if (!ir_generic_append(code, (struct ir_generic_instruction){.op=IR_GENERIC_IF,.src={regs[if_node->condition.ssa->index]}}) ||
+             !ir_generic_cf(e, &if_node->then_list, regs, temps, code, depth+1, loops) ||
+             !ir_generic_append(code, (struct ir_generic_instruction){.op=IR_GENERIC_ELSE}) ||
+             !ir_generic_cf(e, &if_node->else_list, regs, temps, code, depth+1, loops) ||
+             !ir_generic_append(code, (struct ir_generic_instruction){.op=IR_GENERIC_ENDIF})) return false;
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (depth == IR_GENERIC_STACK || nir_loop_has_continue_construct(loop)) return false;
+         unsigned begin = util_dynarray_num_elements(code, struct ir_generic_instruction);
+         if (!ir_generic_append(code, (struct ir_generic_instruction){.op=IR_GENERIC_LOOP}) ||
+             !ir_generic_cf(e, &loop->body, regs, temps, code, depth+1, loops+1) ||
+             !ir_generic_append(code, (struct ir_generic_instruction){.op=IR_GENERIC_ENDLOOP,.imm={begin+1}})) return false;
+      } else return false;
+   }
+   return true;
+}
+
+static struct ir_generic_shader *
+ir_generic_serialize(struct ir_nir_emitter *e)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(e->nir);
+   if ((e->nir->info.stage != MESA_SHADER_VERTEX &&
+        e->nir->info.stage != MESA_SHADER_FRAGMENT &&
+        e->nir->info.stage != MESA_SHADER_GEOMETRY &&
+        e->nir->info.stage != MESA_SHADER_COMPUTE &&
+        e->nir->info.stage != MESA_SHADER_TESS_CTRL &&
+        e->nir->info.stage != MESA_SHADER_TESS_EVAL) || e->nir->scratch_size || e->resources.shared_size > 32768 ||
+       (e->nir->info.stage == MESA_SHADER_FRAGMENT &&
+        (e->nir->info.inputs_read & VARYING_BIT_PRIMITIVE_ID)))
+      return NULL;
+   if (e->generic_external_global && (e->nir->info.stage==MESA_SHADER_TESS_CTRL || e->nir->info.stage==MESA_SHADER_TESS_EVAL)) return NULL;
+   unsigned blocks=0; bool workgroup_barrier=false;
+   nir_foreach_block(block,impl) { blocks++; nir_foreach_instr(instr,block)
+      if(instr->type==nir_instr_type_intrinsic && nir_instr_as_intrinsic(instr)->intrinsic==nir_intrinsic_barrier &&
+         nir_intrinsic_execution_scope(nir_instr_as_intrinsic(instr))!=SCOPE_NONE) workgroup_barrier=true;
+   }
+   /* TCS mask execution keeps every participating patch lane at the same
+    * record, including inactive/returned lanes. Compute block barriers retain
+    * the stricter straight-line admission; TES has a varying outer domain loop.
+    */
+   if (workgroup_barrier &&
+       (e->nir->info.stage == MESA_SHADER_TESS_EVAL ||
+        (e->nir->info.stage != MESA_SHADER_TESS_CTRL && blocks != 1)))
+      return NULL;
+   unsigned *regs = calloc(impl->ssa_alloc, sizeof(*regs));
+   unsigned *temps = calloc(impl->ssa_alloc, sizeof(*temps));
+   if (!regs || !temps) { free(regs); free(temps); return NULL; }
+   unsigned count = 0;
+   nir_foreach_block(block, impl) nir_foreach_instr(instr, block) {
+      nir_def *def = nir_instr_def(instr);
+      if (!def) continue;
+      if ((def->bit_size != 64 && def->bit_size != 32 && def->bit_size != 1) ||
+          def->num_components > 4 || def->num_components * (def->bit_size == 64 ? 2 : 1) > IR_GENERIC_REGISTERS - count)
+         goto fail;
+      regs[def->index] = count;
+      count += def->num_components * (def->bit_size == 64 ? 2 : 1);
+   }
+   nir_foreach_block(block, impl) nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_phi) continue;
+      nir_def *def = nir_instr_def(instr);
+      if (def->num_components * (def->bit_size == 64 ? 2 : 1) > IR_GENERIC_REGISTERS - count) goto fail;
+      temps[def->index] = count;
+      count += def->num_components * (def->bit_size == 64 ? 2 : 1);
+   }
+   struct util_dynarray code = UTIL_DYNARRAY_INIT;
+   if (!ir_generic_cf(e, &impl->body, regs, temps, &code, 0, 0)) goto code_fail;
+   struct ir_generic_shader *shader = calloc(1, sizeof(*shader) + code.size);
+   if (!shader) goto code_fail;
+   shader->instructions = util_dynarray_num_elements(&code, struct ir_generic_instruction);
+   shader->registers = count;
+   shader->reserved = e->resources.shared_size;
+   shader->inputs = e->nir->info.inputs_read;
+   shader->derivatives = e->derivatives;
+   shader->broadcast = !!(e->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR));
+   shader->sample_mask = !!(e->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
+   memcpy(shader->code, code.data, code.size);
+   util_dynarray_fini(&code);
+   free(regs);
+   free(temps);
+   return shader;
+code_fail:
+   util_dynarray_fini(&code);
+fail:
+   free(regs);
+   free(temps);
+   return NULL;
+}
+
+char *
+ir_nir_generic_source(char **error)
+{
+   struct ir_nir_emitter e = {.generic = true};
+   e.nir = nir_shader_create(NULL, MESA_SHADER_FRAGMENT, NULL);
+   if (error) *error = NULL;
+   ir_nir_printf(&e, "__device__ void ir_generic_wide(unsigned *regs, const ir_generic_instruction &ins) {\n"
+                    "switch (ins.op) {\n");
+   for (unsigned op = 0; op < nir_num_opcodes; op++) {
+      nir_alu_instr *a = ir_generic_make_wide_alu(e.nir, op);
+      if (!a || !ir_generic_wide_supported(e.nir,op,ir_generic_width(a))) continue;
+      ir_nir_printf(&e, "case %u: {\n", IR_GENERIC_ALU+op);
+      ir_nir_printf(&e, "%s s0[1];\n", a->def.bit_size == 64 ? "unsigned long long" : "unsigned");
+      for (unsigned j=0;j<nir_op_infos[op].num_inputs;j++)
+         ir_nir_printf(&e, "%s s%u[1] = {%s};\n", a->src[j].src.ssa->bit_size == 64 ? "unsigned long long" : "unsigned",j+1,
+            a->src[j].src.ssa->bit_size == 64 ? "0ull" : "0u");
+      for (unsigned j=0;j<nir_op_infos[op].num_inputs;j++) {
+         ir_nir_printf(&e,"s%u[0] = regs[ins.src[%u]];\n",j+1,j);
+         if(a->src[j].src.ssa->bit_size==64)
+            ir_nir_printf(&e,"s%u[0] |= (unsigned long long)regs[ins.src[%u]+1] << 32;\n",j+1,j);
+      }
+      unsigned allowed = nir_op_infos[op].valid_fp_math_ctrl & (nir_fp_no_contract|nir_fp_no_reassoc);
+      ir_nir_printf(&e,"switch(ins.imm[2]) {\n");
+      for(unsigned flags=0;flags<(allowed?4:1);flags++) {
+         a->fp_math_ctrl = ((flags&1)?nir_fp_no_contract:0)|((flags&2)?nir_fp_no_reassoc:0);
+         ir_nir_printf(&e,"case %u: {\n",flags);ir_nir_emit_alu(&e,a);ir_nir_printf(&e,"break; }\n");
+      }
+      ir_nir_printf(&e,"} regs[ins.dst]=ins.imm[3] ? ((unsigned)s0[0]&1u) : (unsigned)s0[0];\n");
+      if(a->def.bit_size==64) ir_nir_printf(&e,"regs[ins.dst+1]=(unsigned)(s0[0]>>32);\n");
+      ir_nir_printf(&e,"break; }\n");
+   }
+   ir_nir_printf(&e,"} }\n");
+   ir_nir_printf(&e, "__device__ bool ir_generic_eval(const float4 *inputs, float4 *outputs, "
+                 "const unsigned char *const *ubos, const ir_shader_resources *resources, "
+                 "ir_draw_id draw_id, bool helper, ir_sample_info sample = {}, "
+                 "float4 *emitted=nullptr, unsigned *indices=nullptr, unsigned *streams=nullptr, "
+                 "unsigned primitive_id=0, unsigned invocation_id=0, bool flatshade_first=false, const unsigned *input_indices=nullptr, uint3 group_id={}, uint3 group_count={}, const poly_tess_params *tess_params=nullptr, const poly_vertex_params *vertex_params=nullptr, unsigned patch_id=0, unsigned tess_patch_base=0, unsigned tess_index=0) {\n"
+                 "const ir_generic_shader *shader = (const ir_generic_shader*)resources->generic_shader;\n"
+                 "extern __shared__ unsigned char ir_shared[];\n"
+                 "const ir_shader_buffer shared={(unsigned long long)ir_shared,shader->reserved,0};\n"
+                 "unsigned regs[IR_GENERIC_REGISTERS] = {}; bool demoted = false;\n"
+                 "bool active = true, alive = true; unsigned pred = ~0u, current = ~0u, sp = 0;\n"
+                 "struct mask_entry { bool loop, parent, condition, live, iteration; };\n"
+                 "mask_entry masks[IR_GENERIC_STACK];\n"
+                 "for (unsigned pc = 0; pc < shader->instructions; pc++) {\n"
+                 "const ir_generic_instruction &ins = shader->code[pc];\n"
+                 "if (ins.op >= IR_GENERIC_CONTROL && ins.op < IR_GENERIC_IMAGE) {\n"
+                 "switch (ins.op) {\n"
+                 "case IR_GENERIC_BLOCK: if (active) { pred = current; current = ins.imm[0]; } break;\n"
+                 "case IR_GENERIC_IF: masks[sp++] = {false,active,regs[ins.src[0]] != 0,false,false}; active &= masks[sp-1].condition; break;\n"
+                 "case IR_GENERIC_ELSE: active = masks[sp-1].parent && !masks[sp-1].condition; break;\n"
+                 "case IR_GENERIC_ENDIF: active = masks[--sp].parent; break;\n"
+                 "case IR_GENERIC_LOOP: masks[sp++] = {true,active,false,active,active}; break;\n"
+                 "case IR_GENERIC_BREAK: for (unsigned i=sp; i; i--) if (masks[i-1].loop) { if(active) masks[i-1].live=false; break; } active=false; break;\n"
+                 "case IR_GENERIC_CONTINUE: for (unsigned i=sp; i; i--) if (masks[i-1].loop) { if(active) masks[i-1].iteration=false; break; } active=false; break;\n"
+                 "case IR_GENERIC_ENDLOOP: { mask_entry &loop=masks[sp-1]; if (__ballot(loop.live && alive)) { loop.iteration=loop.live; active=loop.live; pc=ins.imm[0]-1; } else { active=loop.parent; sp--; } break; }\n"
+                 "case IR_GENERIC_RETURN: if(active) alive=false; active=false; break;\n"
+                 "case IR_GENERIC_PHI: if(active && pred==ins.imm[0]) regs[ins.dst]=regs[ins.src[0]]; break;\n"
+                 "case IR_GENERIC_PHI_COMMIT: if(active) regs[ins.dst]=regs[ins.src[0]]; break;\n"
+                 "default: return false; }\n"
+                 "active &= alive; for (unsigned i=0;i<sp;i++) if(masks[i].loop) active &= masks[i].live && masks[i].iteration;\n"
+                 "continue; }\n"
+                 "if (ins.op >= IR_GENERIC_ALU && ins.op < IR_GENERIC_TEXTURE && ins.imm[1]) { if(active) ir_generic_wide(regs,ins); continue; }\n"
+                 "bool image_op=ins.op>=IR_GENERIC_IMAGE;\n"
+                 "bool texture_op = ins.op >= IR_GENERIC_TEXTURE && !image_op;\n"
+                 /* All participating TCS lanes must reach the same wave barrier,
+                  * even while inactive in the evaluator's software masks. */
+                 "if (!active && ins.op != IR_GENERIC_TESS_SUBGROUP_BARRIER) { if(texture_op) pc += 2; continue; }\n"
+                 "unsigned operand[16] = {};\n"
+                 "if (texture_op) { for (unsigned r = 0; r < 2; r++) {\n"
+                 "const ir_generic_instruction &data = shader->code[pc + 1 + r];\n"
+                 "for (unsigned c = 0; c < 4; c++) { operand[8*r+c] = data.src[c]; operand[8*r+4+c] = data.imm[c]; } } }\n"
+                 "unsigned s0[4], s1[4] = {}, s2[4] = {}, s3[3] = {}, s4[4] = {}, s5[3] = {}, s6[1], s7[1];\n"
+                 "if (texture_op) { for (unsigned c = 0; c < 4; c++) s1[c] = regs[operand[c]];\n"
+                 "s2[0] = regs[operand[4]]; for (unsigned c = 0; c < 3; c++) {\n"
+                 "s3[c] = regs[operand[5+c]]; s4[c] = regs[operand[8+c]]; s5[c] = regs[operand[11+c]]; }\n"
+                 "s6[0] = regs[operand[14]]; s7[0] = regs[operand[15]];\n"
+                 "} else { s1[0] = regs[ins.src[0]]; s2[0] = regs[ins.src[1]]; s3[0] = regs[ins.src[2]]; s4[0] = regs[ins.src[3]];\n"
+                 "if(image_op) {for(unsigned c=0;c<ins.imm[1];c++)s2[c]=regs[ins.src[1]+c];if(ins.imm[2]==0)for(unsigned c=0;c<4;c++)s4[c]=regs[ins.src[3]+c];} }\n"
+                 "unsigned texture_index = ins.imm[0], sampler_index = ins.imm[1];\n"
+                 "if (texture_op) { const ir_generic_instruction &indices = shader->code[pc+1];\n"
+                 "if (indices.op != ~0u) texture_index += regs[indices.op];\n"
+                 "if (indices.dst != ~0u) sampler_index += regs[indices.dst]; }\n"
+                 "switch (ins.op) {\ncase IR_GENERIC_CONST: s0[0] = ins.imm[0]; break;\n");
+   for (unsigned op = 0; op < nir_num_opcodes; op++) {
+      if (!ir_generic_alu_supported(e.nir, op)) continue;
+      ir_nir_printf(&e, "case %u: {\n", IR_GENERIC_ALU + op);
+      nir_alu_instr *a = ir_generic_make_alu(e.nir, op);
+      unsigned allowed = nir_op_infos[op].valid_fp_math_ctrl & (nir_fp_no_contract | nir_fp_no_reassoc);
+      if (allowed) {
+         ir_nir_printf(&e, "switch (ins.imm[2]) {\n");
+         for (unsigned flags = 0; flags < 4; flags++) {
+            a->fp_math_ctrl = ((flags & 1u) ? nir_fp_no_contract : 0) |
+                             ((flags & 2u) ? nir_fp_no_reassoc : 0);
+            ir_nir_printf(&e, "case %u: {\n", flags);
+            ir_nir_emit_alu(&e, a);
+            ir_nir_printf(&e, "break; }\n");
+         }
+         ir_nir_printf(&e, "}\n");
+      } else {
+         ir_nir_emit_alu(&e, a);
+      }
+      ir_nir_printf(&e, "break; }\n");
+   }
+   for (unsigned op = 0; op < nir_num_intrinsics; op++) {
+      int generic = ir_generic_intrinsic(op);
+      if (generic < 0 || op == nir_intrinsic_load_interpolated_input ||
+          op == nir_intrinsic_load_ubo_vec4 || op == nir_intrinsic_load_barycentric_sample ||
+          op == nir_intrinsic_load_barycentric_centroid || op == nir_intrinsic_load_helper_invocation ||
+          op == nir_intrinsic_ddx_fine || op == nir_intrinsic_ddy_fine ||
+          op == nir_intrinsic_set_vertex_and_primitive_count || op == nir_intrinsic_ssbo_atomic ||
+          op == nir_intrinsic_ssbo_atomic_swap || op == nir_intrinsic_shared_atomic ||
+          op == nir_intrinsic_shared_atomic_swap || op == nir_intrinsic_barrier) continue;
+      nir_intrinsic_instr *in = nir_intrinsic_instr_create(e.nir, op);
+      in->num_components = 1;
+      nir_def_init(&in->instr, &in->def, 1, 32);
+      in->def.index = 0;
+      for (unsigned j = 0; j < nir_intrinsic_infos[op].num_srcs; j++) {
+         nir_undef_instr *u = nir_undef_instr_create(e.nir, 1, 32);
+         u->def.index = j + 1;
+         in->src[j] = nir_src_for_ssa(&u->def);
+      }
+      if (op == nir_intrinsic_store_output) nir_intrinsic_set_write_mask(in, 1);
+      if (generic >= IR_GENERIC_CS_LOAD && generic <= IR_GENERIC_CS_WORKGROUP_BARRIER) e.nir->info.stage = MESA_SHADER_COMPUTE;
+      if (op == nir_intrinsic_store_ssbo || op == nir_intrinsic_store_shared) nir_intrinsic_set_write_mask(in,1);
+      if (generic >= IR_GENERIC_CS_LOCAL_ID && generic <= IR_GENERIC_CS_BASE_GROUP) {
+         in->num_components = 3; in->def.num_components = 3;
+      }
+      if (generic >= IR_GENERIC_GS_INPUT && generic <= IR_GENERIC_GS_COUNTER) e.nir->info.stage = MESA_SHADER_GEOMETRY;
+      if (op == nir_intrinsic_emit_vertex_with_counter) e.nir->info.gs.output_primitive = MESA_PRIM_POINTS;
+      ir_nir_printf(&e, "case %u: {\n", generic);
+      if (op == nir_intrinsic_load_ubo)
+         ir_nir_printf(&e, "unsigned long long generic_offset = ins.imm[2] ? "
+                        "16ull * ((unsigned long long)s2[0] + ins.imm[0]) + ins.imm[1] : "
+                        "(unsigned long long)s2[0] + ins.imm[1];\n");
+      if (op == nir_intrinsic_load_ubo || op == nir_intrinsic_load_ssbo || op == nir_intrinsic_load_shared) {
+         ir_nir_printf(&e, "if(ins.imm[3] == 2) { unsigned long long s0[1];\n");
+         in->def.bit_size = 64;
+         ir_nir_emit_intrinsic(&e, in);
+         ir_nir_printf(&e, "regs[ins.dst]=(unsigned)s0[0]; regs[ins.dst+1]=(unsigned)(s0[0]>>32); continue; }\n");
+         in->def.bit_size = 32;
+      }
+      if(op==nir_intrinsic_store_ssbo || op==nir_intrinsic_store_shared) {
+         ir_nir_printf(&e,"if(ins.imm[3]==2) { unsigned long long s1[1] = {(unsigned long long)regs[ins.src[0]] | ((unsigned long long)regs[ins.src[0]+1]<<32)};\n");
+         in->src[0].ssa->bit_size=64;ir_nir_emit_intrinsic(&e,in);in->src[0].ssa->bit_size=32;
+         ir_nir_printf(&e,"continue; }\n");
+      }
+      ir_nir_emit_intrinsic(&e, in);
+      ir_nir_printf(&e, "break; }\n");
+      if (op == nir_intrinsic_emit_vertex_with_counter) {
+         const unsigned modes[] = {MESA_PRIM_LINE_STRIP, MESA_PRIM_TRIANGLE_STRIP};
+         for(unsigned j=0;j<2;j++) {
+            e.nir->info.gs.output_primitive=modes[j];
+            ir_nir_printf(&e,"case %u: {\n",j?IR_GENERIC_GS_EMIT_TRIANGLE:IR_GENERIC_GS_EMIT_LINE);
+            ir_nir_emit_intrinsic(&e,in);ir_nir_printf(&e,"break; }\n");
+         }
+      }
+      e.nir->info.stage=MESA_SHADER_FRAGMENT;
+   }
+   /* Reuse the specialized poly/global emitter, reconstructing two-word
+    * pointers and scalar data locally rather than creating another frontend. */
+   const nir_intrinsic_op tess_ops[]={nir_intrinsic_load_tess_param_buffer_poly,
+      nir_intrinsic_load_vertex_param_buffer_poly,nir_intrinsic_load_vs_outputs_poly,
+      nir_intrinsic_load_global,nir_intrinsic_load_global_constant,nir_intrinsic_store_global,
+      nir_intrinsic_load_workgroup_id,nir_intrinsic_load_base_workgroup_id,nir_intrinsic_load_global_invocation_id,
+      nir_intrinsic_barrier,nir_intrinsic_barrier};
+   for(unsigned k=0;k<ARRAY_SIZE(tess_ops);k++) {
+      unsigned op=tess_ops[k]; e.nir->info.stage=k==8?MESA_SHADER_TESS_EVAL:MESA_SHADER_TESS_CTRL;
+      nir_intrinsic_instr *in=nir_intrinsic_instr_create(e.nir,op);
+      in->num_components=1;nir_def_init(&in->instr,&in->def,1,32);in->def.index=0;
+      for(unsigned j=0;j<nir_intrinsic_infos[op].num_srcs;j++) {
+         nir_undef_instr *u=nir_undef_instr_create(e.nir,1,32);u->def.index=j+1;in->src[j]=nir_src_for_ssa(&u->def);
+      }
+      if(k>=6 && k<=8) in->def.num_components=3;
+      if(k>=9) {nir_intrinsic_set_execution_scope(in,k==10?SCOPE_SUBGROUP:SCOPE_NONE);nir_intrinsic_set_memory_scope(in,SCOPE_SUBGROUP);}
+      ir_nir_printf(&e,"case %u: {\n",IR_GENERIC_TESS_PARAM+k);
+      if(k<=2) {
+         in->def.bit_size=64;ir_nir_printf(&e,"unsigned long long s0[1];\n");ir_nir_emit_intrinsic(&e,in);
+         ir_nir_printf(&e,"regs[ins.dst]=(unsigned)s0[0];regs[ins.dst+1]=(unsigned)(s0[0]>>32);continue;\n");
+      } else if(k<=5) {
+         bool store=k==5;unsigned address=store?1:0;in->src[address].ssa->bit_size=64;
+         ir_nir_printf(&e,"unsigned long long s%u[1]={(unsigned long long)regs[ins.src[%u]] | ((unsigned long long)regs[ins.src[%u]+1]<<32)};\n",address+1,address,address);
+         ir_nir_printf(&e,"if(ins.imm[3]==2) {\n");
+         if(store) {in->src[0].ssa->bit_size=64;nir_intrinsic_set_write_mask(in,1);ir_nir_printf(&e,"unsigned long long s1[1]={(unsigned long long)regs[ins.src[0]] | ((unsigned long long)regs[ins.src[0]+1]<<32)};\n");}
+         else {in->def.bit_size=64;ir_nir_printf(&e,"unsigned long long s0[1];\n");}
+         ir_nir_emit_intrinsic(&e,in);
+         if(!store) ir_nir_printf(&e,"regs[ins.dst]=(unsigned)s0[0];regs[ins.dst+1]=(unsigned)(s0[0]>>32);\n");
+         ir_nir_printf(&e,"continue; }\n");in->def.bit_size=32;if(store)in->src[0].ssa->bit_size=32;
+         ir_nir_emit_intrinsic(&e,in);if(store)ir_nir_printf(&e,"continue;\n");
+      } else {ir_nir_emit_intrinsic(&e,in);if(k>=9)ir_nir_printf(&e,"continue;\n");}
+      ir_nir_printf(&e,"break; }\n");
+   }
+   e.nir->info.stage=MESA_SHADER_COMPUTE;
+   for(unsigned scope=0;scope<2;scope++) {
+      nir_intrinsic_instr *in=nir_intrinsic_instr_create(e.nir,nir_intrinsic_barrier);
+      nir_intrinsic_set_execution_scope(in,scope?SCOPE_WORKGROUP:SCOPE_NONE);
+      nir_intrinsic_set_memory_scope(in,SCOPE_DEVICE);
+      ir_nir_printf(&e,"case %u: {\n",scope?IR_GENERIC_CS_WORKGROUP_BARRIER:IR_GENERIC_CS_MEMORY_BARRIER);
+      ir_nir_emit_intrinsic(&e,in);ir_nir_printf(&e,"break; }\n");
+   }
+   e.nir->info.stage=MESA_SHADER_COMPUTE;
+   const nir_atomic_op atomic_ops[] = {nir_atomic_op_iadd,nir_atomic_op_imin,nir_atomic_op_imax,
+      nir_atomic_op_umin,nir_atomic_op_umax,nir_atomic_op_iand,nir_atomic_op_ior,nir_atomic_op_ixor,
+      nir_atomic_op_xchg,nir_atomic_op_cmpxchg};
+   for(unsigned shared_kind=0;shared_kind<2;shared_kind++)
+   for(unsigned j=0;j<ARRAY_SIZE(atomic_ops);j++) {
+      nir_intrinsic_instr *in=nir_intrinsic_instr_create(e.nir,shared_kind?(atomic_ops[j]==nir_atomic_op_cmpxchg?nir_intrinsic_shared_atomic_swap:nir_intrinsic_shared_atomic):(atomic_ops[j]==nir_atomic_op_cmpxchg?nir_intrinsic_ssbo_atomic_swap:nir_intrinsic_ssbo_atomic));
+      in->num_components=1;nir_def_init(&in->instr,&in->def,1,32);in->def.index=0;
+      nir_intrinsic_set_atomic_op(in,atomic_ops[j]);
+      for(unsigned k=0;k<nir_intrinsic_infos[in->intrinsic].num_srcs;k++) {
+         nir_undef_instr *u=nir_undef_instr_create(e.nir,1,32);u->def.index=k+1;in->src[k]=nir_src_for_ssa(&u->def);
+      }
+      ir_nir_printf(&e,"case %u: {\n",(shared_kind?IR_GENERIC_CS_SHARED_ATOMIC:IR_GENERIC_CS_ATOMIC)+atomic_ops[j]);
+      ir_nir_emit_intrinsic(&e,in);
+      ir_nir_printf(&e,"break; }\n");
+   }
+   e.nir->info.stage=MESA_SHADER_FRAGMENT;
+   static const nir_texop texture_ops[] = {
+      nir_texop_tex, nir_texop_txb, nir_texop_txl, nir_texop_txd, nir_texop_txf,
+      nir_texop_txs, nir_texop_query_levels, nir_texop_lod, nir_texop_tg4, nir_texop_txf_ms, nir_texop_texture_samples,
+   };
+   static const enum glsl_sampler_dim dimensions[] = {
+      GLSL_SAMPLER_DIM_1D, GLSL_SAMPLER_DIM_2D, GLSL_SAMPLER_DIM_3D, GLSL_SAMPLER_DIM_CUBE,
+      GLSL_SAMPLER_DIM_BUF, GLSL_SAMPLER_DIM_MS,
+   };
+   for (unsigned d = 0; d < ARRAY_SIZE(dimensions); d++)
+   for (unsigned array = 0; array < 2; array++)
+   for (unsigned offset = 0; offset < 2; offset++)
+   for (unsigned shadow = 0; shadow < 2; shadow++)
+   for (unsigned j = 0; j < ARRAY_SIZE(texture_ops); j++) {
+      if (!ir_generic_texture_shape(texture_ops[j], dimensions[d], array, offset, shadow)) continue;
+      ir_nir_printf(&e, "case %u: {\n",
+                    ir_generic_texture_key(texture_ops[j], dimensions[d], array, offset, shadow));
+      ir_nir_emit_texture_static(&e, ir_generic_make_texture(e.nir, texture_ops[j], dimensions[d], array, offset, shadow));
+      ir_nir_printf(&e, "break; }\n");
+   }
+   e.nir->info.stage=MESA_SHADER_COMPUTE;
+   const enum glsl_sampler_dim image_dims[]={GLSL_SAMPLER_DIM_1D,GLSL_SAMPLER_DIM_2D,GLSL_SAMPLER_DIM_3D,GLSL_SAMPLER_DIM_CUBE,GLSL_SAMPLER_DIM_BUF,GLSL_SAMPLER_DIM_RECT,GLSL_SAMPLER_DIM_MS};
+   const nir_intrinsic_op image_ops[]={nir_intrinsic_image_load,nir_intrinsic_image_store,nir_intrinsic_image_size,nir_intrinsic_image_samples};
+   for(unsigned d=0;d<ARRAY_SIZE(image_dims);d++)for(unsigned a=0;a<2;a++)for(unsigned j=0;j<ARRAY_SIZE(image_ops);j++) {
+      if(a&&(image_dims[d]==GLSL_SAMPLER_DIM_3D||image_dims[d]==GLSL_SAMPLER_DIM_BUF||image_dims[d]==GLSL_SAMPLER_DIM_RECT))continue;
+      nir_intrinsic_instr *in=ir_generic_make_image(e.nir,image_ops[j],image_dims[d],a);
+      ir_nir_printf(&e,"case %u: {\n",IR_GENERIC_IMAGE+image_ops[j]+((unsigned)image_dims[d]<<10)+(a<<14));
+      ir_nir_emit_intrinsic(&e,in);ir_nir_printf(&e,"break; }\n");
+   }
+   e.nir->info.stage=MESA_SHADER_FRAGMENT;
+   ir_nir_printf(&e, "default: return false; }\n"
+                    "if (!(image_op && ins.imm[2]==0) && !(ins.op >= IR_GENERIC_GS_EMIT_POINT && ins.op <= IR_GENERIC_GS_EMIT_TRIANGLE) && "
+                    "ins.op != IR_GENERIC_CS_SHARED_STORE && ins.op != IR_GENERIC_CS_MEMORY_BARRIER && ins.op != IR_GENERIC_CS_WORKGROUP_BARRIER && ins.op != IR_GENERIC_CS_STORE && ins.op != IR_GENERIC_GS_COUNTER && ins.op != IR_GENERIC_OUTPUT_STORE && ins.op != IR_GENERIC_DEMOTE && "
+                    "ins.op != IR_GENERIC_DEMOTE_IF) "
+                    "for (unsigned c = 0; c < ((texture_op||image_op) ? ins.imm[2] : 1u); c++) "
+                    "regs[ins.dst + c] = !texture_op && ins.imm[3] ? (s0[c] & 1u) : s0[c];\n"
+                    "if (texture_op) pc += 2;\n"
+                    "} return !demoted; }\n");
+      ir_nir_printf(&e,"__device__ bool ir_generic_cs(const float4 *input,float4 *output,const unsigned char *const *ubos,const ir_shader_resources *resources,ir_draw_id ids,bool helper,uint3 group_id,uint3 group_count) { return ir_generic_eval(input,output,ubos,resources,ids,helper,ir_sample_info{},nullptr,nullptr,nullptr,0,0,false,nullptr,group_id,group_count); }\n");
+   ir_nir_emit_compute_kernel(&e,"ir_generic_cs","ir_generic_cs");
+   ralloc_free(e.nir);
+   if (e.failed) {
+      free(e.text);
+      if (error) *error = e.error; else free(e.error);
+      return NULL;
+   }
+   return e.text;
+}

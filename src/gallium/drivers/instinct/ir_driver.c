@@ -905,10 +905,13 @@ ir_flush_frontbuffer(struct pipe_screen *pscreen, struct pipe_context *pipe,
 }
 
 
+static void ir_compile_destroy(struct ir_screen *screen);
+
 static void
 ir_screen_destroy(struct pipe_screen *pscreen)
 {
    u_transfer_helper_destroy(pscreen->transfer_helper);
+   ir_compile_destroy(ir_screen(pscreen));
    free(ir_screen(pscreen)->blend_source);
    ir_hip_destroy(ir_screen(pscreen)->hip);
    FREE(pscreen);
@@ -1318,6 +1321,158 @@ struct ir_prewarm_job {
 
 
 static void
+ir_module_job_execute(void *data, void *gdata, int index)
+{
+   struct ir_module_job *job = data;
+   /* ir_hip_compile selects the HIP device on this worker thread. */
+   job->module = ir_hip_compile(job->hip, job->source, &job->error);
+   atomic_store_explicit(&job->done, true, memory_order_release);
+}
+
+static void
+ir_module_job_destroy(struct ir_module_job *job)
+{
+   util_queue_fence_wait(&job->fence);
+   ir_hip_module_destroy_complete(job->module);
+   ir_hip_release(job->hip);
+   util_queue_fence_destroy(&job->fence);
+   free(job->source);
+   free(job->error);
+   free(job);
+}
+
+static struct ir_hip_module *
+ir_module_get(struct ir_screen *screen, struct util_dynarray *variants,
+              const unsigned char key[BLAKE3_OUT_LEN], bool wait)
+{
+   struct ir_hip_module *module = NULL;
+   if (wait)
+      mtx_lock(&screen->compile_mutex);
+   else if (mtx_trylock(&screen->compile_mutex) != thrd_success)
+      return NULL;
+   struct ir_module_job *job = NULL;
+   bool debug = debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false);
+   unsigned empty = IR_MODULE_CACHE_ENTRIES, victim = IR_MODULE_CACHE_ENTRIES;
+   unsigned pending = 0;
+   uint64_t oldest = UINT64_MAX;
+   for (unsigned i = 0; i < IR_MODULE_CACHE_ENTRIES; i++) {
+      struct ir_module_job *entry = screen->modules[i];
+      if (!entry) {
+         if (empty == IR_MODULE_CACHE_ENTRIES)
+            empty = i;
+         continue;
+      }
+      bool done = atomic_load_explicit(&entry->done, memory_order_acquire);
+      pending += !done;
+      if (!memcmp(entry->key, key, BLAKE3_OUT_LEN))
+         job = entry;
+      /* Signalled is needed too: execute publishes before queue signals fence. */
+      if (done && util_queue_fence_is_signalled(&entry->fence) && entry->age < oldest) {
+         oldest = entry->age;
+         victim = i;
+      }
+   }
+   unsigned slot = empty < IR_MODULE_CACHE_ENTRIES ? empty : victim;
+   if (!job && slot < IR_MODULE_CACHE_ENTRIES && pending < IR_COMPILE_JOBS &&
+       util_queue_is_initialized(&screen->compile_queue)) {
+      size_t bytes;
+      char *source = ir_module_source(screen, variants, &bytes, NULL);
+      bool evict[IR_MODULE_CACHE_ENTRIES] = {false};
+      size_t retained = screen->compile_bytes;
+      if (screen->modules[slot]) {
+         evict[slot] = true;
+         retained -= screen->modules[slot]->bytes;
+      }
+      /* Empty slots do not guarantee byte capacity. Plan enough completed LRU
+       * victims before changing the cache; executing jobs are never evicted. */
+      while (bytes <= IR_COMPILE_SOURCE_LIMIT &&
+             retained > IR_COMPILE_SOURCE_LIMIT - bytes) {
+         unsigned next = IR_MODULE_CACHE_ENTRIES;
+         uint64_t age = UINT64_MAX;
+         for (unsigned i = 0; i < IR_MODULE_CACHE_ENTRIES; i++) {
+            struct ir_module_job *entry = screen->modules[i];
+            if (entry && !evict[i] && entry->age < age &&
+                atomic_load_explicit(&entry->done, memory_order_acquire) &&
+                util_queue_fence_is_signalled(&entry->fence)) {
+               next = i;
+               age = entry->age;
+            }
+         }
+         if (next == IR_MODULE_CACHE_ENTRIES)
+            break;
+         evict[next] = true;
+         retained -= screen->modules[next]->bytes;
+      }
+      if (bytes <= IR_COMPILE_SOURCE_LIMIT &&
+          retained <= IR_COMPILE_SOURCE_LIMIT - bytes) {
+         job = calloc(1, sizeof(*job));
+         if (job) {
+            for (unsigned i = 0; i < IR_MODULE_CACHE_ENTRIES; i++) {
+               if (evict[i]) {
+                  struct ir_module_job *old = screen->modules[i];
+                  screen->compile_bytes -= old->bytes;
+                  screen->modules[i] = NULL;
+                  ir_module_job_destroy(old);
+               }
+            }
+            util_queue_fence_init(&job->fence);
+            atomic_init(&job->done, false);
+            job->source = source;
+            job->bytes = bytes;
+            job->hip = screen->hip;
+            ir_hip_reference(job->hip);
+            memcpy(job->key, key, BLAKE3_OUT_LEN);
+            screen->modules[slot] = job;
+            screen->compile_bytes += bytes;
+            if (debug)
+               fprintf(stderr, "instinct compile: queued %s %zu bytes\n", wait ? "demand" : "prewarm", bytes);
+            util_queue_add_job(&screen->compile_queue, job, &job->fence,
+                               ir_module_job_execute, NULL, bytes);
+         }
+      }
+      if (!job)
+         free(source);
+   }
+   if (job) {
+      job->age = ++screen->compile_age;
+      if (wait || atomic_load_explicit(&job->done, memory_order_acquire)) {
+         if (debug)
+            fprintf(stderr, "instinct compile: demand %s\n",
+                    atomic_load_explicit(&job->done, memory_order_acquire) ? "ready" : "wait");
+         /* Non-admitted shaders retain exact specialized demand compilation. */
+         if (wait)
+            util_queue_fence_wait(&job->fence);
+         atomic_load_explicit(&job->done, memory_order_acquire);
+         module = job->module;
+         if (!module) {
+            fprintf(stderr, "instinct frame module: %s\n",
+                    job->error ? job->error : "unknown failure");
+            if (!ir_hip_device_reset(screen->hip))
+               ir_reject("frame module compilation");
+         }
+         ir_hip_module_reference(module);
+      }
+   }
+   mtx_unlock(&screen->compile_mutex);
+   if (wait && !module) {
+      if (debug)
+         fprintf(stderr, "instinct compile: synchronous admission fallback\n");
+      /* Admission failure is not a rendering fallback. Compile the real source. */
+      size_t bytes;
+      char *source = ir_module_source(screen, variants, &bytes, NULL), *error = NULL;
+      module = ir_hip_compile(screen->hip, source, &error);
+      free(source);
+      if (!module) {
+         fprintf(stderr, "instinct frame module: %s\n", error ? error : "unknown failure");
+         free(error);
+         if (!ir_hip_device_reset(screen->hip))
+            ir_reject("frame module compilation");
+      }
+   }
+   return module;
+}
+
+static void
 ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN])
 {
    unsigned n = util_dynarray_num_elements(variants, struct ir_shader *);
@@ -1335,6 +1490,89 @@ ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN
    util_dynarray_foreach(variants, struct ir_shader *, v)
       _mesa_blake3_update(&hash, (*v)->name, strlen((*v)->name) + 1);
    _mesa_blake3_final(&hash, key);
+}
+
+static void
+ir_prewarm_execute(void *data, void *gdata, int index)
+{
+   struct ir_prewarm_job *job = data;
+   struct util_dynarray variants = UTIL_DYNARRAY_INIT;
+   for (unsigned i = 0; i < ARRAY_SIZE(job->shaders); i++) {
+      if (!job->shaders[i])
+         continue;
+      if (!atomic_load_explicit(&job->shaders[i]->emitted, memory_order_acquire)) {
+         util_dynarray_fini(&variants);
+         return;
+      }
+      if (!job->shaders[i]->source) {
+         util_dynarray_fini(&variants);
+         return;
+      }
+      util_dynarray_append(&variants, job->shaders[i]);
+   }
+   unsigned char key[BLAKE3_OUT_LEN];
+   ir_variants_key(&variants, key);
+   ir_hip_module_destroy_complete(ir_module_get(job->screen, &variants, key, false));
+   util_dynarray_fini(&variants);
+}
+
+static void
+ir_prewarm_cleanup(void *data, void *gdata, int index)
+{
+   struct ir_prewarm_job *job = data;
+   for (unsigned i = 0; i < ARRAY_SIZE(job->shaders); i++)
+      if (job->shaders[i])
+         ir_shader_release(job->shaders[i]);
+   atomic_fetch_sub(&job->screen->shader_jobs, 1);
+   free(job);
+}
+
+static void
+ir_prewarm(struct ir_context *ctx, bool compute)
+{
+   struct ir_shader *shaders[] = {compute ? ctx->cs : ctx->vs,
+                                  compute ? NULL : ctx->fs,
+                                  compute ? NULL : ctx->gs};
+   if (!shaders[0] || (!compute && !shaders[1]))
+      return;
+   struct ir_screen *screen = ir_screen(ctx->base.screen);
+   unsigned pending = atomic_load(&screen->shader_jobs);
+   while (pending < IR_COMPILE_JOBS && util_queue_is_initialized(&screen->shader_queue)) {
+      if (atomic_compare_exchange_weak(&screen->shader_jobs, &pending, pending + 1)) {
+         struct ir_prewarm_job *job = calloc(1, sizeof(*job));
+         if (!job) {
+            atomic_fetch_sub(&screen->shader_jobs, 1);
+            return;
+         }
+         job->screen = screen;
+         for (unsigned i = 0; i < ARRAY_SIZE(shaders); i++) {
+            job->shaders[i] = shaders[i];
+            if (shaders[i])
+               atomic_fetch_add(&shaders[i]->refs, 1);
+         }
+         util_queue_add_job(&screen->shader_queue, job, NULL,
+                            ir_prewarm_execute, ir_prewarm_cleanup, sizeof(*job));
+         return;
+      }
+   }
+}
+
+static void
+ir_compile_destroy(struct ir_screen *screen)
+{
+   if (util_queue_is_initialized(&screen->shader_queue)) {
+      util_queue_finish(&screen->shader_queue);
+      util_queue_destroy(&screen->shader_queue);
+   }
+   if (util_queue_is_initialized(&screen->compile_queue)) {
+      util_queue_finish(&screen->compile_queue);
+      util_queue_destroy(&screen->compile_queue);
+   }
+   for (unsigned i = 0; i < IR_MODULE_CACHE_ENTRIES; i++)
+      if (screen->modules[i])
+         ir_module_job_destroy(screen->modules[i]);
+   ir_hip_module_destroy_complete(screen->generic_module);
+   mtx_destroy(&screen->compile_mutex);
 }
 
 static void
@@ -1370,30 +1608,44 @@ static void
 ir_frame_module(struct ir_context *ctx, struct ir_frame *frame,
                 struct util_dynarray *variants)
 {
-   struct ir_screen *screen = ir_screen(ctx->base.screen);
-   unsigned char variant_key[BLAKE3_OUT_LEN];
-   ir_frame_variants(frame, variants, variant_key);
-   util_dynarray_foreach(variants, struct ir_shader *, shader)
-      ir_shader_emit(*shader, (*shader)->name, "shader", "shader emission");
-   size_t bytes;
-   char *source = ir_module_source(screen, variants, &bytes, NULL);
-   if (!source)
-      ir_reject("module source allocation");
    unsigned char key[BLAKE3_OUT_LEN];
-   struct mesa_blake3 hash;
-   _mesa_blake3_init(&hash);
-   _mesa_blake3_update(&hash, source, bytes);
-   _mesa_blake3_final(&hash, key);
-   if (!frame->module || memcmp(key, frame->module_key, sizeof(key))) {
-      ir_hip_module_destroy_complete(frame->module);
-      char *error = NULL;
-      frame->module = ir_hip_compile(screen->hip, source, &error);
-      if (!frame->module)
-         ir_reject(error ? error : "module compilation");
-      free(error);
-      memcpy(frame->module_key, key, sizeof(key));
+   ir_frame_variants(frame, variants, key);
+   if (!variants->size)
+      return;
+   if (frame->module && frame->module != ir_screen(ctx->base.screen)->generic_module &&
+       !memcmp(key, frame->module_key, sizeof(key)))
+      return;
+
+   struct ir_screen *screen = ir_screen(ctx->base.screen);
+   bool admitted = screen->generic_module != NULL;
+   util_dynarray_foreach(variants, struct ir_shader *, v)
+      admitted &= (*v)->generic != NULL;
+   if (admitted) {
+      util_dynarray_foreach(&frame->commands, struct ir_command, cmd) {
+         if (!cmd->compute)
+            continue;
+         const struct ir_compute *cs = &cmd->cs;
+         unsigned threads = cs->block[0] * cs->block[1] * cs->block[2];
+         if (!ir_hip_kernel_admitted(screen->generic_module, "kernel_ir_generic_cs",
+                                     threads, cs->shader->resources.shared_size)) {
+            /* Keep the workgroup dimensions intact and demand the existing
+             * shader-specific HIP/NIR module when the evaluator cannot fit.
+             */
+            admitted = false;
+            break;
+         }
+      }
    }
-   free(source);
+   struct ir_hip_module *module = ir_module_get(screen, variants, key, !admitted);
+   if (!module && admitted) {
+      module = screen->generic_module;
+      ir_hip_module_reference(module);
+      if (debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false))
+         fprintf(stderr, "instinct compile: generic cold-demand execution\n");
+   }
+   ir_hip_module_destroy_complete(frame->module);
+   frame->module = module;
+   memcpy(frame->module_key, key, sizeof(key));
 }
 
 static bool
@@ -4168,6 +4420,18 @@ ir_create_shader_state(struct pipe_context *pipe,
       }
    }
 
+   struct ir_screen *screen = ir_screen(pipe->screen);
+   unsigned pending = atomic_load(&screen->shader_jobs);
+   while (pending < IR_COMPILE_JOBS && util_queue_is_initialized(&screen->shader_queue)) {
+      if (atomic_compare_exchange_weak(&screen->shader_jobs, &pending, pending + 1)) {
+         shader->emit_screen = screen;
+         shader->emit_queued = true;
+         atomic_fetch_add(&shader->refs, 1);
+         util_queue_add_job(&screen->shader_queue, shader, &shader->emit_fence,
+                            ir_shader_emit_execute, ir_shader_emit_cleanup, 0);
+         break;
+      }
+   }
    return shader;
 }
 
@@ -4241,12 +4505,14 @@ static void
 ir_bind_vs_state(struct pipe_context *pipe, void *state)
 {
    ir_context(pipe)->vs = state;
+   ir_prewarm(ir_context(pipe), false);
 }
 
 static void
 ir_bind_fs_state(struct pipe_context *pipe, void *state)
 {
    ir_context(pipe)->fs = state;
+   ir_prewarm(ir_context(pipe), false);
 }
 
 static void ir_set_patch_vertices(struct pipe_context *pipe, uint8_t n)
@@ -4272,6 +4538,7 @@ static void
 ir_bind_gs_state(struct pipe_context *pipe, void *state)
 {
    ir_context(pipe)->gs = state;
+   ir_prewarm(ir_context(pipe), false);
 }
 
 /* Worker owns a shader ref. NIR is immutable and ir_nir_emit clones it. Errors
@@ -4281,16 +4548,52 @@ ir_bind_gs_state(struct pipe_context *pipe, void *state)
 
 
 static void
+ir_shader_emit_execute(void *data, void *gdata, int index)
+{
+   struct ir_shader *shader = data;
+   const char *name =
+       shader->nir->info.stage == MESA_SHADER_VERTEX      ? "ir_vs"
+       : shader->nir->info.stage == MESA_SHADER_FRAGMENT  ? "ir_fs"
+       : shader->nir->info.stage == MESA_SHADER_GEOMETRY  ? "ir_gs"
+       : shader->nir->info.stage == MESA_SHADER_TESS_CTRL ? "ir_tcs"
+       : shader->nir->info.stage == MESA_SHADER_TESS_EVAL ? "ir_tes"
+                                                          : "ir_cs";
+   shader->source = ir_nir_emit(shader->nir, name, &shader->resources, &shader->emit_error);
+   if (shader->source) {
+      unsigned char digest[BLAKE3_OUT_LEN];
+      char hex[BLAKE3_HEX_LEN];
+      _mesa_blake3_compute(shader->source, strlen(shader->source), digest);
+      _mesa_blake3_format(hex, digest);
+      snprintf(shader->name, sizeof(shader->name), "%s_%s", name, hex);
+      free(shader->source);
+      shader->source = ir_nir_emit_with_generic(shader->nir, shader->name, &shader->resources,
+                                   &shader->generic, &shader->emit_error);
+   }
+   atomic_store_explicit(&shader->emitted, true, memory_order_release);
+}
+
+static void
+ir_shader_emit_cleanup(void *data, void *gdata, int index)
+{
+   struct ir_shader *shader = data;
+   atomic_fetch_sub(&shader->emit_screen->shader_jobs, 1);
+   ir_shader_release(shader);
+}
+
+static void
 ir_shader_emit(struct ir_shader *shader, const char *name, const char *label,
                const char *reject)
 {
-   if (atomic_load_explicit(&shader->emitted, memory_order_acquire))
-      return;
-   shader->source = ir_nir_emit(shader->nir, shader->name, &shader->resources,
-                                &shader->emit_error);
-   if (!shader->source)
-      ir_reject(shader->emit_error ? shader->emit_error : "shader emission");
-   atomic_store_explicit(&shader->emitted, true, memory_order_release);
+   if (shader->emit_queued)
+      util_queue_fence_wait(&shader->emit_fence);
+   else if (!atomic_load_explicit(&shader->emitted, memory_order_acquire))
+      ir_shader_emit_execute(shader, NULL, -1);
+   atomic_load_explicit(&shader->emitted, memory_order_acquire);
+   if (!shader->source) {
+      fprintf(stderr, "instinct %s: %s\n", label,
+              shader->emit_error ? shader->emit_error : "out of memory");
+      ir_reject(reject);
+   }
 }
 
 static void *
@@ -4307,6 +4610,7 @@ static void
 ir_bind_compute_state(struct pipe_context *pipe, void *state)
 {
    ir_context(pipe)->cs = state;
+   ir_prewarm(ir_context(pipe), true);
 }
 
 static void
@@ -6084,11 +6388,30 @@ instinct_create_screen(struct sw_winsys *winsys)
    }
 
    screen->submit_mutex = ir_hip_submission_mutex(screen->hip);
-   char *blend_error = NULL;
-   screen->blend_source = ir_nir_blend_source(&blend_error);
+   mtx_init(&screen->compile_mutex, mtx_plain);
+   atomic_init(&screen->shader_jobs, 0);
+   util_queue_init(&screen->shader_queue, "ir_emit", IR_COMPILE_JOBS, 1,
+                   UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY, NULL);
+   util_queue_init(&screen->compile_queue, "ir_compile", IR_COMPILE_JOBS, 1,
+                   UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY, NULL);
+   /* The fixed generic executor is compiled at screen startup, not on first
+    * shader demand. Disk-cache hits still use normal compiler identity keys. */
+   char *generic_error = NULL;
+   screen->blend_source = ir_nir_blend_source(&generic_error);
    if (!screen->blend_source)
-      ir_reject(blend_error ? blend_error : "blend source allocation");
-   free(blend_error);
+      ir_reject(generic_error ? generic_error : "advanced blend source allocation");
+   char *generic = ir_nir_generic_source(&generic_error);
+   if (generic) {
+      struct util_dynarray empty = UTIL_DYNARRAY_INIT;
+      size_t bytes;
+      char *source = ir_module_source(screen, &empty, &bytes, generic);
+      screen->generic_module = ir_hip_compile(screen->hip, source, &generic_error);
+      free(source);
+      free(generic);
+   }
+   if (!screen->generic_module)
+      fprintf(stderr, "instinct generic executor unavailable: %s\n", generic_error ? generic_error : "out of memory");
+   free(generic_error);
    pscreen = &screen->base;
    pscreen->destroy = ir_screen_destroy;
    pscreen->get_name = ir_get_name;
