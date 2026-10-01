@@ -2,6 +2,18 @@
 static __device__ unsigned
 ir_vertex_load(const unsigned char *p, unsigned bytes)
 {
+   /* memcpy preserves legal unaligned accesses while exposing the common
+    * native-width index and attribute loads to the device compiler. */
+   if (bytes == 4) {
+      unsigned value;
+      __builtin_memcpy(&value, p, sizeof(value));
+      return value;
+   }
+   if (bytes == 2) {
+      unsigned short value;
+      __builtin_memcpy(&value, p, sizeof(value));
+      return value;
+   }
    unsigned value = 0;
    for (unsigned i = 0; i < bytes; i++)
       value |= (unsigned)p[i] << (i * 8);
