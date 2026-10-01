@@ -4,15 +4,25 @@
 #include <stdint.h>
 
 struct nir_shader;
+struct ir_generic_shader;
 
 struct ir_nir_resources {
+   uint64_t output_slots;
+   uint32_t buffers;
+   uint32_t writes_memory;
+   uint32_t images;
+   uint32_t shared_size;
    uint32_t textures;
    uint32_t samplers;
+   /* Gather ignores image/mipmap filtering; other sampler ops need it. */
+   uint32_t filtered_samplers;
    uint32_t implicit_samplers;
    uint32_t cube_samplers;
    uint32_t volume_samplers;
    uint32_t needs_quads;
-   uint32_t has_control_flow;
+   /* Only these implicit samplers need quad reconvergence if mipmapped. */
+   uint32_t divergent_implicit_samplers;
+   uint32_t per_sample;
 };
 
 /* Returns malloc-owned HIP source, or NULL and a malloc-owned diagnostic.
@@ -27,5 +37,15 @@ struct ir_nir_resources {
  */
 char *ir_nir_emit(const struct nir_shader *shader, const char *name,
                   struct ir_nir_resources *resources, char **error);
+
+/* Optional generic bytecode is derived from the same lowered/validated NIR.
+ * NULL bytecode means non-admission, not failure of specialized compilation. */
+char *ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
+                  struct ir_nir_resources *resources,
+                  struct ir_generic_shader **generic, char **error);
+char *ir_nir_generic_source(char **error);
+
+/* Mesa's shared advanced-blend equations emitted for the existing tile executor. */
+char *ir_nir_blend_source(char **error);
 
 #endif

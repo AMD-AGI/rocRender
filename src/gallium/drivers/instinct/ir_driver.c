@@ -64,7 +64,6 @@
 #include <string.h>
 
 #define IR_MAX_SLOTS IR_RASTER_SLOTS
-#define IR_MAX_CONST_BUFFERS 16
 
 /* Only the vertex and fragment stages exist. */
 enum ir_stage {
@@ -339,37 +338,157 @@ ir_vertex_format_supported(enum pipe_format format)
    return true;
 }
 
+static unsigned
+ir_buffer_texture_format(enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
+       !desc->nr_channels || desc->nr_channels > 4)
+      return 0;
+   const struct util_format_channel_description *ch = &desc->channel[0];
+   if ((ch->size != 8 && ch->size != 16 && ch->size != 32) ||
+       desc->block.bits != ch->size * desc->nr_channels)
+      return 0;
+   unsigned type;
+   if (ch->type == UTIL_FORMAT_TYPE_FLOAT && (ch->size == 16 || ch->size == 32))
+      type = IR_TEXTURE_BUFFER_FLOAT;
+   else if (ch->pure_integer && ch->type == UTIL_FORMAT_TYPE_UNSIGNED)
+      type = IR_TEXTURE_BUFFER_UINT;
+   else if (ch->pure_integer && ch->type == UTIL_FORMAT_TYPE_SIGNED)
+      type = IR_TEXTURE_BUFFER_SINT;
+   else if (ch->normalized && ch->type == UTIL_FORMAT_TYPE_UNSIGNED && ch->size <= 16)
+      type = 0;
+   else if (ch->normalized && ch->type == UTIL_FORMAT_TYPE_SIGNED && ch->size <= 16)
+      type = IR_TEXTURE_BUFFER_SNORM;
+   else
+      return 0;
+   for (unsigned c = 0; c < desc->nr_channels; c++) {
+      const struct util_format_channel_description *other = &desc->channel[c];
+      if (other->size != ch->size || other->type != ch->type ||
+          other->pure_integer != ch->pure_integer || other->normalized != ch->normalized ||
+          other->shift != c * ch->size)
+         return 0;
+   }
+   return IR_TEXTURE_BUFFER | type | (desc->nr_channels << 4) | (ch->size / 8);
+}
+
+static unsigned
+ir_integer_texture_format(enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   if (!util_format_is_pure_integer(format) || desc->nr_channels == 3)
+      return 0;
+   for (unsigned c = 0; c < desc->nr_channels; c++) {
+      if (desc->swizzle[c] != c)
+         return 0;
+   }
+   return ir_buffer_texture_format(format);
+}
+
+static unsigned
+ir_image_format(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R11G11B10_FLOAT: return IR_FORMAT_R11G11B10F;
+   case PIPE_FORMAT_R10G10B10A2_UNORM: return IR_FORMAT_RGB10A2;
+   case PIPE_FORMAT_R10G10B10A2_UINT: return IR_FORMAT_RGB10A2UI;
+   default: break;
+   }
+   const struct util_format_description *desc = util_format_description(format);
+   if (desc->nr_channels != 1 && desc->nr_channels != 2 && desc->nr_channels != 4)
+      return 0;
+   for (unsigned c = 0; c < desc->nr_channels; c++) {
+      if (desc->swizzle[c] != c)
+         return 0;
+   }
+   return ir_buffer_texture_format(format);
+}
+
+static unsigned
+ir_added_color_format(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R11G11B10_FLOAT: return IR_FORMAT_R11G11B10F;
+   case PIPE_FORMAT_R9G9B9E5_FLOAT: return IR_FORMAT_RGB9E5;
+   case PIPE_FORMAT_R10G10B10A2_UNORM: return IR_FORMAT_RGB10A2;
+   case PIPE_FORMAT_R10G10B10A2_UINT: return IR_FORMAT_RGB10A2UI;
+   case PIPE_FORMAT_R8_SNORM:
+   case PIPE_FORMAT_R8G8_SNORM:
+   case PIPE_FORMAT_R8G8B8A8_SNORM:
+   case PIPE_FORMAT_R16_SNORM:
+   case PIPE_FORMAT_R16G16_SNORM:
+   case PIPE_FORMAT_R16G16B16A16_SNORM:
+   case PIPE_FORMAT_R16G16B16A16_UNORM:
+      return ir_buffer_texture_format(format);
+   default: return 0;
+   }
+}
+
 static bool
 ir_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
                        enum pipe_texture_target target, unsigned sample_count,
                        unsigned storage_sample_count, unsigned bindings)
 {
    unsigned samples = MAX2(sample_count, 1);
-   if ((samples != 1 && samples != 4) ||
+   if (bindings & PIPE_BIND_SHADER_IMAGE) {
+      if (!ir_image_format(format))
+         return false;
+      bindings &= ~PIPE_BIND_SHADER_IMAGE;
+   }
+   if ((samples != 1 && samples != 2 && samples != 4 && samples != 8) ||
        (storage_sample_count && storage_sample_count != samples))
       return false;
-   if (samples > 1 && target != PIPE_TEXTURE_2D)
+   if (samples > 1 && target != PIPE_TEXTURE_2D && target != PIPE_TEXTURE_2D_ARRAY)
       return false;
 
+   /* Mesa quantizes attachment-free sample counts through this sentinel. */
+   if (format == PIPE_FORMAT_NONE)
+      return target == PIPE_TEXTURE_2D && !(bindings & ~PIPE_BIND_RENDER_TARGET);
+
    if (target == PIPE_BUFFER)
-      return !(bindings & PIPE_BIND_VERTEX_BUFFER) ||
-             ir_vertex_format_supported(format);
+      return (!(bindings & PIPE_BIND_VERTEX_BUFFER) || ir_vertex_format_supported(format)) &&
+             (!(bindings & PIPE_BIND_SAMPLER_VIEW) || ir_buffer_texture_format(format));
 
    if (target != PIPE_TEXTURE_1D && target != PIPE_TEXTURE_2D &&
        target != PIPE_TEXTURE_3D && target != PIPE_TEXTURE_RECT &&
-       target != PIPE_TEXTURE_2D_ARRAY &&
-       target != PIPE_TEXTURE_CUBE)
+       target != PIPE_TEXTURE_2D_ARRAY && target != PIPE_TEXTURE_1D_ARRAY &&
+       target != PIPE_TEXTURE_CUBE && target != PIPE_TEXTURE_CUBE_ARRAY)
       return false;
 
+   if (format == PIPE_FORMAT_X24S8_UINT || format == PIPE_FORMAT_S8X24_UINT ||
+       format == PIPE_FORMAT_X32_S8X24_UINT)
+      return !(bindings & ~PIPE_BIND_SAMPLER_VIEW);
+
+   if (ir_added_color_format(format)) {
+      /* EXT_texture_shared_exponent defines texture storage, not color buffers. */
+      unsigned allowed = PIPE_BIND_SAMPLER_VIEW;
+      if (format != PIPE_FORMAT_R9G9B9E5_FLOAT)
+         allowed |= PIPE_BIND_RENDER_TARGET;
+      if (format != PIPE_FORMAT_R9G9B9E5_FLOAT && format != PIPE_FORMAT_R10G10B10A2_UINT)
+         allowed |= PIPE_BIND_BLENDABLE;
+      return !(bindings & ~allowed);
+   }
+   if (format == PIPE_FORMAT_R16G16B16X16_FLOAT)
+      return !(bindings & ~PIPE_BIND_SAMPLER_VIEW);
+   if (ir_integer_texture_format(format))
+      return !(bindings & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET));
+
    switch (format) {
+   case PIPE_FORMAT_R8_UNORM:
+   case PIPE_FORMAT_R8G8_UNORM:
+   case PIPE_FORMAT_R16_UNORM:
+   case PIPE_FORMAT_R16G16_UNORM:
    case PIPE_FORMAT_R16_FLOAT:
    case PIPE_FORMAT_R16G16_FLOAT:
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
    case PIPE_FORMAT_R32_FLOAT:
    case PIPE_FORMAT_R32G32_FLOAT:
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
-   case PIPE_FORMAT_R8_UNORM:
-      return samples == 1 && !(bindings & ~PIPE_BIND_SAMPLER_VIEW);
+   case PIPE_FORMAT_R8G8B8A8_SRGB:
+   case PIPE_FORMAT_R8G8B8X8_SRGB:
+   case PIPE_FORMAT_B8G8R8A8_SRGB:
+   case PIPE_FORMAT_B8G8R8X8_SRGB:
    case PIPE_FORMAT_R8G8B8A8_UNORM:
    case PIPE_FORMAT_R8G8B8X8_UNORM:
    case PIPE_FORMAT_B8G8R8A8_UNORM:
@@ -2107,6 +2226,22 @@ ir_set_sampler_views(struct pipe_context *pipe, mesa_shader_stage shader,
       pipe_sampler_view_reference(&ctx->views[s][start + count + i], NULL);
 }
 
+static unsigned
+ir_texture_view_family(enum pipe_texture_target target)
+{
+   switch (target) {
+   case PIPE_TEXTURE_1D:
+   case PIPE_TEXTURE_1D_ARRAY: return 1;
+   case PIPE_TEXTURE_2D:
+   case PIPE_TEXTURE_2D_ARRAY:
+   case PIPE_TEXTURE_CUBE:
+   case PIPE_TEXTURE_CUBE_ARRAY: return 2;
+   case PIPE_TEXTURE_3D: return 3;
+   case PIPE_TEXTURE_RECT: return 4;
+   default: return 0;
+   }
+}
+
 static struct pipe_sampler_view *
 ir_create_sampler_view(struct pipe_context *pipe, struct pipe_resource *pres,
                        const struct pipe_sampler_view *templ)
@@ -2773,6 +2908,8 @@ ir_texture_wrap(unsigned wrap)
       return IR_WRAP_BORDER;
    case PIPE_TEX_WRAP_MIRROR_REPEAT:
       return IR_WRAP_MIRROR;
+   case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE:
+      return IR_WRAP_MIRROR_EDGE;
    default:
       ir_reject("texture wrap mode");
    }
@@ -2802,14 +2939,16 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
              state->compare_func > PIPE_FUNC_ALWAYS ||
              state->max_anisotropy > 1 ||
              state->reduction_mode != PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE ||
-             state->border_color_is_integer || !isfinite(state->lod_bias) ||
+             !isfinite(state->lod_bias) ||
              !isfinite(state->min_lod) || !isfinite(state->max_lod))
             ir_reject("texture sampler state");
 
          if ((shader->resources.cube_samplers & (1u << i)) &&
-             (state->seamless_cube_map || state->unnormalized_coords))
-            ir_reject("seamless or unnormalized cube sampling");
+             state->unnormalized_coords)
+            ir_reject("unnormalized cube sampling");
          struct ir_sampler *sampler = &resources.samplers[i];
+         sampler->seamless_cube = state->seamless_cube_map &&
+            (shader->resources.cube_samplers & (1u << i));
          sampler->wrap_s = ir_texture_wrap(state->wrap_s);
          sampler->wrap_t = ir_texture_wrap(state->wrap_t);
          if (shader->resources.volume_samplers & (1u << i)) {
@@ -2821,6 +2960,12 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
          sampler->compare = state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE;
          sampler->compare_func = state->compare_func;
          unsigned mip_filter = state->min_mip_filter;
+         /* Gather always reads the base level, irrespective of the mip
+          * filter. Gallium may retain NEAREST for integer rectangle gathers.
+          */
+         if (sampler->unnormalized &&
+             !(shader->resources.filtered_samplers & (1u << i)))
+            mip_filter = PIPE_TEX_MIPFILTER_NONE;
          /* util_blitter's rectangle sampler uses NEAREST with LOD fixed at 0. */
          if (sampler->unnormalized && mip_filter == PIPE_TEX_MIPFILTER_NEAREST &&
              state->min_lod == 0.0f && state->max_lod == 0.0f)
@@ -2842,66 +2987,84 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
              (sampler->mip_filter != IR_MIP_NONE ||
               sampler->min_linear != sampler->mag_linear))
             resources.needs_texture_gradients |= 1u << i;
-         for (unsigned c = 0; c < 4; c++)
-            sampler->border[c] = state->border_color.f[c];
+         memcpy(sampler->border, &state->border_color, sizeof(sampler->border));
       }
       if (shader->resources.textures & (1u << i)) {
          const struct pipe_sampler_view *view = ctx->views[stage][i];
+         if (view && view->target == PIPE_BUFFER) {
+            struct ir_texture *texture = &resources.textures[i];
+            texture->format = ir_buffer_texture_format(view->format);
+            texture->bytes = util_format_get_blocksize(view->format);
+            if (!texture->format || view->texture->target != PIPE_BUFFER ||
+                view->is_tex2d_from_buf || view->texture->nr_samples > 1 ||
+                view->u.buf.offset > view->texture->width0 ||
+                view->u.buf.size > view->texture->width0 - view->u.buf.offset)
+               ir_reject("buffer texture view");
+            ir_frame_reference(frame, view->texture);
+            texture->sample_count = texture->layers = texture->dimension = 1;
+            texture->swizzle[0] = view->swizzle_r;
+            texture->swizzle[1] = view->swizzle_g;
+            texture->swizzle[2] = view->swizzle_b;
+            texture->swizzle[3] = view->swizzle_a;
+            for (unsigned c = 0; c < 4; c++) {
+               if (texture->swizzle[c] > PIPE_SWIZZLE_1)
+                  ir_reject("buffer texture swizzle");
+               if (texture->swizzle[c] < PIPE_SWIZZLE_0)
+                  texture->swizzle[c] = util_format_description(view->format)->swizzle[texture->swizzle[c]];
+            }
+            texture->levels[0] = (struct ir_texture_level) {
+               .address = (uintptr_t)ir_resource(view->texture)->device + view->u.buf.offset,
+               .width = MIN2(view->u.buf.size / texture->bytes,
+                             ctx->base.screen->caps.max_texel_buffer_elements),
+               .height = 1, .depth = 1,
+            };
+            continue;
+         }
          if (!view || (view->target != PIPE_TEXTURE_1D &&
+                       view->target != PIPE_TEXTURE_1D_ARRAY &&
                        view->target != PIPE_TEXTURE_2D &&
                        view->target != PIPE_TEXTURE_2D_ARRAY &&
                        view->target != PIPE_TEXTURE_3D &&
                        view->target != PIPE_TEXTURE_CUBE &&
+                       view->target != PIPE_TEXTURE_CUBE_ARRAY &&
                        view->target != PIPE_TEXTURE_RECT) || view->is_tex2d_from_buf ||
-             view->texture->target != view->target ||
+             ir_texture_view_family(view->texture->target) != ir_texture_view_family(view->target) ||
              (view->target == PIPE_TEXTURE_RECT &&
               (view->u.tex.first_level || view->u.tex.last_level)) ||
-             view->u.tex.first_layer > view->u.tex.last_layer ||
-             view->u.tex.last_layer >= MAX2(view->texture->array_size, 1) ||
-             (view->target != PIPE_TEXTURE_2D_ARRAY &&
-              view->target != PIPE_TEXTURE_CUBE &&
-              (view->u.tex.first_layer || view->u.tex.last_layer)) ||
+             (view->target == PIPE_TEXTURE_3D ?
+              (view->u.tex.first_layer ||
+               (view->u.tex.last_layer && view->u.tex.last_layer !=
+                u_minify(view->texture->depth0, view->u.tex.first_level) - 1)) :
+              (view->u.tex.first_layer > view->u.tex.last_layer ||
+               view->u.tex.last_layer >= MAX2(view->texture->array_size, 1) ||
+               (view->target != PIPE_TEXTURE_2D_ARRAY &&
+                view->target != PIPE_TEXTURE_1D_ARRAY &&
+                view->target != PIPE_TEXTURE_CUBE &&
+                view->target != PIPE_TEXTURE_CUBE_ARRAY &&
+                view->u.tex.first_layer != view->u.tex.last_layer))) ||
              view->u.tex.first_level > view->u.tex.last_level ||
              view->u.tex.last_level > view->texture->last_level ||
              view->u.tex.min_lod_clamp != 0.0f)
             ir_reject("texture view state");
 
-         if (view->target == PIPE_TEXTURE_CUBE &&
-             (view->u.tex.first_layer || view->u.tex.last_layer != 5 ||
+         if ((view->target == PIPE_TEXTURE_CUBE || view->target == PIPE_TEXTURE_CUBE_ARRAY) &&
+             ((view->u.tex.last_layer - view->u.tex.first_layer + 1) % 6 ||
+              (view->target == PIPE_TEXTURE_CUBE &&
+               view->u.tex.last_layer - view->u.tex.first_layer != 5) ||
               view->texture->width0 != view->texture->height0))
             ir_reject("cube texture view");
          ir_frame_reference(frame, view->texture);
          struct ir_texture *texture = &resources.textures[i];
          texture->sample_count = MAX2(view->texture->nr_samples, 1);
          if (texture->sample_count != MAX2(view->texture->nr_storage_samples, 1) ||
-             (texture->sample_count != 1 && texture->sample_count != 4) ||
+             (texture->sample_count != 1 && texture->sample_count != 2 && texture->sample_count != 4 && texture->sample_count != 8) ||
              (texture->sample_count > 1 &&
-              (view->target != PIPE_TEXTURE_2D || view->u.tex.first_level ||
+              ((view->target != PIPE_TEXTURE_2D && view->target != PIPE_TEXTURE_2D_ARRAY) ||
+               view->u.tex.first_level ||
                view->u.tex.last_level)))
             ir_reject("multisample texture view");
-         switch (view->format) {
-         case PIPE_FORMAT_R16_FLOAT:
-            texture->format = IR_TEXTURE_R16F;
-            break;
-         case PIPE_FORMAT_R16G16_FLOAT:
-            texture->format = IR_TEXTURE_RG16F;
-            break;
-         case PIPE_FORMAT_R16G16B16A16_FLOAT:
-            texture->format = IR_TEXTURE_RGBA16F;
-            break;
-         case PIPE_FORMAT_R32_FLOAT:
-            texture->format = IR_TEXTURE_R32F;
-            break;
-         case PIPE_FORMAT_R32G32_FLOAT:
-            texture->format = IR_TEXTURE_RG32F;
-            break;
-         case PIPE_FORMAT_R32G32B32A32_FLOAT:
-            texture->format = IR_TEXTURE_RGBA32F;
-            break;
-
-         case PIPE_FORMAT_R8_UNORM:
-            texture->format = IR_TEXTURE_R8;
-            break;
+         texture->srgb = util_format_is_srgb(view->format);
+         switch (util_format_linear(view->format)) {
          case PIPE_FORMAT_R8G8B8A8_UNORM:
             texture->format = IR_TEXTURE_RGBA8;
             break;
@@ -2923,6 +3086,16 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
          case PIPE_FORMAT_B5G5R5A1_UNORM:
             texture->format = IR_TEXTURE_B5G5R5A1;
             break;
+         case PIPE_FORMAT_S8_UINT:
+         case PIPE_FORMAT_S8X24_UINT:
+            texture->format = IR_TEXTURE_STENCIL;
+            break;
+         case PIPE_FORMAT_X24S8_UINT:
+            texture->format = IR_TEXTURE_STENCIL | 3u;
+            break;
+         case PIPE_FORMAT_X32_S8X24_UINT:
+            texture->format = IR_TEXTURE_STENCIL | 4u;
+            break;
          case PIPE_FORMAT_Z16_UNORM:
             texture->format = IR_TEXTURE_Z16;
             break;
@@ -2935,7 +3108,17 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
             texture->format = IR_TEXTURE_Z32F;
             break;
          default:
-            ir_reject("texture view format");
+            texture->format = ir_buffer_texture_format(view->format);
+            if (!texture->format)
+               texture->format = ir_added_color_format(view->format);
+            /* Mesa's BPTC float fallback has RGB half channels in eight-byte
+             * RGBX storage; alpha is supplied by the view swizzle.
+             */
+            if (view->format == PIPE_FORMAT_R16G16B16X16_FLOAT)
+               texture->format = ir_buffer_texture_format(PIPE_FORMAT_R16G16B16_FLOAT);
+            if (!texture->format)
+               ir_reject("texture view format");
+            break;
          }
          texture->bytes = util_format_get_blocksize(view->format);
          if (util_format_get_blocksize(view->texture->format) != texture->bytes)
@@ -2951,7 +3134,10 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
          struct ir_resource *res = ir_resource(view->texture);
          texture->last_level = view->u.tex.last_level - view->u.tex.first_level;
          texture->layers = view->u.tex.last_layer - view->u.tex.first_layer + 1;
-         texture->dimension = view->target == PIPE_TEXTURE_1D ? 1 :
+         texture->cube = view->target == PIPE_TEXTURE_CUBE ||
+                         view->target == PIPE_TEXTURE_CUBE_ARRAY;
+         texture->dimension = (view->target == PIPE_TEXTURE_1D ||
+                               view->target == PIPE_TEXTURE_1D_ARRAY) ? 1 :
                               view->target == PIPE_TEXTURE_3D ? 3 : 2;
          if (texture->last_level >= IR_MAX_TEXTURE_LEVELS)
             ir_reject("texture mip level count");
@@ -2970,10 +3156,11 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
          }
       }
    }
-   if (resources.needs_texture_gradients && shader->resources.has_control_flow)
+   if (resources.needs_texture_gradients & shader->resources.divergent_implicit_samplers)
       ir_reject("implicit texture derivatives in control flow");
    *needs_quads |= resources.needs_texture_gradients;
-   return ir_frame_alloc(frame, &resources, sizeof(resources));
+   unsigned offset = ir_frame_alloc(frame, &resources, sizeof(resources));
+   return offset;
 }
 
 static unsigned

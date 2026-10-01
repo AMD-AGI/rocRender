@@ -10,6 +10,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <inttypes.h>
+#include "util/set.h"
+
+struct ir_generic_descriptors { nir_def *texture, *sampler; };
 
 struct ir_nir_emitter {
    char *text;
@@ -19,6 +23,13 @@ struct ir_nir_emitter {
    bool derivatives;
    nir_shader *nir;
    struct ir_nir_resources resources;
+   unsigned texture_mask, sampler_mask;
+   bool generic;
+   struct ir_generic_shader **generic_output;
+   struct hash_table *generic_descriptors;
+   struct hash_table *uniform_descriptors;
+   struct hash_table *descriptor_ranges;
+   struct set *post_halt_implicit;
 };
 
 static void
@@ -70,6 +81,16 @@ ir_nir_printf(struct ir_nir_emitter *e, const char *fmt, ...)
    vsnprintf(e->text + e->len, e->capacity - e->len, fmt, ap);
    va_end(ap);
    e->len += n;
+}
+
+static const char *
+ir_generic_number(unsigned value)
+{
+   static _Thread_local char text[8][32];
+   static _Thread_local unsigned next;
+   char *out = text[next++ % 8];
+   snprintf(out, 32, "%uu", value);
+   return out;
 }
 
 static void
@@ -577,14 +598,14 @@ ir_nir_emit_texture_ms(struct ir_nir_emitter *e, nir_tex_instr *tex)
    bool fetch = tex->op == nir_texop_txf_ms;
    bool size = tex->op == nir_texop_txs;
    bool samples = tex->op == nir_texop_texture_samples;
-   if (e->nir->info.stage != MESA_SHADER_FRAGMENT ||
-       (!fetch && !size && !samples) || tex->is_array || tex->is_shadow ||
+   unsigned coordinates = 2 + tex->is_array;
+   if ((!fetch && !size && !samples) || tex->is_shadow ||
        tex->is_sparse || tex->embedded_sampler ||
        tex->texture_index >= IR_MAX_SAMPLERS || tex->def.bit_size != 32 ||
-       tex->def.num_components != (fetch ? 4 : size ? 2 : 1) ||
-       (fetch ? tex->dest_type != nir_type_float32 :
-                tex->dest_type != nir_type_int32 && tex->dest_type != nir_type_uint32) ||
-       (fetch && tex->coord_components != 2)) {
+       tex->def.num_components != (fetch ? 4 : size ? coordinates : 1) ||
+       (tex->dest_type != nir_type_int32 && tex->dest_type != nir_type_uint32 &&
+        (!fetch || tex->dest_type != nir_type_float32)) ||
+       (fetch && tex->coord_components != coordinates)) {
       ir_nir_fail(e, "unsupported multisample texture operation %u", tex->op);
       return;
    }
@@ -601,7 +622,7 @@ ir_nir_emit_texture_ms(struct ir_nir_emitter *e, nir_tex_instr *tex)
       unsigned components = 1;
       if (fetch && tex->src[i].src_type == nir_tex_src_coord) {
          index = &coord;
-         components = 2;
+         components = coordinates;
       } else if (fetch && tex->src[i].src_type == nir_tex_src_ms_index) {
          index = &sample;
       }
@@ -617,86 +638,156 @@ ir_nir_emit_texture_ms(struct ir_nir_emitter *e, nir_tex_instr *tex)
       return;
    }
 
-   e->resources.textures |= 1u << tex->texture_index;
+   e->resources.textures |= e->texture_mask;
    if (fetch) {
-      char x[160], y[160], index[160];
+      char x[160], y[160], layer[160] = "0", index[160];
       ir_nir_source(x, sizeof(x), tex->src[coord].src, 0, 'i');
       ir_nir_source(y, sizeof(y), tex->src[coord].src, 1, 'i');
+      if (tex->is_array)
+         ir_nir_source(layer, sizeof(layer), tex->src[coord].src, 2, 'i');
       ir_nir_source(index, sizeof(index), tex->src[sample].src, 0, 'i');
-      ir_nir_printf(e, "{ float4 texel = ir_texel_fetch_ms(resources->textures[%u], "
-                       "%s, %s, %s);\n", tex->texture_index, x, y, index);
+      ir_nir_printf(e, "{ float4 texel = ir_texel_fetch_ms(resources->textures[%s], "
+                       "%s, %s, %s, %s);\n", "texture_index", x, y, layer, index);
       for (unsigned c = 0; c < 4; c++)
          ir_nir_printf(e, "s%u[%u] = __float_as_uint(texel.%c);\n",
                        tex->def.index, c, "xyzw"[c]);
       ir_nir_printf(e, "}\n");
    } else if (size) {
       for (unsigned c = 0; c < 2; c++)
-         ir_nir_printf(e, "s%u[%u] = resources->textures[%u].levels[0].%s;\n",
-                       tex->def.index, c, tex->texture_index, c ? "height" : "width");
+         ir_nir_printf(e, "s%u[%u] = resources->textures[%s].levels[0].%s;\n",
+                       tex->def.index, c, "texture_index", c ? "height" : "width");
+      if (tex->is_array)
+         ir_nir_printf(e, "s%u[2] = resources->textures[%s].layers;\n",
+                       tex->def.index, "texture_index");
    } else {
-      ir_nir_printf(e, "s%u[0] = resources->textures[%u].sample_count;\n",
-                    tex->def.index, tex->texture_index);
+      ir_nir_printf(e, "s%u[0] = resources->textures[%s].sample_count;\n",
+                    tex->def.index, "texture_index");
    }
 }
 
 static void
-ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
+ir_nir_emit_texture_buffer(struct ir_nir_emitter *e, nir_tex_instr *tex)
 {
+   bool fetch = tex->op == nir_texop_txf;
+   for (unsigned i = tex->num_srcs; i-- > 0;) {
+      if (tex->src[i].src_type == nir_tex_src_lod &&
+          tex->src[i].src.ssa->bit_size == 32 &&
+          tex->src[i].src.ssa->num_components == 1 &&
+          nir_src_is_const(tex->src[i].src) && nir_src_as_uint(tex->src[i].src) == 0)
+         nir_tex_instr_remove_src(tex, i);
+   }
+   if ((!fetch && tex->op != nir_texop_txs) || tex->is_array || tex->is_shadow ||
+       tex->is_sparse || tex->embedded_sampler || tex->texture_index >= IR_MAX_SAMPLERS ||
+       tex->def.bit_size != 32 || tex->def.num_components != (fetch ? 4 : 1) ||
+       (tex->dest_type != nir_type_int32 && tex->dest_type != nir_type_uint32 &&
+        (!fetch || tex->dest_type != nir_type_float32)) ||
+       tex->num_srcs != (fetch ? 1 : 0) ||
+       (fetch && (tex->coord_components != 1 || tex->src[0].src_type != nir_tex_src_coord ||
+                  tex->src[0].src.ssa->bit_size != 32 ||
+                  tex->src[0].src.ssa->num_components != 1))) {
+      ir_nir_fail(e, "unsupported buffer texture operation %u", tex->op);
+      return;
+   }
+   e->resources.textures |= e->texture_mask;
+   if (fetch) {
+      char coord[160];
+      ir_nir_source(coord, sizeof(coord), tex->src[0].src, 0, 'i');
+      ir_nir_printf(e, "{ float4 texel = ir_texel_fetch_2d(resources->textures[%s], "
+                       "%s, 0, 0, 0);\n", "texture_index", coord);
+      for (unsigned c = 0; c < 4; c++)
+         ir_nir_printf(e, "s%u[%u] = __float_as_uint(texel.%c);\n",
+                       tex->def.index, c, "xyzw"[c]);
+      ir_nir_printf(e, "}\n");
+   } else {
+      ir_nir_printf(e, "s%u[0] = resources->textures[%s].levels[0].width;\n",
+                    tex->def.index, "texture_index");
+   }
+}
+
+static void
+ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
+{
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
+      ir_nir_emit_texture_buffer(e, tex);
+      return;
+   }
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_MS) {
       ir_nir_emit_texture_ms(e, tex);
       return;
    }
-   bool implicit = tex->op == nir_texop_tex || tex->op == nir_texop_txb;
+   bool gather = tex->op == nir_texop_tg4;
+   bool lod_query = tex->op == nir_texop_lod;
+   bool levels_query = tex->op == nir_texop_query_levels;
+   bool implicit = e->nir->info.stage == MESA_SHADER_FRAGMENT &&
+                   (tex->op == nir_texop_tex || tex->op == nir_texop_txb || lod_query);
    bool fetch = tex->op == nir_texop_txf;
    bool size_query = tex->op == nir_texop_txs;
-   bool sampler = !fetch && !size_query;
+   bool sampler = !fetch && !size_query && !levels_query;
+   bool has_coord = !size_query && !levels_query;
    unsigned dimension = tex->sampler_dim == GLSL_SAMPLER_DIM_1D ? 1 :
                         tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? 3 : 2;
    bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
-   unsigned coordinates = cube ? 3 : dimension + tex->is_array;
-   if (e->nir->info.stage != MESA_SHADER_FRAGMENT ||
-       (!implicit && tex->op != nir_texop_txl && tex->op != nir_texop_txd &&
-        !fetch && !size_query) ||
+   unsigned coordinates = (cube ? 3 : dimension) + (tex->is_array && !lod_query);
+   if ((tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
+        tex->op != nir_texop_txl && tex->op != nir_texop_txd &&
+        !fetch && !size_query && !gather && !lod_query && !levels_query) ||
        (tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
         tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
         tex->sampler_dim != GLSL_SAMPLER_DIM_3D &&
         tex->sampler_dim != GLSL_SAMPLER_DIM_RECT && !cube) ||
        (cube && fetch) ||
-       (tex->is_array && tex->sampler_dim != GLSL_SAMPLER_DIM_2D) ||
+       (gather && dimension != 2) ||
+       (gather && tex->is_gather_implicit_lod) ||
+       (lod_query && (e->nir->info.stage != MESA_SHADER_FRAGMENT ||
+                      tex->sampler_dim == GLSL_SAMPLER_DIM_RECT)) ||
+       (tex->is_array && tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+        tex->sampler_dim != GLSL_SAMPLER_DIM_1D && !cube) ||
        (tex->sampler_dim == GLSL_SAMPLER_DIM_RECT &&
-        (tex->op == nir_texop_txb || tex->op == nir_texop_txl ||
-         tex->op == nir_texop_txf || tex->op == nir_texop_txs)) ||
-       (tex->is_shadow && (!sampler || dimension == 3)) || tex->is_sparse || tex->embedded_sampler ||
-       tex->dest_type != (size_query ? nir_type_int32 : nir_type_float32) ||
-       tex->def.num_components != (size_query ? (cube ? 2 : coordinates) :
+        (tex->op == nir_texop_txb || tex->op == nir_texop_txl || levels_query)) ||
+       (tex->is_shadow && has_coord && !lod_query && (!sampler || dimension == 3)) || tex->is_sparse || tex->embedded_sampler ||
+       ((size_query || levels_query) ? tex->dest_type != nir_type_int32 :
+        lod_query ? tex->dest_type != nir_type_float32 :
+        tex->dest_type != nir_type_float32 && tex->dest_type != nir_type_int32 &&
+        tex->dest_type != nir_type_uint32) ||
+       tex->def.num_components != (size_query ? dimension + tex->is_array :
+                                  levels_query ? 1 : lod_query ? 2 : gather ? 4 :
                                   tex->is_shadow && tex->is_new_style_shadow ? 1 : 4) ||
-       tex->def.bit_size != 32 || (!size_query && tex->coord_components != coordinates) ||
+       tex->def.bit_size != 32 || (has_coord && tex->coord_components != coordinates) ||
        tex->texture_index >= IR_MAX_SAMPLERS ||
        (sampler && tex->sampler_index >= IR_MAX_SAMPLERS)) {
       ir_nir_fail(e, "unsupported texture operation %u", tex->op);
       return;
    }
 
-   int coord = -1, lod = -1, dx = -1, dy = -1, comparator = -1;
+   int coord = -1, lod = -1, dx = -1, dy = -1, comparator = -1, offset = -1;
+   if (nir_tex_instr_has_explicit_tg4_offsets(tex)) {
+      ir_nir_fail(e, "four-offset gather was not lowered");
+      return;
+   }
    for (unsigned i = 0; i < tex->num_srcs; i++) {
       int *index = NULL;
       unsigned components = 1;
       switch (tex->src[i].src_type) {
       case nir_tex_src_coord:
-         if (!size_query)
+         if (has_coord)
             index = &coord;
          components = coordinates;
          break;
       case nir_tex_src_comparator:
-         if (tex->is_shadow)
+         if (tex->is_shadow && !lod_query)
             index = &comparator;
+         break;
+      case nir_tex_src_offset:
+         if (has_coord && !cube && !lod_query)
+            index = &offset;
+         components = dimension;
          break;
       case nir_tex_src_bias:
          if (tex->op == nir_texop_txb)
             index = &lod;
          break;
       case nir_tex_src_lod:
-         if (tex->op == nir_texop_txl || fetch || size_query)
+         if (tex->op == nir_texop_txl || fetch || size_query || levels_query)
             index = &lod;
          break;
       case nir_tex_src_ddx:
@@ -716,51 +807,83 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
       }
       *index = i;
    }
-   if ((tex->is_shadow && comparator < 0) || (!size_query && coord < 0) ||
-       ((tex->op == nir_texop_txb || tex->op == nir_texop_txl || fetch || size_query) &&
-        lod < 0) ||
+   if ((tex->is_shadow && has_coord && !lod_query && comparator < 0) || (has_coord && coord < 0) ||
+       ((tex->op == nir_texop_txb || tex->op == nir_texop_txl || fetch ||
+         (size_query && tex->sampler_dim != GLSL_SAMPLER_DIM_RECT)) && lod < 0) ||
        (tex->op == nir_texop_txd && (dx < 0 || dy < 0))) {
       ir_nir_fail(e, "missing texture source");
       return;
    }
 
-   e->resources.textures |= 1u << tex->texture_index;
+   if (lod_query) {
+      if (tex->instr.block->divergent) {
+         ir_nir_fail(e, "LOD query with divergent control flow needs quad reconvergence");
+         return;
+      }
+      e->resources.needs_quads = true;
+   }
+   e->resources.textures |= e->texture_mask;
+   if (sampler && !gather)
+      e->resources.filtered_samplers |= e->sampler_mask;
+   if (levels_query) {
+      ir_nir_printf(e, "s%u[0] = resources->textures[texture_index].last_level + 1u;\n",
+                    tex->def.index);
+      return;
+   }
+   char offsets[3][160] = {"0", "0", "0"};
+   if (offset >= 0)
+      for (unsigned c = 0; c < dimension; c++)
+         ir_nir_source(offsets[c], sizeof(offsets[c]), tex->src[offset].src, c, 'i');
+   char taps[4][360];
+   if (gather) {
+      static const unsigned tap_x[4] = {0, 1, 1, 0};
+      static const unsigned tap_y[4] = {1, 1, 0, 0};
+      for (unsigned c = 0; c < 4; c++) {
+         snprintf(taps[c], sizeof(taps[c]), "make_int2((%s) + %u, (%s) + %u)",
+                  offsets[0], tap_x[c], offsets[1], tap_y[c]);
+      }
+   }
    if (size_query) {
-      char level[160];
-      ir_nir_source(level, sizeof(level), tex->src[lod].src, 0, 'i');
+      char level[160] = "0";
+      if (lod >= 0)
+         ir_nir_source(level, sizeof(level), tex->src[lod].src, 0, 'i');
       ir_nir_printf(e, "{ int lod = %s; const ir_texture &texture = "
-                       "resources->textures[%u];\n", level, tex->texture_index);
+                       "resources->textures[%s];\n", level, "texture_index");
       for (unsigned c = 0; c < dimension; c++)
          ir_nir_printf(e, "s%u[%u] = lod >= 0 && (unsigned)lod <= texture.last_level ? "
                           "texture.levels[lod].%s : 0u;\n",
                        tex->def.index, c, c == 0 ? "width" : c == 1 ? "height" : "depth");
       if (tex->is_array)
-         ir_nir_printf(e, "s%u[%u] = texture.layers;\n", tex->def.index, dimension);
+         ir_nir_printf(e, "s%u[%u] = texture.layers%s;\n", tex->def.index, dimension,
+                       cube ? " / 6" : "");
       ir_nir_printf(e, "}\n");
       return;
    }
 
    if (cube) {
       char position[3][160], level[160] = "0.0f", reference[160] = "0.0f";
+      char array_layer[160] = "0.0f";
+      if (tex->is_array && !lod_query)
+         ir_nir_source(array_layer, sizeof(array_layer), tex->src[coord].src, 3, 'f');
       for (unsigned c = 0; c < 3; c++)
          ir_nir_source(position[c], sizeof(position[c]), tex->src[coord].src, c, 'f');
       if (lod >= 0)
          ir_nir_source(level, sizeof(level), tex->src[lod].src, 0, 'f');
       if (comparator >= 0)
          ir_nir_source(reference, sizeof(reference), tex->src[comparator].src, 0, 'f');
-      e->resources.samplers |= 1u << tex->sampler_index;
-      e->resources.cube_samplers |= 1u << tex->sampler_index;
+      e->resources.samplers |= e->sampler_mask;
+      e->resources.cube_samplers |= e->sampler_mask;
       if (implicit)
-         e->resources.implicit_samplers |= 1u << tex->sampler_index;
+         e->resources.implicit_samplers |= e->sampler_mask;
       ir_nir_printf(e, "{ float3 direction = make_float3(%s, %s, %s);\n"
                        "unsigned face = ir_cube_face(direction);\n"
                        "float2 uv = ir_cube_project(direction, face);\n"
                        "float lod = %s;\n", position[0], position[1], position[2], level);
       if (implicit) {
          ir_nir_printf(e,
-            "if (resources->needs_texture_gradients & (1u << %u)) {\n"
+            "if (%s || (resources->needs_texture_gradients & (1u << %s))) {\n"
             "unsigned lane = threadIdx.x & 63u;\n"
-            "float3 dx, dy;\n", tex->sampler_index);
+            "float3 dx, dy;\n", lod_query ? "true" : "false", "sampler_index");
          for (unsigned c = 0; c < 3; c++) {
             char v = "xyz"[c];
             ir_nir_printf(e,
@@ -769,25 +892,42 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
                "dx.%c = (lane & 1u) ? v - x : x - v; "
                "dy.%c = (lane & 16u) ? v - y : y - v; }\n", v, v, v);
          }
-         ir_nir_printf(e, "lod += ir_cube_lod(resources->textures[%u], "
-                          "resources->samplers[%u], direction, dx, dy, face); }\n",
-                       tex->texture_index, tex->sampler_index);
+         ir_nir_printf(e, "lod += ir_cube_lod(resources->textures[%s], "
+                          "resources->samplers[%s], direction, dx, dy, face); }\n",
+                       "texture_index", "sampler_index");
       } else if (tex->op == nir_texop_txd) {
          char gradient[6][160];
          for (unsigned c = 0; c < 3; c++) {
             ir_nir_source(gradient[c], sizeof(gradient[c]), tex->src[dx].src, c, 'f');
             ir_nir_source(gradient[c + 3], sizeof(gradient[c + 3]), tex->src[dy].src, c, 'f');
          }
-         ir_nir_printf(e, "lod = ir_cube_lod(resources->textures[%u], "
-                          "resources->samplers[%u], direction, "
+         ir_nir_printf(e, "lod = ir_cube_lod(resources->textures[%s], "
+                          "resources->samplers[%s], direction, "
                           "make_float3(%s, %s, %s), make_float3(%s, %s, %s), face);\n",
-                       tex->texture_index, tex->sampler_index,
+                       "texture_index", "sampler_index",
                        gradient[0], gradient[1], gradient[2],
                        gradient[3], gradient[4], gradient[5]);
       }
-      ir_nir_printf(e, "float4 texel = ir_sample_2d(resources, %u, %u, uv.x, uv.y, "
+      if (tex->is_array && !lod_query)
+         ir_nir_printf(e, "face += 6 * (unsigned)fminf(fmaxf(floorf(%s + 0.5f), 0.f), "
+                          "(float)(resources->textures[%s].layers / 6 - 1));\n",
+                       array_layer, "texture_index");
+      if (lod_query) {
+         ir_nir_printf(e, "float2 result = ir_texture_query_lod(resources->textures[texture_index], "
+                          "resources->samplers[sampler_index], lod);\n"
+                          "s%u[0] = __float_as_uint(result.x); s%u[1] = __float_as_uint(result.y); }\n",
+                       tex->def.index, tex->def.index);
+         return;
+      }
+      if (gather)
+         ir_nir_printf(e, "float4 texel = ir_texture_gather(resources, texture_index, sampler_index, "
+                          "uv.x, uv.y, (float)face, %s, %s, %s, %s, %s, %s, %s);\n",
+                       tex->is_shadow ? "true" : "false", reference, e->generic ? "ins.imm[3]" : ir_generic_number(tex->component),
+                       taps[0], taps[1], taps[2], taps[3]);
+      else
+         ir_nir_printf(e, "float4 texel = ir_sample_2d(resources, %s, %s, uv.x, uv.y, "
                        "(float)face, lod, %s, %s, %s);\n",
-                    tex->texture_index, tex->sampler_index,
+                    "texture_index", "sampler_index",
                     tex->is_shadow ? "true" : "false",
                     tex->is_shadow && tex->is_new_style_shadow ? "true" : "false", reference);
       for (unsigned c = 0; c < tex->def.num_components; c++)
@@ -807,8 +947,10 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
          ir_nir_source(layer, sizeof(layer), tex->src[coord].src,
                        dimension == 3 ? 2 : dimension, 'i');
       ir_nir_source(level, sizeof(level), tex->src[lod].src, 0, 'i');
-      ir_nir_printf(e, "{ float4 texel = ir_texel_fetch_2d(resources->textures[%u], "
-                       "%s, %s, %s, %s);\n", tex->texture_index, s, t, layer, level);
+      ir_nir_printf(e, "{ float4 texel = ir_texel_fetch_2d(resources->textures[%s], "
+                       "(%s) + (%s), (%s) + (%s), (%s) + (%s), %s);\n",
+                    "texture_index", s, offsets[0], t, offsets[1], layer,
+                    dimension == 3 ? offsets[2] : "0", level);
       for (unsigned c = 0; c < 4; c++)
          ir_nir_printf(e, "s%u[%u] = __float_as_uint(texel.%c);\n",
                        tex->def.index, c, "xyzw"[c]);
@@ -818,20 +960,20 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
    ir_nir_source(s, sizeof(s), tex->src[coord].src, 0, 'f');
    if (dimension >= 2)
       ir_nir_source(t, sizeof(t), tex->src[coord].src, 1, 'f');
-   if (tex->is_array || dimension == 3)
+   if ((tex->is_array && !lod_query) || dimension == 3)
       ir_nir_source(layer, sizeof(layer), tex->src[coord].src,
                     dimension == 3 ? 2 : dimension, 'f');
    if (lod >= 0)
       ir_nir_source(level, sizeof(level), tex->src[lod].src, 0, 'f');
-   e->resources.samplers |= 1u << tex->sampler_index;
+   e->resources.samplers |= e->sampler_mask;
    if (dimension == 3)
-      e->resources.volume_samplers |= 1u << tex->sampler_index;
+      e->resources.volume_samplers |= e->sampler_mask;
    if (implicit)
-      e->resources.implicit_samplers |= 1u << tex->sampler_index;
+      e->resources.implicit_samplers |= e->sampler_mask;
    ir_nir_printf(e, "{ float s = %s, t = %s, r = %s, lod = %s;\n", s, t, layer, level);
    if (implicit) {
       ir_nir_printf(e,
-         "if (resources->needs_texture_gradients & (1u << %u)) {\n"
+         "if (%s || (resources->needs_texture_gradients & (1u << %s))) {\n"
          "unsigned base = (threadIdx.x & 63u) & ~17u;\n"
          "float s0 = __shfl(s, base, 64), t0 = __shfl(t, base, 64);\n"
          "float dsdx = __shfl(s, base | 1u, 64) - s0;\n"
@@ -841,8 +983,8 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
          "float r0 = __shfl(r, base, 64);\n"
          "float drdx = __shfl(r, base | 1u, 64) - r0;\n"
          "float drdy = __shfl(r, base | 16u, 64) - r0;\n"
-         "lod += ir_texture_lod(resources->textures[%u], resources->samplers[%u], dsdx, dtdx, dsdy, dtdy, drdx, drdy);\n"
-         "}\n", tex->sampler_index, tex->texture_index, tex->sampler_index);
+         "lod += ir_texture_lod(resources->textures[%s], resources->samplers[%s], dsdx, dtdx, dsdy, dtdy, drdx, drdy);\n"
+         "}\n", lod_query ? "true" : "false", "sampler_index", "texture_index", "sampler_index");
    } else if (tex->op == nir_texop_txd) {
       char gradient[6][160] = {"0.0f", "0.0f", "0.0f", "0.0f", "0.0f", "0.0f"};
       ir_nir_source(gradient[0], sizeof(gradient[0]), tex->src[dx].src, 0, 'f');
@@ -855,21 +997,126 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
          ir_nir_source(gradient[4], sizeof(gradient[4]), tex->src[dx].src, 2, 'f');
          ir_nir_source(gradient[5], sizeof(gradient[5]), tex->src[dy].src, 2, 'f');
       }
-      ir_nir_printf(e, "lod = ir_texture_lod(resources->textures[%u], resources->samplers[%u], %s, %s, %s, %s, %s, %s);\n",
-                    tex->texture_index, tex->sampler_index, gradient[0], gradient[1],
+      ir_nir_printf(e, "lod = ir_texture_lod(resources->textures[%s], resources->samplers[%s], %s, %s, %s, %s, %s, %s);\n",
+                    "texture_index", "sampler_index", gradient[0], gradient[1],
                     gradient[2], gradient[3], gradient[4], gradient[5]);
    }
    char reference[160] = "0.0f";
    if (comparator >= 0)
       ir_nir_source(reference, sizeof(reference), tex->src[comparator].src, 0, 'f');
-   ir_nir_printf(e, "float4 texel = ir_sample_2d(resources, %u, %u, s, t, %s, lod, %s, %s, %s);\n",
-                 tex->texture_index, tex->sampler_index, layer,
+   if (lod_query) {
+      ir_nir_printf(e, "float2 result = ir_texture_query_lod(resources->textures[texture_index], "
+                       "resources->samplers[sampler_index], lod);\n"
+                       "s%u[0] = __float_as_uint(result.x); s%u[1] = __float_as_uint(result.y); }\n",
+                    tex->def.index, tex->def.index);
+      return;
+   }
+   if (gather)
+      ir_nir_printf(e, "float4 texel = ir_texture_gather(resources, texture_index, sampler_index, "
+                       "s, t, r, %s, %s, %s, %s, %s, %s, %s);\n",
+                    tex->is_shadow ? "true" : "false", reference, e->generic ? "ins.imm[3]" : ir_generic_number(tex->component),
+                    taps[0], taps[1], taps[2], taps[3]);
+   else
+      ir_nir_printf(e, "float4 texel = ir_sample_2d(resources, %s, %s, s, t, %s, lod, %s, %s, %s, %s, %s, %s);\n",
+                 "texture_index", "sampler_index", layer,
                  tex->is_shadow ? "true" : "false",
                  tex->is_shadow && tex->is_new_style_shadow ? "true" : "false",
-                 reference);
+                 reference, offsets[0], offsets[1], offsets[2]);
    for (unsigned c = 0; c < tex->def.num_components; c++)
       ir_nir_printf(e, "s%u[%u] = __float_as_uint(texel.%c);\n",
                     tex->def.index, c, "xyzw"[c]);
+   ir_nir_printf(e, "}\n");
+}
+
+static void
+ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
+{
+   char texture_offset[160] = "0u", sampler_offset[160] = "0u";
+   unsigned texture_upper = 0, sampler_upper = 0;
+   bool texture_dynamic = false, sampler_dynamic = false;
+   bool sampler = nir_tex_instr_need_sampler(tex);
+   struct ir_generic_descriptors descriptors = {0};
+   for (unsigned i = tex->num_srcs; i-- > 0;) {
+      nir_tex_src *src = &tex->src[i];
+      bool texture = src->src_type == nir_tex_src_texture_offset;
+      if (!texture && src->src_type != nir_tex_src_sampler_offset)
+         continue;
+      /* gl_nir_lower_samplers may retain a sampler offset on textureSize;
+       * ignore it just as the constant sampler_index is ignored for queries.
+       */
+      if (!texture && !sampler) {
+         nir_tex_instr_remove_src(tex, i);
+         continue;
+      }
+      if (src->src.ssa->bit_size != 32 || src->src.ssa->num_components != 1 ||
+          (texture ? texture_dynamic : sampler_dynamic)) {
+         ir_nir_fail(e, "invalid dynamic texture descriptor source");
+         return;
+      }
+      /* Runtime-uniform GLSL indices may originate in vertex attributes,
+       * which Mesa conservatively marks divergent. Explicit-LOD VS sampling
+       * uses the existing bounded per-lane descriptor table without shuffles;
+       * uniformity is only required for paths with quad-sensitive sampling.
+       */
+      bool uniform = !nir_src_is_divergent(&src->src);
+      if (e->nir->info.stage == MESA_SHADER_TESS_CTRL ||
+          e->nir->info.stage == MESA_SHADER_TESS_EVAL) {
+         struct hash_entry *proof = e->uniform_descriptors ?
+            _mesa_hash_table_search(e->uniform_descriptors, tex) : NULL;
+         struct ir_generic_descriptors *saved = proof ? proof->data : NULL;
+         uniform = saved && (texture ? saved->texture : saved->sampler) == src->src.ssa;
+      }
+      bool independent_vs = e->nir->info.stage == MESA_SHADER_VERTEX &&
+                            !nir_tex_instr_has_implicit_derivative(tex);
+      if (!uniform && !independent_vs) {
+         ir_nir_fail(e, "non-uniform texture descriptor indexing unsupported");
+         return;
+      }
+      unsigned upper = nir_unsigned_upper_bound(e->nir, e->descriptor_ranges,
+                                                 nir_get_scalar(src->src.ssa, 0));
+      unsigned base = texture ? tex->texture_index : tex->sampler_index;
+      if (base >= IR_MAX_SAMPLERS || upper >= IR_MAX_SAMPLERS - base) {
+         ir_nir_fail(e, "dynamic texture descriptor range exceeds %u slots", IR_MAX_SAMPLERS);
+         return;
+      }
+      if (texture) descriptors.texture = src->src.ssa;
+      else descriptors.sampler = src->src.ssa;
+      ir_nir_source(texture ? texture_offset : sampler_offset, 160,
+                    src->src, 0, 'u');
+      if (texture) {
+         texture_dynamic = true;
+         texture_upper = upper;
+      } else {
+         sampler_dynamic = true;
+         sampler_upper = upper;
+      }
+      nir_tex_instr_remove_src(tex, i);
+   }
+   if ((descriptors.texture || descriptors.sampler) && e->generic_output) {
+      struct ir_generic_descriptors *saved = ralloc(e->nir, struct ir_generic_descriptors);
+      if (!saved) { ir_nir_fail(e, "generic descriptor metadata allocation failed"); return; }
+      *saved = descriptors;
+      if (!_mesa_hash_table_insert(e->generic_descriptors, tex, saved)) {
+         ir_nir_fail(e, "generic descriptor metadata insertion failed");
+         return;
+      }
+   }
+   if (tex->texture_index >= IR_MAX_SAMPLERS ||
+       (sampler && tex->sampler_index >= IR_MAX_SAMPLERS)) {
+      ir_nir_fail(e, "texture descriptor index exceeds backend limit");
+      return;
+   }
+   e->texture_mask = BITFIELD_RANGE(tex->texture_index, texture_upper + 1);
+   e->sampler_mask = sampler ? BITFIELD_RANGE(tex->sampler_index, sampler_upper + 1) : 0;
+   ir_nir_printf(e, "{ unsigned texture_index = %uu + (%s); "
+                    "unsigned sampler_index = %uu + (%s);\n",
+                 tex->texture_index, texture_offset, tex->sampler_index, sampler_offset);
+   if (e->nir->info.stage == MESA_SHADER_FRAGMENT &&
+       (tex->op == nir_texop_tex || tex->op == nir_texop_txb) &&
+       (tex->instr.block->divergent ||
+        (e->post_halt_implicit && _mesa_set_search(e->post_halt_implicit, tex))))
+      e->resources.divergent_implicit_samplers |= e->sampler_mask;
+   ir_nir_emit_texture_static(e, tex);
    ir_nir_printf(e, "}\n");
 }
 
@@ -1040,6 +1287,8 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
                 ir_nir_io_size, 0);
    nir_lower_uniforms_to_ubo(e.nir, false, false);
    const nir_lower_tex_options tex_options = {
+      .lower_tg4_offsets = true,
+      .lower_invalid_implicit_lod = true,
       .lower_txp = (1 << GLSL_SAMPLER_DIM_1D) | (1 << GLSL_SAMPLER_DIM_2D) |
                    (1 << GLSL_SAMPLER_DIM_3D) |
                    (1 << GLSL_SAMPLER_DIM_RECT),
@@ -1073,11 +1322,13 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
    }
    e.derivatives = derivatives;
    e.resources.needs_quads |= derivatives;
-   e.resources.has_control_flow = control_flow;
    if (derivatives && control_flow) {
       ir_nir_fail(&e, "derivatives with shader control flow need quad-uniform analysis");
       goto done;
    }
+   e.descriptor_ranges = _mesa_pointer_hash_table_create(e.nir);
+   e.post_halt_implicit = _mesa_pointer_set_create(e.nir);
+   nir_divergence_analysis(e.nir);
    nir_index_ssa_defs(impl);
    nir_index_blocks(impl);
    ir_nir_printf(&e,

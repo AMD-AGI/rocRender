@@ -3,6 +3,13 @@
 
 #define IR_MAX_SAMPLERS 16
 #define IR_MAX_TEXTURE_LEVELS 16
+#define IR_MAX_CONST_BUFFERS 16
+
+/* buffers stays first to preserve the device function's pointer-table ABI. */
+struct ir_ubo_table {
+   const unsigned char *buffers[IR_MAX_CONST_BUFFERS];
+   unsigned sizes[IR_MAX_CONST_BUFFERS];
+};
 
 enum ir_wrap_mode {
    IR_WRAP_REPEAT,
@@ -10,6 +17,7 @@ enum ir_wrap_mode {
    IR_WRAP_EDGE,
    IR_WRAP_BORDER,
    IR_WRAP_MIRROR,
+   IR_WRAP_MIRROR_EDGE,
 };
 
 enum ir_mip_filter {
@@ -23,53 +31,90 @@ enum ir_texture_format {
    IR_TEXTURE_BGRA8,
    IR_TEXTURE_RGBX8,
    IR_TEXTURE_BGRX8,
-   IR_TEXTURE_R8,
    IR_TEXTURE_B5G6R5,
    IR_TEXTURE_B4G4R4A4,
    IR_TEXTURE_B5G5R5A1,
-   IR_TEXTURE_R16F,
-   IR_TEXTURE_RG16F,
-   IR_TEXTURE_RGBA16F,
-   IR_TEXTURE_R32F,
-   IR_TEXTURE_RG32F,
-   IR_TEXTURE_RGBA32F,
    IR_TEXTURE_Z16,
    IR_TEXTURE_Z24,
    IR_TEXTURE_Z32F,
 };
 
+/* Plain color, texture and image formats share width/count/type metadata
+ * derived from util_format_description; no per-format device catalog. */
+#define IR_TEXTURE_BUFFER 0x10000u
+#define IR_TEXTURE_BUFFER_UINT 0x1000u
+#define IR_TEXTURE_BUFFER_SINT 0x2000u
+#define IR_TEXTURE_BUFFER_FLOAT 0x3000u
+#define IR_TEXTURE_BUFFER_SNORM 0x4000u
+#define IR_TEXTURE_BUFFER_TYPE 0x7000u
+
+/* Packed formats use the same identifiers for sampling and color storage. */
+#define IR_FORMAT_R11G11B10F 0x40000u
+#define IR_FORMAT_RGB9E5 0x40001u
+#define IR_FORMAT_RGB10A2 0x40002u
+#define IR_FORMAT_RGB10A2UI 0x40003u
+
+/* Stencil views retain the packed resource stride and select one byte. */
+#define IR_TEXTURE_STENCIL 0x80000u
+#define IR_TEXTURE_STENCIL_OFFSET 7u
+
+#define IR_TEXTURE_IS_INTEGER(format) \
+   (((format) & IR_TEXTURE_STENCIL) || (format) == IR_FORMAT_RGB10A2UI || (((format) & IR_TEXTURE_BUFFER) && \
+    (((format) & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_UINT || \
+     ((format) & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_SINT)))
+
 /* Shared verbatim by the host and runtime-compiled HIP source. */
 struct ir_texture_level {
    unsigned long long address;
-   unsigned width, height, stride, layer_stride, depth;
+   unsigned width, height, stride, depth;
+   unsigned long long layer_stride;
 };
 
 struct ir_texture {
    struct ir_texture_level levels[IR_MAX_TEXTURE_LEVELS];
    unsigned last_level, layers, dimension, sample_count;
-   unsigned format, bytes;
+   unsigned format, bytes, cube, srgb;
    unsigned swizzle[4];
 };
 
 struct ir_sampler {
    unsigned wrap_s, wrap_t, wrap_r, min_linear, mag_linear, mip_filter;
-   unsigned unnormalized, compare, compare_func;
+   unsigned unnormalized, compare, compare_func, seamless_cube;
    float lod_bias, min_lod, max_lod;
    float border[4];
 };
 
+#define IR_MAX_IMAGES 16
+
+#define IR_MAX_SHADER_BUFFERS 16
+
+struct ir_shader_buffer {
+   unsigned long long address;
+   unsigned size, reserved;
+};
+
 struct ir_shader_resources {
+   struct ir_shader_buffer buffers[IR_MAX_SHADER_BUFFERS];
+   unsigned grid_base[3];
+   struct ir_shader_buffer indirect_grid;
+   struct ir_texture images[IR_MAX_IMAGES];
    struct ir_texture textures[IR_MAX_SAMPLERS];
    struct ir_sampler samplers[IR_MAX_SAMPLERS];
    unsigned needs_texture_gradients;
+   /* Immutable arena shader bytecode for the startup generic executor. */
+   unsigned long long generic_shader;
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(ir_texture_level) == 32 && sizeof(ir_texture) == 552 &&
-              sizeof(ir_sampler) == 64, "texture descriptor ABI");
+static_assert(sizeof(void *) == 8 && sizeof(ir_ubo_table) == 192,
+              "uniform table descriptor ABI");
+static_assert(sizeof(ir_texture_level) == 32 && sizeof(ir_texture) == 560 &&
+              sizeof(ir_sampler) == 68, "texture descriptor ABI");
 #else
+_Static_assert(sizeof(void *) == 8 && sizeof(struct ir_ubo_table) == 192,
+               "uniform table descriptor ABI");
 _Static_assert(sizeof(struct ir_texture_level) == 32 &&
-               sizeof(struct ir_texture) == 552 && sizeof(struct ir_sampler) == 64,
+               sizeof(struct ir_texture) == 560 && sizeof(struct ir_sampler) == 68,
                "texture descriptor ABI");
 #endif
 
