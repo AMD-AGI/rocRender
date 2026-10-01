@@ -146,11 +146,15 @@ ir_image_pointer(const ir_texture &image, int x, int y, int z, int sample)
 }
 
 static __device__ bool
-ir_image_atomic_valid(const ir_texture &image, const unsigned char *ptr)
+ir_image_atomic_valid(const ir_texture &image, const unsigned char *ptr,
+                      bool exchange)
 {
+   /* Float exchange is a bit-preserving 32-bit exchange, not float arithmetic.
+    * Other image atomic operations retain integer-only format admission. */
    return ptr && !((unsigned long long)ptr & 3u) && image.bytes == 4 &&
       (image.format == (IR_TEXTURE_BUFFER | IR_TEXTURE_BUFFER_UINT | 0x14u) ||
-       image.format == (IR_TEXTURE_BUFFER | IR_TEXTURE_BUFFER_SINT | 0x14u));
+       image.format == (IR_TEXTURE_BUFFER | IR_TEXTURE_BUFFER_SINT | 0x14u) ||
+       (exchange && image.format == (IR_TEXTURE_BUFFER | IR_TEXTURE_BUFFER_FLOAT | 0x14u)));
 }
 
 /* Snapshot through volatile bytes so coherent loads cannot be hoisted across

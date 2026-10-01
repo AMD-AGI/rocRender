@@ -526,7 +526,9 @@ ir_nir_emit_image(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          const char *fn = ir_nir_atomic_function(e, nir_intrinsic_atomic_op(in), &sign, &swap);
          if (!fn) return true;
          ir_nir_source(v[0], sizeof(v[0]), in->src[3], 0, sign ? 'i' : 'u');
-         ir_nir_printf(e, "s%u[0] = !(helper || demoted) && ir_image_atomic_valid(image, ptr) ? %s((%s*)ptr, %s", id, fn, sign ? "int" : "unsigned", v[0]);
+         ir_nir_printf(e, "s%u[0] = !(helper || demoted) && ir_image_atomic_valid(image, ptr, %s) ? %s((%s*)ptr, %s", id,
+                       nir_intrinsic_atomic_op(in) == nir_atomic_op_xchg ? "true" : "false",
+                       fn, sign ? "int" : "unsigned", v[0]);
          if (swap) {
             ir_nir_source(v[0], sizeof(v[0]), in->src[4], 0, 'u');
             ir_nir_printf(e, ", %s", v[0]);
