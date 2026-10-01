@@ -22,18 +22,30 @@ lowering requires the build-time ``mesa_clc`` and ``vtn_bindgen2`` tools. The
 example below uses existing tools on ``PATH``; their runtime dependencies must
 also be installed. Building those tools instead requires Mesa's LLVM/Clang and
 SPIR-V translator dependencies. ROCm development headers are not required.
-At runtime, HIP libraries must be discoverable by the dynamic loader, and the
-user must have access to ``/dev/kfd`` and the GPU render nodes.
+A typical distribution build needs a C/C++ compiler, Meson, Ninja, pkg-config,
+Python with Mako and PyYAML, Bison, Flex, GLVND, libdrm, Expat, zlib, zstd,
+and the development libraries for the selected X11/XCB and Wayland platforms.
+Enable LLVM and install its development package to include llvmpipe as a
+same-source CPU reference. ``-Dbuild-tests=true`` additionally enables Mesa's
+existing unit tests.
 
-Use a private prefix and GLVND vendor name to avoid replacing system Mesa::
+At runtime, HIP libraries must be discoverable by the dynamic loader, and the
+user must have access to ``/dev/kfd`` and the GPU render nodes. An installation
+containing llvmpipe also needs the LLVM shared library used by the build. Check
+``ldd`` on the installed vendor libraries and ``libgallium`` in the intended
+runtime environment; build-time tool dependencies are not runtime driver
+dependencies.
+
+Build both drivers in one private prefix with a GLVND vendor name to avoid
+replacing system Mesa. GLX and X11 support allow ordinary native EGL/GLX tests::
 
    prefix="$HOME/.local/opt/mesa-instinct"
    meson setup build-instinct --prefix="$prefix" --libdir=lib \
-     -Dgallium-drivers=instinct -Dvulkan-drivers= \
+     -Dgallium-drivers=instinct,llvmpipe -Dvulkan-drivers= \
      -Degl=enabled -Dgbm=enabled -Dglvnd=enabled \
-     -Dglvnd-vendor-name=instinct -Dglx=disabled \
-     -Dplatforms=x11,wayland -Dllvm=disabled -Dmesa-clc=system \
-     -Dgallium-rusticl=false -Dgallium-va=disabled
+     -Dglvnd-vendor-name=instinct -Dglx=dri \
+     -Dplatforms=x11,wayland -Dllvm=enabled -Dmesa-clc=system \
+     -Dgallium-rusticl=false -Dgallium-va=disabled -Dbuild-tests=true
    meson compile -C build-instinct
    meson install -C build-instinct
 
@@ -41,10 +53,19 @@ Select the installed EGL vendor for one application process::
 
    export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
    export __EGL_VENDOR_LIBRARY_FILENAMES="$prefix/share/glvnd/egl_vendor.d/50_instinct.json"
+   export __GLX_VENDOR_LIBRARY_NAME=instinct
    export LIBGL_ALWAYS_SOFTWARE=1
+   export MUJOCO_GL=egl
    export GALLIUM_DRIVER=instinct
 
-``LIBGL_ALWAYS_SOFTWARE`` selects Mesa's software-loader path; rendering still
+Use ``GALLIUM_DRIVER=llvmpipe`` for the CPU reference without changing the
+prefix, vendor, application or other environment settings. Both drivers are
+installed from the same build. No ``LD_PRELOAD``, source-tree ``PYTHONPATH`` or
+replacement OpenGL library is needed for normal application rendering.
+
+``LIBGL_ALWAYS_SOFTWARE`` selects Mesa's software-loader path, including its
+software EGL device for applications that enumerate devices; it does not force
+CPU shading when ``GALLIUM_DRIVER=instinct`` is selected. Rendering still
 executes HIP kernels on the GPU. ``HIP_VISIBLE_DEVICES`` selects the HIP device.
 The driver reuses an already loaded HIP runtime, including one loaded by
 PyTorch, rather than loading a second copy.
