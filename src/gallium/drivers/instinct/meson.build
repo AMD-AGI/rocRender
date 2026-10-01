@@ -122,7 +122,8 @@ libinstinct = static_library(
   include_directories : [inc_gallium_aux, inc_gallium, inc_include, inc_src],
   gnu_symbol_visibility : 'hidden',
   c_args : ['-DIR_COMPILER_PATH="' + join_paths(get_option('prefix'), get_option('libexecdir'), 'instinct-compiler') + '"'],
-  dependencies : [idep_nir, idep_mesautil, dep_dl],
+  dependencies : [idep_nir, idep_mesautil, idep_libpoly, dep_dl],
+  link_with : libpoly_nir,
 )
 
 driver_instinct = declare_dependency(

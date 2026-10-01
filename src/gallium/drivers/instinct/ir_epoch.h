@@ -1,5 +1,8 @@
 #ifndef IR_EPOCH_H
 #define IR_EPOCH_H
+#define IR_GS_MAX_VERTICES 256
+#define IR_GS_MAX_INVOCATIONS 32
+#define IR_GS_MAX_STREAMS 4
 
 struct ir_epoch_clear {
    unsigned x, y, width, height, bytes, depth;

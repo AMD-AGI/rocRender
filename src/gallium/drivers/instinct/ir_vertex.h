@@ -2,6 +2,8 @@
 #define IR_VERTEX_H
 
 #define IR_VERTEX_MAX_ELEMENTS 32
+#define IR_VERTEX_INPUT_SLOTS 128
+#define IR_VERTEX_HIGH_SLOTS 64
 
 enum ir_vertex_channel_type {
    IR_VERTEX_VOID,
@@ -31,8 +33,10 @@ struct ir_vertex_state {
    struct ir_vertex_element elements[IR_VERTEX_MAX_ELEMENTS];
 };
 
+struct ir_sample_info { unsigned id, mask; float x, y; };
+
 struct ir_draw_id {
-   unsigned vertex, vertex_zero_base, instance, base_vertex, base_instance;
+   unsigned vertex, vertex_zero_base, instance, base_vertex, base_instance, view_index;
 };
 
 #endif

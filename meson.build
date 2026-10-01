@@ -960,7 +960,7 @@ with_driver_using_cl = [
   with_gallium_panfrost, with_panfrost_vk,
   with_gallium_rusticl,
   with_nouveau_vk, with_imagination_vk,
-  with_kosmickrisp_vk,
+  with_kosmickrisp_vk, with_gallium_instinct,
 ].contains(true)
 
 if get_option('mesa-clc') == 'system'
@@ -979,7 +979,7 @@ with_llvm = with_llvm \
 
 with_poly = [
   with_gallium_asahi, with_asahi_vk, with_tools.contains('asahi'),
-  with_kosmickrisp_vk,
+  with_kosmickrisp_vk, with_gallium_instinct,
 ].contains(true)
 
 dep_clc = null_dep

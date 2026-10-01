@@ -1,19 +1,30 @@
 /* Emit the supported NIR subset as HIP device functions. */
 #include "ir_nir.h"
+#include "ir_generic.h"
+#include "util/u_dynarray.h"
 #include "ir_texture.h"
+#include "ir_vertex.h"
+#include "ir_raster.h"
+#include "ir_epoch.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_lower_blend.h"
+#include "poly/nir/poly_nir.h"
+#include "compiler/glsl/gl_nir.h"
+#include "pipe/p_defines.h"
 #include "compiler/glsl_types.h"
 #include "util/ralloc.h"
+#include "util/set.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 #include <inttypes.h>
-#include "util/set.h"
 
-struct ir_generic_descriptors { nir_def *texture, *sampler; };
+struct ir_generic_descriptors {
+   nir_def *texture, *sampler;
+};
 
 struct ir_nir_emitter {
    char *text;
@@ -25,6 +36,7 @@ struct ir_nir_emitter {
    struct ir_nir_resources resources;
    unsigned texture_mask, sampler_mask;
    bool generic;
+   bool generic_external_global;
    struct ir_generic_shader **generic_output;
    struct hash_table *generic_descriptors;
    struct hash_table *uniform_descriptors;
@@ -424,82 +436,593 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
    }
 }
 
+static const char *
+ir_nir_atomic_function(struct ir_nir_emitter *e, nir_atomic_op op, bool *sign, bool *swap)
+{
+   *sign = *swap = false;
+   switch (op) {
+   case nir_atomic_op_iadd: return "atomicAdd";
+   case nir_atomic_op_imin: *sign = true; return "atomicMin";
+   case nir_atomic_op_imax: *sign = true; return "atomicMax";
+   case nir_atomic_op_umin: return "atomicMin";
+   case nir_atomic_op_umax: return "atomicMax";
+   case nir_atomic_op_iand: return "atomicAnd";
+   case nir_atomic_op_ior: return "atomicOr";
+   case nir_atomic_op_ixor: return "atomicXor";
+   case nir_atomic_op_xchg: return "atomicExch";
+   case nir_atomic_op_cmpxchg: *swap = true; return "atomicCAS";
+   default: ir_nir_fail(e, "unsupported atomic operation"); return NULL;
+   }
+}
+
+static bool
+ir_nir_emit_image(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
+{
+   bool store = false, atomic = false, size = false, samples = false;
+   switch (in->intrinsic) {
+   case nir_intrinsic_image_load: break;
+   case nir_intrinsic_image_store: store = true; break;
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap: atomic = true; break;
+   case nir_intrinsic_image_size: size = true; break;
+   case nir_intrinsic_image_samples: samples = true; break;
+   default: return false;
+   }
+   /* Read-only images can be added to graphics separately. Never make image
+    * side effects observable from helper invocations or before late depth.
+    */
+   enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
+   unsigned bits = store ? in->src[3].ssa->bit_size : in->def.bit_size;
+   if ((e->nir->info.stage != MESA_SHADER_COMPUTE && e->nir->info.stage != MESA_SHADER_FRAGMENT) || bits != 32 ||
+       (!store && (in->def.num_components > 4 || (atomic && in->def.num_components != 1))) ||
+       (store && in->src[3].ssa->num_components != 4) ||
+       (dim != GLSL_SAMPLER_DIM_1D && dim != GLSL_SAMPLER_DIM_2D &&
+        dim != GLSL_SAMPLER_DIM_3D && dim != GLSL_SAMPLER_DIM_RECT &&
+        dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_CUBE &&
+        dim != GLSL_SAMPLER_DIM_MS)) {
+      ir_nir_fail(e, "images require compute stage and supported dimensions/32-bit data");
+      return true;
+   }
+   char v[4][128], index[128];
+   ir_nir_source(index, sizeof(index), in->src[0], 0, 'u');
+   e->resources.images = UINT32_MAX;
+   ir_nir_printf(e, "{ unsigned long long index = (unsigned long long)%s + %s; const ir_texture image = index < IR_MAX_IMAGES ? resources->images[index] : ir_texture{};\n", index, e->generic ? "ins.imm[0]" : ir_generic_number(nir_intrinsic_range_base(in)));
+   if (!size && !samples && !atomic && !nir_src_is_const(in->src[store ? 4 : 3])) {
+      ir_nir_fail(e, "dynamic image LOD is unsupported");
+      return true;
+   }
+   if (!size && !samples && !atomic && nir_src_as_uint(in->src[store ? 4 : 3]) != 0) {
+      ir_nir_fail(e, "nonzero image LOD is unsupported");
+      return true;
+   }
+   unsigned id = in->def.index;
+   if (size) {
+      const char *dimensions[3] = {"image.levels[0].width", "image.levels[0].height", "image.levels[0].depth"};
+      if (nir_intrinsic_image_array(in))
+         dimensions[dim == GLSL_SAMPLER_DIM_1D ? 1 : 2] = dim == GLSL_SAMPLER_DIM_CUBE ? "image.layers / 6" : "image.layers";
+      for (unsigned c = 0; c < in->def.num_components; c++)
+         ir_nir_printf(e, "s%u[%u] = %s;\n", id, c, c < 3 ? dimensions[c] : "0u");
+   } else if (samples) {
+      ir_nir_printf(e, "s%u[0] = image.sample_count;\n", id);
+   } else {
+      unsigned coords = nir_image_intrinsic_coord_components(in);
+      for (unsigned c = 0; c < 3; c++) {
+         if (c < coords)
+            ir_nir_source(v[c], sizeof(v[c]), in->src[1], c, 'i');
+         else
+            snprintf(v[c], sizeof(v[c]), "0");
+      }
+      if (dim == GLSL_SAMPLER_DIM_1D && nir_intrinsic_image_array(in)) {
+         strcpy(v[2], v[1]); strcpy(v[1], "0");
+      }
+      char sample[128] = "0";
+      if (dim == GLSL_SAMPLER_DIM_MS)
+         ir_nir_source(sample, sizeof(sample), in->src[2], 0, 'i');
+      ir_nir_printf(e, "unsigned char *ptr = ir_image_pointer(image, %s, %s, %s, %s);\n", v[0], v[1], v[2], sample);
+      if (store || atomic)
+         e->resources.writes_memory = true;
+      if (atomic) {
+         bool sign, swap;
+         const char *fn = ir_nir_atomic_function(e, nir_intrinsic_atomic_op(in), &sign, &swap);
+         if (!fn) return true;
+         ir_nir_source(v[0], sizeof(v[0]), in->src[3], 0, sign ? 'i' : 'u');
+         ir_nir_printf(e, "s%u[0] = !(helper || demoted) && ir_image_atomic_valid(image, ptr) ? %s((%s*)ptr, %s", id, fn, sign ? "int" : "unsigned", v[0]);
+         if (swap) {
+            ir_nir_source(v[0], sizeof(v[0]), in->src[4], 0, 'u');
+            ir_nir_printf(e, ", %s", v[0]);
+         }
+         ir_nir_printf(e, ") : 0u;\n");
+      } else if (store) {
+         for (unsigned c = 0; c < 4; c++)
+            ir_nir_source(v[c], sizeof(v[c]), in->src[3], c, 'f');
+         ir_nir_printf(e, "if (!(helper || demoted)) ir_image_store(image, ptr, make_float4(%s, %s, %s, %s));\n", v[0], v[1], v[2], v[3]);
+      } else {
+         ir_nir_printf(e, "float4 value = ir_image_load(image, ptr);\n");
+         for (unsigned c = 0; c < in->def.num_components; c++)
+            ir_nir_printf(e, "s%u[%u] = __float_as_uint(value.%c);\n", id, c, "xyzw"[c]);
+      }
+   }
+   ir_nir_printf(e, "}\n");
+   return true;
+}
+
 static void
 ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
 {
    const char *op = nir_intrinsic_infos[in->intrinsic].name;
    char x[128], y[128];
    unsigned id = in->def.index, n = in->def.num_components;
+   if (ir_nir_emit_image(e, in))
+      return;
+   bool shared_op = in->intrinsic == nir_intrinsic_load_shared ||
+                    in->intrinsic == nir_intrinsic_store_shared ||
+                    in->intrinsic == nir_intrinsic_shared_atomic ||
+                    in->intrinsic == nir_intrinsic_shared_atomic_swap;
+   bool buffer_op = in->intrinsic == nir_intrinsic_load_ssbo ||
+                    in->intrinsic == nir_intrinsic_store_ssbo ||
+                    in->intrinsic == nir_intrinsic_ssbo_atomic ||
+                    in->intrinsic == nir_intrinsic_ssbo_atomic_swap;
+   bool global_atomic = in->intrinsic == nir_intrinsic_global_atomic ||
+                        in->intrinsic == nir_intrinsic_global_atomic_swap;
+   if (e->nir->info.stage == MESA_SHADER_FRAGMENT &&
+       (global_atomic || in->intrinsic == nir_intrinsic_store_global)) {
+      ir_nir_fail(e, "fragment memory side effects require helper and depth ordering");
+      return;
+   }
+   if (shared_op || buffer_op || global_atomic) {
+      bool store = in->intrinsic == nir_intrinsic_store_shared ||
+                   in->intrinsic == nir_intrinsic_store_ssbo;
+      bool load = in->intrinsic == nir_intrinsic_load_shared ||
+                  in->intrinsic == nir_intrinsic_load_ssbo;
+      unsigned first = store ? 1 : 0;
+      unsigned bits = store ? in->src[0].ssa->bit_size : in->def.bit_size;
+      if (buffer_op && !load)
+         e->resources.writes_memory = true;
+      if ((shared_op && e->nir->info.stage != MESA_SHADER_COMPUTE) ||
+          (buffer_op && e->nir->info.stage != MESA_SHADER_COMPUTE &&
+           e->nir->info.stage != MESA_SHADER_FRAGMENT &&
+           e->nir->info.stage != MESA_SHADER_VERTEX) ||
+          (bits != 32 && !((load || store) && bits == 64)) ||
+          (!load && !store && n != 1) ||
+          (buffer_op && nir_intrinsic_offset_shift(in)) ||
+          (global_atomic && (in->src[0].ssa->bit_size != 64 || in->src[0].ssa->num_components != 1))) {
+         ir_nir_fail(e, "unsupported shader memory operation: %s", op);
+         return;
+      }
+      ir_nir_source(x, sizeof(x), in->src[global_atomic ? 0 : first + !shared_op], 0, 'u');
+      if (global_atomic) {
+         ir_nir_printf(e, "{ unsigned *ptr = (unsigned*)%s;\n", x);
+      } else if (shared_op) {
+         ir_nir_printf(e, "{ const ir_shader_buffer &buffer = shared; "
+                          "unsigned long long offset = (unsigned long long)%s + %s;\n",
+                       x, e->generic ? "ins.imm[1]" : ir_generic_number(nir_intrinsic_base(in)));
+      } else {
+         ir_nir_source(y, sizeof(y), in->src[first], 0, 'u');
+         e->resources.buffers = UINT32_MAX;
+         ir_nir_printf(e, "{ unsigned index = %s; "
+                          "ir_shader_buffer buffer = index < IR_MAX_SHADER_BUFFERS ? "
+                          "resources->buffers[index] : ir_shader_buffer{}; "
+                          "unsigned long long offset = (unsigned long long)%s + %s;\n", y, x, e->generic ? "ins.imm[1]" : "0u");
+      }
+      if (load) {
+         for (unsigned c = 0; c < n; c++)
+            ir_nir_printf(e, "s%u[%u] = ir_buffer_load%s(buffer, offset + %u);\n", id, c, bits == 64 ? "64" : "", (bits / 8) * c);
+      } else if (store) {
+         for (unsigned c = 0; c < in->num_components; c++) {
+            if (!(nir_intrinsic_write_mask(in) & (1u << c)))
+               continue;
+            ir_nir_source(y, sizeof(y), in->src[0], c, 'u');
+            ir_nir_printf(e, "if (!(helper || demoted)) ir_buffer_store%s(buffer, offset + %u, %s);\n", bits == 64 ? "64" : "", (bits / 8) * c, y);
+         }
+      } else {
+         bool signed_op, swap;
+         const char *fn = ir_nir_atomic_function(e, nir_intrinsic_atomic_op(in), &signed_op, &swap);
+         if (!fn) return;
+         unsigned value = shared_op || global_atomic ? 1 : 2;
+         ir_nir_source(y, sizeof(y), in->src[value], 0, signed_op ? 'i' : 'u');
+         if (!global_atomic)
+            ir_nir_printf(e, "unsigned *ptr = ir_buffer_atomic_pointer(buffer, offset); ");
+         ir_nir_printf(e, "s%u[0] = !(helper || demoted) && ptr ? %s((%s *)ptr, %s", id, fn,
+                       signed_op ? "int" : "unsigned", y);
+         if (swap) {
+            ir_nir_source(y, sizeof(y), in->src[value + 1], 0, 'u');
+            ir_nir_printf(e, ", %s", y);
+         }
+         ir_nir_printf(e, ") : 0u;\n");
+      }
+      ir_nir_printf(e, "}\n");
+      return;
+   }
+   bool global_load = in->intrinsic == nir_intrinsic_load_global ||
+                      in->intrinsic == nir_intrinsic_load_global_constant;
+   bool global_store = in->intrinsic == nir_intrinsic_store_global;
+   if (global_load || global_store) {
+      unsigned address = global_store ? 1 : 0;
+      unsigned bits = global_store ? in->src[0].ssa->bit_size : in->def.bit_size;
+      if ((nir_intrinsic_access(in) & ACCESS_VOLATILE) ||
+          (bits != 32 && bits != 64) || in->src[address].ssa->bit_size != 64 ||
+          in->src[address].ssa->num_components != 1) {
+         ir_nir_fail(e, "global memory requires scalar64 address and32/64 data");
+         return;
+      }
+      ir_nir_source(x, sizeof(x), in->src[address], 0, 'u');
+      for (unsigned c = 0; c < (global_store ? in->num_components : n); c++) {
+         if (global_store && !(nir_intrinsic_write_mask(in) & (1u << c)))
+            continue;
+         if (global_store) {
+            ir_nir_source(y, sizeof(y), in->src[0], c, 'u');
+            ir_nir_printf(e, "{ %s value = %s; __builtin_memcpy((unsigned char*)%s + %s, &value, %u); }\n",
+                          bits == 64 ? "unsigned long long" : "unsigned", y, x, e->generic ? "ins.imm[1]" : ir_generic_number(c * (bits / 8)), bits / 8);
+         } else
+            ir_nir_printf(e, "__builtin_memcpy(&s%u[%u], (const unsigned char*)%s + %s, %u);\n",
+                          id, c, x, e->generic ? "ins.imm[1]" : ir_generic_number(c * (bits / 8)), bits / 8);
+      }
+      return;
+   }
    switch (in->intrinsic) {
+   case nir_intrinsic_load_tess_param_buffer_poly:
+      ir_nir_printf(e, "s%u[0] = (unsigned long long)tess_params;\n", id);
+      return;
+   case nir_intrinsic_load_vertex_param_buffer_poly:
+      ir_nir_printf(e, "s%u[0] = (unsigned long long)vertex_params;\n", id);
+      return;
+   case nir_intrinsic_load_vs_outputs_poly:
+      ir_nir_printf(e, "s%u[0] = vertex_params->outputs;\n", id);
+      return;
+   case nir_intrinsic_load_global_invocation_id:
+      if (e->nir->info.stage == MESA_SHADER_TESS_EVAL) {
+         ir_nir_printf(e, "s%u[0] = %s;\n", id, e->generic ? "ins.imm[1] == 0 ? tess_index : 0u" : "tess_index");
+         if (!e->generic) ir_nir_printf(e, "s%u[1] = 0; s%u[2] = 0;\n", id, id);
+         return;
+      }
+      ir_nir_fail(e, "global invocation ID must be lowered outside TES");
+      return;
+   case nir_intrinsic_get_ssbo_size:
+      ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
+      e->resources.buffers = UINT32_MAX;
+      ir_nir_printf(e, "s%u[0] = %s < IR_MAX_SHADER_BUFFERS ? resources->buffers[%s].size : 0u;\n",
+                    id, x, x);
+      return;
+   case nir_intrinsic_load_local_invocation_id:
+   case nir_intrinsic_load_workgroup_id:
+   case nir_intrinsic_load_num_workgroups:
+   case nir_intrinsic_load_workgroup_size:
+   case nir_intrinsic_load_base_workgroup_id:
+      if (in->intrinsic == nir_intrinsic_load_base_workgroup_id &&
+          (e->nir->info.stage == MESA_SHADER_TESS_CTRL ||
+           e->nir->info.stage == MESA_SHADER_TESS_EVAL)) {
+         ir_nir_printf(e, "s%u[0] = %s;\n", id, e->generic ? "ins.imm[1] == 0 ? tess_patch_base : 0u" : "tess_patch_base");
+         if (!e->generic) ir_nir_printf(e, "s%u[1] = 0; s%u[2] = 0;\n", id, id);
+         return;
+      }
+      if (e->nir->info.stage == MESA_SHADER_TESS_CTRL &&
+          in->intrinsic == nir_intrinsic_load_workgroup_id) {
+         ir_nir_printf(e, "s%u[0] = %s;\n", id, e->generic ? "ins.imm[1] == 0 ? patch_id : 0u" : "patch_id");
+         if (!e->generic) ir_nir_printf(e, "s%u[1] = 0; s%u[2] = 0;\n", id, id);
+         return;
+      }
+      if ((e->nir->info.stage != MESA_SHADER_COMPUTE &&
+           e->nir->info.stage != MESA_SHADER_TESS_CTRL) ||
+          in->def.bit_size != 32 || n != 3) {
+         ir_nir_fail(e, "unsupported compute system value");
+         return;
+      }
+      for (unsigned c = 0; c < (e->generic ? 1u : 3u); c++) {
+         if (in->intrinsic == nir_intrinsic_load_base_workgroup_id)
+            ir_nir_printf(e, "s%u[%u] = resources->grid_base[%s];\n", id, c, e->generic ? "ins.imm[1]" : ir_generic_number(c));
+         else {
+            const char *value = in->intrinsic == nir_intrinsic_load_local_invocation_id ? "threadIdx" :
+               in->intrinsic == nir_intrinsic_load_workgroup_id ? "group_id" :
+               in->intrinsic == nir_intrinsic_load_num_workgroups ? "group_count" : "blockDim";
+            if (e->generic)
+               ir_nir_printf(e, "s%u[%u] = ins.imm[1] == 0 ? %s.x : ins.imm[1] == 1 ? %s.y : %s.z;\n", id, c, value, value, value);
+            else
+               ir_nir_printf(e, "s%u[%u] = %s.%c;\n", id, c, value, "xyz"[c]);
+         }
+      }
+      return;
+   case nir_intrinsic_load_local_invocation_index:
+      ir_nir_printf(e, "s%u[0] = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);\n", id);
+      return;
+   case nir_intrinsic_barrier:
+      if (e->nir->info.stage == MESA_SHADER_TESS_CTRL &&
+          (nir_intrinsic_execution_scope(in) == SCOPE_NONE ||
+           nir_intrinsic_execution_scope(in) == SCOPE_SUBGROUP)) {
+         ir_nir_printf(e, "__threadfence_block();\n");
+         if (nir_intrinsic_execution_scope(in) == SCOPE_SUBGROUP)
+            ir_nir_printf(e, "__builtin_amdgcn_wave_barrier();\n");
+         return;
+      }
+      if ((e->nir->info.stage != MESA_SHADER_COMPUTE &&
+           e->nir->info.stage != MESA_SHADER_FRAGMENT &&
+           e->nir->info.stage != MESA_SHADER_VERTEX) ||
+          (e->nir->info.stage != MESA_SHADER_COMPUTE && nir_intrinsic_execution_scope(in) != SCOPE_NONE) ||
+          (nir_intrinsic_execution_scope(in) != SCOPE_NONE &&
+           nir_intrinsic_execution_scope(in) != SCOPE_WORKGROUP)) {
+         ir_nir_fail(e, "unsupported barrier scope");
+         return;
+      }
+      if (nir_intrinsic_memory_scope(in) > SCOPE_WORKGROUP)
+         ir_nir_printf(e, "__threadfence();\n");
+      else if (nir_intrinsic_memory_scope(in) != SCOPE_NONE)
+         ir_nir_printf(e, "__threadfence_block();\n");
+      if (nir_intrinsic_execution_scope(in) != SCOPE_NONE)
+         ir_nir_printf(e, "__syncthreads();\n");
+      return;
+   default:
+      break;
+   }
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_per_vertex_input: {
+      unsigned slot = nir_intrinsic_io_semantics(in).location;
+      unsigned component = nir_intrinsic_component(in);
+      ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
+      ir_nir_source(y, sizeof(y), in->src[1], 0, 'u');
+      if (e->nir->info.stage != MESA_SHADER_GEOMETRY || in->def.bit_size != 32 ||
+          slot >= 64 || component + n > 4) {
+         ir_nir_fail(e, "unsupported geometry input");
+         return;
+      }
+      ir_nir_printf(e, "{ unsigned vertex = %s, offset = %s;\n", x, y);
+      for (unsigned c = 0; c < n; c++)
+         ir_nir_printf(e, "s%u[%u] = vertex < %s && offset < %s ? "
+                       "__float_as_uint(((const float*)inputs)["
+                       "(size_t)input_indices[vertex]*256u+4u*(%s+offset)+%s]) : 0u;\n",
+                       id, c, e->generic ? "ins.imm[2]" : ir_generic_number(e->nir->info.gs.vertices_in),
+                       e->generic ? "(64u-ins.imm[0])" : ir_generic_number(64-slot),
+                       e->generic ? "ins.imm[0]" : ir_generic_number(slot),
+                       e->generic ? "ins.imm[1]" : ir_generic_number(component+c));
+      ir_nir_printf(e, "}\n");
+      return;
+   }
+   case nir_intrinsic_emit_vertex_with_counter: {
+      if (e->nir->info.stage != MESA_SHADER_GEOMETRY || nir_intrinsic_stream_id(in) >= IR_GS_MAX_STREAMS) {
+         ir_nir_fail(e, "unsupported geometry stream");
+         return;
+      }
+      ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
+      ir_nir_source(y, sizeof(y), in->src[1], 0, 'u');
+      ir_nir_printf(e, "{ unsigned vertex = %s, strip = %s;\n", x, y);
+      ir_nir_printf(e, "if (vertex < %s) {\n", e->generic ? "ins.imm[0]" : ir_generic_number(e->nir->info.gs.vertices_out));
+      ir_nir_printf(e, "streams[vertex] = %s;\n", e->generic ? "ins.imm[1]" : ir_generic_number(nir_intrinsic_stream_id(in)));
+      ir_nir_printf(e, "for (unsigned slot = 0; slot < 64; slot++) "
+                    "emitted[vertex * 64u + slot] = outputs[slot];\n");
+      switch (e->nir->info.gs.output_primitive) {
+      case MESA_PRIM_POINTS:
+         ir_nir_printf(e, "indices[vertex*3u] = indices[vertex*3u+1] = indices[vertex*3u+2] = vertex;\n");
+         break;
+      case MESA_PRIM_LINE_STRIP:
+         ir_nir_printf(e, "if (strip >= 1) { indices[vertex*3u] = vertex-1; "
+                       "indices[vertex*3u+1] = indices[vertex*3u+2] = vertex; }\n");
+         break;
+      case MESA_PRIM_TRIANGLE_STRIP:
+         ir_nir_printf(e, "if (strip >= 2) { if (flatshade_first) { "
+                       "indices[vertex*3u] = vertex-2; "
+                       "indices[vertex*3u+1] = vertex-1+(strip&1u); "
+                       "indices[vertex*3u+2] = vertex-(strip&1u); } else { "
+                       "indices[vertex*3u] = vertex-2+(strip&1u); "
+                       "indices[vertex*3u+1] = vertex-1-(strip&1u); "
+                       "indices[vertex*3u+2] = vertex; }}\n");
+         break;
+      default: ir_nir_fail(e, "geometry topology"); return;
+      }
+      ir_nir_printf(e, "}}\n");
+      return;
+   }
+   case nir_intrinsic_end_primitive_with_counter:
+   case nir_intrinsic_set_vertex_and_primitive_count:
+      if (e->nir->info.stage != MESA_SHADER_GEOMETRY || nir_intrinsic_stream_id(in) >= IR_GS_MAX_STREAMS)
+         ir_nir_fail(e, "unsupported geometry counter");
+      return;
+   case nir_intrinsic_load_primitive_id:
+      if (e->nir->info.stage != MESA_SHADER_GEOMETRY) {
+         ir_nir_fail(e, "primitive ID outside geometry stage");
+         return;
+      }
+      ir_nir_printf(e, "s%u[0] = primitive_id;\n", id);
+      return;
+   case nir_intrinsic_load_invocation_id:
+      if (e->nir->info.stage != MESA_SHADER_GEOMETRY) {
+         ir_nir_fail(e, "invocation ID outside geometry stage");
+         return;
+      }
+      ir_nir_printf(e, "s%u[0] = invocation_id;\n", id);
+      return;
    case nir_intrinsic_load_input:
    case nir_intrinsic_load_interpolated_input:
    case nir_intrinsic_load_output: {
       unsigned slot = nir_intrinsic_io_semantics(in).location;
+      if (in->intrinsic == nir_intrinsic_load_output &&
+          nir_intrinsic_io_semantics(in).dual_source_blend_index) {
+         if (e->nir->info.stage != MESA_SHADER_FRAGMENT ||
+             (slot != FRAG_RESULT_COLOR && slot != FRAG_RESULT_DATA0)) {
+            ir_nir_fail(e, "secondary fragment output requires color location zero");
+            return;
+         }
+         slot = FRAG_RESULT_DUAL_SRC_BLEND;
+      }
       unsigned component = nir_intrinsic_component(in);
       unsigned index =
           in->intrinsic == nir_intrinsic_load_interpolated_input ? 1 : 0;
       ir_nir_source(x, sizeof(x), in->src[index], 0, 'u');
-      if (slot >= 64 || component + n > 4) {
+      /* VS-private second bank contains the high dvec2 half. Outputs and
+       * inputs of all other stages retain their existing64-slot ABI.
+       */
+      bool high = nir_intrinsic_io_semantics(in).high_dvec2;
+      if (in->def.bit_size != 32 ||
+          (high && (e->nir->info.stage != MESA_SHADER_VERTEX ||
+                    in->intrinsic != nir_intrinsic_load_input)) ||
+          slot >= 64 || component + n > 4) {
          ir_nir_fail(e, "unsupported IO location/component");
+         return;
+      }
+      if (in->intrinsic == nir_intrinsic_load_interpolated_input && !e->generic) {
+         nir_instr *parent = nir_def_instr(in->src[0].ssa);
+         if (e->nir->info.stage != MESA_SHADER_FRAGMENT ||
+             parent->type != nir_instr_type_intrinsic) {
+            ir_nir_fail(e, "interpolated input needs fragment barycentrics");
+            return;
+         }
+         nir_intrinsic_op bary = nir_instr_as_intrinsic(parent)->intrinsic;
+         bool centroid = bary == nir_intrinsic_load_barycentric_centroid;
+         if (!centroid && bary != nir_intrinsic_load_barycentric_at_sample &&
+             bary != nir_intrinsic_load_barycentric_at_offset &&
+             bary != nir_intrinsic_load_barycentric_pixel &&
+             bary != nir_intrinsic_load_barycentric_sample) {
+            ir_nir_fail(e, "unsupported interpolation barycentrics");
+            return;
+         }
+         char bx[160], by[160];
+         ir_nir_source(bx, sizeof(bx), in->src[0], 0, 'f');
+         ir_nir_source(by, sizeof(by), in->src[0], 1, 'f');
+         ir_nir_printf(e, "{ unsigned offset = %s; float4 value = offset < %u ? "
+                          "ir_fragment_explicit_input(interp, %u + offset, %s, %s, %s) : "
+                          "make_float4(0.f,0.f,0.f,0.f);\n", x, 64 - slot, slot,
+                          bx, by, centroid ? "true" : "false");
+         for (unsigned c = 0; c < n; c++)
+            ir_nir_printf(e, "s%u[%u] = __float_as_uint(((const float*)&value)[%u]);\n",
+                          id, c, component + c);
+         ir_nir_printf(e, "}\n");
          return;
       }
       ir_nir_printf(e, "{ unsigned offset = %s;\n", x);
       for (unsigned c = 0; c < n; c++)
          ir_nir_printf(e,
-                       "s%u[%u] = offset < %u ? __float_as_uint(((const "
-                       "float*)%s)[4u*(%u+offset)+%u]) : 0u;\n",
-                       id, c, 64 - slot,
+                       "s%u[%u] = offset < %s ? __float_as_uint(((const "
+                       "float*)%s)[4u*(%s+offset)+%s]) : 0u;\n",
+                       id, c, e->generic ? "(64u - ins.imm[0])" : ir_generic_number(64 - slot),
                        in->intrinsic == nir_intrinsic_load_output ? "outputs"
                                                                   : "inputs",
-                       slot, component + c);
+                       e->generic ? "ins.imm[0]" : ir_generic_number(slot + (high ? IR_VERTEX_HIGH_SLOTS : 0)),
+                       e->generic ? "ins.imm[1]" : ir_generic_number(component + c));
       ir_nir_printf(e, "}\n");
       return;
    }
    case nir_intrinsic_store_output: {
       unsigned slot = nir_intrinsic_io_semantics(in).location,
                component = nir_intrinsic_component(in);
+      /* Handle already-lowered NIR as well as Mesa's dedicated secondary
+       * slot option: indexed color zero must not overwrite primary color.
+       */
+      if (nir_intrinsic_io_semantics(in).dual_source_blend_index) {
+         if (e->nir->info.stage != MESA_SHADER_FRAGMENT ||
+             (slot != FRAG_RESULT_COLOR && slot != FRAG_RESULT_DATA0)) {
+            ir_nir_fail(e, "secondary fragment output requires color location zero");
+            return;
+         }
+         slot = FRAG_RESULT_DUAL_SRC_BLEND;
+      }
+      if (slot < 64) {
+         if (nir_src_is_const(in->src[1])) {
+            unsigned offset = nir_src_as_uint(in->src[1]);
+            if (offset < 64 - slot)
+               e->resources.output_slots |= BITFIELD64_BIT(slot + offset);
+         } else {
+            /* Dynamic semantic offsets may select any remaining slot. */
+            e->resources.output_slots |= ~BITFIELD64_MASK(slot);
+         }
+      }
       ir_nir_source(y, sizeof(y), in->src[1], 0, 'u');
-      if (slot >= 64 || component + in->num_components > 4) {
+      if (in->src[0].ssa->bit_size != 32 ||
+          slot >= 64 || component + in->num_components > 4) {
          ir_nir_fail(e, "unsupported output location/component");
          return;
       }
-      ir_nir_printf(e, "{ unsigned offset = %s; if (offset < %u) {\n",
-                    y, 64 - slot);
+      ir_nir_printf(e, "{ unsigned offset = %s; if (offset < %s) {\n",
+                    y, e->generic ? "(64u - ins.imm[0])" : ir_generic_number(64 - slot));
       for (unsigned c = 0; c < in->num_components; c++)
          if (nir_intrinsic_write_mask(in) & (1u << c)) {
             ir_nir_source(x, sizeof(x), in->src[0], c, 'f');
-            ir_nir_printf(e, "((float*)outputs)[4u*(%u+offset)+%u] = %s;\n", slot,
-                          component + c, x);
+            ir_nir_printf(e, "((float*)outputs)[4u*(%s+offset)+%s] = %s;\n",
+                          e->generic ? "ins.imm[0]" : ir_generic_number(slot),
+                          e->generic ? "ins.imm[1]" : ir_generic_number(component + c), x);
          }
       ir_nir_printf(e, "}}\n");
+      return;
+   }
+   case nir_intrinsic_load_scratch:
+   case nir_intrinsic_store_scratch: {
+      bool load = in->intrinsic == nir_intrinsic_load_scratch;
+      unsigned count = load ? n : in->num_components;
+      unsigned bits = load ? in->def.bit_size : in->src[0].ssa->bit_size;
+      if ((bits != 32 && bits != 64) || count > 4) {
+         ir_nir_fail(e, "only 32/64-bit local scratch accesses supported");
+         return;
+      }
+      ir_nir_source(y, sizeof(y), in->src[load ? 0 : 1], 0, 'u');
+      /* Test each component separately and before adding its displacement, so
+       * a wrapped or out-of-bounds index cannot access another invocation.
+       */
+      ir_nir_printf(e, "{ unsigned offset = %s;\n", y);
+      for (unsigned c = 0; c < count; c++) {
+         unsigned bytes = bits / 8, displacement = c * bytes;
+         if (displacement + bytes > e->nir->scratch_size) {
+            ir_nir_fail(e, "scratch access exceeds local allocation");
+            return;
+         }
+         if (load)
+            ir_nir_printf(e, "s%u[%u] = 0; if (!(offset & 3u) && offset <= %u) "
+                             "__builtin_memcpy(&s%u[%u], (const unsigned char*)scratch + offset + %u, %u);\n",
+                          id, c, e->nir->scratch_size - displacement - bytes,
+                          id, c, displacement, bytes);
+         else if (nir_intrinsic_write_mask(in) & (1u << c)) {
+            ir_nir_source(x, sizeof(x), in->src[0], c, 'u');
+            ir_nir_printf(e, "if (!(offset & 3u) && offset <= %u) { %s value = %s; "
+                             "__builtin_memcpy((unsigned char*)scratch + offset + %u, &value, %u); }\n",
+                          e->nir->scratch_size - displacement - bytes,
+                          bits == 64 ? "unsigned long long" : "unsigned", x,
+                          displacement, bytes);
+         }
+      }
+      ir_nir_printf(e, "}\n");
       return;
    }
    case nir_intrinsic_load_ubo:
    case nir_intrinsic_load_ubo_vec4:
       ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
       ir_nir_source(y, sizeof(y), in->src[1], 0, 'u');
-      if (in->def.bit_size != 32) {
-         ir_nir_fail(e, "only 32-bit UBO loads supported");
+      if (in->def.bit_size != 32 && in->def.bit_size != 64) {
+         ir_nir_fail(e, "only 32/64-bit UBO loads supported");
          return;
       }
-      for (unsigned c = 0; c < n; c++) {
-         if (in->intrinsic == nir_intrinsic_load_ubo)
-            ir_nir_printf(
-                e, "s%u[%u] = *(const unsigned*)(ubos[%s] + %s + %u);\n", id,
-                c, x, y, c * 4);
-         else
-            ir_nir_printf(e,
-                          "s%u[%u] = *(const unsigned*)(ubos[%s] + "
-                          "16u*(%s+%u) + %u);\n",
-                          id, c, x, y, nir_intrinsic_base(in),
-                          4 * (nir_intrinsic_component(in) + c));
-      }
+      /* Optimizations can speculate a UBO load from the untaken side of a
+       * select. Check the recorded binding length before forming its pointer.
+       * Wide arithmetic prevents vec4 scaling/component additions wrapping.
+       */
+      ir_nir_printf(e, "{ unsigned binding = %s; unsigned long long offset = %s;\n",
+                    x, e->generic ? "generic_offset" : y);
+      if (in->intrinsic == nir_intrinsic_load_ubo_vec4)
+         ir_nir_printf(e, "offset = 16ull * (offset + %s) + %s;\n",
+                       e->generic ? "ins.imm[0]" : ir_generic_number(nir_intrinsic_base(in)),
+                       e->generic ? "ins.imm[1]" : ir_generic_number((in->def.bit_size / 8) * nir_intrinsic_component(in)));
+      unsigned bytes = in->def.bit_size / 8;
+      ir_nir_printf(e, "unsigned char fallback[%u] = {}; const unsigned char *ptr;\n"
+                       "if (ubos && binding < IR_MAX_CONST_BUFFERS && ubos[binding] && "
+                       "offset + %uull <= ((const ir_ubo_table*)ubos)->sizes[binding]) "
+                       "ptr = ubos[binding] + offset; else {\n", n * bytes, n * bytes);
+      for (unsigned c = 0; c < n; c++)
+         ir_nir_printf(e, "if (ubos && binding < IR_MAX_CONST_BUFFERS && ubos[binding] && "
+                          "offset + %uull <= ((const ir_ubo_table*)ubos)->sizes[binding]) "
+                          "__builtin_memcpy(fallback + %u, ubos[binding] + offset + %u, %u);\n",
+                       (c + 1) * bytes, c * bytes, c * bytes, bytes);
+      ir_nir_printf(e, "ptr = fallback; }\n");
+      for (unsigned c = 0; c < n; c++)
+         ir_nir_printf(e, "__builtin_memcpy(&s%u[%u], ptr + %u, %u);\n",
+                       id, c, c * bytes, bytes);
+      ir_nir_printf(e, "}\n");
       return;
    case nir_intrinsic_load_vertex_id:
+      if (e->nir->info.stage == MESA_SHADER_TESS_EVAL) {
+         ir_nir_printf(e, "s%u[0] = tess_index;\n", id);
+         return;
+      }
       ir_nir_printf(e, "s%u[0] = draw_id.vertex;\n", id);
       return;
    case nir_intrinsic_load_vertex_id_zero_base:
       ir_nir_printf(e, "s%u[0] = draw_id.vertex_zero_base;\n", id);
+      return;
+   case nir_intrinsic_load_view_index:
+      ir_nir_printf(e, "s%u[0] = draw_id.view_index;\n", id);
       return;
    case nir_intrinsic_load_instance_id:
       ir_nir_printf(e, "s%u[0] = draw_id.instance;\n", id);
@@ -512,22 +1035,57 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       return;
    case nir_intrinsic_load_point_coord:
       for (unsigned c = 0; c < n; c++)
-         ir_nir_printf(e, "s%u[%u] = __float_as_uint(inputs[%u].%c);\n",
-                       id, c, VARYING_SLOT_PNTC, "xy"[c]);
+         ir_nir_printf(e, "s%u[%u] = __float_as_uint(((const float*)&inputs[%u])[%s]);\n",
+                       id, c, VARYING_SLOT_PNTC, e->generic ? "ins.imm[1]" : ir_generic_number(c));
       return;
+   case nir_intrinsic_load_sample_id:
+      e->resources.per_sample = 1;
+      ir_nir_printf(e, "s%u[0] = sample.id;\n", id);
+      return;
+   case nir_intrinsic_load_sample_pos:
+      e->resources.per_sample = 1;
+      for (unsigned c = 0; c < n; c++)
+         ir_nir_printf(e, "s%u[%u] = __float_as_uint(((const float*)&sample.x)[%s]);\n", id, c,
+                       e->generic ? "ins.imm[1]" : ir_generic_number(c));
+      return;
+   case nir_intrinsic_load_sample_mask_in:
+      ir_nir_printf(e, "s%u[0] = sample.mask;\n", id);
+      return;
+   case nir_intrinsic_load_barycentric_at_offset:
+   case nir_intrinsic_load_barycentric_at_sample:
+   case nir_intrinsic_load_barycentric_sample:
+   case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_centroid: {
+      if (e->generic) {
+         for (unsigned c = 0; c < n; c++)
+            ir_nir_printf(e, "s%u[%u] = 0u;\n", id, c);
+         return;
+      }
+      if (e->nir->info.stage != MESA_SHADER_FRAGMENT || n != 2 || in->def.bit_size != 32) {
+         ir_nir_fail(e, "unsupported fragment barycentrics");
+         return;
+      }
+      ir_nir_printf(e, "{ float2 pos = make_float2(interp ? floorf(interp->fragcoord.x)+.5f : 0.f, "
+                       "interp ? floorf(interp->fragcoord.y)+.5f : 0.f);\n");
+      if (in->intrinsic == nir_intrinsic_load_barycentric_at_offset) {
+         ir_nir_source(x, sizeof(x), in->src[0], 0, 'f');
+         ir_nir_source(y, sizeof(y), in->src[0], 1, 'f');
+         ir_nir_printf(e, "pos.x += %s; pos.y += %s;\n", x, y);
+      } else if (in->intrinsic == nir_intrinsic_load_barycentric_at_sample) {
+         ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
+         ir_nir_printf(e, "unsigned index = %s; unsigned count = interp ? interp->state->sample_count : 1u; "
+                          "float2 sample_pos = index < count ? ir_sample_position(index,count) : make_float2(.5f,.5f); "
+                          "pos.x += sample_pos.x-.5f; pos.y += sample_pos.y-.5f;\n", x);
+      } else if (in->intrinsic == nir_intrinsic_load_barycentric_sample) {
+         e->resources.per_sample = 1;
+         ir_nir_printf(e, "pos.x += sample.x-.5f; pos.y += sample.y-.5f;\n");
+      }
+      ir_nir_printf(e, "s%u[0] = __float_as_uint(pos.x); s%u[1] = __float_as_uint(pos.y); }\n", id, id);
+      return;
+   }
    case nir_intrinsic_load_front_face:
       ir_nir_printf(e, "s%u[0] = __float_as_uint(inputs[%u].x)%s;\n", id,
                     VARYING_SLOT_FACE, in->def.bit_size == 1 ? " & 1u" : "");
-      return;
-   case nir_intrinsic_load_barycentric_pixel:
-      /* The caller interpolates pixel-center inputs before invoking the
-       * shader. */
-      for (unsigned c = 0; c < n; c++)
-         ir_nir_printf(e, "s%u[%u] = 0u;\n", id, c);
-      return;
-   case nir_intrinsic_load_barycentric_centroid:
-      for (unsigned c = 0; c < n; c++)
-         ir_nir_printf(e, "s%u[%u] = 0u;\n", id, c);
       return;
    case nir_intrinsic_ddx:
    case nir_intrinsic_ddx_fine:
@@ -564,24 +1122,9 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                     in->def.bit_size == 1 ? "(helper || demoted)" :
                                            "-(unsigned)(helper || demoted)");
       return;
-   case nir_intrinsic_terminate:
-      if (!e->derivatives) {
-         ir_nir_printf(e, "if (!resources || !resources->needs_texture_gradients) "
-                          "return false;\ndemoted = true;\n");
-         return;
-      }
-      FALLTHROUGH;
    case nir_intrinsic_demote:
       ir_nir_printf(e, "demoted = true;\n");
       return;
-   case nir_intrinsic_terminate_if:
-      if (!e->derivatives) {
-         ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
-         ir_nir_printf(e, "if (%s) { if (!resources || !resources->needs_texture_gradients) "
-                          "return false; demoted = true; }\n", x);
-         return;
-      }
-      FALLTHROUGH;
    case nir_intrinsic_demote_if:
       ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
       ir_nir_printf(e, "demoted |= (%s != 0);\n", x);
@@ -1135,9 +1678,12 @@ ir_nir_emit_instruction(struct ir_nir_emitter *e, nir_instr *instr)
       break;
    case nir_instr_type_load_const: {
       nir_load_const_instr *c = nir_instr_as_load_const(instr);
-      for (unsigned i = 0; i < c->def.num_components; i++)
-         ir_nir_printf(e, "s%u[%u] = 0x%08xu;\n", c->def.index, i,
-                       c->value[i].u32);
+      for (unsigned i = 0; i < c->def.num_components; i++) {
+         if (c->def.bit_size == 64)
+            ir_nir_printf(e, "s%u[%u] = 0x%016" PRIx64 "ull;\n", c->def.index, i, c->value[i].u64);
+         else
+            ir_nir_printf(e, "s%u[%u] = 0x%08xu;\n", c->def.index, i, c->value[i].u32);
+      }
       break;
    }
    case nir_instr_type_undef: {
@@ -1151,7 +1697,7 @@ ir_nir_emit_instruction(struct ir_nir_emitter *e, nir_instr *instr)
    case nir_instr_type_jump: {
       nir_jump_instr *jump = nir_instr_as_jump(instr);
       if (jump->type != nir_jump_break && jump->type != nir_jump_continue &&
-          jump->type != nir_jump_return)
+          jump->type != nir_jump_return && jump->type != nir_jump_halt)
          ir_nir_fail(e, "unsupported NIR jump type %u", jump->type);
       break;
    }
@@ -1168,6 +1714,18 @@ ir_nir_emit_branch(struct ir_nir_emitter *e, nir_block *block,
    ir_nir_printf(e, "pred = %u; goto b%u;\n", block->index, dest->index);
 }
 
+static bool ir_tess_primitive_base(nir_builder *b, nir_intrinsic_instr *intr,
+                                   void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_primitive_id)
+      return false;
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *base = nir_channel(b, nir_load_base_workgroup_id(b, 32), 0);
+   nir_def *id = nir_iadd(b, &intr->def, base);
+   nir_def_rewrite_uses_after(&intr->def, id);
+   return true;
+}
+
 static unsigned
 ir_nir_io_size(const struct glsl_type *type, bool bindless)
 {
@@ -1175,6 +1733,12 @@ ir_nir_io_size(const struct glsl_type *type, bool bindless)
    return glsl_count_attribute_slots(type, false);
 }
 
+static struct ir_generic_shader *ir_generic_serialize(struct ir_nir_emitter *e);
+
+/* Mesa lowers normalized packing to integer arithmetic. Scalarize only the
+ * resulting pack operations and reductions, not every componentwise vector.
+ * The scalar pass preserves NIR's exact/no-contract reduction semantics.
+ */
 static bool
 ir_nir_scalarize_alu(const nir_instr *instr, const void *data)
 {
@@ -1190,6 +1754,10 @@ ir_nir_scalarize_alu(const nir_instr *instr, const void *data)
             strncmp(info->name, "bany_", 5) == 0));
 }
 
+/* Keep binary16 conversion at the scalar device primitive boundary rather
+ * than introducing 16-bit SSA storage into either backend. Everything else
+ * in unpackHalf2x16 is ordinary Mesa vector/channel/shift construction.
+ */
 static bool
 ir_nir_lower_unpack_half(nir_builder *b, nir_alu_instr *alu, void *data)
 {
@@ -1226,15 +1794,271 @@ ir_nir_lower_alu(nir_shader *nir)
    nir_opt_dce(nir);
 }
 
+/* Speculate only immutable arithmetic/input dependencies to a quad-uniform
+ * dominator. Memory reads, phis, loops and side effects are never hoisted.
+ */
+struct ir_derivative_hoist {
+   nir_block *target;
+   struct set *eligible;
+   unsigned depth;
+};
+
+static bool ir_derivative_can_hoist(nir_instr *instr, struct ir_derivative_hoist *state);
+
+static bool
+ir_derivative_check_src(nir_src *src, void *data)
+{
+   struct ir_derivative_hoist *state = data;
+   return ir_derivative_can_hoist(nir_def_instr(src->ssa), state);
+}
+
+static bool
+ir_derivative_can_hoist(nir_instr *instr, struct ir_derivative_hoist *state)
+{
+   if (nir_block_dominates(instr->block, state->target))
+      return true;
+   if (_mesa_set_search(state->eligible, instr))
+      return true;
+   if (state->depth >= 128)
+      return false;
+   state->depth++;
+   bool safe = instr->type == nir_instr_type_alu ||
+               instr->type == nir_instr_type_load_const ||
+               instr->type == nir_instr_type_undef;
+   if (instr->type == nir_instr_type_intrinsic) {
+      switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+      case nir_intrinsic_load_input:
+      case nir_intrinsic_load_frag_coord:
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_ubo_vec4:
+      case nir_intrinsic_load_interpolated_input:
+      case nir_intrinsic_load_barycentric_pixel:
+      case nir_intrinsic_load_barycentric_centroid:
+      case nir_intrinsic_load_barycentric_sample:
+         safe = true;
+         break;
+      default:
+         break;
+      }
+   }
+   bool valid = safe && nir_instr_can_speculate(instr) &&
+                nir_foreach_src(instr, ir_derivative_check_src, state);
+   state->depth--;
+   if (valid && !_mesa_set_add(state->eligible, instr))
+      return false;
+   return valid;
+}
+
+static bool
+ir_derivative_move_src(nir_src *src, void *data)
+{
+   struct ir_derivative_hoist *state = data;
+   nir_instr *instr = nir_def_instr(src->ssa);
+   if (!nir_block_dominates(instr->block, state->target)) {
+      nir_foreach_src(instr, ir_derivative_move_src, state);
+      nir_instr_move(nir_after_block_before_jump(state->target), instr);
+   }
+   return true;
+}
+
+/* Materialize implicit texture derivatives in NIR, where the same dominance
+ * and immutable-source hoisting used for explicit derivatives can keep quad
+ * peers participating before a halt. Leave sampling itself at its original
+ * control-flow position. */
+static bool
+ir_nir_explicit_gradients(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (tex->op != nir_texop_tex ||
+       (!*(bool *)data && !tex->instr.block->divergent))
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   nir_def *v = tex->src[coord].src.ssa;
+   struct ir_derivative_hoist state = {
+      .target = nir_start_block(b->impl),
+      .eligible = _mesa_pointer_set_create(NULL),
+   };
+   if (!state.eligible)
+      return false;
+   bool safe = ir_derivative_can_hoist(nir_def_instr(v), &state);
+   _mesa_set_destroy(state.eligible, NULL);
+   if (!safe)
+      return false;
+   if (tex->is_array)
+      v = nir_trim_vector(b, v, v->num_components - 1);
+   /* Cube footprints use per-row/per-column differences of the direction;
+    * ordinary textures use the top-left coarse footprint. */
+   nir_tex_instr_add_src(tex, nir_tex_src_ddx,
+      tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? nir_ddx_fine(b, v) : nir_ddx_coarse(b, v));
+   nir_tex_instr_add_src(tex, nir_tex_src_ddy,
+      tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? nir_ddy_fine(b, v) : nir_ddy_coarse(b, v));
+   tex->op = nir_texop_txd;
+   return true;
+}
+
+static bool
+ir_nir_hoist_derivatives(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_metadata_require(impl, nir_metadata_dominance);
+   nir_divergence_analysis(nir);
+   bool progress = false;
+   bool halts = false;
+   nir_foreach_block(block, impl) {
+      nir_instr *last = nir_block_last_instr(block);
+      halts |= last && last->type == nir_instr_type_jump &&
+               nir_instr_as_jump(last)->type == nir_jump_halt;
+   }
+   progress |= nir_shader_tex_pass(nir, ir_nir_explicit_gradients,
+                                    nir_metadata_control_flow, &halts);
+   /* Mesa folds constant-coordinate derivatives to zero and zero-gradient
+    * txd to txl, including samples in divergent bounded loops. */
+   progress |= nir_opt_constant_folding(nir);
+   nir_metadata_require(impl, nir_metadata_dominance);
+   nir_divergence_analysis(nir);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic ||
+             (!block->divergent && !halts))
+            continue;
+         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (op != nir_intrinsic_ddx && op != nir_intrinsic_ddy &&
+             op != nir_intrinsic_ddx_fine && op != nir_intrinsic_ddy_fine &&
+             op != nir_intrinsic_ddx_coarse && op != nir_intrinsic_ddy_coarse)
+            continue;
+         nir_block *target = block->imm_dom;
+         while (target && target->divergent)
+            target = target->imm_dom;
+         if (!target)
+            continue;
+         /* Speculation must remain within the same loop nest. */
+         nir_cf_node *block_loop = block->cf_node.parent;
+         while (block_loop && block_loop->type != nir_cf_node_loop)
+            block_loop = block_loop->parent;
+         nir_cf_node *target_loop = target->cf_node.parent;
+         while (target_loop && target_loop->type != nir_cf_node_loop)
+            target_loop = target_loop->parent;
+         if (halts) {
+            while (target && block_loop != target_loop) {
+               target = target->imm_dom;
+               target_loop = target ? target->cf_node.parent : NULL;
+               while (target_loop && target_loop->type != nir_cf_node_loop)
+                  target_loop = target_loop->parent;
+            }
+         }
+         if (!target || block_loop != target_loop)
+            continue;
+         /* A halt can remove quad peers even at a nondivergent merge. For
+          * immutable derivatives, speculate as early as the same loop allows
+          * so those peers evaluate the derivative before exiting. */
+         if (halts) {
+            while (target->imm_dom) {
+               nir_cf_node *loop = target->imm_dom->cf_node.parent;
+               while (loop && loop->type != nir_cf_node_loop)
+                  loop = loop->parent;
+               if (loop != block_loop)
+                  break;
+               target = target->imm_dom;
+            }
+         }
+         struct ir_derivative_hoist state = {
+            .target = target, .eligible = _mesa_pointer_set_create(NULL),
+         };
+         if (!state.eligible)
+            continue;
+         bool eligible = nir_foreach_src(instr, ir_derivative_check_src, &state);
+         _mesa_set_destroy(state.eligible, NULL);
+         if (!eligible)
+            continue;
+         nir_foreach_src(instr, ir_derivative_move_src, &state);
+         nir_instr_move(nir_after_block_before_jump(target), instr);
+         progress = true;
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+
+/* Polygon tessellation lowering adds backend-specific intrinsics unsupported
+ * by generic divergence analysis. Record only exact uniform descriptor sources
+ * before that lowering; changed/new sources retain conservative rejection.
+ */
+static bool
+ir_nir_capture_uniform_descriptors(struct ir_nir_emitter *e)
+{
+   e->uniform_descriptors = _mesa_pointer_hash_table_create(e->nir);
+   if (!e->uniform_descriptors)
+      return false;
+   nir_divergence_analysis(e->nir);
+   nir_foreach_function_impl(impl, e->nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            struct ir_generic_descriptors *proof = NULL;
+            for (unsigned i = 0; i < tex->num_srcs; i++) {
+               nir_tex_src *src = &tex->src[i];
+               if ((src->src_type != nir_tex_src_texture_offset &&
+                    src->src_type != nir_tex_src_sampler_offset) ||
+                   nir_src_is_divergent(&src->src))
+                  continue;
+               if (!proof) {
+                  proof = rzalloc(e->nir, struct ir_generic_descriptors);
+                  if (!proof || !_mesa_hash_table_insert(e->uniform_descriptors, tex, proof))
+                     return false;
+               }
+               if (src->src_type == nir_tex_src_texture_offset)
+                  proof->texture = src->src.ssa;
+               else
+                  proof->sampler = src->src.ssa;
+            }
+         }
+      }
+   }
+   return true;
+}
+
+static void
+ir_nir_emit_compute_kernel(struct ir_nir_emitter *e, const char *kernel, const char *callee)
+{
+   ir_nir_printf(e,
+         "extern \"C\" __global__ void kernel_%s(const unsigned char *arena, "
+         "unsigned ubos, unsigned resources_offset) {\n"
+         "const ir_shader_resources *resources = (const ir_shader_resources *)(arena + resources_offset);\n"
+         "const unsigned char *const *constants = (const unsigned char *const *)(arena + ubos);\n"
+         "if (!resources->indirect_grid.address) {\n"
+         "%s(nullptr, nullptr, constants, resources, ir_draw_id{}, false, "
+         "make_uint3(blockIdx.x, blockIdx.y, blockIdx.z), make_uint3(gridDim.x, gridDim.y, gridDim.z)); return; }\n"
+         /* A logical workgroup stays within one physical HIP block. The final
+          * barrier prevents shared-memory reuse until every invocation returns.
+          * Counts and workgroup IDs never come from CPU argument readback.
+          */
+         "__shared__ uint3 counts;\n"
+         "if (!threadIdx.x && !threadIdx.y && !threadIdx.z) counts = make_uint3("
+         "ir_buffer_load(resources->indirect_grid, 0), ir_buffer_load(resources->indirect_grid, 4), "
+         "ir_buffer_load(resources->indirect_grid, 8));\n"
+         "__syncthreads();\n"
+         "if (!counts.x || !counts.y || !counts.z || counts.x > 65535 || counts.y > 65535 || counts.z > 65535) return;\n"
+         "unsigned long long total = (unsigned long long)counts.x * counts.y * counts.z;\n"
+         "for (unsigned long long group = blockIdx.x; group < total; group += gridDim.x) {\n"
+         "uint3 id = make_uint3(group %% counts.x, (group / counts.x) %% counts.y, group / ((unsigned long long)counts.x * counts.y));\n"
+         "%s(nullptr, nullptr, constants, resources, ir_draw_id{}, false, id, counts);\n"
+         "__syncthreads(); } }\n",
+         kernel, callee, callee);
+}
+
 char *
-ir_nir_emit(const struct nir_shader *shader, const char *name,
-            struct ir_nir_resources *resources, char **error)
+ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
+            struct ir_nir_resources *resources, struct ir_generic_shader **generic, char **error)
 {
    if (resources)
       *resources = (struct ir_nir_resources){0};
    if (error)
       *error = NULL;
-   struct ir_nir_emitter e = { 0 };
+   struct ir_nir_emitter e = { .generic_output = generic };
+   if (generic)
+      *generic = NULL;
    nir_shader_compiler_options options = shader && shader->options ? *shader->options : (nir_shader_compiler_options){0};
    if (!shader || !name || (!isalpha((unsigned char)*name) && *name != '_')) {
       ir_nir_fail(&e, "invalid shader or function name");
@@ -1246,14 +2070,25 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
          goto done;
       }
    if (shader->info.stage != MESA_SHADER_VERTEX &&
-       shader->info.stage != MESA_SHADER_FRAGMENT) {
-      ir_nir_fail(&e, "only vertex and fragment shaders are supported");
+       shader->info.stage != MESA_SHADER_FRAGMENT &&
+       false) {
+      ir_nir_fail(&e, "unsupported shader stage");
       goto done;
    }
    e.nir = nir_shader_clone(NULL, shader);
    if (!e.nir) {
       ir_nir_fail(&e, "NIR clone failed");
       goto done;
+   }
+   /* Only globals introduced by Mesa poly lowering may enter the evaluator. */
+   nir_foreach_function_impl(function, e.nir) nir_foreach_block(block, function) nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_intrinsic) continue;
+      nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+      if (op == nir_intrinsic_load_global || op == nir_intrinsic_load_global_constant ||
+          op == nir_intrinsic_store_global || op == nir_intrinsic_global_atomic ||
+          op == nir_intrinsic_global_atomic_swap || op == nir_intrinsic_load_tess_param_buffer_poly ||
+          op == nir_intrinsic_load_vertex_param_buffer_poly || op == nir_intrinsic_load_vs_outputs_poly)
+         e.generic_external_global = true;
    }
    options.lower_int64_options |= nir_lower_divmod64 | nir_lower_imul_high64 |
       nir_lower_iabs64 | nir_lower_isign64 | nir_lower_extract64 |
@@ -1276,16 +2111,63 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
    options.skip_lower_packing_ops = 0;
    e.nir->options = &options;
    nir_inline_functions(e.nir);
+   nir_lower_terminate_to_demote(e.nir);
+   /* Common passes and backend CFG emission consume lowered continue edges. */
    nir_lower_continue_constructs(e.nir);
+   nir_lower_global_vars_to_local(e.nir);
    nir_lower_var_copies(e.nir);
    nir_lower_vars_to_ssa(e.nir);
-   if (e.nir->info.stage == MESA_SHADER_VERTEX)
-      nir_lower_point_size(e.nir, 1.0f, 8.0f);
+   /* Keep indirect locals in bounded per-invocation storage, not if trees. */
+   nir_lower_vars_to_scratch(e.nir, 0, glsl_get_word_size_align_bytes,
+                             glsl_get_word_size_align_bytes);
+   if (e.nir->scratch_size > 65536) {
+      ir_nir_fail(&e, "local scratch exceeds the 65536-byte backend limit");
+      goto done;
+   }
+   nir_opt_dce(e.nir);
+   /* Preserve raw post-VS values for transform feedback; raster setup clamps. */
+   if (e.nir->info.stage == MESA_SHADER_GEOMETRY) {
+      if (e.nir->info.outputs_written & VARYING_BIT_VIEWPORT_MASK) {
+         ir_nir_fail(&e, "geometry viewport mask output is unsupported");
+         goto done;
+      }
+      if ((e.nir->info.gs.input_primitive != MESA_PRIM_POINTS &&
+           e.nir->info.gs.input_primitive != MESA_PRIM_LINES &&
+           e.nir->info.gs.input_primitive != MESA_PRIM_TRIANGLES &&
+           e.nir->info.gs.input_primitive != MESA_PRIM_LINES_ADJACENCY &&
+           e.nir->info.gs.input_primitive != MESA_PRIM_TRIANGLES_ADJACENCY) ||
+          (!e.nir->info.gs.invocations || e.nir->info.gs.invocations > IR_GS_MAX_INVOCATIONS) ||
+          (e.nir->info.gs.active_stream_mask & ~15u) ||
+          ((e.nir->info.gs.active_stream_mask & ~1u) && e.nir->info.gs.output_primitive != MESA_PRIM_POINTS) ||
+          !e.nir->info.gs.vertices_out || e.nir->info.gs.vertices_out > IR_GS_MAX_VERTICES ||
+          (e.nir->info.gs.output_primitive != MESA_PRIM_POINTS &&
+           e.nir->info.gs.output_primitive != MESA_PRIM_LINE_STRIP &&
+           e.nir->info.gs.output_primitive != MESA_PRIM_TRIANGLE_STRIP)) {
+         ir_nir_fail(&e, "unsupported geometry topology, stream or invocation count");
+         goto done;
+      }
+      nir_lower_gs_intrinsics(e.nir,
+         nir_lower_gs_intrinsics_count_vertices_per_primitive);
+      nir_lower_vars_to_ssa(e.nir);
+   }
+   const struct pipe_caps image_caps = {0};
+   gl_nir_lower_images(e.nir, &image_caps, false);
    nir_lower_system_values(e.nir);
+   if (e.nir->info.stage == MESA_SHADER_COMPUTE) {
+      const nir_lower_compute_system_values_options options = {
+         .has_base_workgroup_id = true, .global_id_is_32bit = true,
+      };
+      nir_lower_compute_system_values(e.nir, &options);
+      nir_lower_vars_to_explicit_types(e.nir, nir_var_mem_shared,
+                                      glsl_get_natural_size_align_bytes);
+      nir_lower_explicit_io(e.nir, nir_var_mem_shared, nir_address_format_32bit_offset);
+      e.resources.shared_size = e.nir->info.shared_size;
+   }
    nir_lower_io(e.nir,
                 nir_var_shader_in | nir_var_shader_out | nir_var_uniform,
-                ir_nir_io_size, 0);
-   nir_lower_uniforms_to_ubo(e.nir, false, false);
+                ir_nir_io_size, nir_lower_io_lower_64bit_to_32_new);
+   /* Offset lowering clones texture instructions. Do it before recording
+    * pointer-keyed tessellation descriptor proofs for those instructions. */
    const nir_lower_tex_options tex_options = {
       .lower_tg4_offsets = true,
       .lower_invalid_implicit_lod = true,
@@ -1294,62 +2176,168 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
                    (1 << GLSL_SAMPLER_DIM_RECT),
    };
    nir_lower_tex(e.nir, &tex_options);
+   if ((e.nir->info.stage == MESA_SHADER_TESS_CTRL ||
+        e.nir->info.stage == MESA_SHADER_TESS_EVAL) &&
+       !ir_nir_capture_uniform_descriptors(&e)) {
+      ir_nir_fail(&e, "tessellation descriptor proof allocation failed");
+      goto done;
+   }
+   if (e.nir->info.stage == MESA_SHADER_TESS_CTRL ||
+       e.nir->info.stage == MESA_SHADER_TESS_EVAL)
+      nir_shader_intrinsics_pass(e.nir, ir_tess_primitive_base,
+                                 nir_metadata_control_flow, NULL);
+   if (e.nir->info.stage == MESA_SHADER_TESS_CTRL) {
+      /* A single wave owns each patch. Keep the output-memory barrier: the
+       * scheduler runs TCS lanes together, not serially per invocation. */
+      poly_nir_lower_tcs(e.nir, false);
+   } else if (e.nir->info.stage == MESA_SHADER_TESS_EVAL) {
+      /* Mesa's hardware-VS path retains raw domain IDs instead of resolving
+       * an index per invocation. Our compute launcher supplies those same IDs.
+       */
+      poly_nir_lower_tes(e.nir, true);
+      e.nir->info.stage = MESA_SHADER_TESS_EVAL;
+   }
+   nir_lower_uniforms_to_ubo(e.nir, false, false);
+   /* Named blocks retain explicit std140 offsets/strides, unlike default
+    * uniforms. Lower those derefs through Mesa rather than treating them as
+    * location-based generic IO.
+    */
+   nir_lower_explicit_io(e.nir, nir_var_mem_ubo,
+                         nir_address_format_32bit_index_offset);
    nir_lower_int64(e.nir);
    ir_nir_lower_alu(e.nir);
+   /* Poly's inlined address helpers contain constant slot-selection CFG and
+    * repeated parameter loads. Let Mesa simplify that same post-poly NIR for
+    * both emitters, rather than spending the bounded evaluator on dead paths.
+    */
+   if (e.nir->info.stage == MESA_SHADER_TESS_CTRL ||
+       e.nir->info.stage == MESA_SHADER_TESS_EVAL) {
+      bool progress;
+      do {
+         progress = nir_opt_copy_prop(e.nir);
+         progress |= nir_opt_constant_folding(e.nir);
+         progress |= nir_opt_algebraic(e.nir);
+         progress |= nir_opt_cse(e.nir);
+         progress |= nir_opt_dead_cf(e.nir);
+         progress |= nir_opt_dce(e.nir);
+      } while (progress);
+   }
    nir_opt_dce(e.nir);
    nir_function_impl *impl = nir_shader_get_entrypoint(e.nir);
    if (!impl) {
       ir_nir_fail(&e, "shader has no entrypoint");
       goto done;
    }
-   /* Without quad-uniform analysis, branches and loops in a shader using
-    * derivatives may strand shuffle partners. Base-level tex needs no gradient.
+   if (e.nir->info.stage == MESA_SHADER_FRAGMENT)
+      ir_nir_hoist_derivatives(e.nir);
+   /* Subgroup-uniform control flow is also quad-uniform. Mesa tracks loop
+    * break/continue and merge divergence, so uniform branches and uniform
+    * trip counts may use the existing shuffle derivatives safely. Keep a
+    * conservative rejection for derivatives inside divergent blocks until
+    * general quad reconvergence is implemented. Reconverged derivatives and
+    * derivatives before a divergent branch remain valid.
     */
-   bool derivatives = false, control_flow = false;
+   if (e.nir->info.stage != MESA_SHADER_TESS_CTRL &&
+       e.nir->info.stage != MESA_SHADER_TESS_EVAL)
+      nir_divergence_analysis(e.nir);
+   bool derivatives = false, divergent_derivatives = false;
+   nir_metadata_require(impl, nir_metadata_dominance);
+   e.post_halt_implicit = _mesa_pointer_set_create(e.nir);
+   if (!e.post_halt_implicit) {
+      ir_nir_fail(&e, "post-termination texture proof allocation failed");
+      goto done;
+   }
    nir_foreach_block(block, impl) {
-      control_flow |= block->successors[1] != NULL ||
-                      block->cf_node.parent->type != nir_cf_node_function;
+      nir_foreach_instr(instr, block) {
+         bool quad = false;
+         if (instr->type == nir_instr_type_tex) {
+            nir_texop op = nir_instr_as_tex(instr)->op;
+            quad = op == nir_texop_tex || op == nir_texop_txb || op == nir_texop_lod;
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            quad = op == nir_intrinsic_ddx || op == nir_intrinsic_ddy ||
+                   op == nir_intrinsic_ddx_fine || op == nir_intrinsic_ddy_fine ||
+                   op == nir_intrinsic_ddx_coarse || op == nir_intrinsic_ddy_coarse;
+         }
+         if (!quad)
+            continue;
+         nir_foreach_block(exit, impl) {
+            nir_instr *last = nir_block_last_instr(exit);
+            if (exit->divergent && last && last->type == nir_instr_type_jump &&
+                nir_instr_as_jump(last)->type == nir_jump_halt &&
+                !nir_block_dominates(block, exit)) {
+               if (instr->type == nir_instr_type_tex &&
+                   nir_instr_as_tex(instr)->op != nir_texop_lod) {
+                  /* Sampling without mip selection or differing min/mag
+                   * filters executes no shuffle. Reuse the descriptor-time
+                   * gradient gate; reject only bindings needing those quads. */
+                  if (!_mesa_set_add(e.post_halt_implicit, nir_instr_as_tex(instr))) {
+                     ir_nir_fail(&e, "post-termination texture proof allocation failed");
+                     goto done;
+                  }
+               } else {
+                  ir_nir_fail(&e, "derivatives after divergent termination need quad reconvergence");
+                  goto done;
+               }
+            }
+         }
+      }
+   }
+   nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_intrinsic) {
             nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
             e.resources.needs_quads |= op == nir_intrinsic_is_helper_invocation ||
                                        op == nir_intrinsic_load_helper_invocation;
-            derivatives |= op == nir_intrinsic_ddx || op == nir_intrinsic_ddy ||
-                           op == nir_intrinsic_ddx_fine || op == nir_intrinsic_ddy_fine ||
-                           op == nir_intrinsic_ddx_coarse || op == nir_intrinsic_ddy_coarse;
+            bool derivative = op == nir_intrinsic_ddx || op == nir_intrinsic_ddy ||
+                              op == nir_intrinsic_ddx_fine || op == nir_intrinsic_ddy_fine ||
+                              op == nir_intrinsic_ddx_coarse || op == nir_intrinsic_ddy_coarse;
+            derivatives |= derivative;
+            divergent_derivatives |= derivative && block->divergent;
          }
       }
    }
    e.derivatives = derivatives;
    e.resources.needs_quads |= derivatives;
-   if (derivatives && control_flow) {
-      ir_nir_fail(&e, "derivatives with shader control flow need quad-uniform analysis");
+   if (divergent_derivatives) {
+      ir_nir_fail(&e, "derivatives with divergent control flow need quad reconvergence");
       goto done;
    }
    e.descriptor_ranges = _mesa_pointer_hash_table_create(e.nir);
-   e.post_halt_implicit = _mesa_pointer_set_create(e.nir);
-   nir_divergence_analysis(e.nir);
+   if (!e.descriptor_ranges) {
+      ir_nir_fail(&e, "texture descriptor range allocation failed");
+      goto done;
+   }
+   if (e.generic_output) {
+      e.generic_descriptors = _mesa_pointer_hash_table_create(e.nir);
+      if (!e.generic_descriptors) { ir_nir_fail(&e, "generic descriptor table allocation failed"); goto done; }
+   }
    nir_index_ssa_defs(impl);
    nir_index_blocks(impl);
    ir_nir_printf(&e,
-                 "__device__ bool %s(const float4 *inputs, float4 *outputs, "
-                 "const unsigned char *const *ubos, "
-                 "const struct ir_shader_resources *resources, "
-                 "struct ir_draw_id draw_id, bool helper) {\nunsigned pred=~0u;\n"
-                 "bool demoted = false;\n",
-                 name);
+      "__device__ bool %s(const float4 *inputs, float4 *outputs, "
+      "const unsigned char *const *ubos, const struct ir_shader_resources *resources, "
+      "struct ir_draw_id draw_id, bool helper) {\nunsigned pred=~0u;\nbool demoted=false;\n",
+      name);
+   if (e.nir->scratch_size)
+      ir_nir_printf(&e, "unsigned scratch[%u];\n",
+                    DIV_ROUND_UP(e.nir->scratch_size, 4));
+   if (e.nir->info.stage == MESA_SHADER_COMPUTE)
+      ir_nir_printf(&e, "extern __shared__ unsigned char ir_shared[];\n"
+                       "const ir_shader_buffer shared = {(unsigned long long)ir_shared, %u, 0};\n",
+                    e.resources.shared_size);
    nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
    {
       nir_def *d = nir_instr_def(instr);
       if (d) {
-         if (d->bit_size != 32 && d->bit_size != 1) {
+         if (d->bit_size != 64 && d->bit_size != 32 && d->bit_size != 1) {
             ir_nir_fail(&e, "unsupported %u-bit SSA value", d->bit_size);
             break;
          }
-         ir_nir_printf(&e, "unsigned s%u[%u];\n", d->index,
+         ir_nir_printf(&e, "%s s%u[%u];\n", d->bit_size == 64 ? "unsigned long long" : "unsigned", d->index,
                        d->num_components);
          if (instr->type == nir_instr_type_phi)
-            ir_nir_printf(&e, "unsigned p%u[%u];\n", d->index,
+            ir_nir_printf(&e, "%s p%u[%u];\n", d->bit_size == 64 ? "unsigned long long" : "unsigned", d->index,
                           d->num_components);
       }
    }
@@ -1401,7 +2389,11 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
          ir_nir_printf(&e, "return !demoted;\n");
    }
    ir_nir_printf(&e, "b%u:; return !demoted;\n}\n", impl->end_block->index);
+   if (e.nir->info.stage == MESA_SHADER_COMPUTE)
+      ir_nir_emit_compute_kernel(&e, name, name);
 done:
+   if (!e.failed && e.generic_output)
+      *e.generic_output = NULL;
    if (e.nir)
       ralloc_free(e.nir);
    if (e.failed) {
@@ -1416,3 +2408,104 @@ done:
       *resources = e.resources;
    return e.text;
 }
+
+char *
+ir_nir_emit(const struct nir_shader *shader, const char *name,
+            struct ir_nir_resources *resources, char **error)
+{
+   return ir_nir_emit_with_generic(shader, name, resources, NULL, error);
+}
+
+/* Build separate blend functions from Mesa's shared lowering rather than copy
+ * the advanced equations into the HIP rasterizer. Source and destination are
+ * supplied by the tile's existing color storage, not a second rendering path.
+ */
+char *
+ir_nir_blend_source(char **error)
+{
+   struct ir_nir_emitter text = {0};
+   if (error)
+      *error = NULL;
+   const nir_shader_compiler_options compiler_options = {0};
+   for (unsigned mode = PIPE_ADVANCED_BLEND_MULTIPLY; mode <= PIPE_ADVANCED_BLEND_HSL_LUMINOSITY; mode++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &compiler_options,
+                                                     "instinct advanced blend");
+      nir_def *src = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+         .dest_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+      nir_store_output(&b, src, nir_imm_int(&b, 0), .write_mask = 15,
+         .src_type = nir_type_float32,
+         .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+      nir_lower_blend_options options = {0};
+      options.rt[0] = (nir_lower_blend_rt){
+         .format = PIPE_FORMAT_R32G32B32A32_FLOAT, .colormask = 15,
+         .advanced_blend = true, .blend_mode = mode,
+         .src_premultiplied = true, .dst_premultiplied = true,
+         .overlap = PIPE_BLEND_OVERLAP_UNCORRELATED,
+      };
+      nir_lower_blend(b.shader, &options);
+      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+      char name[48];
+      snprintf(name, sizeof(name), "ir_advanced_blend_%u", mode);
+      char *diagnostic = NULL;
+      char *source = ir_nir_emit(b.shader, name, NULL, &diagnostic);
+      ralloc_free(b.shader);
+      if (!source) {
+         free(text.text);
+         free(text.error);
+         if (error)
+            *error = diagnostic;
+         else
+            free(diagnostic);
+         return NULL;
+      }
+      free(diagnostic);
+      ir_nir_printf(&text, "%s", source);
+      free(source);
+      if (text.failed)
+         goto fail;
+   }
+   ir_nir_printf(&text,
+      "__device__ float4 ir_advanced_blend(unsigned mode, float4 src, float4 dst) {\n"
+      "float4 inputs[64] = {}, outputs[64] = {};\n"
+      "inputs[%u] = src; outputs[%u] = dst;\n"
+      "switch(mode) {\n", VARYING_SLOT_VAR0, FRAG_RESULT_DATA0);
+   for (unsigned mode = PIPE_ADVANCED_BLEND_MULTIPLY; mode <= PIPE_ADVANCED_BLEND_HSL_LUMINOSITY; mode++)
+      ir_nir_printf(&text,
+         "case %u: ir_advanced_blend_%u(inputs, outputs, nullptr, nullptr, {}, false); break;\n",
+         mode, mode);
+   ir_nir_printf(&text, "default: return src; } return outputs[%u]; }\n", FRAG_RESULT_DATA0);
+   if (text.failed)
+      goto fail;
+   return text.text;
+fail:
+   free(text.text);
+   if (error)
+      *error = text.error;
+   else
+      free(text.error);
+   return NULL;
+}
+
+/* Componentwise ops only: vector operations are lowered by the shared Mesa
+ * pipeline before generic admission. Half packing consumes scalar operands. */
+
+
+
+
+/* A wide value occupies two words in the bounded 32-bit register file.
+ * Bit width is per instruction; ordinary ALU storage and helpers stay 32-bit.
+ */
+
+
+
+
+
+
+
+
+
+
+/* Texture operands occupy two following records: sixteen scalar register
+ * indices. All three records count toward the existing instruction budget. */
+#define IR_GENERIC_TEXTURE_RECORDS 2
