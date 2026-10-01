@@ -1,3 +1,15 @@
+static __device__ bool
+ir_sample_covered(const ir_setup_triangle &tri, unsigned kind, int x, int y)
+{
+   for (unsigned j = 0; j < (kind ? 4u : 3u); j++) {
+      const ir_setup_edge &edge = tri.edges[j];
+      long long value = (long long)edge.x * x + (long long)edge.y * y + edge.constant;
+      if (value < 0 || (value == 0 && !(tri.top_left & (1u << j))))
+         return false;
+   }
+   return true;
+}
+
 static __device__ float3
 ir_pixel_barycentric(const ir_setup_triangle &tri, const ir_raster_state &state, float x, float y)
 {

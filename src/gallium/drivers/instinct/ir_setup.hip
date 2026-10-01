@@ -1071,6 +1071,30 @@ ir_setup_kernel(const ir_frame_plane *planes)
          if (ir_top_left(ix[a], iy[a], ix[b], iy[b]))
             tri.top_left |= 1u << j;
       }
+      /* Mesa setup derives pixel bounds from the snapped vertices. In
+       * center-sampled modes, a zero/one-center box needs no tile traversal.
+       * Native/unfilled modes were handled above; multisample locations retain
+       * the ordinary path. Stream output and primitive queries already ran. */
+      if (state.sample_count == 1 || !state.multisample) {
+         int minx = min(ix[0], min(ix[1], ix[2]));
+         int maxx = max(ix[0], max(ix[1], ix[2]));
+         int miny = min(iy[0], min(iy[1], iy[2]));
+         int maxy = max(iy[0], max(iy[1], iy[2]));
+         /* Signed division truncates to zero; correct it to floor. Validated
+          * setup coordinates leave ample headroom for the center offsets. */
+         auto floor256 = [](int value) {
+            int q = value / 256;
+            return q - (value % 256 < 0);
+         };
+         int x0 = floor256(minx + 127), x1 = floor256(maxx - 128);
+         int y0 = floor256(miny + 127), y1 = floor256(maxy - 128);
+         if (x0 > x1 || y0 > y1)
+            continue;
+         if (x0 == x1 && y0 == y1 &&
+             !ir_sample_covered(tri, IR_PRIMITIVE_TRIANGLE,
+                                x0 * 256 + 128, y0 * 256 + 128))
+            continue;
+      }
       if (primitive.count >= cmd.triangle_capacity) {
          atomicOr(error, IR_RASTER_ERROR_CLIP);
          return;

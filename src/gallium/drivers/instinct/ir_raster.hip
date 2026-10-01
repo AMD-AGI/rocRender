@@ -412,18 +412,6 @@ ir_state_valid(const ir_raster_state &state)
    return true;
 }
 
-static __device__ bool
-ir_sample_covered(const ir_setup_triangle &tri, unsigned kind, int x, int y)
-{
-   for (unsigned j = 0; j < (kind ? 4u : 3u); j++) {
-      const ir_setup_edge &edge = tri.edges[j];
-      long long value = (long long)edge.x * x + (long long)edge.y * y + edge.constant;
-      if (value < 0 || (value == 0 && !(tri.top_left & (1u << j))))
-         return false;
-   }
-   return true;
-}
-
 /* Color planes are sized to each attachment; only one pixel is materialized. */
 static __device__ unsigned
 ir_tile_color_offset(const ir_raster_state &state, unsigned target)
