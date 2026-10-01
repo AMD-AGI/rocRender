@@ -2071,7 +2071,10 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
       }
    if (shader->info.stage != MESA_SHADER_VERTEX &&
        shader->info.stage != MESA_SHADER_FRAGMENT &&
-       false) {
+       shader->info.stage != MESA_SHADER_COMPUTE &&
+       shader->info.stage != MESA_SHADER_GEOMETRY &&
+       shader->info.stage != MESA_SHADER_TESS_CTRL &&
+       shader->info.stage != MESA_SHADER_TESS_EVAL) {
       ir_nir_fail(&e, "unsupported shader stage");
       goto done;
    }
@@ -2314,11 +2317,33 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
    }
    nir_index_ssa_defs(impl);
    nir_index_blocks(impl);
-   ir_nir_printf(&e,
-      "__device__ bool %s(const float4 *inputs, float4 *outputs, "
-      "const unsigned char *const *ubos, const struct ir_shader_resources *resources, "
-      "struct ir_draw_id draw_id, bool helper) {\nunsigned pred=~0u;\nbool demoted=false;\n",
-      name);
+   ir_nir_printf(
+       &e,
+       "__device__ %sbool %s(const float4 *inputs, float4 *outputs, "
+       "const unsigned char *const *ubos, "
+       "const struct ir_shader_resources *resources, "
+       "struct ir_draw_id draw_id, bool helper%s) {\nunsigned pred=~0u;\n"
+       "bool demoted = false;\n",
+       /* Avoid a gfx950 compiler failure observed when multiple vertex
+        * variants are inlined into the fetch kernel. Keep the ordinary shared
+        * module and variant dispatch, with a call boundary for each VS. */
+       e.nir->info.stage == MESA_SHADER_VERTEX
+           ? "__attribute__((noinline)) " : "",
+       name,
+       e.nir->info.stage == MESA_SHADER_COMPUTE
+           ? ", uint3 group_id, uint3 group_count"
+       : e.nir->info.stage == MESA_SHADER_GEOMETRY
+           ? ", float4 *emitted, unsigned *indices, unsigned *streams, unsigned primitive_id, unsigned invocation_id, "
+             "bool flatshade_first, const unsigned *input_indices"
+       : e.nir->info.stage == MESA_SHADER_TESS_CTRL
+           ? ", const poly_tess_params *tess_params, const poly_vertex_params "
+             "*vertex_params, unsigned patch_id, unsigned tess_patch_base"
+       : e.nir->info.stage == MESA_SHADER_TESS_EVAL
+           ? ", const poly_tess_params *tess_params, const poly_vertex_params "
+             "*vertex_params, unsigned tess_index, unsigned tess_patch_base"
+       : e.nir->info.stage == MESA_SHADER_FRAGMENT
+           ? ", struct ir_sample_info sample = {}, const struct ir_fragment_interp *interp = nullptr"
+           : ", struct ir_sample_info sample = {}");
    if (e.nir->scratch_size)
       ir_nir_printf(&e, "unsigned scratch[%u];\n",
                     DIV_ROUND_UP(e.nir->scratch_size, 4));

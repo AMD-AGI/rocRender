@@ -22,22 +22,33 @@ ir_bin_region(const ir_bin_bounds &b, unsigned region, const ir_bins &bins)
 static __device__ unsigned
 ir_bin_rank(bool hit, unsigned *scan)
 {
-   unsigned lane = threadIdx.x;
-   scan[lane] = hit;
+   unsigned thread = threadIdx.x;
+   unsigned lane = thread & 63;
+   unsigned wave = thread >> 6;
+   unsigned long long ballot = __ballot(hit);
+   unsigned rank = __popcll(ballot & (~0ull >> (63 - lane)));
+   /* Four wave totals occupy the tail of the existing scan storage. Every
+    * lane reads them before replacing that storage with its inclusive rank.
+    */
+   if (!lane)
+      scan[IR_BIN_CHUNK - 4 + wave] = __popcll(ballot);
    __syncthreads();
-   for (unsigned step = 1; step < IR_BIN_CHUNK; step *= 2) {
-      unsigned add = lane >= step ? scan[lane - step] : 0;
-      __syncthreads();
-      scan[lane] += add;
-      __syncthreads();
-   }
-   return scan[lane];
+   for (unsigned previous = 0; previous < wave; previous++)
+      rank += scan[IR_BIN_CHUNK - 4 + previous];
+   __syncthreads();
+   scan[thread] = rank;
+   __syncthreads();
+   return rank;
 }
 
 extern "C" __global__ void
-ir_bin_bounds_kernel(const ir_primitive *primitives, const ir_epoch_command *commands,
-                      ir_bins bins, ir_raster_state epoch_state)
+ir_bin_bounds_kernel(const ir_frame_plane *planes)
 {
+   const ir_frame_plane &plane = planes[blockIdx.z];
+   const unsigned char *arena = plane.arena;
+   const ir_primitive *primitives = plane.primitives;
+   const ir_epoch_command *commands = plane.commands;
+   const ir_bins &bins = plane.bins;
    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
    if (i >= bins.count)
       return;
@@ -46,11 +57,17 @@ ir_bin_bounds_kernel(const ir_primitive *primitives, const ir_epoch_command *com
    const ir_raster_state &state = cmd.state;
    if (cmd.clear) {
       const ir_epoch_clear &c = cmd.c;
-      bins.bounds[i] = {c.x / 16, c.y / 16,
-                        (c.x + c.width + 15) / 16, (c.y + c.height + 15) / 16};
+      bins.bounds[i] = {c.x / 16, c.y / bins.tile_height,
+                        (c.x + c.width + 15) / 16, (c.y + c.height + bins.tile_height - 1) / bins.tile_height, 0};
       return;
    }
-   float minx = state.width, miny = state.height, maxx = 0.f, maxy = 0.f;
+   /* Empty/OOB-routed primitives must not index their viewport snapshot. */
+   if (!p.count) {
+      bins.bounds[i] = {};
+      return;
+   }
+   float minx = __builtin_inff(), miny = __builtin_inff();
+   float maxx = -__builtin_inff(), maxy = -__builtin_inff();
    for (unsigned t = 0; t < p.count; t++) {
       for (unsigned j = 0; j < 3; j++) {
          minx = fminf(minx, p.triangles[t].sx[j]);
@@ -60,31 +77,37 @@ ir_bin_bounds_kernel(const ir_primitive *primitives, const ir_epoch_command *com
       }
    }
    /* Include snapped coverage and the width of native lines/points. */
-   float size = state.primitive_kind == IR_PRIMITIVE_POINT ? p.point_size :
-                state.primitive_size;
-   int margin = state.primitive_kind == IR_PRIMITIVE_TRIANGLE ? 1 :
+   float size = p.raster_kind == IR_PRIMITIVE_POINT ? p.point_size :
+                p.raster_kind != state.primitive_kind ? state.polygon_line_width : state.primitive_size;
+   int margin = p.raster_kind == IR_PRIMITIVE_TRIANGLE ? 1 :
                 (int)ceilf(size * 0.5f) + 1;
    int x0 = max(0, (int)floorf(minx) - margin);
    int y0 = max(0, (int)floorf(miny) - margin);
    int x1 = min((int)state.width, (int)ceilf(maxx) + margin);
    int y1 = min((int)state.height, (int)ceilf(maxy) + margin);
-   if (state.scissor_enable) {
-      x0 = max(x0, (int)state.scissor_minx);
-      y0 = max(y0, (int)state.scissor_miny);
-      x1 = min(x1, (int)state.scissor_maxx);
-      y1 = min(y1, (int)state.scissor_maxy);
+   if (state.scissor_enable && cmd.viewports) {
+      const ir_viewport_state &viewport = ((const ir_viewport_state *)(arena + cmd.viewports))[p.viewport];
+      x0 = max(x0, (int)viewport.minx);
+      y0 = max(y0, (int)viewport.miny);
+      x1 = min(x1, (int)viewport.maxx);
+      y1 = min(y1, (int)viewport.maxy);
    }
    ir_bin_bounds b = {};
    if (p.count && x0 < x1 && y0 < y1)
-      b = {(unsigned)x0 / 16, (unsigned)y0 / 16,
-           ((unsigned)x1 + 15) / 16, ((unsigned)y1 + 15) / 16};
+      b = {(unsigned)x0 / 16, (unsigned)y0 / bins.tile_height,
+           ((unsigned)x1 + 15) / 16, ((unsigned)y1 + bins.tile_height - 1) / bins.tile_height, p.layer};
    bins.bounds[i] = b;
 }
 
 /* One contiguous primitive chunk per block, with ranks in input order. */
 extern "C" __global__ void
-ir_bin_coarse_kernel(ir_bins bins, bool scatter, const unsigned *error)
+ir_bin_coarse_kernel(const ir_frame_plane *planes, bool scatter)
 {
+   const ir_frame_plane &plane = planes[blockIdx.z];
+   const ir_bins &bins = plane.bins;
+   const unsigned *error = plane.error;
+   if (blockIdx.x >= (bins.regions_x * bins.regions_y + 1) * bins.chunks)
+      return;
    __shared__ unsigned scan[IR_BIN_CHUNK];
    if (*error)
       return;
@@ -110,13 +133,19 @@ ir_bin_scan_add(unsigned long long a, unsigned long long b,
 }
 
 extern "C" __global__ void
-ir_bin_prefix_kernel(ir_bins bins, bool fine, bool totals, unsigned *error)
+ir_bin_prefix_kernel(const ir_frame_plane *planes, bool fine, bool totals)
 {
+   const ir_frame_plane &plane = planes[blockIdx.z];
+   const ir_bins &bins = plane.bins;
+   unsigned *error = plane.error;
    __shared__ unsigned long long waves[4];
    /* Do not branch on the shared error flag here: another block may set it. */
    unsigned n = fine ? bins.tiles_x * bins.tiles_y :
       (bins.regions_x * bins.regions_y + 1) * bins.chunks;
    unsigned blocks = (n + IR_BIN_SCAN_BLOCK - 1) / IR_BIN_SCAN_BLOCK;
+   /* The aggregate x grid is padded; exit uniformly before any barrier. */
+   if ((totals && blocks <= 1) || blockIdx.x >= (totals ? 1u : blocks))
+      return;
    unsigned length = totals ? blocks : n;
    unsigned first = blockIdx.x * IR_BIN_SCAN_BLOCK + threadIdx.x * 16;
    unsigned long long *output = totals ? bins.scan : fine ? bins.tiles : bins.offsets;
@@ -173,12 +202,17 @@ ir_bin_prefix_kernel(ir_bins bins, bool fine, bool totals, unsigned *error)
 }
 
 extern "C" __global__ void
-ir_bin_prefix_add_kernel(ir_bins bins, bool fine, const unsigned *error)
+ir_bin_prefix_add_kernel(const ir_frame_plane *planes, bool fine)
 {
+   const ir_frame_plane &plane = planes[blockIdx.z];
+   const ir_bins &bins = plane.bins;
+   const unsigned *error = plane.error;
    if (*error)
       return;
    unsigned n = fine ? bins.tiles_x * bins.tiles_y :
       (bins.regions_x * bins.regions_y + 1) * bins.chunks;
+   if (n <= IR_BIN_SCAN_BLOCK)
+      return;
    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
    if (i < n) {
       unsigned long long *output = fine ? bins.tiles : bins.offsets;
@@ -187,8 +221,13 @@ ir_bin_prefix_add_kernel(ir_bins bins, bool fine, const unsigned *error)
 }
 
 extern "C" __global__ void
-ir_bin_fine_kernel(ir_bins bins, bool scatter, const unsigned *error)
+ir_bin_fine_kernel(const ir_frame_plane *planes, bool scatter)
 {
+   const ir_frame_plane &plane = planes[blockIdx.z];
+   const ir_bins &bins = plane.bins;
+   const unsigned *error = plane.error;
+   if (blockIdx.x >= bins.tiles_x * bins.tiles_y)
+      return;
    __shared__ unsigned scan[IR_BIN_CHUNK];
    if (*error)
       return;

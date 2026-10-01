@@ -1,0 +1,60 @@
+# Import Mesa's shared topology implementation and ABI types for HIPRTC.
+# Only OpenCL spelling is adapted; upstream notices are retained verbatim.
+import pathlib
+import re
+import subprocess
+import sys
+
+root = pathlib.Path(sys.argv[1])
+directory = pathlib.Path(__file__).parent
+
+cl = (root / 'src/poly/cl/tessellator.h').read_text()
+cl = re.sub(r'#ifndef __OPENCL_VERSION__\n#error[^\n]*\n#endif\n', '', cl)
+cl = re.sub(r'^#include[^\n]*\n', '', cl, flags=re.M)
+cl = cl.replace('static inline', 'static __device__ inline')
+cl = cl.replace('(uint3)(', 'make_uint3(')
+cl = cl.replace('static int\nloop_end', 'static __device__ int\nloop_end')
+cl = cl.replace('return NULL;', 'return nullptr;')
+cl = cl.replace('global uint32_t *indices = poly_draw(',
+                'global uint32_t *indices = (uint32_t *)poly_draw(')
+
+tess = (root / 'src/poly/tessellator.h').read_text()
+tess = re.sub(r'^#include[^\n]*\n', '', tess, flags=re.M)
+geometry = (root / 'src/poly/geometry.h').read_text()
+notice = geometry[:geometry.index('*/') + 2] + '\n'
+heap = geometry[geometry.index('struct poly_heap {'):
+                geometry.index('static inline global void *\npoly_heap_alloc')]
+heap = heap.replace('#ifdef __OPENCL_VERSION__', '')
+heap = heap.replace('static inline', 'static __device__ inline')
+heap = heap.replace('abort();', '__builtin_trap();')
+vertex = geometry[geometry.index('struct poly_vertex_params {'):
+                  geometry.index('static inline void\npoly_vertex_params_init')]
+compat = (directory / 'ir_poly_compat.hip').read_text()
+# Import only the enum and vertex-width helper required by poly/prim.h.
+# Do not import u_decomposed_prims_for_vertices: its signed vertex count cannot
+# represent the full uint32_t range of indirect draw arguments.
+enums = (root / 'src/compiler/shader_enums.h').read_text()
+prim_enum = enums[enums.index('enum ENUM_PACKED mesa_prim'):
+                  enums.index('/**', enums.index('enum ENUM_PACKED mesa_prim'))]
+prim_enum = prim_enum.replace('ENUM_PACKED ', '')
+width = enums[enums.index('static inline unsigned\nmesa_vertices_per_prim'):
+              enums.index('/**', enums.index('static inline unsigned\nmesa_vertices_per_prim'))]
+width = width.replace('static inline', 'static __device__ inline')
+width = width.replace('debug_printf("Unrecognized geometry or mesh shader primitive");',
+                      '(void)0;')
+prim = (root / 'src/poly/prim.h').read_text()
+prim = re.sub(r'^#include[^\n]*\n|^#pragma once\n', '', prim, flags=re.M)
+prim = prim.replace('static inline', 'static __device__ inline')
+# OpenCL permits these signed literals in a uint32_t array initializer; C++
+# requires unsigned spelling to avoid narrowing. The modulo-2^32 value is exact.
+prim = re.sub(r'(uint32_t offsets\[6\] = \{)(.*?)(\};)',
+              lambda m: m[1] + re.sub(r'\b(\d+)\b', r'\1u', m[2]) + m[3],
+              prim, flags=re.S)
+text = notice + compat + prim_enum + width + prim + heap + vertex + tess + cl
+text += '\n#undef global\n#undef constant\n#undef private\n#undef DEVICE\n#undef PACKED\n'
+
+output = pathlib.Path(sys.argv[2])
+output.write_text(text)
+header = pathlib.Path(sys.argv[3])
+subprocess.run([sys.executable, str(root / 'src/util/xxd.py'), str(output),
+                str(header), '-n', 'ir_poly_tess_source'], check=True)

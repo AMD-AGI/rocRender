@@ -1,3 +1,10 @@
+/* The gfx950 constant-rate counter, not the variable-frequency core clock. */
+extern "C" __global__ void
+ir_timestamp(unsigned long long *ticks)
+{
+   *ticks = wall_clock64();
+}
+
 struct ir_clear_record {
    unsigned long long dst, row, layer, first, pixels;
    unsigned x, y, z, width, height, depth, bytes, resource, sample_count;
@@ -5,6 +12,61 @@ struct ir_clear_record {
 };
 
 static_assert(sizeof(ir_clear_record) == 112, "clear record ABI");
+
+struct ir_stencil_blit {
+   unsigned long long src, dst, src_row, dst_row, src_layer, dst_layer;
+   int src_x, src_y, src_width, src_height;
+   int dst_x, dst_y, dst_width, dst_height;
+   int x, y, width, height;
+   unsigned depth, src_bytes, dst_bytes, src_samples, dst_samples;
+   unsigned src_bound_width, src_bound_height;
+};
+
+static_assert(sizeof(ir_stencil_blit) == 128, "stencil blit ABI");
+
+/* Integer pixel-center mapping avoids rounding a flipped edge out of bounds. */
+static __device__ long long
+ir_stencil_coord(int pos, int dst, int dst_size, int src, int src_size)
+{
+   long long n = (2ll * ((long long)pos - dst) + 1) * src_size;
+   long long d = 2ll * dst_size;
+   if (d < 0) {
+      n = -n;
+      d = -d;
+   }
+   long long q = n / d;
+   if (n % d < 0)
+      q--;
+   return src + q;
+}
+
+extern "C" __global__ void
+ir_blit_stencil(ir_stencil_blit cmd)
+{
+   unsigned long long pixels = (unsigned long long)cmd.width * cmd.height *
+                               cmd.depth * cmd.dst_samples;
+   unsigned long long step = (unsigned long long)gridDim.x * blockDim.x;
+   for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x +
+                               threadIdx.x; i < pixels; i += step) {
+      unsigned sample = i % cmd.dst_samples;
+      unsigned long long local = i / cmd.dst_samples;
+      int x = cmd.x + local % cmd.width;
+      int y = cmd.y + local / cmd.width % cmd.height;
+      unsigned z = local / cmd.width / cmd.height;
+      long long sx = ir_stencil_coord(x, cmd.dst_x, cmd.dst_width, cmd.src_x, cmd.src_width);
+      long long sy = ir_stencil_coord(y, cmd.dst_y, cmd.dst_height, cmd.src_y, cmd.src_height);
+      /* Discard out-of-bounds source pixels without changing the mapping. */
+      if (sx < 0 || sy < 0 || sx >= cmd.src_bound_width || sy >= cmd.src_bound_height)
+         continue;
+      /* Resolves select sample zero; upsampling replicates the sole sample. */
+      unsigned ss = cmd.src_samples == cmd.dst_samples ? sample : 0;
+      const unsigned char *src = (const unsigned char *)cmd.src + z * cmd.src_layer +
+         sy * cmd.src_row + ((unsigned long long)sx * cmd.src_samples + ss) * cmd.src_bytes;
+      unsigned char *dst = (unsigned char *)cmd.dst + z * cmd.dst_layer +
+         y * cmd.dst_row + ((unsigned long long)x * cmd.dst_samples + sample) * cmd.dst_bytes;
+      *dst = *src;
+   }
+}
 
 extern "C" __global__ void
 ir_clear_batch(const ir_clear_record *records, unsigned resources,

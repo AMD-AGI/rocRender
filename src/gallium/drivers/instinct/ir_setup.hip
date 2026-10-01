@@ -14,6 +14,7 @@ ir_swap(T &a, T &b)
 struct ir_clip_vertex {
    float4 position;
    float3 weight;
+   bool edge, vertex_edge;
 };
 
 __device__ float
@@ -27,6 +28,40 @@ ir_clip_distance(float4 p, unsigned plane, unsigned halfz)
    case 4: return halfz ? p.z : p.w + p.z;
    default: return p.w - p.z;
    }
+}
+
+/* Reconstruct user-plane distances from original shader outputs and the
+ * homogeneous clipping weights, without enlarging per-primitive storage.
+ */
+__device__ float
+ir_setup_clip_distance(ir_clip_vertex v, unsigned plane,
+                       const float4 *vertices, const unsigned ids[3],
+                       const ir_raster_state &state)
+{
+   if (plane < 6)
+      return ir_clip_distance(v.position, plane, state.clip_halfz);
+   unsigned user = plane - 6;
+   unsigned slot = state.clip_distance_slot + user / 4;
+   float weights[3] = {v.weight.x, v.weight.y, v.weight.z};
+   float distance = 0.f;
+   for (unsigned i = 0; i < 3; i++) {
+      if (weights[i] == 0.f)
+         continue;
+      float4 output = ir_output_slot(vertices, ids[i], slot, state);
+      float components[4] = {output.x, output.y, output.z, output.w};
+      distance += weights[i] * components[user % 4];
+   }
+   return distance;
+}
+
+__device__ bool
+ir_clip_plane_enabled(unsigned plane, const ir_raster_state &state)
+{
+   if (plane == 4)
+      return state.depth_clip_near;
+   if (plane == 5)
+      return state.depth_clip_far;
+   return plane < 6 || (state.clip_plane_enable & (1u << (plane - 6)));
 }
 
 __device__ ir_clip_vertex
@@ -54,13 +89,16 @@ ir_clip_intersect(ir_clip_vertex a, ir_clip_vertex b, float da, float db)
 }
 
 __device__ unsigned
-ir_clip_triangle(const float4 p[3], ir_clip_vertex polygon[9],
-                  const ir_raster_state &state, unsigned *error)
+ir_clip_triangle(const float4 p[3], ir_clip_vertex polygon[17],
+                  const float4 *vertices, const unsigned ids[3],
+                  const ir_raster_state &state, unsigned *error, unsigned edge_mask = 7,
+                  bool *pipeline_clip = nullptr)
 {
-   ir_clip_vertex scratch[9];
+   ir_clip_vertex scratch[17];
    ir_clip_vertex *in = polygon, *out = scratch;
    unsigned count = 3;
-   bool guard_band = !state.depth_format && !state.stencil_bytes;
+   bool guard_band = !state.depth_format && !state.stencil_bytes &&
+                     state.fill_front == 0 && state.fill_back == 0;
 
    for (unsigned i = 0; i < 3; i++) {
       if (!isfinite(p[i].x) || !isfinite(p[i].y) ||
@@ -68,7 +106,9 @@ ir_clip_triangle(const float4 p[3], ir_clip_vertex polygon[9],
          atomicOr(error, IR_RASTER_ERROR_RANGE);
          return 0;
       }
-      in[i] = {p[i], make_float3(i == 0, i == 1, i == 2)};
+      in[i] = {p[i], make_float3(i == 0, i == 1, i == 2), (edge_mask & (1u << i)) != 0, true};
+      if (state.edgeflag_slot)
+         in[i].vertex_edge = ir_output_slot(vertices,ids[i],state.edgeflag_slot-1,state).x != 0.f;
       float sx = p[i].x / p[i].w * state.viewport_scale[0] +
                  state.viewport_translate[0];
       float sy = p[i].y / p[i].w * state.viewport_scale[1] +
@@ -80,38 +120,50 @@ ir_clip_triangle(const float4 p[3], ir_clip_vertex polygon[9],
    /* Positive-w clipping cannot leave the projected vertex bounds. */
    unsigned first_plane = guard_band ? 4 : 0;
    unsigned clipmask = 0;
-   for (unsigned plane = first_plane; plane < 6; plane++) {
+   for (unsigned plane = first_plane; plane < 14; plane++) {
+      if (!ir_clip_plane_enabled(plane, state))
+         continue;
       unsigned outside = 0;
       for (unsigned i = 0; i < 3; i++)
-         outside += ir_clip_distance(p[i], plane, state.clip_halfz) < 0.f;
+         outside += ir_setup_clip_distance(in[i], plane, vertices, ids, state) < 0.f;
       if (outside == 3)
          return 0;
       if (outside)
          clipmask |= 1u << plane;
    }
 
-   /* A convex triangle gains at most one vertex per clipping plane. */
-   for (unsigned plane = first_plane; plane < 6 && count >= 3; plane++) {
+   if (pipeline_clip)
+      *pipeline_clip = clipmask != 0;
+   bool unfilled = state.fill_front != 0 || state.fill_back != 0;
+   /* LLVM tests canonical XY, but Mesa's clip stage uses the two-w guard
+    * band. Even a no-op clip emits a fan and resets its stipple counter.
+    */
+   /* A convex triangle gains at most one vertex per canonical/user plane. */
+   for (unsigned plane = first_plane; plane < 14 && count >= 3; plane++) {
       if (!(clipmask & (1u << plane)))
          continue;
       unsigned n = 0;
       for (unsigned i = 0; i < count; i++) {
          ir_clip_vertex a = in[i], b = in[(i + 1) % count];
-         float da = ir_clip_distance(a.position, plane, state.clip_halfz);
-         float db = ir_clip_distance(b.position, plane, state.clip_halfz);
+         float da = ir_setup_clip_distance(a, plane, vertices, ids, state);
+         float db = ir_setup_clip_distance(b, plane, vertices, ids, state);
+         if (unfilled && !state.multisample && plane < 4) {
+            da += a.position.w;
+            db += b.position.w;
+         }
          if (!isfinite(da) || !isfinite(db)) {
             atomicOr(error, IR_RASTER_ERROR_RANGE);
             return 0;
          }
          if (da >= 0.f) {
-            if (n == 9) {
+            if (n == 17) {
                atomicOr(error, IR_RASTER_ERROR_CLIP);
                return 0;
             }
             out[n++] = a;
          }
-         if ((da < 0.f && db > 0.f) || (da > 0.f && db < 0.f)) {
-            if (n == 9) {
+         if ((da >= 0.f && db < 0.f) || (da < 0.f && db >= 0.f)) {
+            if (n == 17) {
                atomicOr(error, IR_RASTER_ERROR_CLIP);
                return 0;
             }
@@ -119,7 +171,10 @@ ir_clip_triangle(const float4 p[3], ir_clip_vertex polygon[9],
                atomicOr(error, IR_RASTER_ERROR_RANGE);
                return 0;
             }
-            out[n++] = ir_clip_intersect(a, b, da, db);
+            ir_clip_vertex intersection = ir_clip_intersect(a, b, da, db);
+            intersection.edge = da < 0.f ? a.edge : plane >= 6 ? true : a.edge;
+            intersection.vertex_edge = da < 0.f ? a.vertex_edge : plane >= 6;
+            out[n++] = intersection;
          }
       }
       count = n;
@@ -383,15 +438,36 @@ ir_multisample_line_edges(ir_setup_triangle &tri, float width)
    }
 }
 
+/* Mesa aaline geometry: half-pixel endpoint extension and a one-pixel
+ * coverage ramp at either side. Original endpoints remain for interpolation.
+ */
+static __device__ void
+ir_smooth_line_edges(ir_setup_triangle &tri, float width)
+{
+   float dx = tri.sx[1] - tri.sx[0], dy = tri.sy[1] - tri.sy[0];
+   float length = sqrtf(dx * dx + dy * dy);
+   if (length == 0.f) return;
+   ir_setup_triangle expanded = tri;
+   expanded.sx[0] -= .5f * dx / length;
+   expanded.sy[0] -= .5f * dy / length;
+   expanded.sx[1] += .5f * dx / length;
+   expanded.sy[1] += .5f * dy / length;
+   ir_multisample_line_edges(expanded, fmaxf(width, 1.f) + 1.f);
+   for (unsigned i = 0; i < 4; i++) tri.edges[i] = expanded.edges[i];
+   tri.top_left = expanded.top_left;
+}
+
 static __device__ void
 ir_setup_small(const float4 original[3], ir_primitive &primitive,
-               const ir_raster_state &state, unsigned *error)
+               const float4 *vertices, const ir_raster_state &state, unsigned *error,
+               bool clipped = false)
 {
    bool point = state.primitive_kind == IR_PRIMITIVE_POINT;
    ir_clip_vertex v[2] = {{original[0], make_float3(1.f, 0.f, 0.f)},
                           {original[1], make_float3(0.f, 1.f, 0.f)}};
    bool guard_band = state.point_line_tri_clip ||
-                     (!point && !state.depth_format && !state.stencil_bytes);
+                     (!point && !state.depth_format && !state.stencil_bytes &&
+                      !(state.sample_count > 1 && state.multisample));
    for (unsigned j = 0; j < 2; j++) {
       float sx = original[j].x / original[j].w * state.viewport_scale[0] + state.viewport_translate[0];
       float sy = original[j].y / original[j].w * state.viewport_scale[1] + state.viewport_translate[1];
@@ -399,9 +475,11 @@ ir_setup_small(const float4 original[3], ir_primitive &primitive,
                     fabsf(sx) <= 1048576.f && fabsf(sy) <= 1048576.f;
    }
    float lo = 0.f, hi = 1.f;
-   for (unsigned plane = guard_band ? 4 : 0; plane < 6; plane++) {
-      float a = ir_clip_distance(original[0], plane, state.clip_halfz);
-      float b = point ? a : ir_clip_distance(original[1], plane, state.clip_halfz);
+   for (unsigned plane = clipped ? 14 : guard_band ? 4 : 0; plane < 14; plane++) {
+      if (!ir_clip_plane_enabled(plane, state))
+         continue;
+      float a = ir_setup_clip_distance(v[0], plane, vertices, primitive.ids, state);
+      float b = point ? a : ir_setup_clip_distance(v[1], plane, vertices, primitive.ids, state);
       if (!isfinite(a) || !isfinite(b)) {
          atomicOr(error, IR_RASTER_ERROR_RANGE);
          return;
@@ -446,7 +524,7 @@ ir_setup_small(const float4 original[3], ir_primitive &primitive,
    if (point) {
       int x = ir_line_snap(tri.sx[0]), y = ir_line_snap(tri.sy[0]);
       int fixed_width;
-      if (state.point_quad || (state.sample_count > 1 && state.multisample)) {
+      if (state.point_quad || state.point_smooth || (state.sample_count > 1 && state.multisample)) {
          fixed_width = max(256, ir_line_snap(state.primitive_size));
          x -= fixed_width / 2;
          y -= fixed_width / 2;
@@ -471,35 +549,229 @@ ir_setup_small(const float4 original[3], ir_primitive &primitive,
       primitive.point_size = fixed_width * (1.f / 256.f);
       tri.top_left |= 1u | (1u << (state.point_bottom_edge ? 3 : 2));
    } else {
+      if (state.line_stipple_factor) {
+         float dx = tri.sx[1] - tri.sx[0], dy = tri.sy[1] - tri.sy[0];
+         primitive.stipple_length = (unsigned)ceilf(state.line_rectangular ?
+            sqrtf(dx * dx + dy * dy) : fmaxf(fabsf(dx), fabsf(dy)));
+      }
       if (tri.sx[0] == tri.sx[1] && tri.sy[0] == tri.sy[1])
          return;
-      if (state.sample_count > 1 && state.multisample)
+      if (state.line_smooth)
+         ir_smooth_line_edges(tri, state.primitive_size);
+      else if (state.line_rectangular)
          ir_multisample_line_edges(tri, state.primitive_size);
       else
          ir_line_edges(tri, state.primitive_size);
    }
+   tri.point_size = primitive.point_size;
+   tri.stipple_length = primitive.stipple_length;
+   tri.stipple_phase = 0;
    primitive.triangles[0] = tri;
    primitive.count = 1;
 }
 
+/* Stream-ordered reservation makes each draw/instance append deterministically.
+ * Whole primitives are dropped together when any written target fills up.
+ */
 extern "C" __global__ void
-ir_setup_kernel(const unsigned char *arena, const unsigned char *scratch,
-                const ir_epoch_command *commands, const ir_epoch_work *work,
-                ir_primitive *primitives, unsigned *error)
+ir_stream_output_reserve(const unsigned char *arena, unsigned char *scratch,
+                          const ir_epoch_command *commands, unsigned count)
 {
-   const ir_epoch_work &job = work[blockIdx.x];
+   if (blockIdx.x || threadIdx.x)
+      return;
+   for (unsigned c = 0; c < count; c++) {
+      const ir_epoch_command &cmd = commands[c];
+      if (!cmd.stream_output)
+         continue;
+      if (cmd.continuation &&
+          !((const ir_epoch_continuation *)(scratch + cmd.continuation))
+               ->active)
+         continue;
+      const ir_stream_output &so = *(const ir_stream_output *)(arena + cmd.stream_output);
+      unsigned vertices = cmd.state.primitive_kind == IR_PRIMITIVE_POINT ? 1 :
+                          cmd.state.primitive_kind == IR_PRIMITIVE_LINE ? 2 : 3;
+      unsigned primitives[IR_GS_MAX_STREAMS] = {};
+      if (cmd.gs_vertices) {
+         /* GS slots include holes at strip starts and after EndPrimitive.
+          * Prefix only complete emitted primitives, in input/emission order.
+          */
+         const unsigned *indices = (const unsigned *)(scratch + cmd.gs_indices);
+         unsigned *ordinal = (unsigned *)(scratch + cmd.generated);
+         unsigned count = cmd.indirect ? cmd.state.triangle_count : cmd.count;
+         for (unsigned t = 0; t < count; t++) {
+            bool complete = indices[(size_t)t * 3] != ~0u;
+            unsigned stream = complete ? ((const unsigned *)(scratch + cmd.gs_streams))[t] : 0;
+            ordinal[t] = complete ? primitives[stream]++ : ~0u;
+         }
+      } else if (cmd.tess_patches) {
+         unsigned width = cmd.tess_points ? 1 : cmd.tess_domain == 2 ? 2 : 3;
+         unsigned per_patch = 24576 / width;
+         const unsigned *counts = (const unsigned *)(scratch + cmd.tess_counts);
+         unsigned *ordinal = (unsigned *)(scratch + cmd.generated);
+         unsigned first_patch =
+             cmd.tess_patch_group
+                 ? ((const ir_epoch_continuation *)(scratch + cmd.continuation))
+                       ->patch
+                 : 0;
+         if (cmd.tess_patch_map &&
+             first_patch >=
+                 ((const unsigned *)(scratch + cmd.tess_patch_map))[0])
+            continue;
+         unsigned last_patch =
+             cmd.tess_patch_group ? first_patch + 1 : cmd.tess_patches;
+         for (unsigned patch = first_patch; patch < last_patch; patch++) {
+            unsigned count = counts[patch] / width;
+            for (unsigned local = 0; local < per_patch; local++)
+               ordinal[(cmd.tess_patch_group ? 0 : patch) * per_patch + local] =
+                   local < count ? primitives[0]++ : ~0u;
+         }
+      } else {
+         primitives[0] = cmd.indirect ? cmd.state.triangle_count :
+            cmd.restart ? *(const unsigned *)(scratch + cmd.restart) : cmd.count;
+      }
+      ir_stream_output_reservation &reservation =
+         *(ir_stream_output_reservation *)(scratch + cmd.stream_output_result);
+      unsigned captured_streams = 0;
+      for (unsigned i = 0; i < so.num_outputs; i++)
+         captured_streams |= 1u << so.output[i].stream;
+      unsigned written[IR_GS_MAX_STREAMS];
+      for (unsigned stream = 0; stream < IR_GS_MAX_STREAMS; stream++)
+         written[stream] = captured_streams & (1u << stream) ? primitives[stream] : 0;
+      for (unsigned i = 0; i < so.num_outputs; i++) {
+         if (!so.stride[so.output[i].buffer])
+            written[so.output[i].stream] = 0;
+      }
+      for (unsigned b = 0; b < 4; b++) {
+         if (!so.stride[b])
+            continue;
+         unsigned long long offset = *(const unsigned long long *)so.offset[b];
+         reservation.offset[b] = offset;
+         unsigned long long remaining = offset < so.size[b] ? so.size[b] - offset : 0;
+         unsigned stream = so.buffer_stream[b];
+         written[stream] = min(written[stream], (unsigned)(remaining / (so.stride[b] * vertices)));
+      }
+      bool overflow = false;
+      for (unsigned stream = 0; stream < IR_GS_MAX_STREAMS; stream++) {
+         reservation.primitives[stream] = written[stream];
+         if (so.written)
+            ((unsigned long long *)so.written)[stream] += written[stream];
+         if ((captured_streams & (1u << stream)) && written[stream] < primitives[stream]) {
+            overflow = true;
+            if (so.overflow)
+               ((unsigned long long *)so.overflow)[stream] += primitives[stream] - written[stream];
+         }
+      }
+      if (overflow && so.overflow_any)
+         *(unsigned long long *)so.overflow_any += 1;
+      for (unsigned b = 0; b < 4; b++) {
+         if (so.stride[b])
+            *(unsigned long long *)so.offset[b] +=
+               (unsigned long long)written[so.buffer_stream[b]] * vertices * so.stride[b];
+      }
+   }
+}
+
+__device__ void
+ir_stream_output_store(const unsigned char *arena, const unsigned char *scratch,
+                        const ir_epoch_command &cmd, const ir_primitive &primitive,
+                        unsigned ordinal)
+{
+   const ir_stream_output &so = *(const ir_stream_output *)(arena + cmd.stream_output);
+   const ir_stream_output_reservation &reservation =
+      *(const ir_stream_output_reservation *)(scratch + cmd.stream_output_result);
+   if (ordinal >= reservation.primitives[primitive.stream])
+      return;
+   unsigned vertices = cmd.state.primitive_kind == IR_PRIMITIVE_POINT ? 1 :
+                       cmd.state.primitive_kind == IR_PRIMITIVE_LINE ? 2 : 3;
+   const float4 *values = (const float4 *)(scratch + cmd.output);
+   for (unsigned i = 0; i < so.num_outputs; i++) {
+      const ir_stream_output_decl &out = so.output[i];
+      if (!so.stride[out.buffer] || out.stream != primitive.stream)
+         continue;
+      for (unsigned v = 0; v < vertices; v++) {
+         unsigned id = primitive.ids[v];
+         float4 value = ir_output_slot(values, id, out.slot, cmd.state);
+         const unsigned *source = (const unsigned *)&value;
+         unsigned long long offset = reservation.offset[out.buffer] +
+            ((unsigned long long)ordinal * vertices + v) * so.stride[out.buffer] + out.offset;
+         unsigned *dest = (unsigned *)(so.buffer[out.buffer] + offset);
+         for (unsigned k = 0; k < out.components; k++)
+            dest[k] = source[out.component + k];
+      }
+   }
+}
+
+extern "C" __global__ void
+ir_setup_kernel(const ir_frame_plane *planes)
+{
+   const ir_frame_plane &plane = planes[blockIdx.z];
+   if (blockIdx.x >= plane.setup_groups)
+      return;
+   const unsigned char *arena = plane.arena, *scratch = plane.scratch;
+   const ir_epoch_command *commands = plane.commands;
+   ir_primitive *primitives = const_cast<ir_primitive *>(plane.primitives);
+   unsigned *error = plane.error;
+   const ir_epoch_work &job = plane.setup_work[blockIdx.x];
    const ir_epoch_command &cmd = commands[job.command];
+   unsigned tess_patch =
+       cmd.tess_patch_group
+           ? ((const ir_epoch_continuation *)(scratch + cmd.continuation))
+                 ->patch
+           : 0;
    ir_raster_state state = cmd.state;
+   if (cmd.tess_patch_map &&
+       tess_patch >= ((const unsigned *)(scratch + cmd.tess_patch_map))[0]) {
+      unsigned t = job.first + threadIdx.x;
+      if (t < cmd.count) {
+         ir_primitive &primitive = primitives[cmd.first + t];
+         primitive.command = job.command;
+         primitive.count = primitive.layer = primitive.viewport = 0;
+         primitive.stipple_length = primitive.stipple_phase = 0;
+         primitive.ids[0] = primitive.ids[1] = primitive.ids[2] = ~0u;
+      }
+      return;
+   }
    unsigned t = job.first + threadIdx.x;
+   if (t < cmd.count && cmd.tess_patches && !cmd.gs_vertices) {
+      primitives[cmd.first + t].command = job.command;
+      primitives[cmd.first + t].count = 0;
+      primitives[cmd.first + t].layer = 0;
+      primitives[cmd.first + t].stipple_length = primitives[cmd.first + t].stipple_phase = 0;
+      primitives[cmd.first + t].ids[0] = primitives[cmd.first + t].ids[1] =
+         primitives[cmd.first + t].ids[2] = ~0u;
+   }
+   if (cmd.tess_patches && !cmd.gs_vertices) {
+      unsigned width = cmd.tess_points ? 1 : cmd.tess_domain == 2 ? 2 : 3;
+      unsigned per_patch = 24576 / width;
+      unsigned patch = cmd.tess_patch_group ? tess_patch : t / per_patch;
+      unsigned local = t % per_patch;
+      if (patch >= cmd.tess_patches ||
+          local >=
+              ((const unsigned *)(scratch + cmd.tess_counts))[patch] / width)
+         return;
+   }
    if (t >= cmd.count)
       return;
    ir_primitive &primitive = primitives[cmd.first + t];
+   primitive.triangles = cmd.triangle_capacity ? (ir_setup_triangle *)
+      (scratch + cmd.triangle_offset + (size_t)t * cmd.triangle_capacity * sizeof(ir_setup_triangle)) : nullptr;
    primitive.command = job.command;
+   primitive.raster_kind = state.primitive_kind;
+   primitive.polygon_stipple_reset = 0;
    primitive.count = 0;
+   primitive.layer = 0;
+   primitive.viewport = 0;
+   primitive.stream = 0;
+   primitive.stipple_length = primitive.stipple_phase = 0;
+   primitive.ids[0] = primitive.ids[1] = primitive.ids[2] = ~0u;
+   if (cmd.continuation &&
+       !((const ir_epoch_continuation *)(scratch + cmd.continuation))->active)
+      return;
    if (cmd.clear)
       return;
    const float4 *vertices = (const float4 *)(scratch + cmd.output);
-   const unsigned *indices = (const unsigned *)(arena + cmd.indices);
+   const unsigned *indices = cmd.gs_vertices ?
+      (const unsigned *)(scratch + cmd.gs_indices) : (const unsigned *)(arena + cmd.indices);
    if (t >= state.triangle_count)
       return;
 
@@ -507,33 +779,159 @@ ir_setup_kernel(const unsigned char *arena, const unsigned char *scratch,
       atomicOr(error, IR_RASTER_ERROR_STATE);
       return;
    }
+   const ir_vertex_state &vertex_state = *(const ir_vertex_state *)(arena + cmd.vertex_state);
+   primitive.primitive_id = vertex_state.mode == 7 || vertex_state.mode == 8 ? t / 2 :
+                            vertex_state.mode == 9 ? 0 : t;
+   if (cmd.tess_patches && !cmd.gs_vertices) {
+      unsigned width = cmd.tess_points ? 1 : cmd.tess_domain == 2 ? 2 : 3;
+      unsigned per_patch = 24576 / width;
+      unsigned patch = cmd.tess_patch_group ? tess_patch : t / per_patch;
+      primitive.primitive_id = t % per_patch + cmd.gs_primitive_base;
+      const unsigned *counts = (const unsigned *)(scratch + cmd.tess_counts);
+      for (unsigned i = 0; i < patch; i++)
+         primitive.primitive_id += counts[i] / width;
+   } else if (cmd.indirect && !cmd.gs_vertices) {
+      primitive.primitive_id = ((const unsigned *)(scratch + cmd.generated))[t * 2 + 1];
+   }
+   unsigned start = 0, assembled = t;
+   bool close_loop = false;
+   if (cmd.restart && !cmd.gs_vertices) {
+      const unsigned *map = (const unsigned *)(scratch + cmd.restart);
+      if (t >= map[0])
+         return;
+      primitive.primitive_id = map[3 + t * 3];
+      start = map[1 + t * 3];
+      t = map[2 + t * 3];
+      close_loop = (t & 0x80000000u) != 0;
+      t &= 0x7fffffffu;
+   }
    size_t first = (size_t)t * 3;
    float4 original[3];
    for (unsigned j = 0; j < 3; j++) {
-      unsigned id = indices[first + j];
+      unsigned width = cmd.tess_points ? 1 : cmd.tess_domain == 2 ? 2 : 3;
+      unsigned tess_index = t * width + min(j, width - 1);
+      if (cmd.tess_patches && !cmd.tess_ccw && !cmd.tess_points &&
+          cmd.tess_domain != 2 && tess_index % 3)
+         tess_index = tess_index % 3 == 1 ? tess_index + 1 : tess_index - 1;
+      unsigned id =
+          cmd.tess_patches && !cmd.gs_vertices
+              ? ((const unsigned *)(scratch + cmd.tess_indices))[tess_index]
+          : cmd.indirect && !cmd.gs_vertices ? first + j
+          : close_loop   ? (j ? start : start + t)
+                         : start + indices[first + j];
+      if (cmd.gs_vertices) {
+         if (id == ~0u)
+            return;
+         id += (t / cmd.gs_vertices) * cmd.gs_vertices;
+      }
+      if (cmd.tess_patches && !cmd.gs_vertices) {
+         const unsigned *offsets =
+             (const unsigned *)(scratch + cmd.tess_vertex_offsets);
+         id = cmd.tess_patch_group ? id % 8192 : offsets[id / 8192] + id % 8192;
+      }
       if (id >= state.vertex_count) {
          atomicOr(error, IR_RASTER_ERROR_INDEX);
          return;
       }
       primitive.ids[j] = id;
-      original[j] = vertices[(size_t)id * IR_RASTER_SLOTS + state.position_slot];
+      original[j] = ir_output_slot(vertices, id, state.position_slot, state);
       primitive.original_w[j] = original[j].w;
    }
+   if (cmd.gs_vertices)
+      primitive.stream = ((const unsigned *)(scratch + cmd.gs_streams))[t];
+   if (state.generated_primitives) {
+      const ir_vertex_state &vertex = *(const ir_vertex_state *)(arena + cmd.vertex_state);
+      /* Setup triangulates quads/polygons; queries count original primitives. */
+      bool first = cmd.gs_vertices ? true : cmd.indirect ? (((const unsigned *)(scratch + cmd.generated))[t * 2] & 1u) != 0 :
+                   vertex.mode == 7 || vertex.mode == 8 ? !(t & 1) :
+                   vertex.mode == 9 ? t == 0 : true;
+      if (first)
+         atomicAdd((unsigned long long *)state.generated_primitives + primitive.stream, 1ull);
+   }
+   if (cmd.stream_output) {
+      unsigned ordinal = (cmd.gs_vertices || cmd.tess_patches)
+                             ? ((const unsigned *)(scratch + cmd.generated))[t]
+                             : job.first + threadIdx.x;
+      ir_stream_output_store(arena, scratch, cmd, primitive, ordinal);
+   }
+   if (state.rasterizer_discard || primitive.stream != 0)
+      return;
+   /* Cull distances reject whole assembled primitives, before clipping but
+    * after primitive counters and transform feedback consume original outputs.
+    * GLSL links clip and cull arrays consecutively in the same two vec4 slots.
+    */
+   unsigned vertices_per_primitive = state.primitive_kind == IR_PRIMITIVE_POINT ? 1 :
+                                    state.primitive_kind == IR_PRIMITIVE_LINE ? 2 : 3;
+   for (unsigned c = 0; c < state.cull_distance_count; c++) {
+      unsigned component = state.cull_distance_start + c;
+      unsigned slot = state.clip_distance_slot + component / 4;
+      bool all_negative = true;
+      for (unsigned v = 0; v < vertices_per_primitive; v++) {
+         float4 output = ir_output_slot(vertices, primitive.ids[v], slot, state);
+         float values[4] = {output.x, output.y, output.z, output.w};
+         float distance = values[component % 4];
+         all_negative &= distance < 0.f;
+      }
+      if (all_negative) return;
+   }
    primitive.provoking = primitive.ids[state.flatshade_first ? 0 : 2];
+   if (state.primitive_id_slot)
+      primitive.primitive_id = __float_as_uint(ir_output_slot(vertices, primitive.provoking, state.primitive_id_slot - 1, state).x);
+   /* Layer is a flat primitive attribute, chosen before clipping. On a
+    * nonlayered framebuffer gl_Layer is ignored, including negative values.
+    * Out-of-range layered destinations produce no fragments; queries above
+    * still count the emitted primitive exactly once.
+    */
+   if (state.layered && state.layer_slot) {
+      primitive.layer = __float_as_uint(ir_output_slot(vertices, primitive.provoking, state.layer_slot - 1, state).x);
+      if (primitive.layer >= state.layers)
+         return;
+   }
+   if (state.viewport_slot) {
+      primitive.viewport = __float_as_uint(ir_output_slot(vertices, primitive.provoking, state.viewport_slot - 1, state).x);
+      if (primitive.viewport >= IR_MAX_VIEWPORTS)
+         return;
+   }
+   if (cmd.viewports) {
+      const ir_viewport_state &viewport = ((const ir_viewport_state *)(arena + cmd.viewports))[primitive.viewport];
+      for (unsigned i = 0; i < 3; i++) {
+         state.viewport_scale[i] = viewport.scale[i];
+         state.viewport_translate[i] = viewport.translate[i];
+      }
+   }
    primitive.point_size = state.primitive_size;
    if (state.primitive_kind == IR_PRIMITIVE_POINT && state.point_size_slot) {
-      float size = vertices[(size_t)primitive.ids[0] * IR_RASTER_SLOTS +
-                            state.point_size_slot - 1].x;
+      float size = ir_output_slot(vertices, primitive.ids[0], state.point_size_slot - 1, state).x;
       state.primitive_size = fminf(fmaxf(size, 1.f), 8.f);
       primitive.point_size = state.primitive_size;
    }
+   /* Mesa's AA point stage expands fixed-size points below2 to diameter2.
+    * Shader-written sizes retain their per-vertex radius.
+    */
+   if (state.primitive_kind == IR_PRIMITIVE_POINT && state.point_smooth && !state.point_size_slot)
+      state.primitive_size = fmaxf(state.primitive_size, 2.f);
    if (state.primitive_kind != IR_PRIMITIVE_TRIANGLE) {
-      ir_setup_small(original, primitive, state, error);
+      ir_setup_small(original, primitive, vertices, state, error);
       return;
    }
 
-   ir_clip_vertex polygon[9];
-   unsigned count = ir_clip_triangle(original, polygon, state, error);
+   ir_clip_vertex polygon[17];
+   unsigned edge_mask = cmd.indirect && !cmd.gs_vertices && !cmd.tess_patches ?
+      (((const unsigned *)(scratch + cmd.generated))[t * 2] >> 2) & 7u :
+      cmd.edge_masks ? ((const unsigned char*)arena)[cmd.edge_masks + t] : 7;
+   if (cmd.restart && !cmd.gs_vertices && vertex_state.mode == 9) {
+      const unsigned *map = (const unsigned *)(scratch + cmd.restart);
+      bool last = assembled + 1 == map[0] || map[1+(assembled+1)*3] != start;
+      edge_mask = 0;
+      for (unsigned j=0;j<3;j++) {
+         unsigned a = indices[first+j], b = indices[first+(j+1)%3];
+         if ((a != 0 && b != 0) || (min(a,b)==0 && max(a,b)==1) ||
+             (last && min(a,b)==0 && max(a,b)==t+2))
+            edge_mask |= 1u << j;
+      }
+   }
+   bool pipeline_clip = false;
+   unsigned count = ir_clip_triangle(original, polygon, vertices, primitive.ids, state, error, edge_mask, &pipeline_clip);
    for (unsigned k = 1; k + 1 < count; k++) {
       ir_clip_vertex v[3] = {polygon[0], polygon[k], polygon[k + 1]};
       float4 p[3] = {v[0].position, v[1].position, v[2].position};
@@ -567,22 +965,10 @@ ir_setup_kernel(const unsigned char *arena, const unsigned char *scratch,
       bool front = (area > 0) == (state.front_ccw != 0);
       if ((front && (state.cull_face & 1)) || (!front && (state.cull_face & 2)))
          continue;
-      tri.top_left = front ? IR_SETUP_FRONT : 0u;
-      if (area < 0) {
-         ir_swap(v[1], v[2]);
-         ir_swap(ix[1], ix[2]);
-         ir_swap(iy[1], iy[2]);
-         ir_swap(tri.sx[1], tri.sx[2]);
-         ir_swap(tri.sy[1], tri.sy[2]);
-         ir_swap(tri.sz[1], tri.sz[2]);
-         ir_swap(tri.iw[1], tri.iw[2]);
-      }
+      unsigned mode = front ? state.fill_front : state.fill_back;
       tri.denom = (tri.sx[1] - tri.sx[0]) * (tri.sy[2] - tri.sy[0]) -
                   (tri.sy[1] - tri.sy[0]) * (tri.sx[2] - tri.sx[0]);
-      if (tri.denom == 0.f)
-         continue;
-
-      if (state.offset_scale != 0.f || state.offset_units != 0.f) {
+      if ((state.polygon_offset_mask & (1u << mode)) && (state.offset_scale != 0.f || state.offset_units != 0.f)) {
          float dx1 = tri.sx[1] - tri.sx[0], dx2 = tri.sx[2] - tri.sx[0];
          float dy1 = tri.sy[1] - tri.sy[0], dy2 = tri.sy[2] - tri.sy[0];
          float dz1 = tri.sz[1] - tri.sz[0], dz2 = tri.sz[2] - tri.sz[0];
@@ -602,6 +988,77 @@ ir_setup_kernel(const unsigned char *arena, const unsigned char *scratch,
          else if (state.offset_clamp < 0.f)
             tri.depth_bias = fmaxf(tri.depth_bias, state.offset_clamp);
       }
+      if (mode != 0) {
+         primitive.raster_kind = mode == 1 ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_POINT;
+         ir_raster_state raster = state;
+         raster.primitive_kind = primitive.raster_kind;
+         raster.primitive_size = mode == 1 ? state.polygon_line_width : state.polygon_point_size;
+         if (mode == 2 && raster.point_smooth) raster.primitive_size = fmaxf(raster.primitive_size,2.f);
+         primitive.point_size = raster.primitive_size;
+         unsigned polygon_phase = 0;
+         bool was_clipped = pipeline_clip;
+         primitive.polygon_stipple_reset = was_clipped;
+         for (unsigned step=0;step<count;step++) {
+            /* Mesa clip emits a fan whose leading vertex is the provoking
+             * vertex for last-provoking mode; unfilled preserves that order.
+             */
+            unsigned edge;
+            if (!was_clipped)
+               edge = mode == 2 ? step : (step + count - 1) % count;
+            else if (mode == 1 && state.flatshade_first)
+               edge = count == 3 ? (step + 2) % 3 :
+                  step == count - 2 ? count - 1 : step == count - 1 ? count - 2 : step;
+            else if (mode == 2 && !state.flatshade_first)
+               edge = step == 0 ? 1 : step == 1 ? 0 : step;
+            else
+               edge = step;
+            if (!polygon[edge].edge || !polygon[edge].vertex_edge) continue;
+            ir_setup_triangle sub_triangle;
+            ir_primitive sub = {}; sub.triangles=&sub_triangle;
+            for(unsigned j=0;j<3;j++) sub.ids[j]=primitive.ids[j];
+            ir_clip_vertex a=polygon[edge], b=polygon[(edge+1)%count];
+            if (mode == 2 && state.point_size_slot) {
+               float size = 0.f;
+               float weights[3] = {a.weight.x,a.weight.y,a.weight.z};
+               for (unsigned j=0;j<3;j++)
+                  size += weights[j] * ir_output_slot(vertices,primitive.ids[j],state.point_size_slot-1,state).x;
+               raster.primitive_size = fminf(fmaxf(size,1.f),8.f);
+            }
+            float4 ends[3]={a.position,b.position,b.position};
+            ir_setup_small(ends,sub,vertices,raster,error,true);
+            if (!sub.count) continue;
+            ir_setup_triangle boundary=sub.triangles[0];
+            boundary.depth_bias = tri.depth_bias;
+            primitive.point_size = fmaxf(primitive.point_size, sub.point_size);
+            boundary.stipple_phase = polygon_phase;
+            if (raster.line_stipple_factor)
+               polygon_phase = (polygon_phase + boundary.stipple_length) % (16u * raster.line_stipple_factor);
+            for(unsigned j=0;j<3;j++) {
+               const float3 &w = j && mode==1 ? b.weight : a.weight;
+               boundary.weight[j][0]=w.x;boundary.weight[j][1]=w.y;boundary.weight[j][2]=w.z;
+            }
+            boundary.top_left = (boundary.top_left & ~IR_SETUP_FRONT) | (front ? IR_SETUP_FRONT : 0);
+            if(primitive.count>=cmd.triangle_capacity){atomicOr(error,IR_RASTER_ERROR_CLIP);return;}
+            primitive.triangles[primitive.count++]=boundary;
+         }
+         primitive.stipple_length = polygon_phase;
+         return;
+      }
+      tri.top_left = front ? IR_SETUP_FRONT : 0u;
+      if (area < 0) {
+         ir_swap(v[1], v[2]);
+         ir_swap(ix[1], ix[2]);
+         ir_swap(iy[1], iy[2]);
+         ir_swap(tri.sx[1], tri.sx[2]);
+         ir_swap(tri.sy[1], tri.sy[2]);
+         ir_swap(tri.sz[1], tri.sz[2]);
+         ir_swap(tri.iw[1], tri.iw[2]);
+      }
+      tri.denom = (tri.sx[1] - tri.sx[0]) * (tri.sy[2] - tri.sy[0]) -
+                  (tri.sy[1] - tri.sy[0]) * (tri.sx[2] - tri.sx[0]);
+      if (tri.denom == 0.f)
+         continue;
+
       for (unsigned j = 0; j < 3; j++) {
          tri.weight[j][0] = v[j].weight.x;
          tri.weight[j][1] = v[j].weight.y;
@@ -614,6 +1071,81 @@ ir_setup_kernel(const unsigned char *arena, const unsigned char *scratch,
          if (ir_top_left(ix[a], iy[a], ix[b], iy[b]))
             tri.top_left |= 1u << j;
       }
+      if (primitive.count >= cmd.triangle_capacity) {
+         atomicOr(error, IR_RASTER_ERROR_CLIP);
+         return;
+      }
       primitive.triangles[primitive.count++] = tri;
    }
+}
+
+/* One block per command carries a segmented phase through bounded chunks.
+ * Resets derive from dense vertex connectivity, including restart and GS holes.
+ * Phase is modulo the pattern period, so arbitrarily long strips cannot wrap
+ * an integer counter incorrectly. All lanes participate in the shared scan.
+ */
+extern "C" __global__ void
+ir_line_stipple_prefix(const ir_frame_plane *planes)
+{
+   const ir_frame_plane &plane = planes[blockIdx.z];
+   if (blockIdx.x >= plane.setup_groups)
+      return;
+   const ir_epoch_work &job = plane.setup_work[blockIdx.x];
+   const ir_epoch_command &cmd = plane.commands[job.command];
+   if (job.first || cmd.clear ||
+       (cmd.state.primitive_kind != IR_PRIMITIVE_LINE && cmd.state.fill_front != 1 && cmd.state.fill_back != 1) ||
+       !cmd.state.line_stipple_factor)
+      return;
+   ir_primitive *p = const_cast<ir_primitive *>(plane.primitives) + cmd.first;
+   __shared__ unsigned sum[256], reset[256];
+   unsigned lane = threadIdx.x, carry = 0;
+   ir_indirect *indirect = cmd.indirect && !cmd.gs_vertices ?
+      (ir_indirect *)(const_cast<unsigned char *>(plane.arena) + cmd.indirect) : nullptr;
+   if (indirect) carry = indirect->stipple_phase;
+   unsigned period = cmd.state.line_stipple_factor * 16;
+   const ir_vertex_state &vertex = *(const ir_vertex_state *)(plane.arena + cmd.vertex_state);
+   bool polygon = cmd.state.primitive_kind == IR_PRIMITIVE_TRIANGLE;
+   unsigned count = indirect ? cmd.state.triangle_count : cmd.count;
+   for (unsigned base = 0; base < count; base += 256) {
+      unsigned t = base + lane;
+      bool live = t < count;
+      bool restart = cmd.state.line_stipple_reset;
+      if (live && polygon) {
+         if (p[t].polygon_stipple_reset) restart = true;
+         else if (indirect) restart = (((const unsigned *)(plane.scratch + cmd.generated))[t * 2] & 1u) != 0;
+         else if (cmd.gs_vertices || cmd.tess_patches) restart = true;
+         else restart = !t || p[t].primitive_id != p[t-1].primitive_id ||
+            (vertex.mode != 7 && vertex.mode != 8 && vertex.mode != 9);
+      } else if (live && indirect)
+         restart |= (((const unsigned *)(plane.scratch + cmd.generated))[t * 2] & 2u) != 0;
+      else if (live)
+         restart |= !t || p[t].ids[0] != p[t-1].ids[1];
+      unsigned length = live ? p[t].stipple_length % period : 0;
+      sum[lane] = length;
+      reset[lane] = live && restart;
+      __syncthreads();
+      for (unsigned step = 1; step < 256; step *= 2) {
+         unsigned previous = lane >= step ? sum[lane-step] : 0;
+         unsigned r = lane >= step ? reset[lane-step] : 0;
+         unsigned mine = sum[lane], mine_reset = reset[lane];
+         __syncthreads();
+         if (lane >= step) {
+            sum[lane] = (mine_reset ? mine : mine + previous) % period;
+            reset[lane] = mine_reset | r;
+         }
+         __syncthreads();
+      }
+      unsigned inclusive = (sum[lane] + (reset[lane] ? 0 : carry)) % period;
+      if (live) {
+         p[t].stipple_phase = (inclusive + period - length) % period;
+         if (polygon) {
+            for (unsigned j=0;j<p[t].count;j++)
+               p[t].triangles[j].stipple_phase = (p[t].triangles[j].stipple_phase + p[t].stipple_phase) % period;
+         } else if (p[t].count) p[t].triangles[0].stipple_phase = p[t].stipple_phase;
+      }
+      unsigned last = min(255u, count - base - 1);
+      carry = (sum[last] + (reset[last] ? 0 : carry)) % period;
+      __syncthreads();
+   }
+   if (indirect && !lane) indirect->stipple_phase = carry;
 }

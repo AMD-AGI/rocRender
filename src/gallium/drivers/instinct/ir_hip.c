@@ -446,18 +446,85 @@ out:
 /* KFD's public clock ioctl reads the GPU steady counter, not a correlated host
  * clock estimate. It neither queues GPU work nor waits for the render stream.
  */
+static bool
+ir_hip_timestamp_ticks(struct ir_hip *hip, uint64_t *ticks)
+{
+#ifdef IR_HAVE_KFD_CLOCK
+   struct kfd_ioctl_get_clock_counters_args counters = {
+      .gpu_id = hip->timestamp_gpu,
+   };
+   if (hip->timestamp_fd < 0 ||
+       ioctl(hip->timestamp_fd, AMDKFD_IOC_GET_CLOCK_COUNTERS, &counters) ||
+       !counters.gpu_clock_counter)
+      return false;
+   *ticks = counters.gpu_clock_counter;
+   return true;
+#else
+   return false;
+#endif
+}
+bool
+ir_hip_timestamp_now(struct ir_hip *hip, uint64_t *nanoseconds)
+{
+   uint64_t ticks;
+   if (!ir_hip_timestamp_supported(hip) ||
+       !ir_hip_timestamp_ticks(hip, &ticks))
+      return false;
+   *nanoseconds = (__uint128_t)ticks * 1000000000 / hip->timestamp_frequency;
+   return true;
+}
 
+uint64_t
+ir_hip_safe_timestamp(struct ir_hip *hip)
+{
+   uint64_t timestamp;
+   if (ir_hip_device_reset(hip) || !ir_hip_timestamp_now(hip, &timestamp) || ir_hip_device_reset(hip))
+      return atomic_load_explicit(&hip->timestamp_last, memory_order_acquire);
+   uint_fast64_t last = atomic_load_explicit(&hip->timestamp_last, memory_order_relaxed);
+   while (last < timestamp && !atomic_compare_exchange_weak_explicit(&hip->timestamp_last, &last, timestamp,
+                                                                   memory_order_release, memory_order_relaxed))
+      ;
+   return last > timestamp ? last : timestamp;
+}
 
+bool
+ir_hip_timestamp_supported(struct ir_hip *hip)
+{
+   return hip && hip->timestamp_frequency;
+}
 
+bool
+ir_hip_timestamp_result(struct ir_hip *hip, uint64_t ticks,
+                         uint64_t *nanoseconds)
+{
+   if (!ir_hip_timestamp_supported(hip))
+      return false;
+   *nanoseconds = (__uint128_t)ticks * 1000000000 / hip->timestamp_frequency;
+   return true;
+}
 
+bool
+ir_hip_timestamp_record(struct ir_hip *hip, uint64_t *sample)
+{
+   void *device_sample;
+   if (!ir_hip_timestamp_supported(hip) || !ir_hip_select_device(hip) ||
+       !ir_hip_ok(hip, hip->host_device_pointer(&device_sample, sample, 0), "hipHostGetDevicePointer"))
+      return false;
+   void *args[] = {&device_sample};
+   return ir_hip_ok(hip, hip->launch(hip->timestamp, 1, 1, 1, 1, 1, 1, 0,
+                               hip->stream, args, NULL),
+                    "hipModuleLaunchKernel(timestamp)");
+}
 
-
-
-
-
-
-
-
+uint64_t *
+ir_hip_timestamp_alloc(struct ir_hip *hip)
+{
+   void *sample = NULL;
+   if (!ir_hip_timestamp_supported(hip) || !ir_hip_select_device(hip) ||
+       !ir_hip_ok(hip, hip->host_alloc(&sample, sizeof(uint64_t), IR_HIP_HOST_MAPPED), "hipHostMalloc(timestamp)"))
+      return NULL;
+   return sample;
+}
 
 static bool
 ir_parse_pci(const char *pci, unsigned *domain, unsigned *bdf)
@@ -579,7 +646,39 @@ ir_hip_kfd_device(struct ir_hip *hip, struct ir_kfd_device *result)
    return matches == 1;
 }
 
+static void
+ir_hip_init_timestamp(struct ir_hip *hip)
+{
+#ifdef IR_HAVE_KFD_CLOCK
+   int (*attribute)(int *, int, int) = dlsym(hip->runtime, "hipDeviceGetAttribute");
+   int rate;
+   uint64_t before, after, *sample = NULL;
+   struct ir_kfd_device device;
+   if (!attribute || !hip->host_device_pointer || !ir_hip_kfd_device(hip, &device) ||
+       !ir_hip_ok(hip, attribute(&rate, IR_HIP_WALL_CLOCK_RATE, hip->device), "hipDeviceGetAttribute") || rate <= 0 ||
+       !ir_hip_ok(hip, hip->module_function(&hip->timestamp, hip->module, "ir_timestamp"), "hipModuleGetFunction(timestamp)"))
+      return;
+   hip->timestamp_gpu = device.gpu_id;
 
+   /* A separate fd shares the existing process's KFD state. No HSA init,
+    * private ROCr structures, device queues or KFD memory allocations.
+    */
+   hip->timestamp_fd = open("/dev/kfd", O_RDWR | O_CLOEXEC);
+   if (hip->timestamp_fd < 0)
+      return;
+   hip->timestamp_frequency = (uint64_t)rate * 1000;
+   sample = ir_hip_timestamp_alloc(hip);
+   if (!sample || !ir_hip_timestamp_ticks(hip, &before) ||
+       !ir_hip_timestamp_record(hip, sample) || !ir_hip_synchronize(hip) ||
+       !ir_hip_timestamp_ticks(hip, &after) || *sample < before || *sample > after)
+      hip->timestamp_frequency = 0;
+   ir_hip_free_pinned(hip, sample);
+   if (!hip->timestamp_frequency) {
+      close(hip->timestamp_fd);
+      hip->timestamp_fd = -1;
+   }
+#endif
+}
 
 struct ir_hip *
 ir_hip_create(void)
@@ -628,6 +727,14 @@ ir_hip_create(void)
    IR_HIP_LOAD(hip->runtime, hip->event_query, "hipEventQuery");
    IR_HIP_LOAD(hip->runtime, hip->event_sync, "hipEventSynchronize");
    IR_HIP_LOAD(hip->runtime, hip->event_destroy, "hipEventDestroy");
+   /* Graph replay is optional on runtimes without the complete API. */
+   hip->capture_begin = dlsym(hip->runtime, "hipStreamBeginCapture");
+   hip->capture_end = dlsym(hip->runtime, "hipStreamEndCapture");
+   hip->graph_instantiate = dlsym(hip->runtime, "hipGraphInstantiate");
+   hip->graph_launch = dlsym(hip->runtime, "hipGraphLaunch");
+   hip->graph_destroy = dlsym(hip->runtime, "hipGraphDestroy");
+   hip->graph_exec_destroy = dlsym(hip->runtime, "hipGraphExecDestroy");
+   IR_HIP_LOAD(hip->runtime, hip->event_elapsed, "hipEventElapsedTime");
    IR_HIP_LOAD(hip->runtime, hip->stream_wait_event, "hipStreamWaitEvent");
    hip->stream_device = dlsym(hip->runtime, "hipStreamGetDevice");
    hip->runtime_id = dlsym(hip->runtime, "hipGetDevice");
@@ -656,6 +763,8 @@ ir_hip_create(void)
    IR_HIP_LOAD(hip->runtime, stream_create, "hipStreamCreateWithFlags");
    IR_HIP_LOAD(hip->runtime, hip->module_load, "hipModuleLoadData");
    IR_HIP_LOAD(hip->runtime, hip->module_function, "hipModuleGetFunction");
+   *(void **)(&hip->module_occupancy) =
+      dlsym(hip->runtime, "hipModuleOccupancyMaxActiveBlocksPerMultiprocessor");
 
    if (!ir_hip_ok(hip, get_device(&hip->device), "hipGetDevice") ||
        !ir_hip_ok(hip, get_name(device_name, sizeof(device_name), hip->device),
@@ -717,6 +826,9 @@ ir_hip_create(void)
    if (!ir_hip_ok(hip, hip->module_function(&hip->clear_batch, hip->module,
                                        "ir_clear_batch"),
                   "hipModuleGetFunction(clear batch)") ||
+       !ir_hip_ok(hip, hip->module_function(&hip->stencil_blit, hip->module,
+                                       "ir_blit_stencil"),
+                  "hipModuleGetFunction(stencil blit)") ||
        !ir_hip_ok(hip, stream_create(&hip->stream, IR_HIP_STREAM_NON_BLOCKING),
                   "hipStreamCreateWithFlags"))
       goto fail;
@@ -729,6 +841,7 @@ ir_hip_create(void)
        hip->vm_access && hip->vm_release &&
        ir_hip_ok(hip, hip->device_uuid(hip->uuid, hip->device), "hipDeviceGetUuid"))
       ir_hip_ok(hip, hip->vm_granularity(&hip->vm_grain, &properties, 0), "hipMemGetAllocationGranularity");
+   ir_hip_init_timestamp(hip);
    simple_mtx_lock(&ir_hip_registry_mutex);
    hip->registry_next = ir_hip_registry;
    hip->registered = true;
@@ -953,7 +1066,28 @@ ir_hip_module_destroy_complete(struct ir_hip_module *module)
    free(module);
 }
 
+bool
+ir_hip_kernel_admitted(struct ir_hip_module *module, const char *name,
+                       unsigned block_threads, unsigned shared_bytes)
+{
+   if (!module || !name || !block_threads || block_threads > INT_MAX ||
+       !ir_hip_select_device(module->hip) || !module->hip->module_occupancy)
+      return false;
 
+   struct ir_hip *hip = module->hip;
+   void *function = NULL;
+   int blocks = 0;
+   /* The metadata maximum alone does not account for the register resources
+    * of the generic evaluator's callees. Zero occupancy means this block
+    * cannot execute, not that a smaller logical workgroup may be substituted.
+    */
+   return ir_hip_ok(hip, hip->module_function(&function, module->module, name),
+                    "hipModuleGetFunction(admission)") &&
+          ir_hip_ok(hip, hip->module_occupancy(&blocks, function, block_threads,
+                                              shared_bytes),
+                    "hipModuleOccupancyMaxActiveBlocksPerMultiprocessor") &&
+          blocks > 0;
+}
 
 bool
 ir_hip_launch(struct ir_hip_module *module, const char *name,
@@ -976,15 +1110,60 @@ ir_hip_launch(struct ir_hip_module *module, const char *name,
                     "hipModuleLaunchKernel");
 }
 
+bool
+ir_hip_graph_supported(struct ir_hip *hip)
+{
+   return hip->capture_begin && hip->capture_end && hip->graph_instantiate &&
+          hip->graph_launch && hip->graph_destroy && hip->graph_exec_destroy;
+}
 
+bool
+ir_hip_graph_begin(struct ir_hip *hip)
+{
+   /* Thread-local capture avoids restricting unrelated streams in the process. */
+   return ir_hip_select_device(hip) &&
+          ir_hip_ok(hip, hip->capture_begin(hip->stream, 1), "hipStreamBeginCapture");
+}
 
+struct ir_hip_graph *
+ir_hip_graph_end(struct ir_hip *hip)
+{
+   void *captured = NULL;
+   if (!ir_hip_ok(hip, hip->capture_end(hip->stream, &captured), "hipStreamEndCapture"))
+      return NULL;
+   struct ir_hip_graph *graph = calloc(1, sizeof(*graph));
+   bool ok = graph && ir_hip_ok(hip, hip->graph_instantiate(&graph->exec, captured,
+                                                     NULL, NULL, 0),
+                                "hipGraphInstantiate");
+   ir_hip_ok(hip, hip->graph_destroy(captured), "hipGraphDestroy");
+   if (!ok) {
+      free(graph);
+      return NULL;
+   }
+   graph->hip = hip;
+   atomic_fetch_add(&hip->refs, 1);
+   return graph;
+}
 
+bool
+ir_hip_graph_launch(struct ir_hip_graph *graph)
+{
+   struct ir_hip *hip = graph->hip;
+   return ir_hip_select_device(hip) &&
+          ir_hip_ok(hip, hip->graph_launch(graph->exec, hip->stream), "hipGraphLaunch");
+}
 
-
-
-
-
-
+void
+ir_hip_graph_destroy_complete(struct ir_hip_graph *graph)
+{
+   if (!graph)
+      return;
+   struct ir_hip *hip = graph->hip;
+   if (ir_hip_select_device(hip))
+      ir_hip_ok(hip, hip->graph_exec_destroy(graph->exec), "hipGraphExecDestroy");
+   ir_hip_release(hip);
+   free(graph);
+}
 
 bool
 ir_hip_synchronize(struct ir_hip *hip)
@@ -993,6 +1172,7 @@ ir_hip_synchronize(struct ir_hip *hip)
           ir_hip_ok(hip, hip->sync(hip->stream), "hipStreamSynchronize");
 }
 
+static void ir_hip_drain_retired_memory(struct ir_hip *hip);
 
 void
 ir_hip_destroy(struct ir_hip *hip)
@@ -1000,7 +1180,8 @@ ir_hip_destroy(struct ir_hip *hip)
    if (!hip)
       return;
    if (ir_hip_synchronize(hip))
-      ir_hip_release(hip);
+      ir_hip_drain_retired_memory(hip);
+   ir_hip_release(hip);
 }
 
 void *
@@ -1013,8 +1194,6 @@ ir_hip_alloc(struct ir_hip *hip, size_t bytes)
       return NULL;
    return ptr;
 }
-
-static void ir_hip_drain_retired_memory(struct ir_hip *hip);
 
 static void
 ir_hip_retire_allocation(struct ir_hip *hip, void *ptr, bool host)
@@ -1112,8 +1291,6 @@ ir_hip_alloc_pinned(struct ir_hip *hip, size_t bytes)
  * coherence overrides HIP_HOST_COHERENT=0. Use the device alias returned by HIP;
  * unified addressing does not require the two virtual addresses to be equal.
  */
-
-
 void *
 ir_hip_alloc_coherent(struct ir_hip *hip, size_t bytes, void **device)
 {
@@ -1196,10 +1373,6 @@ ir_hip_copy2d_d2h_async(struct ir_hip *hip, void *dst, size_t dst_pitch,
    return ir_hip_copy2d(hip, dst, dst_pitch, src, src_pitch, width_bytes,
                         height, IR_HIP_MEMCPY_D2H);
 }
-
-
-
-
 
 static bool
 ir_hip_clear_layout(struct ir_hip_clear_record *res, uint64_t *end)
@@ -1328,7 +1501,21 @@ ir_hip_clear_batch(struct ir_hip *hip, void *records,
                                 args, NULL), "hipModuleLaunchKernel(clear batch)");
 }
 
-
+bool
+ir_hip_blit_stencil(struct ir_hip *hip, const struct ir_hip_stencil_blit *blit)
+{
+   _Static_assert(sizeof(*blit) == 128, "stencil blit ABI");
+   uint64_t pixels = (uint64_t)blit->width * blit->height * blit->depth * blit->dst_samples;
+   if (!pixels)
+      return true;
+   uint64_t groups = DIV_ROUND_UP(pixels, IR_HIP_CLEAR_BLOCK_SIZE);
+   unsigned blocks = MIN2(groups, IR_HIP_CLEAR_MAX_BLOCKS);
+   void *args[] = {(void *)blit};
+   return ir_hip_select_device(hip) &&
+          ir_hip_ok(hip, hip->launch(hip->stencil_blit, blocks, 1, 1,
+                                IR_HIP_CLEAR_BLOCK_SIZE, 1, 1, 0, hip->stream,
+                                args, NULL), "hipModuleLaunchKernel(stencil blit)");
+}
 
 static struct ir_hip_event *
 ir_hip_event_record_flags(struct ir_hip *hip, unsigned flags)
@@ -1366,9 +1553,25 @@ ir_hip_event_record(struct ir_hip *hip)
    return ir_hip_event_record_flags(hip, IR_HIP_EVENT_DISABLE_TIMING);
 }
 
+struct ir_hip_event *
+ir_hip_event_record_timed(struct ir_hip *hip)
+{
+   return ir_hip_event_record_flags(hip, 0);
+}
 
-
-
+bool
+ir_hip_event_elapsed(struct ir_hip_event *start, struct ir_hip_event *end,
+                      uint64_t *nanoseconds)
+{
+   float milliseconds;
+   if (!start || !end || start->hip != end->hip ||
+       !ir_hip_select_device(start->hip) ||
+       !ir_hip_ok(start->hip, start->hip->event_elapsed(&milliseconds, start->event, end->event),
+                  "hipEventElapsedTime"))
+      return false;
+   *nanoseconds = (uint64_t)((double)milliseconds * 1000000.0);
+   return true;
+}
 
 bool
 ir_hip_event_device_reset(struct ir_hip_event *event)

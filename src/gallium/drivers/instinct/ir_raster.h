@@ -1,6 +1,18 @@
 #ifndef IR_RASTER_H
 #define IR_RASTER_H
 
+/* Indexed by sample_count - 1 + sample; 4x/8x match llvmpipe exactly. */
+#define IR_SAMPLE_POSITIONS { { .5f, .5f }, \
+   { .25f, .25f }, { .75f, .75f }, \
+   { .375f, .125f }, { .875f, .375f }, { .125f, .625f }, { .625f, .875f }, \
+   { .5625f, .3125f }, { .4375f, .6875f }, { .8125f, .5625f }, { .3125f, .1875f }, \
+   { .1875f, .8125f }, { .0625f, .4375f }, { .6875f, .9375f }, { .9375f, .0625f } }
+
+
+#define IR_MAX_RENDER_TARGETS 8
+#define IR_MAX_VIEWPORTS 16
+
+/* Packed color layouts; other plain formats use IR_TEXTURE_BUFFER metadata. */
 #define IR_COLOR_RGBA8 0
 #define IR_COLOR_BGRA8 1
 #define IR_COLOR_RGBX8 2
@@ -34,7 +46,22 @@ struct ir_stencil_state {
    unsigned value_mask, write_mask, ref;
 };
 
-/* Passed by value to ir_raster_kernel. Strides are bytes. Color uses an
+/* Color target state; shared verbatim with runtime-compiled HIP. */
+struct ir_color_state {
+   unsigned long long address;
+   unsigned stride, layers, format, bytes, mask, srgb;
+   unsigned long long layer_stride;
+   unsigned blend_enable, blend_func[2], blend_src[2], blend_dst[2];
+   unsigned advanced_blend;
+};
+
+/* Viewport and depth-range transforms are already lowered by Gallium. */
+struct ir_viewport_state {
+   float scale[3], translate[3];
+   unsigned minx, miny, maxx, maxy;
+};
+
+/* Immutable frameplane/command state. Strides are bytes. Color uses an
  * IR_COLOR_* packed format. Comparisons use PIPE_FUNC_* numeric values.
  * front_ccw describes post-viewport XY coordinates; cull bits are front=1/back=2.
  * active_inputs is a semantic-slot mask. POSITION is filled
@@ -43,17 +70,28 @@ struct ir_stencil_state {
  * depth_output is zero without a depth export, otherwise its semantic slot + 1.
  */
 struct ir_raster_state {
-   unsigned width, height, color_stride, depth_stride;
-   unsigned vertex_count, triangle_count, position_slot, color_slot;
+   unsigned view_index;
+   unsigned rasterizer_discard;
+   unsigned long long occlusion, generated_primitives;
+   unsigned width, height, depth_stride, nr_cbufs;
+   unsigned layers, layered, layer_slot, depth_layers;
+   unsigned long long depth_layer_stride;
+   unsigned viewport_slot, primitive_id_slot;
+   unsigned vertex_count, triangle_count, position_slot, color_outputs;
    float viewport_scale[3], viewport_translate[3];
-   unsigned color_format, color_mask, depth_format, depth_func;
+   unsigned long long output_mask;
+   unsigned output_stride;
+   unsigned depth_format, depth_func;
+   struct ir_color_state cbufs[IR_MAX_RENDER_TARGETS];
    unsigned depth_test, depth_write, cull_face, front_ccw;
    float offset_units, offset_scale, offset_clamp;
    unsigned offset_float;
    unsigned flatshade_first, clip_halfz, scissor_enable, depth_output;
+   unsigned depth_clip_near, depth_clip_far, depth_clamp;
+   unsigned clip_plane_enable, clip_distance_slot;
+   unsigned cull_distance_start, cull_distance_count;
    unsigned scissor_minx, scissor_miny, scissor_maxx, scissor_maxy;
    /* PIPE_BLEND_* equations and PIPE_BLENDFACTOR_* factors, RGB then alpha. */
-   unsigned blend_enable, blend_func[2], blend_src[2], blend_dst[2];
    unsigned logicop_enable, logicop_func; /* PIPE_LOGICOP_* */
    float blend_color[4];
    unsigned stencil_bytes, stencil_enable;
@@ -61,22 +99,27 @@ struct ir_raster_state {
    unsigned alpha_enable, alpha_func, alpha_unorm8;
    float alpha_ref;
    unsigned primitive_kind;
+   unsigned fill_front, fill_back, edgeflag_slot, polygon_offset_mask;
+   float polygon_line_width, polygon_point_size;
+   unsigned polygon_stipple_enable, polygon_stipple[32];
    unsigned point_line_tri_clip;
-   unsigned point_quad, point_size_slot;
+   unsigned point_quad, point_size_slot, point_smooth;
    unsigned sprite_upper_left, point_bottom_edge;
    unsigned sprite_inputs[2];
    float primitive_size;
+   unsigned line_smooth, line_rectangular;
+   unsigned line_stipple_pattern, line_stipple_factor, line_stipple_reset;
    unsigned face_slot;
-   unsigned sample_count, sample_mask, multisample;
+   unsigned sample_count, sample_mask, multisample, per_sample;
    unsigned alpha_to_coverage, alpha_to_one;
    unsigned centroid_inputs[2];
-   unsigned needs_quads;
+   unsigned needs_quads, writes_memory, early_fragment_tests;
    unsigned active_inputs[2];
    unsigned interpolation[IR_RASTER_SLOTS];
 };
 
 /* Fixed slots preserve primitive/fan order without atomics or compaction. */
-#define IR_SETUP_MAX_TRIANGLES 7
+#define IR_SETUP_MAX_TRIANGLES 15
 
 struct ir_setup_edge {
    long long constant;
@@ -86,30 +129,46 @@ struct ir_setup_edge {
 struct ir_setup_triangle {
    float sx[3], sy[3], sz[3], iw[3];
    float weight[3][3], denom, depth_bias;
+   unsigned stipple_length, stipple_phase;
+   float point_size;
    struct ir_setup_edge edges[4];
    unsigned top_left; /* Edge inclusion bits 0..3; front face in bit 4. */
 };
 
 struct ir_primitive {
-   unsigned command;
-   unsigned ids[3], provoking;
+   unsigned command, raster_kind, polygon_stipple_reset;
+   unsigned ids[3], provoking, layer, viewport, primitive_id, stream;
    float original_w[3];
    float point_size;
    unsigned count;
-   struct ir_setup_triangle triangles[IR_SETUP_MAX_TRIANGLES];
+   unsigned stipple_length, stipple_phase;
+   struct ir_setup_triangle *triangles;
 };
+
+#ifdef __HIP_DEVICE_COMPILE__
+static __device__ __forceinline__ float4
+ir_output_slot(const float4 *vertices, unsigned vertex, unsigned slot,
+               const ir_raster_state &state)
+{
+   unsigned long long bit = 1ull << slot;
+   if (!(state.output_mask & bit))
+      return make_float4(0.f, 0.f, 0.f, 0.f);
+   unsigned compact = __popcll(state.output_mask & (bit - 1));
+   return vertices[(size_t)vertex * state.output_stride + compact];
+}
+#endif
 
 /* Shared verbatim with HIP source; float4/builtins come from hipRTC.
  *
  * ir_vertex_kernel(vertex_state, outputs, ubos, resources, instance, error)
  * outputs: float4[vertex_count][IR_RASTER_SLOTS].
  *
- * ir_raster_kernel(outputs, primitives, ubos, resources, color, depth,
- *                  state, error)
- * primitives: triangle_count ordered setup records. color/depth may be
- * NULL when their attachment is absent. error: zeroed device uint32, checked
- * after completion. Launch raster with grid ceil(width/16),ceil(height/16),
- * block256.
+ * ir_raster_kernel(planes)
+ * planes: immutable ir_frame_plane descriptors, selected by blockIdx.z.
+ * primitives are ordered setup records; attachment addresses refer to the first
+ * slice in each view, with descriptor.layer selecting the relative slice.
+ * error is a zeroed device uint32 checked after completion. Grid XY covers
+ * 16 by bins.tile_height pixel tiles, block size 16 * bins.tile_height.
  */
 
 #endif

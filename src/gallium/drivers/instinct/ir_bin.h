@@ -6,9 +6,9 @@
 #define IR_BIN_SCAN_BLOCK 4096
 #define IR_BIN_MAX_REGIONS 16
 
-/* Half-open bounds in 16-pixel tiles. */
+/* Half-open bounds in 16 by tile_height pixel tiles. */
 struct ir_bin_bounds {
-   unsigned minx, miny, maxx, maxy;
+   unsigned minx, miny, maxx, maxy, layer;
 };
 
 struct ir_bins {
@@ -17,6 +17,22 @@ struct ir_bins {
    unsigned long long *offsets, *tiles, *scan;
    unsigned first, count, chunks;
    unsigned regions_x, regions_y, tiles_x, tiles_y;
+   unsigned tile_height, tile_words;
+};
+
+/* One independently ordered frame/tile plane. Immutable until its frame fence. */
+struct ir_frame_plane {
+   const unsigned char *arena, *scratch;
+   const struct ir_epoch_command *commands;
+   const struct ir_primitive *primitives;
+   struct ir_bins bins;
+   unsigned char *depth;
+   struct ir_raster_state state;
+   unsigned *error;
+   unsigned layer;
+   const struct ir_epoch_work *setup_work;
+   unsigned setup_groups;
+   unsigned raster_ranges;
 };
 
 #endif

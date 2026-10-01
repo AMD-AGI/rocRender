@@ -91,6 +91,31 @@ ir_fragment_source_h = custom_target(
   command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_fragment_source'],
 )
 
+ir_memory_source_h = custom_target(
+  'ir_memory_source.h',
+  input : [files_xxd, 'ir_memory.hip'],
+  output : 'ir_memory_source.h',
+  command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_memory_source'],
+)
+
+
+ir_generic_header_h = custom_target(
+  'ir_generic_header.h',
+  input : [files_xxd, 'ir_generic.h'],
+  output : 'ir_generic_header.h',
+  command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_generic_header'],
+)
+
+ir_poly_tess_source_h = custom_target(
+  'ir_poly_tess_source.h',
+  input : ['prepare_poly.py', '../../../poly/cl/tessellator.h',
+           '../../../poly/tessellator.h', '../../../poly/geometry.h',
+           '../../../poly/prim.h', '../../../compiler/shader_enums.h',
+           'ir_poly_compat.hip', files_xxd],
+  output : ['ir_poly_tess.hip', 'ir_poly_tess_source.h'],
+  command : [prog_python, '@INPUT0@', meson.project_source_root(), '@OUTPUT0@', '@OUTPUT1@'],
+)
+
 if not cc.has_function('posix_spawn_file_actions_addclosefrom_np',
                        prefix : '#define _GNU_SOURCE\n#include <spawn.h>')
   error('Instinct requires posix_spawn_file_actions_addclosefrom_np')
@@ -107,6 +132,8 @@ libinstinct = static_library(
   'instinct',
   files('ir_driver.c', 'ir_hip.c', 'ir_nir.c'),
   ir_format_source_h,
+  ir_generic_header_h,
+  ir_memory_source_h,
   ir_epoch_header_h,
   ir_raster_header_h,
   ir_raster_source_h,
@@ -119,6 +146,7 @@ libinstinct = static_library(
   ir_texture_source_h,
   ir_vertex_header_h,
   ir_vertex_source_h,
+  ir_poly_tess_source_h[1],
   include_directories : [inc_gallium_aux, inc_gallium, inc_include, inc_src],
   gnu_symbol_visibility : 'hidden',
   c_args : ['-DIR_COMPILER_PATH="' + join_paths(get_option('prefix'), get_option('libexecdir'), 'instinct-compiler') + '"'],

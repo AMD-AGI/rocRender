@@ -10,11 +10,11 @@
 #include "ir_public.h"
 #include "instinct_interop.h"
 #include "frontend/winsys_handle.h"
-#include "util/os_time.h"
-#include <stdatomic.h>
-#include <sys/stat.h>
 #include "ir_hip.h"
 #include "ir_nir.h"
+#include "ir_generic.h"
+#include "ir_generic_header.h"
+#include "poly/prim.h"
 #include "ir_raster.h"
 #include "ir_raster_header.h"
 #include "ir_raster_source.h"
@@ -28,24 +28,32 @@
 #include "ir_texture.h"
 #include "ir_texture_header.h"
 #include "ir_texture_source.h"
+#include "ir_memory_source.h"
 #include "ir_format_source.h"
 #include "ir_vertex.h"
 #include "ir_vertex_header.h"
 #include "ir_vertex_source.h"
+#include "ir_poly_tess_source.h"
+#include "poly/geometry.h"
+#include "poly/tessellator.h"
+#include "poly/nir/poly_nir.h"
 
 #include "compiler/nir/nir.h"
 #include "tgsi/tgsi_from_mesa.h"
 #include "nir/tgsi_to_nir.h"
 #include "util/u_blitter.h"
 #include "indices/u_indices.h"
+#include "draw/draw_private.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
-#include "util/ralloc.h"
 #include "util/mesa-blake3.h"
+#include "util/os_time.h"
+#include "util/ralloc.h"
 #include "util/simple_mtx.h"
 #include "util/u_call_once.h"
+#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_framebuffer.h"
 #include "util/u_helpers.h"
@@ -54,28 +62,69 @@
 #include "util/u_memory.h"
 #include "util/u_pack_color.h"
 #include "util/u_prim.h"
+#include "util/u_queue.h"
 #include "util/u_screen.h"
 #include "util/u_surface.h"
 #include "util/u_transfer.h"
+#include "util/u_transfer_helper.h"
 #include "util/u_upload_mgr.h"
 
+#include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define IR_MAX_SLOTS IR_RASTER_SLOTS
 
-/* Only the vertex and fragment stages exist. */
 enum ir_stage {
    IR_STAGE_VERTEX,
    IR_STAGE_FRAGMENT,
+   IR_STAGE_COMPUTE,
+   IR_STAGE_GEOMETRY,
+   IR_STAGE_TESS_CTRL,
+   IR_STAGE_TESS_EVAL,
    IR_NUM_STAGES,
+};
+
+/* Admission counts include executing jobs, so util_queue_add_job never waits
+ * for a queue slot. Refuse speculative work rather than resize the queue. */
+#define IR_COMPILE_JOBS 16
+#define IR_MODULE_CACHE_ENTRIES 32
+#define IR_COMPILE_SOURCE_LIMIT (32 * 1024 * 1024)
+
+struct ir_module_job {
+   struct util_queue_fence fence;
+   atomic_bool done;
+   struct ir_hip *hip;
+   char *source, *error;
+   size_t bytes;
+   struct ir_hip_module *module;
+   unsigned char key[BLAKE3_OUT_LEN];
+   uint64_t age;
 };
 
 struct ir_screen {
    struct pipe_screen base;
    struct ir_hip *hip;
    simple_mtx_t *submit_mutex;
+   struct util_queue shader_queue, compile_queue;
+   atomic_uint shader_jobs;
+   mtx_t compile_mutex;
+   struct ir_module_job *modules[IR_MODULE_CACHE_ENTRIES];
+   uint64_t compile_age;
+   size_t compile_bytes;
+   struct ir_hip_module *generic_module;
+   char *blend_source;
+};
+
+struct ir_memory_object {
+   struct pipe_memory_object base;
+   struct pipe_reference reference;
+   struct ir_hip_memory *memory;
+   dev_t device;
+   ino_t inode;
 };
 
 /* Device memory laid out as levels of (layers x rows x stride) bytes. */
@@ -94,8 +143,18 @@ struct ir_resource {
    uint64_t layer[PIPE_MAX_TEXTURE_LEVELS];
 };
 
+struct ir_profile {
+   bool enabled;
+   const void *context;
+   uint64_t id, draws, clears, dispatches, epochs, launches, upload_bytes, graph_launches, uploads;
+   int64_t record_ns, submit_start, submit_ns, completion_ns, recycle_wait_ns;
+   uint64_t indirect_batches;
+   int64_t indirect_wait_ns;
+};
+
 /* Command storage and resource references are recycled only after completion. */
 struct ir_frame {
+   struct ir_profile profile;
    struct util_dynarray commands;
    struct util_dynarray clears;
    struct util_dynarray resources;
@@ -106,16 +165,28 @@ struct ir_frame {
    struct pipe_fence_handle *fence;
    struct ir_hip_module *module;
    unsigned char module_key[BLAKE3_OUT_LEN];
+   struct ir_hip_graph *graph;
+   unsigned char graph_key[BLAKE3_OUT_LEN];
+   uint64_t graph_kernels;
+   bool graph_seen;
 };
 
 struct ir_shader {
-   unsigned refs;
+   atomic_uint refs;
+   struct util_queue_fence emit_fence;
+   atomic_bool emitted;
+   bool emit_queued;
+   char *emit_error;
+   struct ir_screen *emit_screen;
    nir_shader *nir;
    char *source;
+   struct ir_generic_shader *generic;
    char name[BLAKE3_HEX_LEN + 8];
    unsigned input_slot[IR_MAX_SLOTS];
    uint64_t inputs;
    struct ir_nir_resources resources;
+   struct pipe_stream_output_info stream_output;
+   unsigned output_slot[IR_MAX_SLOTS];
 };
 
 struct ir_elements {
@@ -128,15 +199,8 @@ struct ir_program {
    unsigned refs;
    struct ir_shader *vs;
    struct ir_shader *fs;
+   struct ir_shader *gs, *tcs, *tes;
    struct ir_program *next;
-};
-
-struct ir_memory_object {
-   struct pipe_memory_object base;
-   struct pipe_reference reference;
-   struct ir_hip_memory *memory;
-   dev_t device;
-   ino_t inode;
 };
 
 struct ir_staging {
@@ -150,10 +214,16 @@ struct ir_staging {
 
 struct ir_context {
    struct pipe_context base;
+   unsigned view_index;
    struct blitter_context *blitter;
+   bool robust;
 
    struct ir_shader *vs;
-   struct ir_shader *fs;
+   struct ir_shader *fs, *cs, *gs, *tcs, *tes;
+   float tess_outer[4], tess_inner[2];
+   unsigned patch_vertices;
+   struct pipe_shader_buffer buffers[IR_NUM_STAGES][IR_MAX_SHADER_BUFFERS];
+   struct pipe_image_view images[IR_NUM_STAGES][IR_MAX_IMAGES];
    struct ir_elements *elements;
 
    struct pipe_vertex_buffer vb[PIPE_MAX_ATTRIBS];
@@ -163,20 +233,33 @@ struct ir_context {
    uint32_t sampler_mask[IR_NUM_STAGES];
    struct pipe_sampler_view *views[IR_NUM_STAGES][IR_MAX_SAMPLERS];
 
-   struct pipe_viewport_state viewport;
-   struct pipe_scissor_state scissor;
+   struct pipe_viewport_state viewport[IR_MAX_VIEWPORTS];
+   struct pipe_scissor_state scissor[IR_MAX_VIEWPORTS];
    struct pipe_rasterizer_state rasterizer;
+   struct pipe_poly_stipple polygon_stipple;
    struct pipe_depth_stencil_alpha_state dsa;
    struct pipe_stencil_ref stencil_ref;
-   unsigned sample_mask;
+   unsigned sample_mask, min_samples;
    struct pipe_blend_state blend;
    struct pipe_blend_color blend_color;
    struct pipe_framebuffer_state fb;
 
    struct ir_program *programs;
+   struct pipe_stream_output_target *so_targets[PIPE_MAX_SO_BUFFERS];
+   unsigned num_so_targets;
+   enum mesa_prim so_output_prim;
+   struct pipe_resource *occlusion;
+   unsigned active_occlusion;
+   bool queries_enabled;
+   unsigned active_primitive_queries;
+   struct pipe_query *render_cond_query;
+   bool render_cond_condition;
+   enum pipe_render_cond_flag render_cond_mode;
 
    struct ir_frame frames[3];
    unsigned current_frame;
+   bool profile_enabled, graph_enabled;
+   uint64_t next_profile_id;
    struct ir_staging staging[3];
    struct ir_staging *extra_staging;
    unsigned next_staging;
@@ -202,18 +285,28 @@ struct ir_relocation {
 struct ir_draw {
    struct ir_program *program;
    struct ir_raster_state state;
-   void *color, *depth;
-   unsigned vertex_state, indices;
+   void *depth;
+   unsigned vertex_state, indices, edge_masks, indirect, stream_output, viewports;
    unsigned ubos[IR_NUM_STAGES], resources[IR_NUM_STAGES];
-   unsigned instances;
+   unsigned instances, input_vertices, input_primitives;
+   bool restart;
+   unsigned tess_input;
+   float tess_outer[4], tess_inner[2];
    unsigned read_start, read_end;
-   struct pipe_resource *color_resource, *depth_resource;
+   struct pipe_resource *color_resources[IR_MAX_RENDER_TARGETS], *depth_resource;
+};
+
+struct ir_compute {
+   struct ir_shader *shader;
+   unsigned block[3], grid[3];
+   unsigned ubos, resources;
 };
 
 struct ir_command {
-   bool draw;
+   bool draw, compute;
    union {
       struct ir_draw d;
+      struct ir_compute cs;
       struct {
          struct ir_hip_clear_batch batch;
          unsigned offset;
@@ -233,6 +326,10 @@ ir_context(struct pipe_context *pipe)
    return (struct ir_context *)pipe;
 }
 
+/* All recorders sharing a HIP owner share ordering and collection. The head
+ * is protected by that owner's submission mutex, not by a screen lifetime.
+ * Gallium callers keep each screen alive until its contexts are destroyed.
+ */
 static struct ir_context **
 ir_context_list(struct ir_screen *screen)
 {
@@ -285,7 +382,12 @@ ir_resource_offset(const struct ir_resource *res, unsigned level,
 static enum ir_stage
 ir_stage_index(mesa_shader_stage stage)
 {
-   return stage == MESA_SHADER_FRAGMENT ? IR_STAGE_FRAGMENT : IR_STAGE_VERTEX;
+   return stage == MESA_SHADER_TESS_CTRL   ? IR_STAGE_TESS_CTRL
+          : stage == MESA_SHADER_TESS_EVAL ? IR_STAGE_TESS_EVAL
+          : stage == MESA_SHADER_COMPUTE   ? IR_STAGE_COMPUTE
+          : stage == MESA_SHADER_GEOMETRY  ? IR_STAGE_GEOMETRY
+          : stage == MESA_SHADER_FRAGMENT  ? IR_STAGE_FRAGMENT
+                                           : IR_STAGE_VERTEX;
 }
 
 /*
@@ -319,14 +421,19 @@ ir_get_screen_fd(struct pipe_screen *pscreen)
 static bool
 ir_vertex_format_supported(enum pipe_format format)
 {
+   if (format == PIPE_FORMAT_R11G11B10_FLOAT)
+      return true;
    const struct util_format_description *desc = util_format_description(format);
    if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
        desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
-       !desc->block.bits || desc->block.bits > 128)
+       !desc->block.bits || desc->block.bits > 256)
       return false;
    for (unsigned c = 0; c < 4; c++) {
       const struct util_format_channel_description *ch = &desc->channel[c];
       if (ch->type == UTIL_FORMAT_TYPE_VOID)
+         continue;
+      if (ch->size == 64 && ch->shift % 8 == 0 &&
+          ch->type == UTIL_FORMAT_TYPE_FLOAT)
          continue;
       if (!ch->size || ch->size > 32 || ch->shift % 8 + ch->size > 32 ||
           (ch->type == UTIL_FORMAT_TYPE_FLOAT && ch->size != 16 && ch->size != 32) ||
@@ -386,6 +493,9 @@ ir_integer_texture_format(enum pipe_format format)
    return ir_buffer_texture_format(format);
 }
 
+/* Image formats share texture decoding and packed/half/SNORM codecs. RGB9E5
+ * is sampling-only, not a legal image load/store format.
+ */
 static unsigned
 ir_image_format(enum pipe_format format)
 {
@@ -560,6 +670,9 @@ fail:
    return NULL;
 }
 
+/* Proxy texture checks use the identical checked layout as real allocation,
+ * rather than Mesa's conservative generic per-texture memory ceiling.
+ */
 static bool
 ir_can_create_resource(struct pipe_screen *pscreen,
                        const struct pipe_resource *templ)
@@ -741,6 +854,9 @@ ir_check_frame(struct ir_frame *frame)
       memcpy(&error, frame->host, sizeof(error));
       if (error)
          ir_reject("asynchronous raster failure");
+      if (frame->profile.enabled && !frame->profile.completion_ns)
+         frame->profile.completion_ns =
+            os_time_get_nano() - frame->profile.submit_start;
    }
 }
 
@@ -750,7 +866,8 @@ ir_check_completed(struct ir_screen *screen)
 {
    for (struct ir_context *ctx = *ir_context_list(screen); ctx; ctx = ctx->next) {
       for (unsigned i = 0; i < ARRAY_SIZE(ctx->frames); i++)
-         ir_check_frame(&ctx->frames[i]);
+         if (!ir_hip_device_reset(screen->hip))
+            ir_check_frame(&ctx->frames[i]);
    }
 }
 
@@ -779,15 +896,18 @@ ir_flush_frontbuffer(struct pipe_screen *pscreen, struct pipe_context *pipe,
       pipe->flush(pipe, NULL, 0);
    struct ir_screen *screen = ir_screen(pscreen);
    simple_mtx_lock(screen->submit_mutex);
-   if (!ir_hip_synchronize(screen->hip))
+   if (!ir_hip_synchronize(screen->hip) && !ir_hip_device_reset(screen->hip))
       ir_reject("frontbuffer completion");
    ir_check_completed(screen);
    simple_mtx_unlock(screen->submit_mutex);
 }
 
+
 static void
 ir_screen_destroy(struct pipe_screen *pscreen)
 {
+   u_transfer_helper_destroy(pscreen->transfer_helper);
+   free(ir_screen(pscreen)->blend_source);
    ir_hip_destroy(ir_screen(pscreen)->hip);
    FREE(pscreen);
 }
@@ -839,18 +959,45 @@ ir_frame_reference(struct ir_frame *frame, struct pipe_resource *resource)
    pipe_resource_reference(ref, resource);
 }
 
+static void ir_shader_release(struct ir_shader *shader);
+
 static void
 ir_frame_recycle(struct pipe_screen *screen, struct ir_frame *frame)
 {
    if (frame->fence) {
-      if (!ir_hip_event_wait(frame->fence->event, OS_TIMEOUT_INFINITE))
+      bool lost = ir_hip_device_reset(ir_screen(screen)->hip);
+      int64_t start = frame->profile.enabled ? os_time_get_nano() : 0;
+      if (!lost && !ir_hip_event_wait(frame->fence->event, OS_TIMEOUT_INFINITE) &&
+          !ir_hip_device_reset(ir_screen(screen)->hip))
          ir_reject("frame completion failure");
-      ir_check_frame(frame);
+      if (frame->profile.enabled)
+         frame->profile.recycle_wait_ns = os_time_get_nano() - start;
+      if (!ir_hip_device_reset(ir_screen(screen)->hip))
+         ir_check_frame(frame);
+      if (frame->profile.enabled) {
+         const struct ir_profile *p = &frame->profile;
+         /* Host observation includes queueing and delayed polling, not GPU time.
+          * IDs are per context; output is emitted once when a slot is retired.
+          */
+         fprintf(stderr, "instinct profile context=%p frame=%" PRIu64
+                 " draws=%" PRIu64 " clears=%" PRIu64 " dispatches=%" PRIu64 " commands=%" PRIu64
+                 " epochs=%" PRIu64 " launches=%" PRIu64 " graph_launches=%" PRIu64
+                 " uploads=%" PRIu64 " upload_bytes=%" PRIu64 " status_reads=1 status_bytes=4"
+                 " record_snapshot_cpu_ns=%" PRId64 " submit_cpu_ns=%" PRId64
+                 " completion_observed_ns=%" PRId64 " recycle_wait_cpu_ns=%" PRId64
+                 " indirect_batches=%" PRIu64 " indirect_control_wait_ns=%" PRId64 "\n",
+                 p->context, p->id, p->draws, p->clears, p->dispatches,
+                 p->draws + p->clears + p->dispatches,
+                 p->epochs, p->launches, p->graph_launches, p->uploads, p->upload_bytes, p->record_ns, p->submit_ns,
+                 p->completion_ns, p->recycle_wait_ns, p->indirect_batches, p->indirect_wait_ns);
+      }
       ir_fence_reference(screen, &frame->fence, NULL);
    }
    util_dynarray_foreach(&frame->commands, struct ir_command, cmd) {
       if (cmd->draw)
          ir_program_release(cmd->d.program);
+      else if (cmd->compute)
+         ir_shader_release(cmd->cs.shader);
    }
    util_dynarray_foreach(&frame->resources, struct pipe_resource *, res)
       pipe_resource_reference(res, NULL);
@@ -860,6 +1007,7 @@ ir_frame_recycle(struct pipe_screen *screen, struct ir_frame *frame)
    util_dynarray_clear(&frame->upload);
    util_dynarray_clear(&frame->relocations);
    frame->scratch_bytes = 256;
+   frame->profile = (struct ir_profile){0};
 }
 
 static struct ir_frame *
@@ -869,6 +1017,8 @@ ir_recording_frame(struct ir_context *ctx)
    if (frame->fence)
       ir_frame_recycle(ctx->base.screen, frame);
    if (!frame->upload.size) {
+      frame->profile.enabled = ctx->profile_enabled;
+      frame->profile.context = ctx;
       ir_frame_alloc(frame, NULL, 16);
       frame->scratch_bytes = 256;
    }
@@ -898,12 +1048,25 @@ ir_finish_clears(struct ir_frame *frame)
 
 struct ir_epoch {
    struct ir_draw *target;
-   struct ir_command *clear;
-   unsigned commands, vertex_work, setup_work;
-   unsigned vertex_groups, setup_groups, primitives;
-   size_t primitive_offset, bin_offsets[7];
+   struct ir_command *clear, *compute;
+   unsigned commands, vertex_work, geometry_work, tess_work, tess_groups,
+       setup_work, planes;
+   unsigned vertex_groups, geometry_groups, setup_groups, primitives, command_count;
+   unsigned continuation_chunks;
+   bool tess_patch_group;
+   bool restart, line_stipple;
+   unsigned indirect;
+   size_t primitive_offset, bin_offsets[7], bin_strides[7];
+   unsigned bin_ranges;
    struct ir_bins bins;
 };
+
+
+
+/* Kernel arguments copied by capture must match exactly. Device arena contents
+ * (uniforms, vertices and immutable commands) are freshly uploaded on each run.
+ */
+
 
 static void
 ir_source_append(struct util_dynarray *source, const char *text)
@@ -934,53 +1097,30 @@ ir_variant_id(struct util_dynarray *variants, struct ir_shader *shader)
    ir_reject("missing frame variant");
 }
 
-static void
-ir_frame_module(struct ir_context *ctx, struct ir_frame *frame,
-                struct util_dynarray *variants)
-{
-   util_dynarray_foreach(&frame->commands, struct ir_command, cmd) {
-      if (!cmd->draw)
-         continue;
-      struct ir_shader *shaders[] = {cmd->d.program->vs, cmd->d.program->fs};
-      for (unsigned s = 0; s < 2; s++) {
-         struct ir_shader **v = util_dynarray_grow(variants, struct ir_shader *, 1);
-         if (!v)
-            ir_reject("frame variants");
-         *v = shaders[s];
-      }
-   }
-   unsigned n = util_dynarray_num_elements(variants, struct ir_shader *);
-   qsort(variants->data, n, sizeof(struct ir_shader *), ir_variant_compare);
-   unsigned count = 0;
-   for (unsigned i = 0; i < n; i++) {
-      struct ir_shader *v = *util_dynarray_element(variants, struct ir_shader *, i);
-      if (!count || strcmp(v->name,
-            (*util_dynarray_element(variants, struct ir_shader *, count - 1))->name))
-         *util_dynarray_element(variants, struct ir_shader *, count++) = v;
-   }
-   variants->size = count * sizeof(struct ir_shader *);
-   if (!count)
-      return;
-   blake3_hasher hash;
-   unsigned char key[BLAKE3_OUT_LEN];
-   _mesa_blake3_init(&hash);
-   util_dynarray_foreach(variants, struct ir_shader *, v)
-      _mesa_blake3_update(&hash, (*v)->name, strlen((*v)->name) + 1);
-   _mesa_blake3_final(&hash, key);
-   if (frame->module && !memcmp(key, frame->module_key, sizeof(key)))
-      return;
+static void ir_shader_emit(struct ir_shader *shader, const char *name, const char *label, const char *reject);
 
+static char *
+ir_module_source(struct ir_screen *screen, struct util_dynarray *variants,
+                 size_t *bytes, const char *generic)
+{
    struct util_dynarray source = UTIL_DYNARRAY_INIT;
+   unsigned count = util_dynarray_num_elements(variants, struct ir_shader *);
    ir_source_append(&source, ir_raster_header);
    ir_source_append(&source, ir_epoch_header);
    ir_source_append(&source, ir_bin_header);
    ir_source_append(&source, ir_texture_header);
+   ir_source_append(&source, ir_generic_header);
    ir_source_append(&source, ir_vertex_header);
    ir_source_append(&source, ir_format_source);
    ir_source_append(&source, ir_texture_source);
+   ir_source_append(&source, ir_memory_source);
+   ir_source_append(&source, ir_poly_tess_source);
+   ir_source_append(&source, ir_fragment_source);
    util_dynarray_foreach(variants, struct ir_shader *, v)
       ir_source_append(&source, (*v)->source);
-   ir_source_append(&source, ir_fragment_source);
+   if (generic)
+      ir_source_append(&source, generic);
+   ir_source_append(&source, screen->blend_source);
    for (unsigned stage = 0; stage < 2; stage++) {
       ir_source_append(&source, stage ?
          "\n__device__ __forceinline__ bool ir_run_fs(" :
@@ -988,8 +1128,8 @@ ir_frame_module(struct ir_context *ctx, struct ir_frame *frame,
       if (stage) {
          ir_source_append(&source,
             "unsigned variant, const float4 *vertices, const ir_primitive &primitive, "
-            "const ir_raster_state &state, float3 weight, float4 centroid, float4 fragcoord, bool front, "
-            "float4 &color, float &depth, ");
+            "const ir_raster_state &state, const ir_setup_triangle &triangle, float3 weight, float4 centroid, float4 fragcoord, bool front, "
+            "float4 *color, float4 &secondary, float &depth, ir_sample_info sample, unsigned &sample_mask, ");
       } else {
          ir_source_append(&source,
             "unsigned variant, const float4 *input, float4 *output, ");
@@ -997,6 +1137,39 @@ ir_frame_module(struct ir_context *ctx, struct ir_frame *frame,
       ir_source_append(&source,
          "const unsigned char *const *ubos, const ir_shader_resources *resources, "
          "ir_draw_id ids, bool helper) { switch (variant) {\n");
+      if (generic) {
+         if (!stage) {
+            ir_source_append(&source, "default: return ir_generic_eval(input, output, ubos, resources, ids, helper); } }\n");
+         } else {
+            ir_source_append(&source,
+               "default: { float4 input[64] = {}, output[64] = {};\n"
+               "const ir_generic_shader *shader = (const ir_generic_shader*)resources->generic_shader;\n");
+            for (unsigned slot = 0; slot < IR_MAX_SLOTS; slot++) {
+               if (slot == VARYING_SLOT_POS || slot == VARYING_SLOT_FACE) continue;
+               char call[256];
+               if (slot == VARYING_SLOT_VIEWPORT)
+                  snprintf(call, sizeof(call), "if (shader->inputs & (1ull << %u)) input[%u].x = __uint_as_float(primitive.viewport);\n", slot, slot);
+               else
+                  snprintf(call, sizeof(call), "if (shader->inputs & (1ull << %u)) input[%u] = ir_fragment_input<%u>(vertices, primitive, state, triangle, weight, fragcoord, centroid);\n", slot, slot, slot);
+               ir_source_append(&source, call);
+            }
+            char call[512];
+            snprintf(call, sizeof(call),
+               "input[%u] = fragcoord; input[%u].x = __uint_as_float(front ? ~0u : 0u);\n"
+               "input[%u] = ir_fragment_input<%u>(vertices, primitive, state, triangle, weight, fragcoord, centroid);\n"
+               "bool keep = ir_generic_eval(input, output, ubos, resources, ids, helper, sample);\n"
+               "if (shader->sample_mask && state.multisample && state.sample_count > 1) sample_mask &= __float_as_uint(output[%u].x);\n",
+               VARYING_SLOT_POS, VARYING_SLOT_FACE, VARYING_SLOT_PNTC, VARYING_SLOT_PNTC, FRAG_RESULT_SAMPLE_MASK);
+            ir_source_append(&source, call);
+            for (unsigned rt = 0; rt < IR_MAX_RENDER_TARGETS; rt++) {
+               snprintf(call, sizeof(call), "color[%u] = output[shader->broadcast ? %u : %u];\n", rt, FRAG_RESULT_COLOR, FRAG_RESULT_DATA0 + rt);
+               ir_source_append(&source, call);
+            }
+            snprintf(call, sizeof(call), "secondary = output[%u]; depth = output[%u].x; return keep; } } }\n", FRAG_RESULT_DUAL_SRC_BLEND, FRAG_RESULT_DEPTH);
+            ir_source_append(&source, call);
+         }
+         continue;
+      }
       for (unsigned i = 0; i < count; i++) {
          struct ir_shader *v = *util_dynarray_element(variants, struct ir_shader *, i);
          if (v->nir->info.stage != (stage ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX))
@@ -1010,28 +1183,43 @@ ir_frame_module(struct ir_context *ctx, struct ir_frame *frame,
             continue;
          }
          snprintf(call, sizeof(call),
-                  "case %u: { float4 input[64] = {}, output[64] = {};\n", i);
+                  "case %u: { float4 input[64] = {}, output[64] = {};\n"
+                  "ir_fragment_interp interp = {vertices, &primitive, &triangle, &state, fragcoord, centroid};\n", i);
          ir_source_append(&source, call);
          for (unsigned slot = 0; slot < IR_MAX_SLOTS; slot++) {
             if (!(v->inputs & BITFIELD64_BIT(slot)) ||
                 slot == VARYING_SLOT_POS || slot == VARYING_SLOT_FACE)
                continue;
-            snprintf(call, sizeof(call),
-                     "input[%u] = ir_fragment_input<%u>(vertices, primitive, "
-                     "state, weight, fragcoord, centroid);\n", slot, slot);
+            if (slot == VARYING_SLOT_PRIMITIVE_ID)
+               snprintf(call, sizeof(call), "input[%u].x = __uint_as_float(primitive.primitive_id);\n", slot);
+            else if (slot == VARYING_SLOT_VIEWPORT)
+               snprintf(call, sizeof(call), "input[%u].x = __uint_as_float(primitive.viewport);\n", slot);
+            else
+               snprintf(call, sizeof(call),
+                        "input[%u] = ir_fragment_input<%u>(vertices, primitive, "
+                        "state, triangle, weight, fragcoord, centroid);\n", slot, slot);
             ir_source_append(&source, call);
          }
-         unsigned color_slot =
-            (v->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DATA0)) ?
-            FRAG_RESULT_DATA0 : FRAG_RESULT_COLOR;
          snprintf(call, sizeof(call),
                   "input[%u] = fragcoord; input[%u].x = __uint_as_float(front ? ~0u : 0u);\n"
-                  "input[%u] = ir_fragment_input<%u>(vertices, primitive, state, weight, fragcoord, centroid);\n"
-                  "bool keep = %s(input, output, ubos, resources, ids, helper);\n"
-                  "color = output[%u]; depth = output[%u].x; return keep; }\n",
+                  "input[%u] = ir_fragment_input<%u>(vertices, primitive, state, triangle, weight, fragcoord, centroid);\n"
+                  "bool keep = %s(input, output, ubos, resources, ids, helper, sample, &interp);\n",
                   VARYING_SLOT_POS, VARYING_SLOT_FACE,
-                  VARYING_SLOT_PNTC, VARYING_SLOT_PNTC, v->name,
-                  color_slot, FRAG_RESULT_DEPTH);
+                  VARYING_SLOT_PNTC, VARYING_SLOT_PNTC, v->name);
+         ir_source_append(&source, call);
+         if (v->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) {
+            snprintf(call, sizeof(call), "if (state.multisample && state.sample_count > 1) sample_mask &= __float_as_uint(output[%u].x);\n",
+                     FRAG_RESULT_SAMPLE_MASK);
+            ir_source_append(&source, call);
+         }
+         bool broadcast = v->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR);
+         for (unsigned rt = 0; rt < IR_MAX_RENDER_TARGETS; rt++) {
+            snprintf(call, sizeof(call), "color[%u] = output[%u];\n", rt,
+                     broadcast ? FRAG_RESULT_COLOR : FRAG_RESULT_DATA0 + rt);
+            ir_source_append(&source, call);
+         }
+         snprintf(call, sizeof(call), "secondary = output[%u]; depth = output[%u].x; return keep; }\n",
+                  FRAG_RESULT_DUAL_SRC_BLEND, FRAG_RESULT_DEPTH);
          ir_source_append(&source, call);
       }
       ir_source_append(&source, "default: return false; } }\n");
@@ -1040,49 +1228,181 @@ ir_frame_module(struct ir_context *ctx, struct ir_frame *frame,
    ir_source_append(&source, ir_setup_source);
    ir_source_append(&source, ir_bin_source);
    ir_source_append(&source, ir_raster_source);
-   {
-      char *zero = util_dynarray_grow(&source, char, 1);
-      if (!zero)
-         ir_reject("frame source terminator");
-      *zero = 0;
-      char *error = NULL;
-      struct ir_hip_module *module = ir_hip_compile(ir_device(&ctx->base), source.data, &error);
-      if (!module) {
-         fprintf(stderr, "instinct frame module: %s\n", error ? error : "unknown failure");
-         free(error);
-         ir_reject("frame module compilation");
+   char *zero = util_dynarray_grow(&source, char, 1);
+   if (!zero)
+      ir_reject("frame source terminator");
+   *zero = 0;
+   *bytes = source.size;
+   return source.data;
+}
+
+
+
+
+
+/* Cache holds one module reference, each frame another. A frame drops its
+ * reference only after completion and graph destruction, even on eviction. */
+
+
+static void ir_shader_release(struct ir_shader *shader);
+
+struct ir_prewarm_job {
+   struct ir_screen *screen;
+   struct ir_shader *shaders[3];
+};
+
+/* Canonical aggregate identity is shared by prewarm, demand and batch
+ * screening. Screening never admits a compile job or touches module ownership.
+ */
+
+
+
+
+
+
+/* Enqueue only immutable shader references, never the mutable context. The
+ * single emission worker processes creation before subsequent bind prewarm. */
+
+
+
+
+static void
+ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN])
+{
+   unsigned n = util_dynarray_num_elements(variants, struct ir_shader *);
+   qsort(variants->data, n, sizeof(struct ir_shader *), ir_variant_compare);
+   unsigned count = 0;
+   for (unsigned i = 0; i < n; i++) {
+      struct ir_shader *v = *util_dynarray_element(variants, struct ir_shader *, i);
+      if (!count || strcmp(v->name,
+            (*util_dynarray_element(variants, struct ir_shader *, count - 1))->name))
+         *util_dynarray_element(variants, struct ir_shader *, count++) = v;
+   }
+   variants->size = count * sizeof(struct ir_shader *);
+   blake3_hasher hash;
+   _mesa_blake3_init(&hash);
+   util_dynarray_foreach(variants, struct ir_shader *, v)
+      _mesa_blake3_update(&hash, (*v)->name, strlen((*v)->name) + 1);
+   _mesa_blake3_final(&hash, key);
+}
+
+static void
+ir_frame_variants(struct ir_frame *frame, struct util_dynarray *variants,
+                  unsigned char key[BLAKE3_OUT_LEN])
+{
+   util_dynarray_foreach(&frame->commands, struct ir_command, cmd) {
+      if (!cmd->draw && !cmd->compute)
+         continue;
+      struct ir_shader *shaders[5] = {0};
+      if (cmd->compute) {
+         shaders[0] = cmd->cs.shader;
+      } else {
+         shaders[0] = cmd->d.program->vs;
+         shaders[1] = cmd->d.program->fs;
+         shaders[2] = cmd->d.program->gs;
+         shaders[3] = cmd->d.program->tcs;
+         shaders[4] = cmd->d.program->tes;
       }
+      for (unsigned s = 0; s < ARRAY_SIZE(shaders); s++) {
+         if (!shaders[s])
+            continue;
+         struct ir_shader **v = util_dynarray_grow(variants, struct ir_shader *, 1);
+         if (!v)
+            ir_reject("frame variants");
+         *v = shaders[s];
+      }
+   }
+   ir_variants_key(variants, key);
+}
+
+static void
+ir_frame_module(struct ir_context *ctx, struct ir_frame *frame,
+                struct util_dynarray *variants)
+{
+   struct ir_screen *screen = ir_screen(ctx->base.screen);
+   unsigned char variant_key[BLAKE3_OUT_LEN];
+   ir_frame_variants(frame, variants, variant_key);
+   util_dynarray_foreach(variants, struct ir_shader *, shader)
+      ir_shader_emit(*shader, (*shader)->name, "shader", "shader emission");
+   size_t bytes;
+   char *source = ir_module_source(screen, variants, &bytes, NULL);
+   if (!source)
+      ir_reject("module source allocation");
+   unsigned char key[BLAKE3_OUT_LEN];
+   struct mesa_blake3 hash;
+   _mesa_blake3_init(&hash);
+   _mesa_blake3_update(&hash, source, bytes);
+   _mesa_blake3_final(&hash, key);
+   if (!frame->module || memcmp(key, frame->module_key, sizeof(key))) {
       ir_hip_module_destroy_complete(frame->module);
-      frame->module = module;
+      char *error = NULL;
+      frame->module = ir_hip_compile(screen->hip, source, &error);
+      if (!frame->module)
+         ir_reject(error ? error : "module compilation");
+      free(error);
       memcpy(frame->module_key, key, sizeof(key));
    }
-   util_dynarray_fini(&source);
+   free(source);
 }
 
 static bool
 ir_epoch_target_equal(const struct ir_draw *a, const struct ir_draw *b)
 {
-   return a->color == b->color && a->depth == b->depth &&
-          a->state.width == b->state.width && a->state.height == b->state.height &&
-          a->state.color_format == b->state.color_format &&
-          a->state.color_stride == b->state.color_stride &&
-          a->state.sample_count == b->state.sample_count &&
-          a->state.depth_format == b->state.depth_format &&
-          a->state.depth_stride == b->state.depth_stride &&
-          a->state.stencil_bytes == b->state.stencil_bytes;
+   if (a->depth != b->depth || a->state.width != b->state.width ||
+       a->state.height != b->state.height || a->state.nr_cbufs != b->state.nr_cbufs ||
+       a->state.sample_count != b->state.sample_count ||
+       a->state.depth_format != b->state.depth_format ||
+       a->state.depth_stride != b->state.depth_stride ||
+       a->state.layers != b->state.layers || a->state.layered != b->state.layered ||
+       a->state.depth_layers != b->state.depth_layers ||
+       a->state.depth_layer_stride != b->state.depth_layer_stride ||
+       a->state.stencil_bytes != b->state.stencil_bytes)
+      return false;
+   for (unsigned rt = 0; rt < a->state.nr_cbufs; rt++) {
+      const struct ir_color_state *x = &a->state.cbufs[rt], *y = &b->state.cbufs[rt];
+      if (x->address != y->address || x->stride != y->stride ||
+          x->layers != y->layers || x->layer_stride != y->layer_stride ||
+          x->format != y->format || x->bytes != y->bytes || x->srgb != y->srgb)
+         return false;
+   }
+   return true;
 }
 
 static bool
 ir_epoch_dependency(struct ir_frame *frame, const struct ir_draw *target,
                     const struct ir_draw *draw)
 {
+   /* Vertex/setup work for a later draw cannot run ahead of earlier fragment
+    * memory writes. Keep memory-writing draws isolated, conservatively, even
+    * when the framebuffer itself is unchanged.
+    */
+   if (target->state.writes_memory || draw->state.writes_memory)
+      return true;
    for (unsigned i = draw->read_start; i < draw->read_end; i++) {
       struct pipe_resource *res =
          *util_dynarray_element(&frame->resources, struct pipe_resource *, i);
-      if (res == target->color_resource || res == target->depth_resource)
+      if (ir_resource_alias(res, target->depth_resource))
          return true;
+      for (unsigned rt = 0; rt < target->state.nr_cbufs; rt++) {
+         if (ir_resource_alias(res, target->color_resources[rt]))
+            return true;
+      }
    }
    return false;
+}
+
+static int
+ir_clear_target(const struct ir_draw *target, uint64_t address)
+{
+   int found = -1;
+   for (unsigned rt = 0; rt < target->state.nr_cbufs; rt++) {
+      if (address == target->state.cbufs[rt].address) {
+         if (found >= 0)
+            return -1;
+         found = rt;
+      }
+   }
+   return found;
 }
 
 static bool
@@ -1095,18 +1415,22 @@ ir_epoch_clear_compatible(struct ir_frame *frame, struct ir_command *clear,
       const struct ir_hip_clear_record *c = &records[clear->clear.batch.resources + i];
       const struct ir_hip_clear_record *r = &records[c->resource];
       bool depth = r->dst == (uintptr_t)target->depth;
+      int rt = depth ? 0 : ir_clear_target(target, r->dst);
+      if (rt < 0)
+         return false;
+      const struct ir_color_state *color = &target->state.cbufs[rt];
       unsigned bytes = depth ?
          (target->state.stencil_bytes ? target->state.stencil_bytes :
           target->state.depth_format == IR_RASTER_DEPTH_Z16 ? 2 : 4) :
-         (target->state.color_format >= IR_COLOR_B5G6R5 ? 2 : 4);
+         color->bytes;
       if (r->element_bytes != bytes ||
           r->sample_count != target->state.sample_count)
          return false;
-      if ((!depth && r->dst != (uintptr_t)target->color) || c->z || c->depth != 1 ||
+      if (c->z || c->depth != 1 ||
           c->x > target->state.width || c->width > target->state.width - c->x ||
           c->y > target->state.height || c->height > target->state.height - c->y ||
-          r->element_bytes > 8 ||
-          r->row_stride != (depth ? target->state.depth_stride : target->state.color_stride))
+          r->element_bytes > 16 ||
+          r->row_stride != (depth ? target->state.depth_stride : color->stride))
          return false;
    }
    return true;
@@ -1152,7 +1476,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
    for (unsigned first = 0; first < total;) {
       struct ir_command *head = util_dynarray_element(&frame->commands, struct ir_command, first);
       struct ir_draw *target = head->draw ? &head->d : NULL;
-      if (!target && first + 1 < total) {
+      if (!target && !head->compute && first + 1 < total) {
          struct ir_command *next = util_dynarray_element(&frame->commands, struct ir_command, first + 1);
          if (next->draw && ir_epoch_clear_compatible(frame, head, &next->d) &&
              !ir_epoch_dependency(frame, &next->d, &next->d))
@@ -1162,6 +1486,11 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
       if (!epoch)
          ir_reject("epoch allocation");
       *epoch = (struct ir_epoch){.target = target};
+      if (head->compute) {
+         epoch->compute = head;
+         first++;
+         continue;
+      }
       if (!target) {
          epoch->clear = head;
          first++;
@@ -1169,35 +1498,133 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
       }
       struct util_dynarray commands = UTIL_DYNARRAY_INIT;
       struct util_dynarray vertex_work = UTIL_DYNARRAY_INIT;
+      struct util_dynarray geometry_work = UTIL_DYNARRAY_INIT;
+      struct util_dynarray tess_work = UTIL_DYNARRAY_INIT;
       struct util_dynarray setup_work = UTIL_DYNARRAY_INIT;
       size_t scratch = 0;
       unsigned end = first;
       for (; end < total; end++) {
          struct ir_command *cmd = util_dynarray_element(&frame->commands, struct ir_command, end);
+         if (cmd->compute)
+            break;
          if (cmd->draw) {
             struct ir_draw *d = &cmd->d;
-            if (!ir_epoch_target_equal(target, d) ||
+            if ((end != first && (target->stream_output || d->stream_output)) ||
+                !ir_epoch_target_equal(target, d) ||
                 (end != first && ir_epoch_dependency(frame, target, d)))
+               break;
+            epoch->line_stipple |= d->state.line_stipple_factor &&
+                                   (d->state.primitive_kind == IR_PRIMITIVE_LINE ||
+                                    d->state.fill_front == PIPE_POLYGON_MODE_LINE || d->state.fill_back == PIPE_POLYGON_MODE_LINE);
+            /* Chunked tessellation GS commands own an epoch; output and setup
+             * storage can then be reused without disturbing neighboring draws.
+             */
+            if (end != first && d->program->tes)
                break;
             for (unsigned instance = 0; instance < d->instances; instance++) {
                if (d->state.triangle_count > UINT_MAX - epoch->primitives)
                   ir_reject("epoch primitive count");
                unsigned index = util_dynarray_num_elements(&commands, struct ir_epoch_command);
+               unsigned gs_output_per_primitive = d->program->gs ?
+                  d->program->gs->nir->info.gs.vertices_out *
+                  d->program->gs->nir->info.gs.invocations : 1;
+               unsigned output_capacity = d->state.vertex_count;
+               unsigned primitive_capacity = d->state.triangle_count;
+
+
                struct ir_epoch_command c = {
-                  .state = d->state, .vertex_state = d->vertex_state, .indices = d->indices,
-                  .ubos = {d->ubos[0], d->ubos[1]},
-                  .resources = {d->resources[0], d->resources[1]},
-                  .vs = ir_variant_id(variants, d->program->vs),
-                  .fs = ir_variant_id(variants, d->program->fs),
-                  .instance = instance, .first = epoch->primitives,
-                  .count = d->state.triangle_count,
-                  .output = ir_scratch_alloc(&scratch,
-                     (size_t)d->state.vertex_count * IR_MAX_SLOTS * 16),
+                   .state = d->state,
+                   .vertex_state = d->vertex_state,
+                   .indices = d->indices, .edge_masks = d->edge_masks,
+                   .stream_output = d->stream_output,
+                   .viewports = d->viewports,
+                   .stream_output_result =
+                       d->stream_output
+                           ? ir_scratch_alloc(
+                                 &scratch,
+                                 sizeof(struct ir_stream_output_reservation))
+                           : 0,
+                   .ubos = {d->ubos[0], d->ubos[1], d->ubos[2], d->ubos[3],
+                            d->ubos[4], d->ubos[5]},
+                   .resources = {d->resources[0], d->resources[1],
+                                 d->resources[2], d->resources[3],
+                                 d->resources[4], d->resources[5]},
+                   .vs = ir_variant_id(variants, d->program->vs),
+                   .fs = ir_variant_id(variants, d->program->fs),
+                   .gs = d->program->gs
+                             ? ir_variant_id(variants, d->program->gs)
+                             : 0,
+                   .gs_vertices =
+                       d->program->gs
+                           ? d->program->gs->nir->info.gs.vertices_out
+                           : 0,
+                   .gs_inputs = d->program->gs
+                                    ? d->program->gs->nir->info.gs.vertices_in
+                                    : 0,
+                   .gs_primitives = d->program->gs ? d->input_primitives : 0,
+                   .gs_invocations =
+                       d->program->gs ? d->program->gs->nir->info.gs.invocations
+                                      : 1,
+                   .instance = instance,
+                   .first = epoch->primitives,
+                   .count = primitive_capacity,
                };
+               c.state.output_mask = d->program->gs || d->program->tes ? UINT64_MAX :
+                  d->program->vs->resources.output_slots;
+               c.state.output_stride = util_bitcount64(c.state.output_mask);
+               c.output = ir_scratch_alloc(&scratch,
+                  (size_t)output_capacity * c.state.output_stride * 16);
+
+               /* A clipped convex triangle gains at most one vertex per plane.
+                * Native points/lines retain one setup record, regardless of clipping.
+                */
+               c.triangle_capacity = c.state.primitive_kind == IR_PRIMITIVE_TRIANGLE ?
+                  5 + !!c.state.depth_clip_near + !!c.state.depth_clip_far +
+                  util_bitcount(c.state.clip_plane_enable & 0xffu) : 1;
+               if (c.state.primitive_kind == IR_PRIMITIVE_TRIANGLE &&
+                   (c.state.fill_front != PIPE_POLYGON_MODE_FILL || c.state.fill_back != PIPE_POLYGON_MODE_FILL))
+                  c.triangle_capacity += 2; /* Boundary has n edges, fan has n-2 triangles. */
+               c.triangle_offset = ir_scratch_alloc(&scratch,
+                  (size_t)c.count * c.triangle_capacity * sizeof(struct ir_setup_triangle));
+               if (d->restart && !d->program->tes) {
+                  epoch->restart = true;
+                  c.restart = ir_scratch_alloc(&scratch,
+                     sizeof(unsigned) * (1 + (size_t)(c.gs_vertices ? c.gs_primitives : c.count) *
+                                          3));
+               }
+               if (c.gs_vertices) {
+                  c.gs_indices = ir_scratch_alloc(&scratch, (size_t)c.count * 3 * sizeof(uint32_t));
+                  c.gs_streams = ir_scratch_alloc(&scratch, (size_t)c.count * sizeof(unsigned));
+                  if (c.stream_output)
+                     c.generated = ir_scratch_alloc(&scratch, (size_t)c.count * sizeof(unsigned));
+                  if (!c.tess_patches)
+                     c.vs_output =
+                         ir_scratch_alloc(&scratch, (size_t)d->input_vertices *
+                                                        IR_MAX_SLOTS * 16);
+                  ir_epoch_work_append(
+                      &geometry_work, index,
+                      (c.continuation ? c.count / c.gs_vertices
+                                      : c.gs_primitives * c.gs_invocations));
+               }
+               if (d->indirect) {
+                  epoch->indirect = c.indirect = d->indirect;
+                  c.fetch = ir_scratch_alloc(&scratch,
+                                             (size_t)IR_INDIRECT_BATCH *
+                                                 (c.tess_patches  ? c.tess_input
+                                                  : c.gs_vertices ? c.gs_inputs
+                                                                  : 3) *
+                                                 sizeof(unsigned));
+                  if (!c.gs_vertices && !c.tess_patches)
+                     c.generated = ir_scratch_alloc(&scratch, IR_INDIRECT_BATCH * 2 * sizeof(unsigned));
+               }
                epoch->primitives += c.count;
                ir_epoch_append_command(&commands, &c);
-               ir_epoch_work_append(&vertex_work, index, d->state.vertex_count);
+               ir_epoch_work_append(&vertex_work, index, d->input_vertices);
                ir_epoch_work_append(&setup_work, index, c.count);
+            }
+            if (d->program->tes) {
+               end++;
+               break;
             }
          } else {
             if (!ir_epoch_clear_compatible(frame, cmd, target))
@@ -1214,7 +1641,9 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                   .state = target->state, .first = epoch->primitives++, .count = 1,
                   .clear = true,
                   .c = {.x = c->x, .y = c->y, .width = c->width, .height = c->height,
-                        .bytes = r->element_bytes, .depth = r->dst == (uintptr_t)target->depth},
+                        .bytes = r->element_bytes, .depth = r->dst == (uintptr_t)target->depth,
+                        .target = r->dst == (uintptr_t)target->depth ? 0 :
+                                  (unsigned)ir_clear_target(target, r->dst)},
                };
                memcpy(command.c.value, c->value, sizeof(command.c.value));
                memcpy(command.c.mask, c->mask, sizeof(command.c.mask));
@@ -1224,17 +1653,33 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
          }
       }
       epoch->commands = ir_frame_alloc(frame, commands.data, commands.size);
+      epoch->command_count = util_dynarray_num_elements(&commands, struct ir_epoch_command);
       epoch->vertex_groups = util_dynarray_num_elements(&vertex_work, struct ir_epoch_work);
+      epoch->geometry_groups = util_dynarray_num_elements(&geometry_work, struct ir_epoch_work);
       epoch->setup_groups = util_dynarray_num_elements(&setup_work, struct ir_epoch_work);
       epoch->vertex_work = ir_frame_alloc(frame, vertex_work.data, vertex_work.size);
+      epoch->geometry_work = ir_frame_alloc(frame, geometry_work.data, geometry_work.size);
+      epoch->tess_groups =
+          util_dynarray_num_elements(&tess_work, struct ir_epoch_work);
+      epoch->tess_work = ir_frame_alloc(frame, tess_work.data, tess_work.size);
       epoch->setup_work = ir_frame_alloc(frame, setup_work.data, setup_work.size);
       epoch->primitive_offset = ir_scratch_alloc(&scratch,
          (size_t)epoch->primitives * sizeof(struct ir_primitive));
       struct ir_bins *bins = &epoch->bins;
       bins->count = MIN2(epoch->primitives, IR_BIN_BATCH);
       bins->chunks = DIV_ROUND_UP(bins->count, IR_BIN_CHUNK);
+      unsigned color_words = 0;
+      for (unsigned rt = 0; rt < target->state.nr_cbufs; rt++)
+         color_words += MAX2(target->state.cbufs[rt].bytes / 4, 1);
+      bins->tile_words = (color_words + 2) * target->state.sample_count + target->state.nr_cbufs;
+      bins->tile_height = 16;
+      while (bins->tile_height > 2 &&
+             bins->tile_words * 16 * bins->tile_height * sizeof(uint32_t) > 48 * 1024)
+         bins->tile_height /= 2;
+      if (bins->tile_words * 16 * bins->tile_height * sizeof(uint32_t) > 48 * 1024)
+         ir_reject("tile storage budget");
       bins->tiles_x = DIV_ROUND_UP(target->state.width, 16);
-      bins->tiles_y = DIV_ROUND_UP(target->state.height, 16);
+      bins->tiles_y = DIV_ROUND_UP(target->state.height, bins->tile_height);
       bins->regions_x = DIV_ROUND_UP(bins->tiles_x, 8);
       bins->regions_y = DIV_ROUND_UP(bins->tiles_y, 8);
       size_t regions = (size_t)bins->regions_x * bins->regions_y;
@@ -1247,107 +1692,244 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
          (size_t)bins->count * MIN2(tiles, IR_BIN_MAX_REGIONS * 64u) * sizeof(*bins->fine),
          DIV_ROUND_UP(MAX2(tiles, histogram), IR_BIN_SCAN_BLOCK) * sizeof(*bins->scan),
       };
+      epoch->bin_ranges = target->state.layers == 1 ?
+         MIN2(DIV_ROUND_UP(epoch->primitives, IR_BIN_BATCH), 8) : 1;
+      size_t range_bytes = 0;
+      for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
+         epoch->bin_strides[i] = align64(sizes[i], 256);
+         if (epoch->bin_strides[i] > SIZE_MAX - range_bytes)
+            ir_reject("bin range scratch overflow");
+         range_bytes += epoch->bin_strides[i];
+      }
+      /* Only the extra wave slots are budgeted. A large single range retains
+       * its existing bounded allocation, without multiplying fine references.
+       */
+      if (range_bytes)
+         epoch->bin_ranges = MIN2(epoch->bin_ranges,
+            1 + (32 * 1024 * 1024) / range_bytes);
       for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++)
-         epoch->bin_offsets[i] = ir_scratch_alloc(&scratch, sizes[i]);
+         epoch->bin_offsets[i] = ir_scratch_alloc(&scratch, epoch->bin_strides[i] * epoch->bin_ranges);
       frame->scratch_bytes = MAX2(frame->scratch_bytes, scratch);
+      epoch->planes = ir_frame_alloc(frame, NULL,
+         (size_t)DIV_ROUND_UP(epoch->primitives, IR_BIN_BATCH) * target->state.layers *
+         sizeof(struct ir_frame_plane));
       util_dynarray_fini(&commands);
       util_dynarray_fini(&vertex_work);
+      util_dynarray_fini(&geometry_work);
+      util_dynarray_fini(&tess_work);
       util_dynarray_fini(&setup_work);
       first = end;
    }
 }
 
 static bool
-ir_bins_prefix(struct ir_hip_module *module, struct ir_bins *bins,
-               bool fine, void *error)
+ir_profile_launch(struct ir_frame *frame, struct ir_hip_module *module,
+                  const char *name, unsigned gx, unsigned gy, unsigned gz,
+                  unsigned bx, unsigned by, unsigned bz, unsigned shared_bytes,
+                  void **args)
 {
-   unsigned count = fine ? bins->tiles_x * bins->tiles_y :
-      (bins->regions_x * bins->regions_y + 1) * bins->chunks;
-   unsigned blocks = DIV_ROUND_UP(count, IR_BIN_SCAN_BLOCK);
+   bool ok = ir_hip_launch(module, name, gx, gy, gz, bx, by, bz, shared_bytes, args);
+   if (ok && frame->profile.enabled)
+      frame->profile.launches++;
+   return ok;
+}
+
+/* The descriptor array owns each plane's storage/range. A shared x grid is
+ * padded to the largest plane; device guards before barriers are uniform.
+ */
+static bool
+ir_bins_prefix(struct ir_frame *frame, void *device_planes,
+               unsigned count, unsigned length, bool fine)
+{
+   unsigned blocks = DIV_ROUND_UP(length, IR_BIN_SCAN_BLOCK);
    if (blocks > IR_BIN_SCAN_BLOCK)
       return false;
    bool totals = false;
-   void *args[] = {bins, &fine, &totals, &error};
-   if (!ir_hip_launch(module, "ir_bin_prefix_kernel", MAX2(blocks, 1), 1, 1,
-                      IR_BIN_CHUNK, 1, 1, 0, args))
+   void *args[] = {&device_planes, &fine, &totals};
+   if (!ir_profile_launch(frame, frame->module, "ir_bin_prefix_kernel", MAX2(blocks, 1), 1, count,
+                          IR_BIN_CHUNK, 1, 1, 0, args))
       return false;
    if (blocks <= 1)
       return true;
    totals = true;
-   void *add_args[] = {bins, &fine, &error};
-   return ir_hip_launch(module, "ir_bin_prefix_kernel", 1, 1, 1,
-                        IR_BIN_CHUNK, 1, 1, 0, args) &&
-          ir_hip_launch(module, "ir_bin_prefix_add_kernel",
-                        DIV_ROUND_UP(count, IR_BIN_CHUNK), 1, 1,
-                        IR_BIN_CHUNK, 1, 1, 0, add_args);
+   void *add_args[] = {&device_planes, &fine};
+   return ir_profile_launch(frame, frame->module, "ir_bin_prefix_kernel", 1, 1, count,
+                            IR_BIN_CHUNK, 1, 1, 0, args) &&
+          ir_profile_launch(frame, frame->module, "ir_bin_prefix_add_kernel",
+                            DIV_ROUND_UP(length, IR_BIN_CHUNK), 1, count,
+                            IR_BIN_CHUNK, 1, 1, 0, add_args);
 }
 
-static void
-ir_bins_build(struct ir_hip_module *module, struct ir_bins *bins,
-              void *primitives, void *commands, void *error,
-              const struct ir_raster_state *state)
+static bool
+ir_bins_build(struct ir_frame *frame, void *device_planes,
+              const struct ir_frame_plane *planes, unsigned count)
 {
-   bool scatter = false, fine = false;
-   void *bounds_args[] = {&primitives, &commands, bins, (void *)state};
-   void *coarse_args[] = {bins, &scatter, &error};
-   void *fine_args[] = {bins, &scatter, &error};
-   unsigned regions = bins->regions_x * bins->regions_y + 1;
-   unsigned tiles = bins->tiles_x * bins->tiles_y;
-
-   if (!ir_hip_launch(module, "ir_bin_bounds_kernel", bins->chunks, 1, 1,
-                      IR_BIN_CHUNK, 1, 1, 0, bounds_args) ||
-       !ir_hip_launch(module, "ir_bin_coarse_kernel", regions * bins->chunks, 1, 1,
-                      IR_BIN_CHUNK, 1, 1, 0, coarse_args) ||
-       !ir_bins_prefix(module, bins, fine, error))
-      ir_reject("coarse bin count");
+   unsigned chunks = 0, histogram = 0, tiles = 0;
+   for (unsigned i = 0; i < count; i++) {
+      const struct ir_bins *bins = &planes[i].bins;
+      chunks = MAX2(chunks, bins->chunks);
+      histogram = MAX2(histogram, (bins->regions_x * bins->regions_y + 1) * bins->chunks);
+      tiles = MAX2(tiles, bins->tiles_x * bins->tiles_y);
+   }
+   bool scatter = false;
+   void *bounds_args[] = {&device_planes};
+   void *args[] = {&device_planes, &scatter};
+   if (!ir_profile_launch(frame, frame->module, "ir_bin_bounds_kernel", chunks, 1, count,
+                          IR_BIN_CHUNK, 1, 1, 0, bounds_args) ||
+       !ir_profile_launch(frame, frame->module, "ir_bin_coarse_kernel", histogram, 1, count,
+                          IR_BIN_CHUNK, 1, 1, 0, args) ||
+       !ir_bins_prefix(frame, device_planes, count, histogram, false))
+      return false;
    scatter = true;
-   if (!ir_hip_launch(module, "ir_bin_coarse_kernel", regions * bins->chunks, 1, 1,
-                      IR_BIN_CHUNK, 1, 1, 0, coarse_args))
-      ir_reject("coarse bin scatter");
+   if (!ir_profile_launch(frame, frame->module, "ir_bin_coarse_kernel", histogram, 1, count,
+                          IR_BIN_CHUNK, 1, 1, 0, args))
+      return false;
    scatter = false;
-   fine = true;
-   if (!ir_hip_launch(module, "ir_bin_fine_kernel", tiles, 1, 1,
-                      IR_BIN_CHUNK, 1, 1, 0, fine_args) ||
-       !ir_bins_prefix(module, bins, fine, error))
-      ir_reject("fine bin count");
+   if (!ir_profile_launch(frame, frame->module, "ir_bin_fine_kernel", tiles, 1, count,
+                          IR_BIN_CHUNK, 1, 1, 0, args) ||
+       !ir_bins_prefix(frame, device_planes, count, tiles, true))
+      return false;
    scatter = true;
-   if (!ir_hip_launch(module, "ir_bin_fine_kernel", tiles, 1, 1,
-                      IR_BIN_CHUNK, 1, 1, 0, fine_args))
-      ir_reject("fine bin scatter");
+   if (!ir_profile_launch(frame, frame->module, "ir_bin_fine_kernel", tiles, 1, count,
+                          IR_BIN_CHUNK, 1, 1, 0, args))
+      return false;
+   return true;
 }
+
+static bool ir_tess_submit_phases(struct ir_frame *frame,
+                                  const struct ir_epoch *epoch, void *commands,
+                                  void *work, void *error)
+{
+   if (!epoch->tess_groups)
+      return true;
+   unsigned phase = 0;
+   void *args[] = {&frame->device, &frame->scratch, &commands,
+                   &work,          &error,          &phase};
+   if (!ir_profile_launch(frame, frame->module, "ir_tess_kernel",
+                          epoch->tess_groups, 1, 1, 64, 1, 1, 0, args))
+      return false;
+   void *prefix_args[] = {&frame->scratch, &commands};
+   if (!ir_profile_launch(frame, frame->module, "ir_tess_vertex_prefix",
+                          epoch->command_count, 1, 1, 1, 1, 1, 0, prefix_args))
+      return false;
+   phase = 1;
+   if (!ir_profile_launch(frame, frame->module, "ir_tess_kernel",
+                          epoch->tess_groups, 1, 1, 64, 1, 1, 0, args))
+      return false;
+   return true;
+}
+
+/* A ready aggregate module and its immutable canonical variant ordering. */
+struct ir_compile_plan {
+   struct ir_hip_module *module;
+   struct util_dynarray *variants;
+   unsigned char key[BLAKE3_OUT_LEN];
+};
 
 /* The screen submission mutex also protects its context recorder list. */
 static void
-ir_submit(struct ir_context *ctx, struct pipe_fence_handle **fence)
+ir_submit_execute(struct ir_context *ctx, struct pipe_fence_handle **fence,
+                  struct ir_frame_plane *plane, const struct ir_compile_plan *plan)
 {
    struct pipe_context *pipe = &ctx->base;
    struct ir_hip *hip = ir_device(pipe);
    struct ir_frame *frame = &ctx->frames[ctx->current_frame];
+   if (ir_hip_device_reset(hip)) {
+      if (fence)
+         ir_fence_reference(pipe->screen, fence, NULL);
+      return;
+   }
+   int64_t submit_start = !frame->fence && frame->profile.enabled ?
+                          os_time_get_nano() : 0;
    if (!frame->fence)
       ir_finish_clears(frame);
+#define IR_SUBMIT_FAIL(message) do { \
+   if (ir_hip_device_reset(hip)) goto device_lost; \
+   ir_reject(message); \
+} while (0)
    bool pending = !frame->fence && frame->commands.size;
    if (!pending && !fence)
       return;
    struct util_dynarray epochs = UTIL_DYNARRAY_INIT;
    struct util_dynarray variants = UTIL_DYNARRAY_INIT;
    if (pending) {
-      ir_frame_module(ctx, frame, &variants);
+      if (frame->profile.enabled) {
+         frame->profile.id = ctx->next_profile_id++;
+         frame->profile.submit_start = submit_start;
+      }
+      if (plan) {
+         ir_hip_module_destroy_complete(frame->module);
+         frame->module = plan->module;
+         ir_hip_module_reference(frame->module);
+         memcpy(frame->module_key, plan->key, sizeof(frame->module_key));
+         util_dynarray_foreach(plan->variants, struct ir_shader *, shader)
+            util_dynarray_append(&variants, *shader);
+      } else {
+         ir_frame_module(ctx, frame, &variants);
+      }
+      if (ir_context_device_lost(ctx)) goto device_lost;
       ir_prepare_epochs(frame, &epochs, &variants);
-      if (frame->capacity < frame->upload.size) {
+      if (plane && (util_dynarray_num_elements(&epochs, struct ir_epoch) != 1 ||
+                    util_dynarray_element(&epochs, struct ir_epoch, 0)->clear))
+         ir_reject("batch eligibility/executor mismatch");
+      size_t upload_capacity = frame->upload.size + (plane ? 8 * sizeof(*plane) : 0);
+      if (frame->capacity < upload_capacity) {
          ir_hip_free(hip, frame->device);
          ir_hip_free_pinned(hip, frame->host);
-         frame->capacity = MAX2((size_t)frame->upload.size * 2, 4096);
+         frame->capacity = MAX2(upload_capacity * 2, 4096);
          frame->host = ir_hip_alloc_pinned(hip, frame->capacity);
          frame->device = ir_hip_alloc(hip, frame->capacity);
          if (!frame->host || !frame->device)
-            ir_reject("frame upload allocation");
+            IR_SUBMIT_FAIL("frame upload allocation");
       }
       if (frame->scratch_capacity < frame->scratch_bytes) {
          ir_hip_free(hip, frame->scratch);
          frame->scratch_capacity = frame->scratch_bytes;
          frame->scratch = ir_hip_alloc(hip, frame->scratch_capacity);
          if (!frame->scratch)
-            ir_reject("frame scratch allocation");
+            IR_SUBMIT_FAIL("frame scratch allocation");
+      }
+      /* Immutable descriptors are uploaded with the frame, before graph
+       * capture. Separate primitive batches share bin storage, but not descriptor
+       * addresses; graph replay therefore retains each batch's original range.
+       */
+      util_dynarray_foreach(&epochs, struct ir_epoch, epoch) {
+         if (!epoch->target)
+            continue;
+         struct ir_frame_plane *descriptors = (void *)((uint8_t *)frame->upload.data + epoch->planes);
+         struct ir_bins bins = epoch->bins;
+         for (unsigned first = 0; first < epoch->primitives;) {
+            unsigned slot = (first / IR_BIN_BATCH) % epoch->bin_ranges;
+            bins.bounds = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[0] + slot * epoch->bin_strides[0]);
+            bins.counts = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[1] + slot * epoch->bin_strides[1]);
+            bins.offsets = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[2] + slot * epoch->bin_strides[2]);
+            bins.tiles = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[3] + slot * epoch->bin_strides[3]);
+            bins.coarse = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[4] + slot * epoch->bin_strides[4]);
+            bins.fine = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[5] + slot * epoch->bin_strides[5]);
+            bins.scan = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[6] + slot * epoch->bin_strides[6]);
+            bins.first = first;
+            bins.count = MIN2(epoch->primitives - first, IR_BIN_BATCH);
+            bins.chunks = DIV_ROUND_UP(bins.count, IR_BIN_CHUNK);
+            for (unsigned layer = 0; layer < epoch->target->state.layers; layer++)
+               *descriptors++ = (struct ir_frame_plane){
+                  .arena = frame->device, .scratch = frame->scratch,
+                  .commands = (void *)((uint8_t *)frame->device + epoch->commands),
+                  .primitives = (void *)((uint8_t *)frame->scratch + epoch->primitive_offset),
+                  .bins = bins, .depth = epoch->target->depth,
+                  .state = epoch->target->state, .error = frame->device, .layer = layer,
+                  .setup_work = (void *)((uint8_t *)frame->device + epoch->setup_work),
+                  .setup_groups = epoch->setup_groups,
+                  .raster_ranges = epoch->target->state.layers == 1 ?
+                     MIN2(epoch->bin_ranges - slot,
+                        DIV_ROUND_UP(epoch->primitives - first, IR_BIN_BATCH)) : 1,
+               };
+            first += bins.count;
+         }
+      }
+      if (frame->profile.enabled) {
+         frame->profile.epochs = util_dynarray_num_elements(&epochs, struct ir_epoch);
+         frame->profile.upload_bytes = frame->upload.size;
+         frame->profile.uploads = 1;
       }
       memcpy(frame->host, frame->upload.data, frame->upload.size);
       util_dynarray_foreach(&frame->relocations, struct ir_relocation, rel) {
@@ -1355,70 +1937,225 @@ ir_submit(struct ir_context *ctx, struct pipe_fence_handle **fence)
          memcpy((uint8_t *)frame->host + rel->offset, &ptr, sizeof(ptr));
       }
       if (!ir_hip_copy_h2d_async(hip, frame->device, frame->host, frame->upload.size))
-         ir_reject("frame upload");
+         IR_SUBMIT_FAIL("frame upload");
       void *error = frame->device;
-      util_dynarray_foreach(&epochs, struct ir_epoch, epoch) {
-         if (epoch->clear) {
-            void *records = (uint8_t *)frame->device + epoch->clear->clear.offset;
-            if (!ir_hip_clear_batch(hip, records, &epoch->clear->clear.batch))
-               ir_reject("clear submission");
-            continue;
-         }
-         void *commands = (uint8_t *)frame->device + epoch->commands;
-         void *vertex_work = (uint8_t *)frame->device + epoch->vertex_work;
-         void *setup_work = (uint8_t *)frame->device + epoch->setup_work;
-         void *primitives = (uint8_t *)frame->scratch + epoch->primitive_offset;
-         void *vs_args[] = {&frame->device, &frame->scratch, &commands, &vertex_work, &error};
-         void *setup_args[] = {&frame->device, &frame->scratch, &commands, &setup_work,
-                               &primitives, &error};
-         if (epoch->vertex_groups && !ir_hip_launch(frame->module, "ir_vertex_kernel",
-               epoch->vertex_groups, 1, 1, 256, 1, 1, 0, vs_args))
-            ir_reject("epoch vertex submission");
-         if (!ir_hip_launch(frame->module, "ir_setup_kernel",
-               epoch->setup_groups, 1, 1, 256, 1, 1, 0, setup_args))
-            ir_reject("epoch setup submission");
-         struct ir_bins bins = epoch->bins;
-         bins.bounds = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[0]);
-         bins.counts = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[1]);
-         bins.offsets = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[2]);
-         bins.tiles = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[3]);
-         bins.coarse = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[4]);
-         bins.fine = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[5]);
-         bins.scan = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[6]);
-         struct ir_draw *target = epoch->target;
-         for (unsigned first = 0; first < epoch->primitives;) {
-            bins.first = first;
-            bins.count = MIN2(epoch->primitives - first, IR_BIN_BATCH);
-            bins.chunks = DIV_ROUND_UP(bins.count, IR_BIN_CHUNK);
-            ir_bins_build(frame->module, &bins, primitives, commands, error, &target->state);
-            void *fs_args[] = {&frame->device, &frame->scratch, &commands, &primitives,
-                              &bins, &target->color, &target->depth, &target->state, &error};
-            if (!ir_hip_launch(frame->module, "ir_raster_kernel", bins.tiles_x,
-                              bins.tiles_y, 1, 256, 1, 1, 0, fs_args))
-               ir_reject("epoch raster submission");
-            first += bins.count;
+      {
+         util_dynarray_foreach(&epochs, struct ir_epoch, epoch) {
+            if (epoch->compute) {
+               struct ir_compute *cs = &epoch->compute->cs;
+               char entry[sizeof(cs->shader->name) + 8];
+               snprintf(entry, sizeof(entry), "kernel_%s", frame->module == ir_screen(ctx->base.screen)->generic_module ? "ir_generic_cs" : cs->shader->name);
+               void *args[] = {&frame->device, &cs->ubos, &cs->resources};
+               if (!ir_profile_launch(frame, frame->module, entry,
+                                      cs->grid[0], cs->grid[1], cs->grid[2],
+                                      cs->block[0], cs->block[1], cs->block[2],
+                                      cs->shader->resources.shared_size, args))
+                  IR_SUBMIT_FAIL("compute submission");
+               continue;
+            }
+            if (epoch->clear) {
+               void *records = (uint8_t *)frame->device + epoch->clear->clear.offset;
+               if (!ir_hip_clear_batch(hip, records, &epoch->clear->clear.batch))
+                  IR_SUBMIT_FAIL("clear submission");
+               if (frame->profile.enabled && epoch->clear->clear.batch.pixels)
+                  frame->profile.launches++;
+               continue;
+            }
+            void *commands = (uint8_t *)frame->device + epoch->commands;
+            void *vertex_work = (uint8_t *)frame->device + epoch->vertex_work;
+            void *tess_work = (uint8_t *)frame->device + epoch->tess_work;
+            void *geometry_work = (uint8_t *)frame->device + epoch->geometry_work;
+            void *primitives = (uint8_t *)frame->scratch + epoch->primitive_offset;
+            unsigned indirect_done = 0;
+            do {
+               if (epoch->indirect) {
+                  void *decode_args[] = {&frame->device, &frame->scratch, &commands, &error};
+                  if (!ir_profile_launch(frame, frame->module, "ir_indirect_kernel",
+                        1, 1, 1, 1, 1, 1, 0, decode_args))
+                     IR_SUBMIT_FAIL("indirect decode");
+               }
+
+               void *restart_args[] = {&frame->device, &frame->scratch, &commands, &error};
+               if (epoch->restart && !ir_profile_launch(frame, frame->module, "ir_restart_kernel",
+                     epoch->command_count, 1, 1, 256, 1, 1, 0, restart_args))
+                  IR_SUBMIT_FAIL("epoch restart submission");
+               void *vs_args[] = {&frame->device, &frame->scratch, &commands, &vertex_work, &error};
+               void *gs_args[] = {&frame->device, &frame->scratch, &commands, &geometry_work, &error};
+               void *setup_planes = (uint8_t *)frame->device + epoch->planes;
+               void *setup_args[] = {&setup_planes};
+               if (epoch->vertex_groups && !ir_profile_launch(frame, frame->module, "ir_vertex_kernel",
+                     epoch->vertex_groups, 1, 1, 256, 1, 1, 0, vs_args))
+                  IR_SUBMIT_FAIL("epoch vertex submission");
+               for (unsigned tess_chunk = 0;
+                    tess_chunk < MAX2(epoch->continuation_chunks, 1u);
+                    tess_chunk++) {
+                  if (epoch->target->stream_output) {
+                     void *so_args[] = {&frame->device, &frame->scratch,
+                                        &commands, &epoch->command_count};
+                     if (!ir_profile_launch(frame, frame->module,
+                                            "ir_stream_output_reserve", 1, 1, 1,
+                                            1, 1, 1, 0, so_args))
+                        IR_SUBMIT_FAIL("stream output reservation");
+                  }
+                  if (!plane &&
+                      !ir_profile_launch(frame, frame->module,
+                                         "ir_setup_kernel", epoch->setup_groups,
+                                         1, 1, 256, 1, 1, 0, setup_args))
+                     IR_SUBMIT_FAIL("epoch setup submission");
+                  if (!plane && epoch->line_stipple &&
+                      !ir_profile_launch(frame, frame->module, "ir_line_stipple_prefix",
+                                         epoch->setup_groups, 1, 1, 256, 1, 1, 0,
+                                         setup_args))
+                     IR_SUBMIT_FAIL("line stipple prefix");
+                  struct ir_bins bins = epoch->bins;
+                  bins.bounds = (void *)((uint8_t *)frame->scratch +
+                                         epoch->bin_offsets[0]);
+                  bins.counts = (void *)((uint8_t *)frame->scratch +
+                                         epoch->bin_offsets[1]);
+                  bins.offsets = (void *)((uint8_t *)frame->scratch +
+                                          epoch->bin_offsets[2]);
+                  bins.tiles = (void *)((uint8_t *)frame->scratch +
+                                        epoch->bin_offsets[3]);
+                  bins.coarse = (void *)((uint8_t *)frame->scratch +
+                                         epoch->bin_offsets[4]);
+                  bins.fine = (void *)((uint8_t *)frame->scratch +
+                                       epoch->bin_offsets[5]);
+                  bins.scan = (void *)((uint8_t *)frame->scratch +
+                                       epoch->bin_offsets[6]);
+                  struct ir_draw *target = epoch->target;
+                  for (unsigned first = 0; first < epoch->primitives;) {
+                     bins.first = first;
+                     bins.count = MIN2(epoch->primitives - first, IR_BIN_BATCH);
+                     bins.chunks = DIV_ROUND_UP(bins.count, IR_BIN_CHUNK);
+                     size_t descriptor_offset =
+                         epoch->planes + (size_t)(first / IR_BIN_BATCH) *
+                                             target->state.layers *
+                                             sizeof(struct ir_frame_plane);
+                     void *device_planes =
+                         (uint8_t *)frame->device + descriptor_offset;
+                     void *fs_args[] = {&device_planes};
+                     if (plane) {
+                        *plane = (struct ir_frame_plane){
+                            .arena = frame->device,
+                            .scratch = frame->scratch,
+                            .commands = commands,
+                            .primitives = primitives,
+                            .bins = bins,
+                            .depth = target->depth,
+                            .state = target->state,
+                            .error = error,
+                            .setup_work = (void *)((uint8_t *)frame->device +
+                                                   epoch->setup_work),
+                            .setup_groups = epoch->setup_groups,
+                        };
+                     } else {
+                        const struct ir_frame_plane *host_plane =
+                            (void *)((uint8_t *)frame->upload.data +
+                                     descriptor_offset);
+                        unsigned range = first / IR_BIN_BATCH;
+                        if (!(range % epoch->bin_ranges)) {
+                           unsigned ranges = MIN2(epoch->bin_ranges,
+                              DIV_ROUND_UP(epoch->primitives - first, IR_BIN_BATCH));
+                           struct ir_frame_plane bin_planes[8];
+                           for (unsigned i = 0; i < ranges; i++)
+                              bin_planes[i] = host_plane[i * target->state.layers];
+                           /* Multilayer epochs retain one range slot. */
+                           if (!ir_bins_build(frame, device_planes, bin_planes, ranges))
+                              IR_SUBMIT_FAIL("bin submission");
+                        } else {
+                           first += bins.count;
+                           continue;
+                        }
+                        if (!ir_profile_launch(
+                                frame, frame->module, "ir_raster_kernel",
+                                bins.tiles_x, bins.tiles_y,
+                                target->state.layers, 16 * bins.tile_height, 1,
+                                1,
+                                bins.tile_words * 16 * bins.tile_height *
+                                    sizeof(uint32_t),
+                                fs_args))
+                           IR_SUBMIT_FAIL("epoch raster submission");
+                     }
+                     first += bins.count;
+                  }
+               }
+               if (epoch->indirect && epoch->tess_groups) {
+                  void *base_args[] = {&frame->device, &frame->scratch, &commands};
+                  if (!ir_profile_launch(frame, frame->module, "ir_tess_indirect_generated_base",
+                                         epoch->command_count, 1, 1, 1, 1, 1, 0, base_args))
+                     IR_SUBMIT_FAIL("tessellation generated primitive carry");
+               }
+               if (epoch->indirect) {
+                  void *done = (uint8_t *)frame->device + epoch->indirect +
+                               offsetof(struct ir_indirect, done);
+                  int64_t wait_start = frame->profile.enabled ? os_time_get_nano() : 0;
+                  if (!ir_hip_copy_d2h(hip, &indirect_done, done, sizeof(indirect_done)))
+                     IR_SUBMIT_FAIL("indirect continuation");
+                  if (frame->profile.enabled) {
+                     frame->profile.indirect_batches++;
+                     frame->profile.indirect_wait_ns += os_time_get_nano() - wait_start;
+                  }
+               }
+            } while (epoch->indirect && !indirect_done);
          }
       }
-      if (!ir_hip_copy_d2h_async(hip, frame->host, error, sizeof(uint32_t)))
-         ir_reject("frame status submission");
+      if (!plane && !ir_hip_copy_d2h_async(hip, frame->host, error, sizeof(uint32_t)))
+         IR_SUBMIT_FAIL("frame status submission");
    }
    util_dynarray_fini(&variants);
    util_dynarray_fini(&epochs);
+   if (plane)
+      return;
    struct pipe_fence_handle *f = CALLOC_STRUCT(pipe_fence_handle);
    if (!f)
-      ir_reject("fence allocation");
+      IR_SUBMIT_FAIL("fence allocation");
    pipe_reference_init(&f->reference, 1);
    f->event = ir_hip_event_record(hip);
-   if (!f->event)
-      ir_reject("frame event submission");
+   if (!f->event) {
+      FREE(f);
+      IR_SUBMIT_FAIL("frame event submission");
+   }
    if (pending) {
+      if (frame->profile.enabled)
+         frame->profile.submit_ns = os_time_get_nano() - submit_start;
       ir_fence_reference(pipe->screen, &frame->fence, f);
       ctx->current_frame = (ctx->current_frame + 1) % ARRAY_SIZE(ctx->frames);
    }
    if (fence)
       ir_fence_reference(pipe->screen, fence, f);
    ir_fence_reference(pipe->screen, &f, NULL);
+   return;
+device_lost:
+   /* Failed queue work is not successful rendering. Stop submitting immediately;
+    * the reset callback reports UNKNOWN and fences remain unfulfilled. */
+   util_dynarray_fini(&variants);
+   util_dynarray_fini(&epochs);
+   if (fence)
+      ir_fence_reference(pipe->screen, fence, NULL);
+#undef IR_SUBMIT_FAIL
 }
+
+static void
+ir_submit(struct ir_context *ctx, struct pipe_fence_handle **fence)
+{
+   ir_submit_execute(ctx, fence, NULL, NULL);
+}
+
+/* Bound the first package to independent, single-epoch frame planes. Shared
+ * immutable mesh/texture reads are allowed; imported aliases use resource_alias.
+ * No frame waits for a batch window; only work already recorded is eligible.
+ */
+
+
+/* Resource references added while recording vertex/UBO/sampler inputs are
+ * reads. All other references (clear targets, attachments, query counters) are
+ * writes. Preserve duplicates: a sampled resource may also be an attachment.
+ */
+
+
+
+
+
 
 static void
 ir_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
@@ -1455,6 +2192,7 @@ ir_submit_users(struct ir_screen *screen, struct pipe_resource *a,
    ir_submit_users_except(screen, a, b, NULL);
 }
 
+/* Reuse MesaGLInteropEGLExportObject's versioned driver-data channel. */
 static uint32_t
 ir_interop_export(struct pipe_screen *pscreen, struct pipe_resource *pres,
                   uint32_t size, void *data, bool *need_export_dmabuf)
@@ -1525,6 +2263,7 @@ ir_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pipe,
    return true;
 }
 
+
 static void
 ir_record_clear(struct pipe_context *pipe, struct pipe_resource *pres,
                 unsigned level, const struct pipe_box *box,
@@ -1534,7 +2273,12 @@ ir_record_clear(struct pipe_context *pipe, struct pipe_resource *pres,
       return;
    struct ir_screen *screen = ir_screen(pipe->screen);
    simple_mtx_lock(screen->submit_mutex);
+   if (ir_context_device_lost(ir_context(pipe))) {
+      simple_mtx_unlock(screen->submit_mutex);
+      return;
+   }
    struct ir_frame *frame = ir_recording_frame(ir_context(pipe));
+   int64_t record_start = frame->profile.enabled ? os_time_get_nano() : 0;
    struct ir_resource *res = ir_resource(pres);
    unsigned bytes = ir_bytes_per_element(pres);
    struct ir_hip_clear_cmd clear = {
@@ -1556,6 +2300,10 @@ ir_record_clear(struct pipe_context *pipe, struct pipe_resource *pres,
       ir_reject("clear record allocation");
    *cmd = clear;
    ir_frame_reference(frame, pres);
+   if (frame->profile.enabled) {
+      frame->profile.clears++;
+      frame->profile.record_ns += os_time_get_nano() - record_start;
+   }
    simple_mtx_unlock(screen->submit_mutex);
 }
 
@@ -1587,6 +2335,7 @@ ir_clear_render_target(struct pipe_context *pipe, struct pipe_surface *surf,
                        unsigned dstx, unsigned dsty,
                        unsigned width, unsigned height, bool render_condition)
 {
+
    union util_color packed;
    struct pipe_box box = {
       .x = dstx,
@@ -1607,6 +2356,7 @@ ir_clear_depth_stencil(struct pipe_context *pipe, struct pipe_surface *surf,
                        unsigned dstx, unsigned dsty,
                        unsigned width, unsigned height, bool render_condition)
 {
+
    uint64_t value = util_pack64_z_stencil(surf->format, depth, stencil);
    uint64_t mask = ir_zs_clear_mask(surf->format, clear_flags, 0xff);
    struct pipe_box box = {
@@ -1626,6 +2376,7 @@ ir_clear(struct pipe_context *pipe, unsigned buffers, uint32_t color_mask,
          uint8_t stencil_mask, const struct pipe_scissor_state *scissor,
          const union pipe_color_union *color, double depth, unsigned stencil)
 {
+
    struct ir_context *ctx = ir_context(pipe);
    unsigned minx = scissor ? scissor->minx : 0;
    unsigned miny = scissor ? scissor->miny : 0;
@@ -1645,7 +2396,7 @@ ir_clear(struct pipe_context *pipe, unsigned buffers, uint32_t color_mask,
          .z = surf->first_layer,
          .width = maxx - minx,
          .height = maxy - miny,
-         .depth = 1,
+         .depth = surf->last_layer - surf->first_layer + 1,
       };
 
       if (!(buffers & (PIPE_CLEAR_COLOR0 << i)) || !surf->texture)
@@ -1655,7 +2406,18 @@ ir_clear(struct pipe_context *pipe, unsigned buffers, uint32_t color_mask,
       for (unsigned c = 0; c < 4; c++)
          selected.f[c] = (color_mask >> (4 * i + c)) & 1 ? 1.0f : 0.0f;
       util_pack_color_union(surf->format, &packed, color);
-      util_pack_color_union(surf->format, &mask, &selected);
+      { /* Storage bits, not the encoding of 1 (also covers packed/SNORM). */
+         const struct util_format_description *desc = util_format_description(surf->format);
+         memset(&mask, 0, sizeof(mask));
+         for (unsigned c = 0; c < 4; c++) {
+            unsigned channel = desc->swizzle[c];
+            if (selected.f[c] && channel < 4) {
+               unsigned shift = desc->channel[channel].shift;
+               for (unsigned bit = 0; bit < desc->channel[channel].size; bit++)
+                  ((uint8_t *)&mask)[(shift + bit) / 8] |= 1u << ((shift + bit) % 8);
+            }
+         }
+      }
       ir_record_clear(pipe, surf->texture, surf->level, &box, &packed, &mask);
    }
 
@@ -1669,7 +2431,7 @@ ir_clear(struct pipe_context *pipe, unsigned buffers, uint32_t color_mask,
          .z = surf->first_layer,
          .width = maxx - minx,
          .height = maxy - miny,
-         .depth = 1,
+         .depth = surf->last_layer - surf->first_layer + 1,
       };
 
       ir_record_clear(pipe, surf->texture, surf->level, &box, &value, &mask);
@@ -1697,6 +2459,9 @@ ir_map_needs_readback(unsigned usage)
                      PIPE_MAP_DISCARD_WHOLE_RESOURCE));
 }
 
+/* Each slot owns its pinned bytes and any upload destination until completion.
+ * Extra slots cover overlapping maps without moving pointers already returned.
+ */
 static void
 ir_staging_finish(struct ir_staging *slot)
 {
@@ -1762,6 +2527,10 @@ ir_staging_destroy(struct ir_hip *hip, struct ir_staging *slot)
    ir_hip_free_pinned_complete(hip, slot->data);
 }
 
+/* Direct transfers retain the resource, never a staging-ring slot. Persistent
+ * noncoherent requests deliberately get stronger coherent storage, so explicit
+ * range flushes and MAPPED_BUFFER barriers need no copy/cache invalidation.
+ */
 static void *
 ir_transfer_map_coherent(struct pipe_context *pipe, struct pipe_resource *pres,
                          unsigned usage, const struct pipe_box *box,
@@ -1917,6 +2686,9 @@ device_lost:
    return NULL;
 }
 
+/* Flush must publish CPU staging writes before u_transfer_helper blits its
+ * single-sample staging resource back into a multisample texture.
+ */
 static void
 ir_transfer_upload(struct pipe_context *pipe, struct pipe_transfer *ptrans,
                    const struct pipe_box *box, bool wait)
@@ -1985,22 +2757,56 @@ ir_transfer_unmap(struct pipe_context *pipe, struct pipe_transfer *ptrans)
    FREE(trans);
 }
 
+static const struct u_transfer_vtbl ir_transfer_vtbl = {
+   .resource_create = ir_resource_create,
+   .resource_destroy = ir_resource_destroy,
+   .transfer_map = ir_transfer_map,
+   .transfer_flush_region = ir_transfer_flush_region,
+   .transfer_unmap = ir_transfer_unmap,
+};
+
 static void
 ir_resource_copy_region(struct pipe_context *pipe, struct pipe_resource *dst,
                         unsigned dst_level, unsigned dstx, unsigned dsty,
                         unsigned dstz, struct pipe_resource *src,
                         unsigned src_level, const struct pipe_box *src_box)
 {
+   if (ir_context_device_lost(ir_context(pipe)))
+      return;
    struct ir_resource *dres = ir_resource(dst);
    struct ir_resource *sres = ir_resource(src);
    unsigned bpp = ir_bytes_per_element(src);
 
-   if (src->nr_samples > 1 || dst->nr_samples > 1)
-      ir_reject("multisample resource_copy_region");
+   unsigned samples = MAX2(src->nr_samples, 1);
+   if (samples != MAX2(dst->nr_samples, 1) ||
+       samples != MAX2(src->nr_storage_samples, 1) ||
+       samples != MAX2(dst->nr_storage_samples, 1) ||
+       (samples != 1 && samples != 2 && samples != 4 && samples != 8))
+      ir_reject("resource copy sample count");
+   if (src_level > src->last_level || dst_level > dst->last_level ||
+       src_box->x < 0 || src_box->y < 0 || src_box->z < 0 ||
+       src_box->width < 0 || src_box->height < 0 || src_box->depth < 0)
+      ir_reject("resource copy level or signed bounds");
+   unsigned sw = u_minify(src->width0, src_level),
+            sh = u_minify(src->height0, src_level),
+            sd = src->target == PIPE_TEXTURE_3D ? u_minify(src->depth0, src_level) : MAX2(src->array_size, 1),
+            dw = u_minify(dst->width0, dst_level),
+            dh = u_minify(dst->height0, dst_level),
+            dd = dst->target == PIPE_TEXTURE_3D ? u_minify(dst->depth0, dst_level) : MAX2(dst->array_size, 1);
+   if ((unsigned)src_box->x > sw || (unsigned)src_box->width > sw - src_box->x ||
+       (unsigned)src_box->y > sh || (unsigned)src_box->height > sh - src_box->y ||
+       (unsigned)src_box->z > sd || (unsigned)src_box->depth > sd - src_box->z ||
+       dstx > dw || (unsigned)src_box->width > dw - dstx ||
+       dsty > dh || (unsigned)src_box->height > dh - dsty ||
+       dstz > dd || (unsigned)src_box->depth > dd - dstz)
+      ir_reject("resource copy bounds");
+   if (!src_box->width || !src_box->height || !src_box->depth)
+      return;
 
    struct ir_screen *screen = ir_screen(pipe->screen);
    simple_mtx_lock(screen->submit_mutex);
    ir_submit_users(screen, dst, src);
+   if (ir_context_device_lost(ir_context(pipe))) goto device_lost_locked;
 
    if (bpp != ir_bytes_per_element(dst))
       ir_reject("incompatible resource copy");
@@ -2015,17 +2821,34 @@ ir_resource_copy_region(struct pipe_context *pipe, struct pipe_resource *dst,
          if (!ir_hip_copy_d2d_async(ir_device(pipe),
                                     (uint8_t *)dres->device + doff,
                                     (uint8_t *)sres->device + soff,
-                                    src_box->width * bpp))
-            ir_reject("device copy");
+                                    (size_t)src_box->width * bpp * samples))
+            {
+               if (ir_context_device_lost(ir_context(pipe))) goto device_lost_locked;
+               ir_reject("device copy");
+            }
       }
    }
+device_lost_locked:
    simple_mtx_unlock(screen->submit_mutex);
 }
 
 static bool
 ir_blit_color_format(enum pipe_format format)
 {
-   return format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+   format = util_format_linear(format);
+   return (ir_added_color_format(format) && format != PIPE_FORMAT_R9G9B9E5_FLOAT) ||
+          ir_integer_texture_format(format) ||
+          format == PIPE_FORMAT_R16_UNORM ||
+          format == PIPE_FORMAT_R16G16_UNORM ||
+          format == PIPE_FORMAT_R8_UNORM ||
+          format == PIPE_FORMAT_R8G8_UNORM ||
+          format == PIPE_FORMAT_R16_FLOAT ||
+          format == PIPE_FORMAT_R16G16_FLOAT ||
+          format == PIPE_FORMAT_R16G16B16A16_FLOAT ||
+          format == PIPE_FORMAT_R32_FLOAT ||
+          format == PIPE_FORMAT_R32G32_FLOAT ||
+          format == PIPE_FORMAT_R32G32B32A32_FLOAT ||
+          format == PIPE_FORMAT_R8G8B8A8_UNORM ||
           format == PIPE_FORMAT_R8G8B8X8_UNORM ||
           format == PIPE_FORMAT_B8G8R8A8_UNORM ||
           format == PIPE_FORMAT_B8G8R8X8_UNORM ||
@@ -2034,35 +2857,159 @@ ir_blit_color_format(enum pipe_format format)
           format == PIPE_FORMAT_B5G5R5A1_UNORM;
 }
 
+static int
+ir_stencil_offset(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_S8_UINT: return 0;
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT: return 3;
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT: return 4;
+   default: return -1;
+   }
+}
+
+/* Copy just the stencil byte, preserving destination depth and padding. */
+static void
+ir_blit_stencil(struct pipe_context *pipe, const struct pipe_blit_info *info)
+{
+   struct ir_screen *screen = ir_screen(pipe->screen);
+   struct ir_resource *src = ir_resource(info->src.resource);
+   struct ir_resource *dst = ir_resource(info->dst.resource);
+   const struct pipe_box *sb = &info->src.box, *db = &info->dst.box;
+   /* Clip work, not rectangles: retain Mesa's original pixel-center map. */
+   int x0 = MAX2(0ll, MIN2(db->x, (int64_t)db->x + db->width));
+   int y0 = MAX2(0ll, MIN2(db->y, (int64_t)db->y + db->height));
+   int x1 = MIN2(u_minify(dst->base.width0, info->dst.level),
+                 MAX2(db->x, (int64_t)db->x + db->width));
+   int y1 = MIN2(u_minify(dst->base.height0, info->dst.level),
+                 MAX2(db->y, (int64_t)db->y + db->height));
+   if (info->scissor_enable) {
+      x0 = MAX2(x0, (int)info->scissor.minx);
+      y0 = MAX2(y0, (int)info->scissor.miny);
+      x1 = MIN2(x1, (int)info->scissor.maxx);
+      y1 = MIN2(y1, (int)info->scissor.maxy);
+   }
+   if (x0 >= x1 || y0 >= y1)
+      return;
+   struct ir_hip_stencil_blit blit = {
+      .src = (uintptr_t)src->device + ir_resource_offset(src, info->src.level, 0, 0, sb->z) +
+             ir_stencil_offset(info->src.format),
+      .dst = (uintptr_t)dst->device + ir_resource_offset(dst, info->dst.level, 0, 0, db->z) +
+             ir_stencil_offset(info->dst.format),
+      .src_row = src->stride[info->src.level], .dst_row = dst->stride[info->dst.level],
+      .src_layer = src->layer[info->src.level], .dst_layer = dst->layer[info->dst.level],
+      .src_x = sb->x, .src_y = sb->y, .src_width = sb->width, .src_height = sb->height,
+      .dst_x = db->x, .dst_y = db->y, .dst_width = db->width, .dst_height = db->height,
+      .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0, .depth = db->depth,
+      .src_bound_width = u_minify(src->base.width0, info->src.level),
+      .src_bound_height = u_minify(src->base.height0, info->src.level),
+      .src_bytes = ir_bytes_per_element(&src->base),
+      .dst_bytes = ir_bytes_per_element(&dst->base),
+      .src_samples = MAX2(src->base.nr_samples, 1),
+      .dst_samples = MAX2(dst->base.nr_samples, 1),
+   };
+   simple_mtx_lock(screen->submit_mutex);
+   ir_submit_users(screen, info->src.resource, info->dst.resource);
+   if (!ir_hip_blit_stencil(screen->hip, &blit) && !ir_hip_device_reset(screen->hip))
+      ir_reject("stencil blit");
+   simple_mtx_unlock(screen->submit_mutex);
+}
+
 static void
 ir_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
+   if (ir_context_device_lost(ir_context(pipe)))
+      return;
+
    struct ir_context *ctx = ir_context(pipe);
    unsigned src_samples = MAX2(info->src.resource->nr_samples, 1);
    unsigned dst_samples = MAX2(info->dst.resource->nr_samples, 1);
-   if (src_samples == 1 && dst_samples == 1 &&
+   if (src_samples == 1 && dst_samples == 1 && !(info->mask & PIPE_MASK_S) &&
        util_try_blit_via_copy_region(pipe, info, false))
       return;
+
+   if (info->mask & PIPE_MASK_S) {
+      if ((info->mask & ~PIPE_MASK_ZS) ||
+          (src_samples != 1 && src_samples != 2 && src_samples != 4 && src_samples != 8) ||
+          (dst_samples != 1 && dst_samples != 2 && dst_samples != 4 && dst_samples != 8) ||
+          (src_samples > 1 && dst_samples > 1 && src_samples != dst_samples) ||
+          info->filter != PIPE_TEX_FILTER_NEAREST || info->num_window_rectangles ||
+          !info->src.box.width || !info->src.box.height ||
+          !info->dst.box.width || !info->dst.box.height ||
+          info->src.box.depth <= 0 || info->src.box.depth != info->dst.box.depth ||
+          ir_stencil_offset(info->src.format) < 0 ||
+          ir_stencil_offset(info->dst.format) < 0)
+         ir_reject("unsupported stencil blit");
+      const struct pipe_resource *resources[] = {info->src.resource, info->dst.resource};
+      const struct pipe_box *boxes[] = {&info->src.box, &info->dst.box};
+      unsigned levels[] = {info->src.level, info->dst.level};
+      enum pipe_format formats[] = {info->src.format, info->dst.format};
+      for (unsigned i = 0; i < 2; i++) {
+         const struct pipe_resource *res = resources[i];
+         const struct pipe_box *box = boxes[i];
+         if (levels[i] > res->last_level || formats[i] != res->format ||
+             res->target == PIPE_BUFFER ||
+             (res->nr_samples > 1 &&
+              ((res->target != PIPE_TEXTURE_2D && res->target != PIPE_TEXTURE_2D_ARRAY) || levels[i])) ||
+             box->z < 0 ||
+             (uint64_t)box->z + box->depth > MAX2(res->array_size, u_minify(res->depth0, levels[i])))
+            ir_reject("stencil blit bounds or format");
+      }
+      const struct pipe_box *sb = &info->src.box, *db = &info->dst.box;
+      /* Distinct imported views may share storage with different layouts. */
+      if (ir_resource_alias(info->src.resource, info->dst.resource) &&
+          (info->src.resource != info->dst.resource ||
+           (info->src.level == info->dst.level &&
+            sb->z < db->z + db->depth && db->z < sb->z + sb->depth &&
+            MIN2(sb->x, (int64_t)sb->x + sb->width) < MAX2(db->x, (int64_t)db->x + db->width) &&
+            MIN2(db->x, (int64_t)db->x + db->width) < MAX2(sb->x, (int64_t)sb->x + sb->width) &&
+            MIN2(sb->y, (int64_t)sb->y + sb->height) < MAX2(db->y, (int64_t)db->y + db->height) &&
+            MIN2(db->y, (int64_t)db->y + db->height) < MAX2(sb->y, (int64_t)sb->y + sb->height))))
+         ir_reject("overlapping stencil blit");
+      if (info->mask & PIPE_MASK_Z) {
+         struct pipe_blit_info depth = *info;
+         depth.mask = PIPE_MASK_Z;
+         depth.render_condition_enable = false;
+         ir_blit(pipe, &depth);
+      }
+      ir_blit_stencil(pipe, info);
+      return;
+   }
 
    bool color = !(info->mask & ~PIPE_MASK_RGBA) &&
       ir_blit_color_format(info->src.format) &&
       ir_blit_color_format(info->dst.format);
+   /* util_gen_mipmap uses linear depth blits for array textures. The Mesa
+    * blitter samples depth and writes it through its existing depth shader.
+    * API restrictions on framebuffer depth blits belong to the frontend.
+    */
    bool depth = info->mask == PIPE_MASK_Z &&
       util_format_has_depth(util_format_description(info->src.format)) &&
-      util_format_has_depth(util_format_description(info->dst.format)) &&
-      info->filter == PIPE_TEX_FILTER_NEAREST;
+      util_format_has_depth(util_format_description(info->dst.format));
    if ((!color && !depth) ||
-       (src_samples != 1 && src_samples != 4) ||
-       (dst_samples != 1 && dst_samples != 4) ||
-       (src_samples > 1 && (info->src.resource->target != PIPE_TEXTURE_2D || info->src.level)) ||
-       (dst_samples > 1 && (info->dst.resource->target != PIPE_TEXTURE_2D || info->dst.level)) ||
-       (info->src.resource->target != PIPE_TEXTURE_2D &&
+       (src_samples != 1 && src_samples != 2 && src_samples != 4 && src_samples != 8) ||
+       (dst_samples != 1 && dst_samples != 2 && dst_samples != 4 && dst_samples != 8) ||
+       (src_samples > 1 && ((info->src.resource->target != PIPE_TEXTURE_2D &&
+                            info->src.resource->target != PIPE_TEXTURE_2D_ARRAY) || info->src.level)) ||
+       (dst_samples > 1 && ((info->dst.resource->target != PIPE_TEXTURE_2D &&
+                            info->dst.resource->target != PIPE_TEXTURE_2D_ARRAY) || info->dst.level)) ||
+       (info->src.resource->target != PIPE_TEXTURE_1D &&
+        info->src.resource->target != PIPE_TEXTURE_2D &&
+        info->src.resource->target != PIPE_TEXTURE_3D &&
         info->src.resource->target != PIPE_TEXTURE_RECT &&
-        info->src.resource->target != PIPE_TEXTURE_CUBE) ||
-       (info->dst.resource->target != PIPE_TEXTURE_2D &&
+        info->src.resource->target != PIPE_TEXTURE_1D_ARRAY &&
+        info->src.resource->target != PIPE_TEXTURE_2D_ARRAY &&
+        info->src.resource->target != PIPE_TEXTURE_CUBE &&
+        info->src.resource->target != PIPE_TEXTURE_CUBE_ARRAY) ||
+       (info->dst.resource->target != PIPE_TEXTURE_1D &&
+        info->dst.resource->target != PIPE_TEXTURE_2D &&
+        info->dst.resource->target != PIPE_TEXTURE_3D &&
         info->dst.resource->target != PIPE_TEXTURE_RECT &&
-        info->dst.resource->target != PIPE_TEXTURE_CUBE) ||
-       info->src.box.depth != 1 || info->dst.box.depth != 1 ||
+        info->dst.resource->target != PIPE_TEXTURE_1D_ARRAY &&
+        info->dst.resource->target != PIPE_TEXTURE_2D_ARRAY &&
+        info->dst.resource->target != PIPE_TEXTURE_CUBE &&
+        info->dst.resource->target != PIPE_TEXTURE_CUBE_ARRAY) ||
+       info->src.box.depth <= 0 || info->dst.box.depth <= 0 ||
        !util_blitter_is_blit_supported(ctx->blitter, info))
       ir_reject("unsupported blit");
 
@@ -2080,26 +3027,162 @@ ir_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    util_blitter_save_vertex_buffers(ctx->blitter, ctx->vb, ctx->num_vb);
    util_blitter_save_vertex_elements(ctx->blitter, ctx->elements);
    util_blitter_save_vertex_shader(ctx->blitter, ctx->vs);
+   util_blitter_save_geometry_shader(ctx->blitter, ctx->gs);
+   util_blitter_save_tessctrl_shader(ctx->blitter, ctx->tcs);
+   util_blitter_save_tesseval_shader(ctx->blitter, ctx->tes);
+   util_blitter_save_so_targets(ctx->blitter, ctx->num_so_targets,
+                                ctx->so_targets, ctx->so_output_prim);
    util_blitter_save_rasterizer(ctx->blitter, &rasterizer);
    util_blitter_save_fragment_shader(ctx->blitter, ctx->fs);
    util_blitter_save_blend(ctx->blitter, &blend);
    util_blitter_save_depth_stencil_alpha(ctx->blitter, &dsa);
    util_blitter_save_stencil_ref(ctx->blitter, &ctx->stencil_ref);
-   util_blitter_save_viewport(ctx->blitter, &ctx->viewport);
-   util_blitter_save_scissor(ctx->blitter, &ctx->scissor);
+   util_blitter_save_viewport(ctx->blitter, &ctx->viewport[0]);
+   util_blitter_save_scissor(ctx->blitter, &ctx->scissor[0]);
    util_blitter_save_sample_mask(ctx->blitter, ctx->sample_mask, 0);
    util_blitter_save_framebuffer(ctx->blitter, &ctx->fb);
    util_blitter_save_fragment_sampler_states(ctx->blitter, IR_MAX_SAMPLERS,
                                              sampler_states);
    util_blitter_save_fragment_sampler_views(ctx->blitter, IR_MAX_SAMPLERS,
                                             ctx->views[IR_STAGE_FRAGMENT]);
-   util_blitter_blit(ctx->blitter, info, NULL);
+   util_blitter_save_render_condition(ctx->blitter, ctx->render_cond_query,
+                                      ctx->render_cond_condition, ctx->render_cond_mode);
+   /* The condition was resolved above. Internal draws must not re-evaluate
+    * it or accidentally condition a blit whose enable flag is false.
+    */
+   struct pipe_blit_info unconditional = *info;
+   unconditional.render_condition_enable = false;
+   util_blitter_blit(ctx->blitter, &unconditional, NULL);
 }
 
-/* No query objects are implemented; blitter still brackets internal draws. */
+struct ir_so_target {
+   struct pipe_stream_output_target base;
+   struct pipe_resource *offset;
+   unsigned stride;
+};
+
+
+
+
+
+
+
+
+
+static uint32_t
+ir_so_target_offset(struct pipe_stream_output_target *base)
+{
+   struct ir_so_target *target = (struct ir_so_target *)base;
+   struct ir_screen *screen = ir_screen(base->context->screen);
+   uint64_t offset = 0;
+   simple_mtx_lock(screen->submit_mutex);
+   if (ir_hip_device_reset(screen->hip)) goto device_lost_locked;
+   ir_submit_users(screen, target->offset, NULL);
+   if (ir_hip_device_reset(screen->hip)) goto device_lost_locked;
+   if (!ir_hip_copy_d2h(screen->hip, &offset, ir_resource(target->offset)->device,
+                        sizeof(offset)))
+      {
+         if (ir_hip_device_reset(screen->hip)) goto device_lost_locked;
+         ir_reject("stream output offset readback");
+      }
+   ir_check_completed(screen);
+device_lost_locked:
+   simple_mtx_unlock(screen->submit_mutex);
+   return offset;
+}
+
+static unsigned
+ir_record_stream_output(struct ir_context *ctx, struct ir_frame *frame,
+                         const struct pipe_draw_info *info)
+{
+   const struct ir_shader *shader = ctx->gs ? ctx->gs : ctx->tes ? ctx->tes : ctx->vs;
+   const struct pipe_stream_output_info *so = &shader->stream_output;
+   if (!ctx->queries_enabled || !ctx->num_so_targets || !so->num_outputs)
+      return 0;
+   if (so->num_outputs > 64)
+      ir_reject("stream output declaration count");
+   struct ir_stream_output state = {.num_outputs = so->num_outputs};
+   if (ctx->active_primitive_queries) {
+      state.written = (uintptr_t)ir_resource(ctx->occlusion)->device + IR_QUERY_WRITTEN * sizeof(uint64_t);
+      state.overflow = (uintptr_t)ir_resource(ctx->occlusion)->device + IR_QUERY_OVERFLOW * sizeof(uint64_t);
+      state.overflow_any = (uintptr_t)ir_resource(ctx->occlusion)->device + IR_QUERY_OVERFLOW_ANY * sizeof(uint64_t);
+   }
+   for (unsigned i = 0; i < ctx->num_so_targets; i++) {
+      struct ir_so_target *target = (struct ir_so_target *)ctx->so_targets[i];
+      if (!target || !so->stride[i])
+         continue;
+      state.buffer[i] = (uintptr_t)ir_resource(target->base.buffer)->device +
+                        target->base.buffer_offset;
+      state.offset[i] = (uintptr_t)ir_resource(target->offset)->device;
+      state.size[i] = target->base.buffer_size;
+      state.stride[i] = so->stride[i] * 4;
+      target->stride = state.stride[i];
+      ir_frame_reference(frame, target->base.buffer);
+      ir_frame_reference(frame, target->offset);
+   }
+   unsigned assigned_buffers = 0;
+   for (unsigned i = 0; i < so->num_outputs; i++) {
+      const struct pipe_stream_output *out = &so->output[i];
+      if (out->stream >= IR_GS_MAX_STREAMS || out->output_buffer >= PIPE_MAX_SO_BUFFERS ||
+          out->register_index >= IR_MAX_SLOTS ||
+          out->start_component + out->num_components > 4 ||
+          out->dst_offset + out->num_components > so->stride[out->output_buffer])
+         ir_reject("stream output layout");
+      if ((assigned_buffers & (1u << out->output_buffer)) &&
+          state.buffer_stream[out->output_buffer] != out->stream)
+         ir_reject("stream output buffer assigned to multiple streams");
+      assigned_buffers |= 1u << out->output_buffer;
+      state.buffer_stream[out->output_buffer] = out->stream;
+      state.output[i] = (struct ir_stream_output_decl) {
+         .slot = shader->output_slot[out->register_index],
+         .component = out->start_component,
+         .components = out->num_components,
+         .buffer = out->output_buffer,
+         .offset = out->dst_offset * 4, .stream = out->stream,
+      };
+   }
+   return ir_frame_alloc(frame, &state, sizeof(state));
+}
+
+struct ir_query {
+   unsigned type, index;
+   bool active, timestamp_ready;
+   uint64_t timestamp;
+   uint64_t *samples;
+   struct ir_hip_event *start, *end;
+};
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/* Query API conversion remains host-side; the captured bounded value is
+ * queued to GPU storage. NO_WAIT never overwrites an unavailable result.
+ */
+
+
+
+
+
+
 static void
 ir_set_active_query_state(struct pipe_context *pipe, bool enable)
 {
+   ir_context(pipe)->queries_enabled = enable;
 }
 
 static void
@@ -2226,6 +3309,9 @@ ir_set_sampler_views(struct pipe_context *pipe, mesa_shader_stage shader,
       pipe_sampler_view_reference(&ctx->views[s][start + count + i], NULL);
 }
 
+/* Texture views reinterpret dimensionality within each compatible family;
+ * mip storage, pitches and captured resource lifetime stay unchanged.
+ */
 static unsigned
 ir_texture_view_family(enum pipe_texture_target target)
 {
@@ -2283,15 +3369,21 @@ static void
 ir_get_sample_position(struct pipe_context *pipe, unsigned sample_count,
                        unsigned sample_index, float *out_value)
 {
-   static const float positions[4][2] = {
-      {.375f, .125f}, {.875f, .375f}, {.125f, .625f}, {.625f, .875f},
-   };
-   if (sample_count == 4 && sample_index < 4) {
-      out_value[0] = positions[sample_index][0];
-      out_value[1] = positions[sample_index][1];
+   static const float positions[][2] = IR_SAMPLE_POSITIONS;
+   unsigned index = sample_count - 1 + sample_index;
+   if ((sample_count == 1 || sample_count == 2 || sample_count == 4 || sample_count == 8) &&
+       sample_index < sample_count) {
+      out_value[0] = positions[index][0];
+      out_value[1] = positions[index][1];
    } else {
       out_value[0] = out_value[1] = .5f;
    }
+}
+
+static void
+ir_set_min_samples(struct pipe_context *pipe, unsigned min_samples)
+{
+   ir_context(pipe)->min_samples = min_samples;
 }
 
 static void
@@ -2309,6 +3401,7 @@ static void
 ir_set_polygon_stipple(struct pipe_context *pipe,
                        const struct pipe_poly_stipple *stipple)
 {
+   ir_context(pipe)->polygon_stipple = *stipple;
 }
 
 static void
@@ -2323,9 +3416,11 @@ ir_set_viewport_states(struct pipe_context *pipe, unsigned start_slot,
                        unsigned num_viewports,
                        const struct pipe_viewport_state *viewport)
 {
-   /* Only viewport 0 exists (caps.max_viewports == 1). */
-   if (start_slot == 0 && num_viewports > 0)
-      ir_context(pipe)->viewport = viewport[0];
+   if (start_slot > IR_MAX_VIEWPORTS || num_viewports > IR_MAX_VIEWPORTS - start_slot)
+      ir_reject("viewport state range");
+   if (num_viewports)
+      memcpy(&ir_context(pipe)->viewport[start_slot], viewport,
+             num_viewports * sizeof(*viewport));
 }
 
 static void
@@ -2333,8 +3428,11 @@ ir_set_scissor_states(struct pipe_context *pipe, unsigned start_slot,
                       unsigned num_scissors,
                       const struct pipe_scissor_state *scissor)
 {
-   if (start_slot == 0 && num_scissors > 0)
-      ir_context(pipe)->scissor = scissor[0];
+   if (start_slot > IR_MAX_VIEWPORTS || num_scissors > IR_MAX_VIEWPORTS - start_slot)
+      ir_reject("scissor state range");
+   if (num_scissors)
+      memcpy(&ir_context(pipe)->scissor[start_slot], scissor,
+             num_scissors * sizeof(*scissor));
 }
 
 static void
@@ -2344,7 +3442,9 @@ ir_set_constant_buffer(struct pipe_context *pipe, mesa_shader_stage shader,
    struct ir_context *ctx = ir_context(pipe);
 
    if (index >= IR_MAX_CONST_BUFFERS ||
-       (shader != MESA_SHADER_VERTEX && shader != MESA_SHADER_FRAGMENT))
+       (shader != MESA_SHADER_VERTEX && shader != MESA_SHADER_FRAGMENT &&
+        shader != MESA_SHADER_COMPUTE && shader != MESA_SHADER_GEOMETRY &&
+        shader != MESA_SHADER_TESS_CTRL && shader != MESA_SHADER_TESS_EVAL))
       return;
 
    util_copy_constant_buffer(&ctx->cb[ir_stage_index(shader)][index], buf);
@@ -2391,6 +3491,9 @@ ir_set_vertex_buffers(struct pipe_context *pipe, unsigned count,
  * Shaders
  */
 
+static void ir_shader_emit_execute(void *data, void *gdata, int index);
+static void ir_shader_emit_cleanup(void *data, void *gdata, int index);
+
 static void *
 ir_create_shader_state(struct pipe_context *pipe,
                        const struct pipe_shader_state *templ)
@@ -2411,7 +3514,16 @@ ir_create_shader_state(struct pipe_context *pipe,
       FREE(shader);
       return NULL;
    }
-   shader->refs = 1;
+   atomic_init(&shader->refs, 1);
+   atomic_init(&shader->emitted, false);
+   util_queue_fence_init(&shader->emit_fence);
+   shader->stream_output = templ->stream_output;
+   uint64_t outputs = shader->nir->info.outputs_written;
+   unsigned index = 0;
+   while (outputs) {
+      unsigned slot = u_bit_scan64(&outputs);
+      shader->output_slot[index++] = slot;
+   }
 
    /* Vertex elements map to inputs by index unless the NIR says otherwise. */
    for (unsigned i = 0; i < IR_MAX_SLOTS; i++)
@@ -2421,12 +3533,27 @@ ir_create_shader_state(struct pipe_context *pipe,
       unsigned slot = var->data.location;
       unsigned driver = var->data.driver_location;
 
-      unsigned count = glsl_count_attribute_slots(var->type, false);
+      const struct glsl_type *type =
+          (shader->nir->info.stage == MESA_SHADER_GEOMETRY ||
+           ((shader->nir->info.stage == MESA_SHADER_TESS_CTRL ||
+             shader->nir->info.stage == MESA_SHADER_TESS_EVAL) &&
+            !var->data.patch))
+              ? glsl_get_array_element(var->type)
+              : var->type;
+      if (var->data.patch)
+         continue;
+      unsigned count = glsl_count_attribute_slots(type, false);
+      bool dual = shader->nir->info.stage == MESA_SHADER_VERTEX &&
+                  glsl_type_is_dual_slot(glsl_without_array(type));
       if (slot >= IR_MAX_SLOTS || count > IR_MAX_SLOTS - slot ||
           driver >= IR_MAX_SLOTS || count > IR_MAX_SLOTS - driver)
          ir_reject("shader input slot range");
       for (unsigned i = 0; i < count; i++) {
-         shader->input_slot[driver + i] = slot + i;
+         /* Mesa CSO/u_vbuf already split native64 attributes into raw32
+          * elements. Each pair supplies one low/high dvec2 input.
+          */
+         shader->input_slot[driver + i] = slot + (dual ? i / 2 : i) +
+                                        (dual && (i & 1) ? IR_VERTEX_HIGH_SLOTS : 0);
          shader->inputs |= UINT64_C(1) << (slot + i);
       }
    }
@@ -2437,10 +3564,13 @@ ir_create_shader_state(struct pipe_context *pipe,
 static void
 ir_shader_release(struct ir_shader *shader)
 {
-   if (--shader->refs)
+   if (atomic_fetch_sub(&shader->refs, 1) != 1)
       return;
+   util_queue_fence_destroy(&shader->emit_fence);
+   free(shader->emit_error);
    ralloc_free(shader->nir);
    free(shader->source);
+   free(shader->generic);
    FREE(shader);
 }
 
@@ -2451,6 +3581,12 @@ ir_program_release(struct ir_program *program)
       return;
    ir_shader_release(program->vs);
    ir_shader_release(program->fs);
+   if (program->gs)
+      ir_shader_release(program->gs);
+   if (program->tcs)
+      ir_shader_release(program->tcs);
+   if (program->tes)
+      ir_shader_release(program->tes);
    FREE(program);
 }
 
@@ -2466,7 +3602,9 @@ ir_delete_shader_state(struct pipe_context *pipe, void *state)
    struct ir_program **link = &ctx->programs;
    while (*link) {
       struct ir_program *program = *link;
-      if (program->vs == shader || program->fs == shader) {
+      if (program->vs == shader || program->fs == shader ||
+          program->gs == shader || program->tcs == shader ||
+          program->tes == shader) {
          *link = program->next;
          ir_program_release(program);
       } else {
@@ -2477,6 +3615,14 @@ ir_delete_shader_state(struct pipe_context *pipe, void *state)
       ctx->vs = NULL;
    if (ctx->fs == shader)
       ctx->fs = NULL;
+   if (ctx->cs == shader)
+      ctx->cs = NULL;
+   if (ctx->gs == shader)
+      ctx->gs = NULL;
+   if (ctx->tcs == shader)
+      ctx->tcs = NULL;
+   if (ctx->tes == shader)
+      ctx->tes = NULL;
    ir_shader_release(shader);
    simple_mtx_unlock(screen->submit_mutex);
 }
@@ -2493,34 +3639,87 @@ ir_bind_fs_state(struct pipe_context *pipe, void *state)
    ir_context(pipe)->fs = state;
 }
 
-/* Emit the HIP source of a shader once and cache it on the shader. */
+static void ir_set_patch_vertices(struct pipe_context *pipe, uint8_t n)
+{
+   ir_context(pipe)->patch_vertices = n;
+}
+static void ir_bind_tcs_state(struct pipe_context *pipe, void *state)
+{
+   ir_context(pipe)->tcs = state;
+}
+static void ir_bind_tes_state(struct pipe_context *pipe, void *state)
+{
+   ir_context(pipe)->tes = state;
+}
+static void ir_set_tess_state(struct pipe_context *pipe, const float *outer,
+                              const float *inner)
+{
+   memcpy(ir_context(pipe)->tess_outer, outer, 16);
+   memcpy(ir_context(pipe)->tess_inner, inner, 8);
+}
+
+
+
+/* Worker owns a shader ref. NIR is immutable and ir_nir_emit clones it. Errors
+ * are published, not fatal on the worker: unused unsupported shaders may die. */
+
+
+
+
 static void
 ir_shader_emit(struct ir_shader *shader, const char *name, const char *label,
                const char *reject)
 {
-   char *error = NULL;
-
-   if (shader->source)
+   if (atomic_load_explicit(&shader->emitted, memory_order_acquire))
       return;
-
-   shader->source = ir_nir_emit(shader->nir, name, &shader->resources, &error);
-   if (!shader->source) {
-      fprintf(stderr, "instinct %s: %s\n", label,
-              error ? error : "out of memory");
-      free(error);
-      ir_reject(reject);
-   }
-   unsigned char digest[BLAKE3_OUT_LEN];
-   char hex[BLAKE3_HEX_LEN];
-   _mesa_blake3_compute(shader->source, strlen(shader->source), digest);
-   _mesa_blake3_format(hex, digest);
-   snprintf(shader->name, sizeof(shader->name), "%s_%s", name, hex);
-   free(shader->source);
-   shader->source = ir_nir_emit(shader->nir, shader->name, &shader->resources, &error);
+   shader->source = ir_nir_emit(shader->nir, shader->name, &shader->resources,
+                                &shader->emit_error);
    if (!shader->source)
-      ir_reject("named shader emission");
-
+      ir_reject(shader->emit_error ? shader->emit_error : "shader emission");
+   atomic_store_explicit(&shader->emitted, true, memory_order_release);
 }
+
+
+
+
+
+
+
+
+
+
+
+static unsigned
+ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsigned stage,
+                           const struct ir_shader *shader, unsigned *needs_quads);
+
+static unsigned
+ir_record_uniforms(struct ir_context *ctx, struct ir_frame *frame, unsigned stage)
+{
+   STATIC_ASSERT(offsetof(struct ir_ubo_table, sizes) ==
+                 IR_MAX_CONST_BUFFERS * sizeof(void *));
+   struct ir_ubo_table table = {0};
+   unsigned offsets[IR_MAX_CONST_BUFFERS] = {0};
+   for (unsigned i = 0; i < IR_MAX_CONST_BUFFERS; i++) {
+      const struct pipe_constant_buffer *cb = &ctx->cb[stage][i];
+      if (cb->buffer && cb->buffer_offset < cb->buffer->width0) {
+         ir_frame_reference(frame, cb->buffer);
+         table.buffers[i] = (uint8_t *)ir_resource(cb->buffer)->device + cb->buffer_offset;
+         table.sizes[i] = MIN2(cb->buffer_size, cb->buffer->width0 - cb->buffer_offset);
+      } else if (cb->user_buffer && cb->buffer_size) {
+         offsets[i] = ir_frame_alloc(frame, cb->user_buffer, cb->buffer_size);
+         table.sizes[i] = cb->buffer_size;
+      }
+   }
+   unsigned offset = ir_frame_alloc(frame, &table, sizeof(table));
+   for (unsigned i = 0; i < IR_MAX_CONST_BUFFERS; i++) {
+      if (offsets[i])
+         ir_frame_relocate(frame, offset + i * sizeof(void *), offsets[i]);
+   }
+   return offset;
+}
+
+
 
 /* Find or build the module for the currently bound shader pair. */
 static struct ir_program *
@@ -2532,21 +3731,37 @@ ir_get_program(struct ir_context *ctx)
       ir_reject("draw without shaders");
 
    for (program = ctx->programs; program; program = program->next) {
-      if (program->vs == ctx->vs && program->fs == ctx->fs)
+      if (program->vs == ctx->vs && program->fs == ctx->fs &&
+          program->gs == ctx->gs && program->tcs == ctx->tcs &&
+          program->tes == ctx->tes)
          return program;
    }
 
    ir_shader_emit(ctx->vs, "ir_vs", "VS", "vertex shader compilation");
    ir_shader_emit(ctx->fs, "ir_fs", "FS", "fragment shader compilation");
+   if (ctx->gs)
+      ir_shader_emit(ctx->gs, "ir_gs", "GS", "geometry shader compilation");
+   if (ctx->tcs)
+      ir_shader_emit(ctx->tcs, "ir_tcs", "TCS", "tess control compilation");
+   if (ctx->tes)
+      ir_shader_emit(ctx->tes, "ir_tes", "TES", "tess eval compilation");
    program = CALLOC_STRUCT(ir_program);
    if (!program)
       ir_reject("program allocation");
-
    program->refs = 1;
    ctx->vs->refs++;
    ctx->fs->refs++;
    program->vs = ctx->vs;
    program->fs = ctx->fs;
+   program->gs = ctx->gs;
+   program->tcs = ctx->tcs;
+   program->tes = ctx->tes;
+   if (ctx->tcs)
+      ctx->tcs->refs++;
+   if (ctx->tes)
+      ctx->tes->refs++;
+   if (ctx->gs)
+      ctx->gs->refs++;
    program->next = ctx->programs;
    ctx->programs = program;
    return program;
@@ -2559,7 +3774,7 @@ ir_get_program(struct ir_context *ctx)
 static bool
 ir_prim_is_supported(unsigned mode)
 {
-   return mode <= MESA_PRIM_POLYGON;
+   return mode <= MESA_PRIM_TRIANGLE_STRIP_ADJACENCY || mode == MESA_PRIM_PATCHES;
 }
 
 static unsigned
@@ -2574,21 +3789,83 @@ ir_triangle_count(unsigned mode, unsigned count)
    return triangles;
 }
 
+/* Metadata-only instantiation: no draw context, vertex access, or shading.
+ * Draw's LAST quad-strip decomposition has the same diagonal as u_indices.
+ * For FIRST, reverse each triangle pair and rotate its second output so the
+ * dense index order and provoking vertex remain exactly u_indices' contract.
+ */
+static void
+ir_polygon_triangle(unsigned mode, bool first, unsigned *triangle,
+                    unsigned flags, unsigned a, unsigned b, unsigned c,
+                    uint32_t *indices, unsigned char *masks)
+{
+   unsigned t = (*triangle)++;
+   unsigned mask = flags & DRAW_PIPE_EDGE_FLAG_ALL;
+   if (mode == MESA_PRIM_QUAD_STRIP && first) {
+      t ^= 1;
+      if (t & 1) {
+         unsigned old = a;
+         a = b; b = c; c = old;
+         mask = (mask >> 1) | ((mask & 1) << 2);
+      }
+   }
+   indices[t * 3] = a;
+   indices[t * 3 + 1] = b;
+   indices[t * 3 + 2] = c;
+   if (masks)
+      masks[t] = mask;
+}
+
+#define FUNC ir_decompose_polygon
+#define FUNC_VARS unsigned prim, unsigned count, bool flatshade_first, uint32_t *indices, unsigned char *masks
+#define LOCAL_VARS unsigned triangle = 0; const unsigned prim_flags = 0; \
+   const bool quads_flatshade_last = false; \
+   const bool last_vertex_last = !flatshade_first || prim == MESA_PRIM_QUAD_STRIP;
+#define GET_ELT(i) (i)
+#define POINT(a) do { ir_reject("polygon metadata only"); } while (0)
+#define LINE(flags, a, b) do { ir_reject("polygon metadata only"); } while (0)
+#define TRIANGLE(flags, a, b, c) \
+   ir_polygon_triangle(prim, flatshade_first, &triangle, flags, a, b, c, indices, masks)
+#include "draw/draw_decompose_tmp.h"
+
 /* Indices address dense fetched vertices, even for an indexed API draw. */
 static void
 ir_build_triangles(unsigned mode, unsigned count, unsigned num_triangles,
-                   bool flatshade_first, uint32_t *indices)
+                   bool flatshade_first, uint32_t *indices, unsigned char *masks)
 {
+   if (mode == MESA_PRIM_QUADS || mode == MESA_PRIM_QUAD_STRIP || mode == MESA_PRIM_POLYGON) {
+      ir_decompose_polygon(mode, count, flatshade_first, indices, masks);
+      return;
+   }
    static util_once_flag once = UTIL_ONCE_FLAG_INIT;
    enum mesa_prim out_prim;
    unsigned index_size, out_count;
    unsigned pv = flatshade_first ? PV_FIRST : PV_LAST;
    u_generate_func generate;
 
+   if (mode >= MESA_PRIM_LINES_ADJACENCY &&
+       mode <= MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) {
+      bool line = mode == MESA_PRIM_LINES_ADJACENCY ||
+                  mode == MESA_PRIM_LINE_STRIP_ADJACENCY;
+      for (unsigned prim = 0; prim < num_triangles; prim++) {
+         for (unsigned v = 0; v < 3; v++) {
+            /* Mesa's full topology templates preserve strip winding and
+             * provoking vertices; adjacency-only vertices do not rasterize.
+             */
+            unsigned core = line ? (v ? 2 : 1) : v * 2;
+            indices[prim * 3 + v] = poly_vertex_id_for_topology(
+               mode, flatshade_first, prim, core, num_triangles);
+         }
+      }
+      return;
+   }
+
    /* Mesa's generated index tables have process-wide initialization. */
    util_call_once(&once, u_index_init);
    u_trim_pipe_prim(mode, &count);
-   unsigned output_mode = mode < MESA_PRIM_TRIANGLES ?
+   unsigned output_mode = (mode < MESA_PRIM_TRIANGLES ||
+                           mode == MESA_PRIM_LINES_ADJACENCY ||
+                           mode == MESA_PRIM_LINE_STRIP_ADJACENCY) ?
       (mode == MESA_PRIM_POINTS ? MESA_PRIM_POINTS : MESA_PRIM_LINES) :
       MESA_PRIM_TRIANGLES;
    unsigned vertices = output_mode == MESA_PRIM_POINTS ? 1 :
@@ -2687,6 +3964,10 @@ ir_blend_factor_supported(unsigned factor)
    case PIPE_BLENDFACTOR_CONST_ALPHA:
    case PIPE_BLENDFACTOR_INV_CONST_ALPHA:
    case PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE:
+   case PIPE_BLENDFACTOR_SRC1_COLOR:
+   case PIPE_BLENDFACTOR_INV_SRC1_COLOR:
+   case PIPE_BLENDFACTOR_SRC1_ALPHA:
+   case PIPE_BLENDFACTOR_INV_SRC1_ALPHA:
       return true;
    default:
       return false;
@@ -2695,60 +3976,90 @@ ir_blend_factor_supported(unsigned factor)
 
 static void
 ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
-                     void **color, void **depth)
+                     void **depth)
 {
    const struct pipe_rasterizer_state *rast = &ctx->rasterizer;
    uint64_t inputs = ctx->fs->inputs;
 
    memset(state, 0, sizeof(*state));
-   *color = NULL;
    *depth = NULL;
 
+   state->view_index = ctx->view_index;
    state->sample_count = util_framebuffer_get_num_samples(&ctx->fb);
    state->sample_mask = ctx->sample_mask;
    state->multisample = rast->multisample;
+   state->per_sample = ctx->min_samples > 1 || rast->force_persample_interp ||
+                       ctx->fs->resources.per_sample || ctx->fs->nir->info.fs.uses_sample_shading;
    state->alpha_to_coverage = ctx->blend.alpha_to_coverage;
    state->alpha_to_one = ctx->blend.alpha_to_one;
-   state->width = ctx->fb.width;
-   state->height = ctx->fb.height;
+   state->width = rast->rasterizer_discard ? MAX2(ctx->fb.width, 1) : ctx->fb.width;
+   state->height = rast->rasterizer_discard ? MAX2(ctx->fb.height, 1) : ctx->fb.height;
    state->position_slot = VARYING_SLOT_POS;
-   state->color_slot =
-      (ctx->fs->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DATA0)) ?
-      FRAG_RESULT_DATA0 : FRAG_RESULT_COLOR;
+   if (ctx->gs)
+      state->primitive_id_slot = VARYING_SLOT_PRIMITIVE_ID + 1;
+   state->nr_cbufs = ctx->fb.nr_cbufs;
+   state->layers = MAX2(util_framebuffer_get_num_layers(&ctx->fb), 1);
+   state->layered = ctx->fb.layers > 0;
+   if (state->layers > 2048)
+      ir_reject("framebuffer layer count");
+   if (ctx->gs && (ctx->gs->nir->info.outputs_written & VARYING_BIT_LAYER))
+      state->layer_slot = VARYING_SLOT_LAYER + 1;
+   if (ctx->gs && (ctx->gs->nir->info.outputs_written & VARYING_BIT_VIEWPORT))
+      state->viewport_slot = VARYING_SLOT_VIEWPORT + 1;
+   if (state->nr_cbufs > IR_MAX_RENDER_TARGETS)
+      ir_reject("render target count");
+   uint64_t outputs = ctx->fs->nir->info.outputs_written;
+   state->color_outputs = (outputs & BITFIELD64_BIT(FRAG_RESULT_COLOR)) ? 0xff :
+      (outputs >> FRAG_RESULT_DATA0) & 0xff;
+   if (outputs & BITFIELD64_BIT(FRAG_RESULT_DUAL_SRC_BLEND))
+      state->color_outputs |= 1u;
 
-   memcpy(state->viewport_scale, ctx->viewport.scale, sizeof(state->viewport_scale));
-   memcpy(state->viewport_translate, ctx->viewport.translate,
+   memcpy(state->viewport_scale, ctx->viewport[0].scale, sizeof(state->viewport_scale));
+   memcpy(state->viewport_translate, ctx->viewport[0].translate,
           sizeof(state->viewport_translate));
 
-   const struct pipe_rt_blend_state *blend = &ctx->blend.rt[0];
-   state->color_mask = blend->colormask;
    state->logicop_enable = ctx->blend.logicop_enable;
    state->logicop_func = ctx->blend.logicop_func;
    if (state->logicop_enable && state->logicop_func > PIPE_LOGICOP_SET)
       ir_reject("logic operation");
-   state->blend_enable = blend->blend_enable && !state->logicop_enable;
-   if (state->blend_enable) {
-      state->blend_func[0] = blend->rgb_func;
-      state->blend_func[1] = blend->alpha_func;
-      state->blend_src[0] = blend->rgb_src_factor;
-      state->blend_src[1] = blend->alpha_src_factor;
-      state->blend_dst[0] = blend->rgb_dst_factor;
-      state->blend_dst[1] = blend->alpha_dst_factor;
-      for (unsigned i = 0; i < 2; i++) {
-         if (state->blend_func[i] > PIPE_BLEND_MAX)
-            ir_reject("blend equation");
-         if (state->blend_func[i] == PIPE_BLEND_MIN ||
-             state->blend_func[i] == PIPE_BLEND_MAX) {
-            /* Factors are ignored by MIN/MAX, including dual-source factors. */
-            state->blend_src[i] = state->blend_dst[i] = PIPE_BLENDFACTOR_ONE;
-         } else if (!ir_blend_factor_supported(state->blend_src[i]) ||
-                    !ir_blend_factor_supported(state->blend_dst[i])) {
-            ir_reject("blend factor");
-         }
+   for (unsigned rt = 0; rt < state->nr_cbufs; rt++) {
+      const struct pipe_rt_blend_state *blend =
+         &ctx->blend.rt[ctx->blend.independent_blend_enable ? rt : 0];
+      struct ir_color_state *color = &state->cbufs[rt];
+      color->mask = blend->colormask;
+      bool floating = ctx->fb.cbufs[rt].texture &&
+                      util_format_is_float(ctx->fb.cbufs[rt].format);
+      /* Mesa supplies advanced blending through the global mode, not the
+       * standard rt[].blend_enable bit. The frontend validates its one-RT use.
+       */
+      color->blend_enable = (blend->blend_enable || ctx->blend.advanced_blend_func) &&
+                            (!state->logicop_enable || floating);
+      if (!color->blend_enable)
+         continue;
+      color->advanced_blend = state->logicop_enable ? 0 : ctx->blend.advanced_blend_func;
+      if (color->advanced_blend) {
+         if (color->advanced_blend > PIPE_ADVANCED_BLEND_HSL_LUMINOSITY)
+            ir_reject("advanced blend equation");
+         continue;
       }
-      for (unsigned i = 0; i < 4; i++)
-         state->blend_color[i] = CLAMP(ctx->blend_color.color[i], 0.0f, 1.0f);
+      color->blend_func[0] = blend->rgb_func;
+      color->blend_func[1] = blend->alpha_func;
+      color->blend_src[0] = blend->rgb_src_factor;
+      color->blend_src[1] = blend->alpha_src_factor;
+      color->blend_dst[0] = blend->rgb_dst_factor;
+      color->blend_dst[1] = blend->alpha_dst_factor;
+      for (unsigned i = 0; i < 2; i++) {
+         if (color->blend_func[i] > PIPE_BLEND_MAX)
+            ir_reject("blend equation");
+         if (color->blend_func[i] == PIPE_BLEND_MIN || color->blend_func[i] == PIPE_BLEND_MAX)
+            color->blend_src[i] = color->blend_dst[i] = PIPE_BLENDFACTOR_ONE;
+         else if (!ir_blend_factor_supported(color->blend_src[i]) ||
+                  !ir_blend_factor_supported(color->blend_dst[i]))
+            ir_reject("blend factor");
+      }
    }
+   for (unsigned i = 0; i < 4; i++)
+      state->blend_color[i] = ctx->blend_color.color[i];
    state->depth_test = ctx->dsa.depth_enabled;
    state->depth_write = ctx->dsa.depth_writemask;
    state->depth_func = ctx->dsa.depth_func;
@@ -2771,10 +4082,10 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
          .ref = ctx->stencil_ref.ref_value[index],
       };
    }
-   if (ctx->fs->nir->info.fs.early_fragment_tests ||
-       ctx->fs->nir->info.fs.early_and_late_fragment_tests)
-      ir_reject("explicit early fragment tests");
-   if (ctx->fs->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH))
+   if (ctx->fs->nir->info.fs.early_and_late_fragment_tests)
+      ir_reject("combined early and late fragment tests");
+   state->early_fragment_tests = ctx->fs->nir->info.fs.early_fragment_tests;
+   if (!state->early_fragment_tests && (ctx->fs->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)))
       state->depth_output = FRAG_RESULT_DEPTH + 1;
 
    state->cull_face = rast->cull_face;
@@ -2785,7 +4096,7 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
    state->point_bottom_edge = rast->bottom_edge_rule;
    state->sprite_upper_left = rast->sprite_coord_mode == PIPE_SPRITE_COORD_UPPER_LEFT;
    if (rast->point_size_per_vertex &&
-       (ctx->vs->nir->info.outputs_written & VARYING_BIT_PSIZ))
+       ((ctx->gs ? ctx->gs : ctx->tes ? ctx->tes : ctx->vs)->nir->info.outputs_written & VARYING_BIT_PSIZ))
       state->point_size_slot = VARYING_SLOT_PSIZ + 1;
    if (state->point_quad) {
       for (unsigned slot = 0; slot < IR_MAX_SLOTS; slot++) {
@@ -2799,16 +4110,37 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
       state->sprite_inputs[VARYING_SLOT_PNTC / 32] |=
          1u << (VARYING_SLOT_PNTC % 32);
    }
+   state->fill_front = rast->fill_front;
+   state->fill_back = rast->fill_back;
+   state->polygon_line_width = rast->line_width;
+   state->polygon_point_size = CLAMP(rast->point_size, 1.0f, 8.0f);
+   const struct ir_shader *edge_producer = ctx->gs ? ctx->gs : ctx->tes ? ctx->tes : ctx->vs;
+   state->edgeflag_slot = edge_producer->nir->info.outputs_written & VARYING_BIT_EDGE ? VARYING_SLOT_EDGE + 1 : 0;
+   state->polygon_offset_mask = (rast->offset_tri ? 1u : 0u) | (rast->offset_line ? 2u : 0u) | (rast->offset_point ? 4u : 0u);
    state->flatshade_first = rast->flatshade_first;
    state->clip_halfz = rast->clip_halfz;
+   state->depth_clip_near = rast->depth_clip_near;
+   state->depth_clip_far = rast->depth_clip_far;
+   state->depth_clamp = rast->depth_clamp;
+   state->clip_plane_enable = rast->clip_plane_enable;
+   state->polygon_stipple_enable = rast->poly_stipple_enable;
+   memcpy(state->polygon_stipple, ctx->polygon_stipple.stipple, sizeof(state->polygon_stipple));
+   state->clip_distance_slot = VARYING_SLOT_CLIP_DIST0;
+   const struct ir_shader *producer = ctx->gs ? ctx->gs : ctx->tes ? ctx->tes : ctx->vs;
+   state->cull_distance_start = producer->nir->info.clip_distance_array_size;
+   state->cull_distance_count = producer->nir->info.cull_distance_array_size;
+   if (state->cull_distance_start + state->cull_distance_count > 8)
+      ir_reject("combined clip/cull distance size");
 
    state->scissor_enable = rast->scissor;
-   state->scissor_minx = ctx->scissor.minx;
-   state->scissor_miny = ctx->scissor.miny;
-   state->scissor_maxx = ctx->scissor.maxx;
-   state->scissor_maxy = ctx->scissor.maxy;
+   state->scissor_minx = ctx->scissor[0].minx;
+   state->scissor_miny = ctx->scissor[0].miny;
+   state->scissor_maxx = ctx->scissor[0].maxx;
+   state->scissor_maxy = ctx->scissor[0].maxy;
 
    state->needs_quads = ctx->fs->resources.needs_quads;
+   state->writes_memory = ctx->fs->resources.writes_memory ||
+                          ctx->vs->resources.writes_memory;
    state->active_inputs[0] = (uint32_t)inputs;
    state->active_inputs[1] = inputs >> 32;
    nir_foreach_shader_in_variable(var, ctx->fs->nir) {
@@ -2816,51 +4148,76 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
       for (unsigned i = 0; i < count; i++) {
          unsigned slot = var->data.location + i;
          state->interpolation[slot] = ir_input_interp(rast, var);
+         if (var->data.sample)
+            state->per_sample = true;
          if (var->data.centroid)
             state->centroid_inputs[slot / 32] |= 1u << (slot % 32);
       }
    }
 
-   if (ctx->fb.nr_cbufs && ctx->fb.cbufs[0].texture) {
-      struct pipe_surface *surf = &ctx->fb.cbufs[0];
+   for (unsigned rt = 0; rt < state->nr_cbufs; rt++) {
+      struct pipe_surface *surf = &ctx->fb.cbufs[rt];
+      if (!surf->texture)
+         continue;
+      struct ir_color_state *color = &state->cbufs[rt];
       struct ir_resource *res = ir_resource(surf->texture);
+      if (surf->level > res->base.last_level || surf->first_layer > surf->last_layer ||
+          surf->last_layer >= MAX2(res->base.array_size, u_minify(res->base.depth0, surf->level)))
+         ir_reject("color attachment layer view");
+      color->layers = surf->last_layer - surf->first_layer + 1;
+      color->layer_stride = res->layer[surf->level];
 
-      switch (surf->format) {
+      color->bytes = util_format_get_blocksize(surf->format);
+      color->srgb = util_format_is_srgb(surf->format);
+      switch (util_format_linear(surf->format)) {
       case PIPE_FORMAT_R8G8B8A8_UNORM:
-         state->color_format = IR_COLOR_RGBA8;
+         color->format = IR_COLOR_RGBA8;
          break;
       case PIPE_FORMAT_B8G8R8A8_UNORM:
-         state->color_format = IR_COLOR_BGRA8;
+         color->format = IR_COLOR_BGRA8;
          break;
       case PIPE_FORMAT_R8G8B8X8_UNORM:
-         state->color_format = IR_COLOR_RGBX8;
+         color->format = IR_COLOR_RGBX8;
          break;
       case PIPE_FORMAT_B8G8R8X8_UNORM:
-         state->color_format = IR_COLOR_BGRX8;
+         color->format = IR_COLOR_BGRX8;
          break;
       case PIPE_FORMAT_B5G6R5_UNORM:
-         state->color_format = IR_COLOR_B5G6R5;
+         color->format = IR_COLOR_B5G6R5;
          break;
       case PIPE_FORMAT_B4G4R4A4_UNORM:
-         state->color_format = IR_COLOR_B4G4R4A4;
+         color->format = IR_COLOR_B4G4R4A4;
          break;
       case PIPE_FORMAT_B5G5R5A1_UNORM:
-         state->color_format = IR_COLOR_B5G5R5A1;
+         color->format = IR_COLOR_B5G5R5A1;
          break;
       default:
-         ir_reject("draw color format");
+         color->format = ir_buffer_texture_format(surf->format);
+         if (!color->format)
+            color->format = ir_added_color_format(surf->format);
+         if (!color->format)
+            ir_reject("draw color format");
+         if (util_format_is_pure_integer(surf->format))
+            color->blend_enable = false;
+         break;
       }
 
-      *color = (uint8_t *)res->device +
+      color->address = (uintptr_t)res->device +
                ir_resource_offset(res, surf->level, 0, 0, surf->first_layer);
-      state->color_stride = res->stride[surf->level];
-      state->alpha_unorm8 =
-         util_format_is_rgba8_variant(util_format_description(surf->format));
+      color->stride = res->stride[surf->level];
+      if (rt == 0)
+         state->alpha_unorm8 = util_format_is_rgba8_variant(
+            util_format_description(util_format_linear(surf->format)));
    }
 
    if (ctx->fb.zsbuf.texture) {
       struct pipe_surface *surf = &ctx->fb.zsbuf;
       struct ir_resource *res = ir_resource(surf->texture);
+      if (surf->level > res->base.last_level || surf->first_layer > surf->last_layer ||
+          surf->last_layer >= MAX2(res->base.array_size, u_minify(res->base.depth0, surf->level)))
+         ir_reject("depth/stencil attachment layer view");
+      state->depth_layers = surf->last_layer - surf->first_layer + 1;
+      state->depth_layer_stride = res->layer[surf->level];
 
       state->depth_format = ir_raster_depth_format(surf->format);
       if (surf->format == PIPE_FORMAT_Z24_UNORM_S8_UINT)
@@ -2876,7 +4233,7 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
       }
    }
 
-   if (rast->offset_tri) {
+   if (rast->offset_tri || rast->offset_line || rast->offset_point) {
       state->offset_scale = rast->offset_scale;
       state->offset_clamp = rast->offset_clamp;
       state->offset_units = rast->offset_units;
@@ -2915,13 +4272,67 @@ ir_texture_wrap(unsigned wrap)
    }
 }
 
+static void
+ir_record_image(struct ir_frame *frame, const struct pipe_image_view *view,
+                unsigned max_buffer_elements,
+                struct ir_texture *image)
+{
+   struct pipe_resource *pres = view->resource;
+   if (!pres)
+      return;
+   image->format = ir_image_format(view->format);
+   image->bytes = util_format_get_blocksize(view->format);
+   unsigned samples = MAX2(pres->nr_samples, 1);
+   if (!image->format || MAX2(pres->nr_storage_samples, 1) != samples ||
+       (samples != 1 && samples != 2 && samples != 4 && samples != 8) ||
+       (view->access & PIPE_IMAGE_ACCESS_TEX2D_FROM_BUFFER))
+      ir_reject("image format or sample-count/tex2d-from-buffer view outside bounded scope");
+   image->sample_count = samples;
+   struct ir_resource *res = ir_resource(pres);
+   if (pres->target == PIPE_BUFFER) {
+      if (view->u.buf.offset > res->size || view->u.buf.size > res->size - view->u.buf.offset)
+         ir_reject("image buffer bounds");
+      image->dimension = image->layers = 1;
+      image->levels[0] = (struct ir_texture_level){
+         .address = (uintptr_t)res->device + view->u.buf.offset,
+         .width = MIN2(view->u.buf.size / image->bytes, max_buffer_elements),
+         .height = 1, .depth = 1,
+      };
+   } else {
+      unsigned level = view->u.tex.level;
+      if (level > pres->last_level || image->bytes != util_format_get_blocksize(pres->format) ||
+          (samples > 1 && (level || (pres->target != PIPE_TEXTURE_2D && pres->target != PIPE_TEXTURE_2D_ARRAY))) ||
+          (pres->target != PIPE_TEXTURE_1D && pres->target != PIPE_TEXTURE_1D_ARRAY &&
+           pres->target != PIPE_TEXTURE_2D && pres->target != PIPE_TEXTURE_2D_ARRAY &&
+           pres->target != PIPE_TEXTURE_3D && pres->target != PIPE_TEXTURE_CUBE &&
+           pres->target != PIPE_TEXTURE_CUBE_ARRAY && pres->target != PIPE_TEXTURE_RECT))
+         ir_reject("image texture level/format/target");
+      unsigned depth = pres->target == PIPE_TEXTURE_3D ? u_minify(pres->depth0, level) : MAX2(pres->array_size, 1);
+      unsigned first = view->u.tex.first_layer, last = view->u.tex.last_layer;
+      if (first > last || last >= depth || (view->u.tex.single_layer_view && first != last))
+         ir_reject("image layer bounds");
+      image->dimension = pres->target == PIPE_TEXTURE_3D && !view->u.tex.single_layer_view &&
+                         !view->u.tex.is_2d_view_of_3d ? 3 :
+                         (pres->target == PIPE_TEXTURE_1D || pres->target == PIPE_TEXTURE_1D_ARRAY) ? 1 : 2;
+      image->layers = last - first + 1;
+      image->levels[0] = (struct ir_texture_level){
+         .address = (uintptr_t)res->device + res->offset[level] + (size_t)first * res->layer[level],
+         .width = u_minify(pres->width0, level), .height = u_minify(pres->height0, level),
+         .stride = res->stride[level], .layer_stride = res->layer[level],
+         .depth = image->dimension == 3 ? image->layers : 1,
+      };
+   }
+   ir_frame_reference(frame, pres);
+}
+
 static unsigned
 ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsigned stage,
                             const struct ir_shader *shader, unsigned *needs_quads)
 {
    struct ir_shader_resources resources = {0};
 
-   if (!shader->resources.textures && !shader->resources.samplers)
+   if (stage != IR_STAGE_COMPUTE && !shader->resources.textures && !shader->resources.samplers &&
+       !shader->resources.buffers && !shader->resources.images && !shader->generic)
       return 0;
    for (unsigned i = 0; i < IR_MAX_SAMPLERS; i++) {
       if (shader->resources.samplers & (1u << i)) {
@@ -3156,10 +4567,41 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
          }
       }
    }
+   if (stage == IR_STAGE_COMPUTE || stage == IR_STAGE_FRAGMENT || stage == IR_STAGE_VERTEX) {
+      for (unsigned i = 0; i < IR_MAX_SHADER_BUFFERS; i++) {
+         const struct pipe_shader_buffer *buf = &ctx->buffers[stage][i];
+         if (!buf->buffer || !(shader->resources.buffers & (1u << i)))
+            continue;
+         struct ir_resource *res = ir_resource(buf->buffer);
+         if (buf->buffer->target != PIPE_BUFFER || buf->buffer_offset > res->size ||
+             buf->buffer_size > res->size - buf->buffer_offset)
+            ir_reject("shader buffer bounds");
+         unsigned bytes = buf->buffer_size;
+         if (ctx->robust)
+            bytes = buf->buffer_offset <= buf->buffer->width0 ?
+               MIN2(bytes, buf->buffer->width0 - buf->buffer_offset) : 0;
+         resources.buffers[i] = (struct ir_shader_buffer){
+            .address = bytes ? (uintptr_t)res->device + buf->buffer_offset : 0, .size = bytes,
+         };
+         ir_frame_reference(frame, buf->buffer);
+      }
+   }
+   if (stage == IR_STAGE_COMPUTE || stage == IR_STAGE_FRAGMENT) {
+      for (unsigned i = 0; i < IR_MAX_IMAGES; i++) {
+         if (shader->resources.images & (1u << i))
+            ir_record_image(frame, &ctx->images[stage][i], ctx->base.screen->caps.max_texel_buffer_elements,
+                            &resources.images[i]);
+      }
+   }
    if (resources.needs_texture_gradients & shader->resources.divergent_implicit_samplers)
       ir_reject("implicit texture derivatives in control flow");
    *needs_quads |= resources.needs_texture_gradients;
    unsigned offset = ir_frame_alloc(frame, &resources, sizeof(resources));
+   if (shader->generic) {
+      unsigned code = ir_frame_alloc(frame, shader->generic,
+         sizeof(*shader->generic) + shader->generic->instructions * sizeof(shader->generic->code[0]));
+      ir_frame_relocate(frame, offset + offsetof(struct ir_shader_resources, generic_shader), code);
+   }
    return offset;
 }
 
@@ -3174,7 +4616,12 @@ ir_record_vertex_state(struct ir_context *ctx, struct ir_frame *frame,
       .index_size = info->index_size,
       .base_vertex = range->index_bias,
       .base_instance = info->start_instance,
+      .view_index = ctx->view_index,
+      .restart = info->primitive_restart && info->index_size,
+      .restart_index = info->restart_index,
+      .mode = info->mode,
       .num_elements = ctx->elements->count,
+      .robust = ctx->robust,
    };
    if (range->count > UINT32_MAX - range->start ||
        (info->index_size && info->index_size != 1 &&
@@ -3195,14 +4642,14 @@ ir_record_vertex_state(struct ir_context *ctx, struct ir_frame *frame,
          struct ir_resource *res = ir_resource(info->index.resource);
          ir_frame_reference(frame, info->index.resource);
          state.indices = (uintptr_t)res->device;
-         state.index_bytes = res->size;
+         state.index_bytes = ctx->robust ? res->base.width0 : res->size;
       }
    }
    for (unsigned a = 0; a < state.num_elements; a++) {
       const struct pipe_vertex_element *src = &ctx->elements->element[a];
       struct ir_vertex_element *dst = &state.elements[a];
       if (src->vertex_buffer_index >= ctx->num_vb ||
-          ctx->vs->input_slot[a] >= IR_MAX_SLOTS ||
+          ctx->vs->input_slot[a] >= IR_VERTEX_INPUT_SLOTS ||
           !ir_vertex_format_supported(src->src_format))
          ir_reject("vertex input format or binding");
       const struct pipe_vertex_buffer *vb = &ctx->vb[src->vertex_buffer_index];
@@ -3211,10 +4658,11 @@ ir_record_vertex_state(struct ir_context *ctx, struct ir_frame *frame,
       ir_frame_reference(frame, vb->buffer.resource);
       const struct ir_resource *res = ir_resource(vb->buffer.resource);
       size_t offset = (size_t)vb->buffer_offset + src->src_offset;
-      if (offset > res->size)
+      size_t size = ctx->robust ? res->base.width0 : res->size;
+      if (offset > size && !ctx->robust)
          ir_reject("vertex input offset");
-      dst->address = (uintptr_t)res->device + offset;
-      dst->size = res->size - offset;
+      dst->address = offset <= size ? (uintptr_t)res->device + offset : 0;
+      dst->size = offset <= size ? size - offset : 0;
       dst->stride = src->src_stride;
       dst->divisor = src->instance_divisor;
       dst->slot = ctx->vs->input_slot[a];
@@ -3248,9 +4696,13 @@ static void
 ir_record_draw(struct ir_context *ctx, struct ir_program *program,
                const struct pipe_draw_info *info,
                const struct pipe_draw_start_count_bias *range,
-               unsigned num_triangles)
+               unsigned num_triangles,
+               const struct pipe_draw_indirect_info *indirect)
 {
+   if (ir_context_device_lost(ctx))
+      return;
    struct ir_frame *frame = ir_recording_frame(ctx);
+   int64_t record_start = frame->profile.enabled ? os_time_get_nano() : 0;
    ir_finish_clears(frame);
    struct ir_command *cmd =
       util_dynarray_grow(&frame->commands, struct ir_command, 1);
@@ -3261,63 +4713,183 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
    d->program = program;
    program->refs++;
    d->instances = info->instance_count;
+   d->restart = !indirect && info->primitive_restart && info->index_size;
+   d->input_vertices = range->count;
+   d->tess_input = ctx->patch_vertices;
+   memcpy(d->tess_outer, ctx->tess_outer, sizeof(d->tess_outer));
+   memcpy(d->tess_inner, ctx->tess_inner, sizeof(d->tess_inner));
+   d->input_primitives = num_triangles;
    d->read_start = util_dynarray_num_elements(&frame->resources, struct pipe_resource *);
-   d->indices = ir_frame_alloc(frame, NULL, (size_t)num_triangles * 3 * sizeof(uint32_t));
-   ir_build_triangles(info->mode, range->count, num_triangles,
-                      ctx->rasterizer.flatshade_first,
-                      (uint32_t *)((uint8_t *)frame->upload.data + d->indices));
+   /* GS and indirect assembly use Poly on the device with the actual segment
+    * count. Only direct, non-tessellated raster draws need dense index uploads.
+    */
+   if (!ctx->gs && !ctx->tes && !indirect) {
+      d->indices = ir_frame_alloc(frame, NULL, (size_t)num_triangles * 3 * sizeof(uint32_t));
+      uint32_t *indices = (uint32_t *)((uint8_t *)frame->upload.data + d->indices);
+      unsigned char *masks = NULL;
+      if ((info->mode == MESA_PRIM_QUADS || info->mode == MESA_PRIM_QUAD_STRIP || info->mode == MESA_PRIM_POLYGON) &&
+          (ctx->rasterizer.fill_front != PIPE_POLYGON_MODE_FILL || ctx->rasterizer.fill_back != PIPE_POLYGON_MODE_FILL)) {
+         masks = malloc(num_triangles);
+         if (!masks)
+            ir_reject("polygon edge mask allocation");
+      }
+      ir_build_triangles(info->mode, range->count, num_triangles,
+                         ctx->rasterizer.flatshade_first, indices, masks);
+      if (masks) {
+         d->edge_masks = ir_frame_alloc(frame, masks, num_triangles);
+         free(masks);
+      }
+   }
    d->vertex_state = ir_record_vertex_state(ctx, frame, info, range);
+   if (indirect) {
+      struct ir_resource *res = ir_resource(indirect->buffer);
+      struct ir_indirect args = {
+         .address = (uintptr_t)res->device, .bytes = res->size,
+         .offset = indirect->offset, .stride = indirect->stride,
+         .draw_count = indirect->draw_count,
+      };
+      ir_frame_reference(frame, indirect->buffer);
+      if (indirect->indirect_draw_count) {
+         res = ir_resource(indirect->indirect_draw_count);
+         if (indirect->indirect_draw_count_offset > res->size ||
+             res->size - indirect->indirect_draw_count_offset < 4)
+            ir_reject("indirect count range");
+         args.count_address = (uintptr_t)res->device + indirect->indirect_draw_count_offset;
+         ir_frame_reference(frame, indirect->indirect_draw_count);
+      }
+      d->indirect = ir_frame_alloc(frame, &args, sizeof(args));
+   }
    unsigned needs_quads = 0;
    for (unsigned s = 0; s < IR_NUM_STAGES; s++) {
-      const void *table[IR_MAX_CONST_BUFFERS] = {0};
-      unsigned offsets[IR_MAX_CONST_BUFFERS] = {0};
-      for (unsigned i = 0; i < IR_MAX_CONST_BUFFERS; i++) {
-         const struct pipe_constant_buffer *cb = &ctx->cb[s][i];
-         if (cb->buffer) {
-            ir_frame_reference(frame, cb->buffer);
-            table[i] = (uint8_t *)ir_resource(cb->buffer)->device + cb->buffer_offset;
-         } else if (cb->user_buffer && cb->buffer_size) {
-            offsets[i] = ir_frame_alloc(frame, cb->user_buffer, cb->buffer_size);
-         }
-      }
-      d->ubos[s] = ir_frame_alloc(frame, table, sizeof(table));
-      for (unsigned i = 0; i < IR_MAX_CONST_BUFFERS; i++) {
-         if (offsets[i])
-            ir_frame_relocate(frame, d->ubos[s] + i * sizeof(void *), offsets[i]);
-      }
+      struct ir_shader *shader = s == IR_STAGE_VERTEX      ? ctx->vs
+                                 : s == IR_STAGE_FRAGMENT  ? ctx->fs
+                                 : s == IR_STAGE_GEOMETRY  ? ctx->gs
+                                 : s == IR_STAGE_TESS_CTRL ? ctx->tcs
+                                 : s == IR_STAGE_TESS_EVAL ? ctx->tes
+                                                           : NULL;
+      if (!shader)
+         continue;
+      d->ubos[s] = ir_record_uniforms(ctx, frame, s);
       d->resources[s] = ir_record_shader_resources(ctx, frame, s,
-         s == IR_STAGE_VERTEX ? ctx->vs : ctx->fs, &needs_quads);
+         shader, &needs_quads);
    }
    d->read_end = util_dynarray_num_elements(&frame->resources, struct pipe_resource *);
-   d->color_resource = ctx->fb.nr_cbufs ? ctx->fb.cbufs[0].texture : NULL;
+   for (unsigned rt = 0; rt < ctx->fb.nr_cbufs; rt++)
+      d->color_resources[rt] = ctx->fb.cbufs[rt].texture;
    d->depth_resource = ctx->fb.zsbuf.texture;
-   ir_fill_raster_state(ctx, &d->state, &d->color, &d->depth);
+   ir_fill_raster_state(ctx, &d->state, &d->depth);
+   /* Indexed scissors include enable/disable normalization from Mesa. Keep
+    * their transforms in the upload arena, not duplicated into each primitive
+    * or frameplane. Ordinary draws need only viewport zero.
+    */
+   struct ir_viewport_state viewports[IR_MAX_VIEWPORTS] = {0};
+   unsigned num_viewports = d->state.viewport_slot ? IR_MAX_VIEWPORTS : 1;
+   for (unsigned i = 0; i < num_viewports; i++) {
+      memcpy(viewports[i].scale, ctx->viewport[i].scale, sizeof(viewports[i].scale));
+      memcpy(viewports[i].translate, ctx->viewport[i].translate, sizeof(viewports[i].translate));
+      viewports[i].minx = ctx->scissor[i].minx;
+      viewports[i].miny = ctx->scissor[i].miny;
+      viewports[i].maxx = ctx->scissor[i].maxx;
+      viewports[i].maxy = ctx->scissor[i].maxy;
+   }
+   d->viewports = ir_frame_alloc(frame, viewports, num_viewports * sizeof(*viewports));
+   if (ctx->queries_enabled && (ctx->active_occlusion || ctx->active_primitive_queries)) {
+      uintptr_t counter = (uintptr_t)ir_resource(ctx->occlusion)->device;
+      if (ctx->active_occlusion)
+         d->state.occlusion = counter;
+      if (ctx->active_primitive_queries)
+         d->state.generated_primitives = counter + IR_QUERY_GENERATED * sizeof(uint64_t);
+      ir_frame_reference(frame, ctx->occlusion);
+   }
+   d->stream_output = ir_record_stream_output(ctx, frame, info);
+   d->state.rasterizer_discard = ctx->rasterizer.rasterizer_discard;
    d->state.needs_quads |= needs_quads;
    d->state.vertex_count = range->count;
    d->state.triangle_count = num_triangles;
+
    d->state.primitive_kind = info->mode == MESA_PRIM_POINTS ? IR_PRIMITIVE_POINT :
-      info->mode < MESA_PRIM_TRIANGLES ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
+      (info->mode < MESA_PRIM_TRIANGLES || info->mode == MESA_PRIM_LINES_ADJACENCY ||
+       info->mode == MESA_PRIM_LINE_STRIP_ADJACENCY) ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
+   if (ctx->tes)
+      d->state.primitive_kind =
+          ctx->tes->nir->info.tess.point_mode ? IR_PRIMITIVE_POINT
+          : ctx->tes->nir->info.tess._primitive_mode == TESS_PRIMITIVE_ISOLINES
+              ? IR_PRIMITIVE_LINE
+              : IR_PRIMITIVE_TRIANGLE;
+
+   d->state.line_stipple_factor = ctx->rasterizer.line_stipple_enable &&
+      ctx->rasterizer.line_stipple_pattern != 0xffff ?
+      ctx->rasterizer.line_stipple_factor + 1 : 0;
+   d->state.line_stipple_pattern = ctx->rasterizer.line_stipple_pattern;
+   d->state.line_stipple_reset = !program->gs &&
+      (info->mode == MESA_PRIM_LINES || info->mode == MESA_PRIM_LINES_ADJACENCY);
+   d->state.line_rectangular = ctx->rasterizer.line_rectangular;
+   d->state.line_smooth = ctx->rasterizer.line_smooth &&
+      !(d->state.sample_count > 1 && ctx->rasterizer.multisample);
+   d->state.point_smooth = ctx->rasterizer.point_smooth &&
+      !(d->state.sample_count > 1 && ctx->rasterizer.multisample);
    d->state.point_line_tri_clip = ctx->rasterizer.point_line_tri_clip;
    d->state.primitive_size = d->state.primitive_kind == IR_PRIMITIVE_LINE ?
       ctx->rasterizer.line_width :
       ctx->rasterizer.point_size_per_vertex ? 1.0f : ctx->rasterizer.point_size;
+   if (d->state.primitive_kind == IR_PRIMITIVE_POINT && isfinite(d->state.primitive_size))
+      d->state.primitive_size = CLAMP(d->state.primitive_size, 1.0f, 8.0f);
    if (d->state.primitive_kind != IR_PRIMITIVE_TRIANGLE &&
        (!isfinite(d->state.primitive_size) || d->state.primitive_size < 1.0f ||
         d->state.primitive_size > 8.0f))
       ir_reject("primitive size outside supported range");
    if (d->state.primitive_kind == IR_PRIMITIVE_LINE &&
-       (ctx->rasterizer.line_smooth ||
-        ctx->rasterizer.line_stipple_enable ||
-        (ctx->rasterizer.line_rectangular && !ctx->rasterizer.multisample) ||
+       ((ctx->rasterizer.line_rectangular && !ctx->rasterizer.multisample && !ctx->rasterizer.line_smooth) ||
         ctx->rasterizer.line_last_pixel))
       ir_reject("non-aliased line state");
-   if (d->state.primitive_kind == IR_PRIMITIVE_POINT &&
-       ctx->rasterizer.point_smooth)
-      ir_reject("smooth point state");
+
    for (unsigned i = 0; i < ctx->fb.nr_cbufs; i++)
       ir_frame_reference(frame, ctx->fb.cbufs[i].texture);
    ir_frame_reference(frame, ctx->fb.zsbuf.texture);
 
+   if (frame->profile.enabled) {
+      frame->profile.draws++;
+      frame->profile.record_ns += os_time_get_nano() - record_start;
+   }
+}
+
+/* Match Gallium draw's multiview loop: replay each view, not each instance.
+ * Surface ranges already include the application's base-view layer.
+ */
+static void
+ir_record_multiview_draw(struct ir_context *ctx, struct ir_program *program,
+                        const struct pipe_draw_info *info,
+                        const struct pipe_draw_start_count_bias *range,
+                        unsigned triangles, const struct pipe_draw_indirect_info *indirect)
+{
+   if (!ctx->fb.viewmask) {
+      ir_record_draw(ctx, program, info, range, triangles, indirect);
+      return;
+   }
+   struct pipe_framebuffer_state saved = ctx->fb;
+   unsigned saved_view = ctx->view_index;
+   unsigned mask = saved.viewmask;
+   while (mask) {
+      unsigned view = u_bit_scan(&mask);
+      ctx->fb = saved;
+      ctx->fb.viewmask = 0;
+      ctx->fb.layers = 0;
+      for (unsigned rt = 0; rt < ctx->fb.nr_cbufs; rt++) {
+         struct pipe_surface *surface = &ctx->fb.cbufs[rt];
+         if (surface->texture) {
+            surface->first_layer += view;
+            surface->last_layer = surface->first_layer;
+         }
+      }
+      if (ctx->fb.zsbuf.texture) {
+         ctx->fb.zsbuf.first_layer += view;
+         ctx->fb.zsbuf.last_layer = ctx->fb.zsbuf.first_layer;
+      }
+      ctx->view_index = view;
+      ir_record_draw(ctx, program, info, range, triangles, indirect);
+   }
+   ctx->fb = saved;
+   ctx->view_index = saved_view;
 }
 
 static void
@@ -3328,38 +4900,120 @@ ir_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             unsigned num_draws)
 {
    struct ir_context *ctx = ir_context(pipe);
+
    struct ir_program *program;
 
-   if (indirect || info->primitive_restart)
-      ir_reject("indirect/restart draw");
+   struct pipe_draw_start_count_bias stream_draw;
+   if (indirect && indirect->count_from_stream_output) {
+      struct ir_so_target *target = (struct ir_so_target *)indirect->count_from_stream_output;
+      if (num_draws != 1 || info->index_size)
+         ir_reject("stream output draw count");
+      stream_draw = draws[0];
+      /* A newly bound target can end capture without recording any draw. */
+      stream_draw.count = target->stride ?
+         ir_so_target_offset(&target->base) / target->stride : 0;
+      draws = &stream_draw;
+      indirect = NULL;
+   }
+   if (indirect && (!indirect->buffer || info->has_user_indices))
+      ir_reject("indirect stream output or user indices");
    if (!ctx->elements)
       ir_reject("missing vertex elements");
-   if (ctx->blend.advanced_blend_func && !ctx->blend.logicop_enable)
-      ir_reject("advanced blend draw state");
    if (ctx->dsa.depth_bounds_test)
       ir_reject("depth bounds test");
 
-   if (!ctx->fb.width || !ctx->fb.height)
+   if ((!ctx->fb.width || !ctx->fb.height) && !ctx->rasterizer.rasterizer_discard)
       return;
 
    struct ir_screen *screen = ir_screen(pipe->screen);
    simple_mtx_lock(screen->submit_mutex);
    program = ir_get_program(ctx);
+   const unsigned buffer_stages[] = {IR_STAGE_VERTEX, IR_STAGE_FRAGMENT};
+   for (unsigned s = 0; s < ARRAY_SIZE(buffer_stages); s++) {
+      for (unsigned i = 0; i < IR_MAX_SHADER_BUFFERS; i++) {
+         struct pipe_resource *buffer = ctx->buffers[buffer_stages[s]][i].buffer;
+         if (buffer)
+            ir_submit_users_except(screen, buffer, NULL, ctx);
+      }
+   }
+   for (unsigned i = 0; i < IR_MAX_IMAGES; i++) {
+      if (ctx->images[IR_STAGE_FRAGMENT][i].resource)
+         ir_submit_users_except(screen, ctx->images[IR_STAGE_FRAGMENT][i].resource, NULL, ctx);
+   }
 
+   if (indirect) {
+      if (ctx->tes) {
+         if (info->mode != MESA_PRIM_PATCHES || !ctx->patch_vertices || ctx->patch_vertices > 32)
+            ir_reject("indirect tessellation requires patches of 1..32 vertices");
+         enum mesa_prim input = ctx->tes->nir->info.tess.point_mode ? MESA_PRIM_POINTS :
+            ctx->tes->nir->info.tess._primitive_mode == TESS_PRIMITIVE_ISOLINES ? MESA_PRIM_LINES : MESA_PRIM_TRIANGLES;
+         if (ctx->gs && input != ctx->gs->nir->info.gs.input_primitive)
+            ir_reject("indirect tessellation geometry topology mismatch");
+      }
+      if ((!ctx->gs && !ir_prim_is_supported(info->mode)) ||
+          (ctx->gs && !ctx->tes &&
+           (info->mode > MESA_PRIM_TRIANGLE_STRIP_ADJACENCY ||
+            (info->mode >= MESA_PRIM_QUADS &&
+             info->mode <= MESA_PRIM_POLYGON))))
+         ir_reject("indirect primitive topology");
+      if (ctx->gs && !ctx->tes) {
+         enum mesa_prim input = u_decomposed_prim(info->mode);
+         if (input != ctx->gs->nir->info.gs.input_primitive)
+            ir_reject("geometry indirect input topology mismatch");
+      }
+      ir_submit(ctx, NULL);
+      struct pipe_draw_info direct = *info;
+      direct.instance_count = 1;
+      struct pipe_draw_start_count_bias range = {
+          .count =
+              IR_INDIRECT_BATCH * (ctx->tes  ? ctx->patch_vertices
+                                   : ctx->gs ? ctx->gs->nir->info.gs.vertices_in
+                                             : 3)};
+      ir_record_multiview_draw(ctx, program, &direct, &range, IR_INDIRECT_BATCH, indirect);
+      ir_submit(ctx, NULL);
+      simple_mtx_unlock(screen->submit_mutex);
+      return;
+   }
    for (unsigned i = 0; i < num_draws; i++) {
       unsigned num_triangles;
 
       if (!draws[i].count || !info->instance_count)
          continue;
-      if (!ir_prim_is_supported(info->mode))
-         ir_reject("unsupported primitive topology");
-
-      /* Too few vertices for one primitive draws nothing. */
-      num_triangles = ir_triangle_count(info->mode, draws[i].count);
+      if (ctx->tes) {
+         if (info->mode != MESA_PRIM_PATCHES || !ctx->patch_vertices ||
+             ctx->patch_vertices > 32 || indirect)
+            ir_reject("tessellation requires direct patches of 1..32 vertices "
+                      "without indirect");
+         num_triangles = draws[i].count / ctx->patch_vertices;
+         if (num_triangles > UINT_MAX / 24576)
+            ir_reject("tessellation draw index capacity overflow");
+         if (ctx->gs) {
+            enum mesa_prim input = ctx->tes->nir->info.tess.point_mode
+                                       ? MESA_PRIM_POINTS
+                                   : ctx->tes->nir->info.tess._primitive_mode ==
+                                           TESS_PRIMITIVE_ISOLINES
+                                       ? MESA_PRIM_LINES
+                                       : MESA_PRIM_TRIANGLES;
+            if (input != ctx->gs->nir->info.gs.input_primitive)
+               ir_reject("tessellation geometry input topology mismatch");
+         }
+      } else if (ctx->gs && !ctx->tes) {
+         enum mesa_prim input = u_decomposed_prim(info->mode);
+         if (input != ctx->gs->nir->info.gs.input_primitive ||
+             (input != MESA_PRIM_POINTS && input != MESA_PRIM_LINES &&
+              input != MESA_PRIM_TRIANGLES && input != MESA_PRIM_LINES_ADJACENCY &&
+              input != MESA_PRIM_TRIANGLES_ADJACENCY))
+            ir_reject("geometry input topology mismatch");
+         num_triangles = ir_triangle_count(info->mode, draws[i].count);
+      } else {
+         if (!ir_prim_is_supported(info->mode))
+            ir_reject("unsupported primitive topology");
+         num_triangles = ir_triangle_count(info->mode, draws[i].count);
+      }
       if (!num_triangles)
          continue;
 
-      ir_record_draw(ctx, program, info, &draws[i], num_triangles);
+      ir_record_multiview_draw(ctx, program, info, &draws[i], num_triangles, NULL);
    }
    simple_mtx_unlock(screen->submit_mutex);
 }
@@ -3376,15 +5030,18 @@ ir_context_destroy(struct pipe_context *pipe)
    struct ir_screen *screen = ir_screen(pipe->screen);
    simple_mtx_lock(screen->submit_mutex);
    ir_submit(ctx, NULL);
-   if (!ir_hip_synchronize(screen->hip))
+   if (!ir_hip_synchronize(screen->hip) && !ir_context_device_lost(ctx))
       ir_reject("context completion");
    ir_check_completed(screen);
-   struct ir_context **link = &*ir_context_list(screen);
+   struct ir_context **link = ir_context_list(screen);
    while (*link != ctx)
       link = &(*link)->next;
    *link = ctx->next;
    simple_mtx_unlock(screen->submit_mutex);
 
+   pipe_resource_reference(&ctx->occlusion, NULL);
+   for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; i++)
+      pipe_so_target_reference(&ctx->so_targets[i], NULL);
    util_blitter_destroy(ctx->blitter);
    util_unreference_framebuffer_state(&ctx->fb);
    util_set_vertex_buffers_count(ctx->vb, &ctx->num_vb, NULL, 0);
@@ -3425,6 +5082,12 @@ ir_context_destroy(struct pipe_context *pipe)
       ir_staging_destroy(ir_device(pipe), slot);
       FREE(slot);
    }
+   for (unsigned s = 0; s < IR_NUM_STAGES; s++) {
+      for (unsigned i = 0; i < IR_MAX_SHADER_BUFFERS; i++)
+         pipe_resource_reference(&ctx->buffers[s][i].buffer, NULL);
+      for (unsigned i = 0; i < IR_MAX_IMAGES; i++)
+         pipe_resource_reference(&ctx->images[s][i].resource, NULL);
+   }
    FREE(ctx);
 }
 
@@ -3440,13 +5103,19 @@ ir_get_device_reset_status(struct pipe_context *pipe)
 static struct pipe_context *
 ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
 {
+   if (ir_hip_poll_reset(ir_screen(pscreen)->hip))
+      return NULL;
    struct ir_context *ctx = CALLOC_STRUCT(ir_context);
    struct pipe_context *pipe;
 
    if (!ctx)
       return NULL;
 
+   ctx->robust = (flags & PIPE_CONTEXT_ROBUST_BUFFER_ACCESS) != 0;
    ctx->sample_mask = ~0u;
+   ctx->queries_enabled = true;
+   ctx->profile_enabled = debug_get_bool_option("INSTINCT_PROFILE", false);
+   ctx->graph_enabled = debug_get_bool_option("INSTINCT_GRAPH", false);
    pipe = &ctx->base;
    pipe->screen = pscreen;
    pipe->priv = priv;
@@ -3455,6 +5124,7 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
 
    pipe->flush = ir_flush;
    pipe->memory_barrier = ir_memory_barrier;
+   pipe->texture_barrier = ir_memory_barrier;
    pipe->draw_vbo = ir_draw_vbo;
 
    pipe->clear = ir_clear;
@@ -3462,12 +5132,12 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    pipe->clear_depth_stencil = ir_clear_depth_stencil;
 
    pipe->buffer_map = ir_transfer_map;
-   pipe->texture_map = ir_transfer_map;
+   pipe->texture_map = u_transfer_helper_transfer_map;
    pipe->buffer_unmap = ir_transfer_unmap;
-   pipe->texture_unmap = ir_transfer_unmap;
+   pipe->texture_unmap = u_transfer_helper_transfer_unmap;
    pipe->buffer_subdata = u_default_buffer_subdata;
    pipe->texture_subdata = u_default_texture_subdata;
-   pipe->transfer_flush_region = ir_transfer_flush_region;
+   pipe->transfer_flush_region = u_transfer_helper_transfer_flush_region;
    pipe->resource_release = u_default_resource_release;
    pipe->resource_copy_region = ir_resource_copy_region;
    pipe->blit = ir_blit;
@@ -3481,6 +5151,7 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    pipe->set_blend_color = ir_set_blend_color;
    pipe->set_stencil_ref = ir_set_stencil_ref;
    pipe->set_sample_mask = ir_set_sample_mask;
+   pipe->set_min_samples = ir_set_min_samples;
    pipe->get_sample_position = ir_get_sample_position;
    pipe->set_clip_state = ir_set_clip_state;
    pipe->set_polygon_stipple = ir_set_polygon_stipple;
@@ -3505,6 +5176,7 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    pipe->set_sampler_views = ir_set_sampler_views;
    pipe->sampler_view_destroy = ir_sampler_view_destroy;
    pipe->sampler_view_release = u_default_sampler_view_release;
+   pipe->delete_compute_state = ir_delete_shader_state;
 
    pipe->create_vs_state = ir_create_shader_state;
    pipe->bind_vs_state = ir_bind_vs_state;
@@ -3539,8 +5211,37 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
  * Screen creation
  */
 
+static uint64_t
+ir_get_timestamp(struct pipe_screen *screen)
+{
+   return ir_hip_safe_timestamp(ir_screen(screen)->hip);
+}
+
 static const nir_shader_compiler_options ir_nir_options = {
+   .float_mul_add32 = nir_float_muladd_support_has_ffma,
+   .float_mul_add64 = nir_float_muladd_support_has_ffma,
    .lower_uniforms_to_ubo = true,
+   .io_options = nir_io_use_frag_result_dual_src_blend,
+   .lower_fdph = true,
+   .lower_iabs = true,
+   .lower_isign = true,
+   .lower_bitfield_extract = true,
+   .lower_bitfield_insert = true,
+   .lower_insert_byte = true,
+   .lower_insert_word = true,
+   .lower_flrp32 = true,
+   .lower_flrp64 = true,
+   .lower_fmod = true,
+   .lower_ffract = true,
+   .lower_pack_unorm_2x16 = true,
+   .lower_pack_unorm_4x8 = true,
+   .lower_pack_snorm_2x16 = true,
+   .lower_pack_snorm_4x8 = true,
+   .lower_unpack_unorm_2x16 = true,
+   .lower_unpack_unorm_4x8 = true,
+   .lower_unpack_snorm_2x16 = true,
+   .lower_unpack_snorm_4x8 = true,
+   .lower_pack_half_2x16 = true,
 };
 
 struct pipe_screen *
@@ -3553,20 +5254,30 @@ instinct_create_screen(struct sw_winsys *winsys)
    if (!screen)
       return NULL;
 
+   screen->base.transfer_helper =
+      u_transfer_helper_create(&ir_transfer_vtbl, U_TRANSFER_HELPER_MSAA_MAP);
+
    screen->hip = ir_hip_create();
    if (!screen->hip) {
+      u_transfer_helper_destroy(screen->base.transfer_helper);
       FREE(screen);
       return NULL;
    }
 
    screen->submit_mutex = ir_hip_submission_mutex(screen->hip);
+   char *blend_error = NULL;
+   screen->blend_source = ir_nir_blend_source(&blend_error);
+   if (!screen->blend_source)
+      ir_reject(blend_error ? blend_error : "blend source allocation");
+   free(blend_error);
    pscreen = &screen->base;
    pscreen->destroy = ir_screen_destroy;
    pscreen->get_name = ir_get_name;
    pscreen->get_vendor = ir_get_vendor;
    pscreen->get_device_vendor = ir_get_device_vendor;
    pscreen->get_screen_fd = ir_get_screen_fd;
-   pscreen->get_timestamp = u_default_get_timestamp;
+   if (ir_hip_timestamp_supported(screen->hip))
+      pscreen->get_timestamp = ir_get_timestamp;
    pscreen->context_create = ir_context_create;
    pscreen->is_format_supported = ir_is_format_supported;
    pscreen->resource_create = ir_resource_create;
@@ -3588,7 +5299,17 @@ instinct_create_screen(struct sw_winsys *winsys)
    u_init_pipe_screen_caps(pscreen, 1);
 
    caps = (struct pipe_caps *)&pscreen->caps;
+   caps->cull_distance = true;
+   caps->doubles = true;
+   caps->framebuffer_no_attachment = true;
    caps->device_reset_status_query = true;
+   caps->robust_buffer_access_behavior = true;
+   /* Both immediate and queued timestamps use the verified GPU steady counter. */
+   caps->query_timestamp = ir_hip_timestamp_supported(screen->hip);
+   caps->max_vertex_streams = IR_GS_MAX_STREAMS;
+   caps->max_stream_output_buffers = 4;
+   caps->max_stream_output_separate_components = 64;
+   caps->max_stream_output_interleaved_components = 64;
    caps->memobj = ir_hip_memory_supported(screen->hip);
    caps->linear_image_pitch_alignment = 64;
    caps->linear_image_base_address_alignment = 64;
@@ -3596,11 +5317,25 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->clear_scissored = true;
    caps->clear_masked = true;
    caps->blend_equation_separate = true;
-   caps->max_render_targets = 1;
+   caps->blend_equation_advanced = true;
+   caps->max_render_targets = IR_MAX_RENDER_TARGETS;
+   caps->max_dual_source_render_targets = 1;
+   caps->indep_blend_enable = true;
+   caps->indep_blend_func = true;
    caps->mixed_framebuffer_sizes = true;
+   caps->texture_buffer_objects = true;
+   caps->copy_between_compressed_and_plain_formats = true;
+   caps->fragment_shader_texture_lod = true;
+   caps->max_texture_gather_components = 4;
+   caps->min_texture_gather_offset = -32;
+   caps->max_texture_gather_offset = 31;
+   caps->texture_query_lod = true;
+   caps->texture_query_samples = true;
+   caps->texture_barrier = true;
+   caps->max_texel_buffer_elements = 1u << 27;
+   caps->texture_buffer_offset_alignment = 1;
    caps->mixed_color_depth_bits = true;
    caps->texture_transfer_modes = 0;
-   caps->buffer_map_persistent_coherent = false;
    /* Probe the actual runtime/device path, not just the optional alias symbol.
     * The allocation is not submitted anywhere and can be freed immediately.
     */
@@ -3616,18 +5351,43 @@ instinct_create_screen(struct sw_winsys *winsys)
       caps->buffer_map_persistent_coherent = false;
    caps->shareable_shaders = false;
    caps->npot_textures = true;
+   caps->texture_swizzle = true;
+   caps->vs_instanceid = true;
+   caps->start_instance = true;
+   caps->vertex_element_instance_divisor = true;
    caps->texture_float_linear = true;
    caps->texture_half_float_linear = true;
+   caps->texture_mirror_clamp_to_edge = true;
+   caps->vertex_color_unclamped = true;
    caps->clip_halfz = true;
-   caps->max_texture_2d_size = 4096;
-   caps->max_texture_3d_levels = 9;
-   caps->max_texture_cube_levels = 13;
+   caps->depth_clip_disable = true;
+   /* Mesa lowers fixed user planes to the same clip-distance outputs as GLSL. */
+   caps->clip_planes = 0;
+   caps->max_texture_2d_size = 16384;
+   caps->max_texture_3d_levels = 12;
+   caps->max_texture_cube_levels = 15;
+   caps->cube_map_array = true;
+   caps->sample_shading = true;
+   caps->shader_array_components = true;
+   caps->fs_fine_derivative = true;
+   caps->texture_multisample = true;
+   caps->multiview = 2;
+   caps->sampler_view_target = true;
+   caps->seamless_cube_map = true;
+   caps->seamless_cube_map_per_texture = true;
    caps->max_texture_array_layers = 2048;
-   caps->max_viewports = 1;
+   caps->max_viewports = IR_MAX_VIEWPORTS;
+   caps->viewport_subpixel_bits = 8;
+   caps->max_constant_buffer_size = 65536;
+   caps->constant_buffer_offset_alignment = 4;
    caps->fs_coord_origin_upper_left = true;
    caps->fs_coord_pixel_center_half_integer = true;
-   caps->glsl_feature_level = 120;
-   caps->glsl_feature_level_compatibility = 120;
+   caps->max_geometry_output_vertices = 0;
+   caps->max_geometry_total_output_components = 1024;
+   caps->max_gs_invocations = IR_GS_MAX_INVOCATIONS;
+   caps->glsl_feature_level = 450;
+   caps->glsl_feature_level_compatibility = 450;
+   caps->essl_feature_level = 320;
    caps->supported_prim_modes = BITFIELD_BIT(MESA_PRIM_POINTS) |
                                 BITFIELD_BIT(MESA_PRIM_LINES) |
                                 BITFIELD_BIT(MESA_PRIM_LINE_STRIP) |
@@ -3637,34 +5397,100 @@ instinct_create_screen(struct sw_winsys *winsys)
                                 BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN) |
                                 BITFIELD_BIT(MESA_PRIM_QUADS) |
                                 BITFIELD_BIT(MESA_PRIM_QUAD_STRIP) |
-                                BITFIELD_BIT(MESA_PRIM_POLYGON);
-   caps->supported_prim_modes_with_restart = 0;
+                                BITFIELD_BIT(MESA_PRIM_POLYGON) |
+                                BITFIELD_BIT(MESA_PRIM_LINES_ADJACENCY) |
+                                BITFIELD_BIT(MESA_PRIM_LINE_STRIP_ADJACENCY) |
+                                BITFIELD_BIT(MESA_PRIM_TRIANGLES_ADJACENCY) |
+                                BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP_ADJACENCY);
+   caps->draw_indirect = true;
+   caps->multi_draw_indirect = true;
+   caps->multi_draw_indirect_params = true;
+   caps->multi_draw_indirect_partial_stride = true;
+   caps->primitive_restart = true;
+   caps->primitive_restart_fixed_index = true;
+   caps->supported_prim_modes_with_restart =
+       caps->supported_prim_modes & ~BITFIELD_BIT(MESA_PRIM_PATCHES);
    caps->quads_follow_provoking_vertex_convention = true;
    caps->dithering = false;
    caps->max_line_width = 8;
+   caps->max_line_width_aa = 8;
    caps->min_line_width = 1;
+   caps->min_line_width_aa = 1;
+   caps->min_point_size_aa = 1;
+   caps->max_point_size_aa = 8;
    caps->max_point_size = 8;
    caps->min_point_size = 1;
 
-   for (unsigned s = 0; s < IR_NUM_STAGES; s++) {
+   for (unsigned s = 0; s <= IR_STAGE_GEOMETRY; s++) {
       mesa_shader_stage stage =
+         s == IR_STAGE_GEOMETRY ? MESA_SHADER_GEOMETRY :
+         s == IR_STAGE_COMPUTE ? MESA_SHADER_COMPUTE :
          s == IR_STAGE_FRAGMENT ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
       struct pipe_shader_caps *scaps =
          (struct pipe_shader_caps *)&pscreen->shader_caps[stage];
 
       pscreen->nir_options[stage] = &ir_nir_options;
       scaps->integers = true;
+      /* Indirect locals are lowered to invocation-local HIP scratch by the
+       * emitter. Do not turn them into divergent if trees in the linker.
+       */
+      scaps->indirect_temp_addr = true;
       scaps->max_instructions = 16384;
       scaps->max_alu_instructions = 16384;
-      scaps->max_inputs = 16;
-      scaps->max_outputs = 16;
+      scaps->max_inputs = stage == MESA_SHADER_FRAGMENT ? 32 : 16;
+      /* VS/GS storage retains all 64 semantic slots, including 32 user vec4s. */
+      scaps->max_outputs =
+         stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_GEOMETRY ? 32 : 16;
       scaps->max_temps = 256;
       scaps->max_const_buffer0_size = 65536;
-      scaps->max_const_buffers = 1;
+      scaps->max_const_buffers = IR_MAX_CONST_BUFFERS;
+      scaps->indirect_const_addr = true;
       scaps->max_texture_samplers = 16;
       scaps->max_sampler_views = 16;
       scaps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
+      if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_FRAGMENT ||
+          stage == MESA_SHADER_VERTEX)
+         scaps->max_shader_buffers = IR_MAX_SHADER_BUFFERS;
+      if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_FRAGMENT) {
+         scaps->max_shader_images = IR_MAX_IMAGES;
+         scaps->indirect_const_addr = true;
+      }
    }
+
+   struct pipe_compute_caps *ccaps = (struct pipe_compute_caps *)&pscreen->compute_caps;
+   ccaps->address_bits = 64;
+   ccaps->grid_dimension = 3;
+   ccaps->max_threads_per_block = 1024;
+   ccaps->max_local_size = 32768;
+   for (unsigned i = 0; i < 3; i++) {
+      ccaps->max_grid_size[i] = 65535;
+      ccaps->max_block_size[i] = i == 2 ? 64 : 1024;
+   }
+   /* Direct and GPU-scheduled indirect compute use bounded buffers/images;
+    * fragment memory effects obey helpers and explicit early/late tests.
+    * Higher GL/GLSL version gates remain independent of these extensions.
+    */
+   caps->shader_buffer_offset_alignment = 4;
+   caps->image_store_formatted = true;
+   caps->compute = false;
+
+   for (mesa_shader_stage stage = MESA_SHADER_TESS_CTRL;
+        stage <= MESA_SHADER_TESS_EVAL; stage++) {
+      struct pipe_shader_caps *scaps =
+         (struct pipe_shader_caps *)&pscreen->shader_caps[stage];
+      *scaps = pscreen->shader_caps[MESA_SHADER_VERTEX];
+      scaps->max_shader_buffers = 0;
+      scaps->max_inputs = 32;
+      scaps->max_outputs = 32;
+   }
+   caps->max_shader_patch_varyings = 0;
+   caps->primitive_restart_for_patches = false;
+
+   caps->supported_prim_modes_with_restart = caps->supported_prim_modes;
+
+   pscreen->nir_options[MESA_SHADER_GEOMETRY] = &ir_nir_options;
+   pscreen->nir_options[MESA_SHADER_TESS_CTRL] =
+       pscreen->nir_options[MESA_SHADER_TESS_EVAL] = &ir_nir_options;
 
    fprintf(stderr, "instinct: experimental HIP backend; "
                    "unsupported rendering fails explicitly\n");
