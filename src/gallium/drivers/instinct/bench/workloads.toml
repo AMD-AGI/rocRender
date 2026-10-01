@@ -1,0 +1,111 @@
+# Execute command strings from this directory in the selected pinned app env.
+# API provenance: prior focused application probes used MuJoCo 3.3.7 classic,
+# Genesis World 1.4.2 and Newton 1.6.0. This new loop code has syntax/CPU-mock
+# coverage only; short real-API smoke checks remain queued, not benchmark passes.
+# T2 provenance: MuJoCo 3.14 Filament OpenGL path has a GLX/display caveat;
+# capture in its supported display environment, then check EGL replay compatibility.
+# T2 surfaceless live support is not established by the classic renderer probes.
+# MuJoCo3.3.7 public Renderer.close frees EGL before MjrContext; reference smoke
+# renders successfully but emits contextless GL deletes during teardown. Keep
+# public Renderer unchanged and classify render/API viability, NOT clean lifecycle.
+# Do not compare different MuJoCo versions or hide this upstream context misuse.
+# WARMUP/FRAMES/LOOPS are caller-specified, not calibrated defaults. Record tool/
+# app/source revisions, camera/MSAA, sha256 assets and commands beside results.
+# Source matching Mesa loader env first; MUJOCO_GL=egl, PYOPENGL_PLATFORM=egl.
+# No install/download, version overrides, image metrics or GPU selection here.
+# Prefix live commands with run.sh rocprof, perf stat, rocprof-compute profile
+# or rocprof-sys-run; those standard tools own measurements. CPU simulation keeps
+# unrelated unsupported Warp/Genesis compute off MI355. Profiling includes warmup:
+# choose the steady-state interval in the standard profiler, not custom timings.
+
+[B1]
+setup = 'export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl; test -f "$KITCHEN_XML"'
+classic = 'bash run.sh live -- python3 apps.py mujoco --scene "$KITCHEN_XML" --camera "$CAMERA" --width 640 --height 480 --warmup "$WARMUP" --frames "$FRAMES"'
+genesis = 'bash run.sh live -- python3 apps.py genesis --width 640 --height 480 --warmup "$WARMUP" --frames "$FRAMES"'
+pbr = 'IR_REPLAY_LOOPS="$LOOPS" bash run.sh trace -- "$FILAMENT_KITCHEN_TRACE"'
+# External T2 trace must be a 640x480 RGB+depth kitchen captured with mjrf's
+# OpenGL backend, not Vulkan; inspect apitrace dump and record matching camera.
+
+[B2]
+setup = 'export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl; test -f "$KITCHEN_XML"'
+classic = 'set -eu; : "${ENV_COUNTS:?supply nonempty N sweep}"; set -- $ENV_COUNTS; test "$#" -gt 0; for SIZE in 128 256; do for N in $ENV_COUNTS; do bash run.sh live -- python3 apps.py mujoco --scene "$KITCHEN_XML" --camera "$CAMERA" --width "$SIZE" --height "$SIZE" --envs "$N" --segmentation --warmup "$WARMUP" --frames "$FRAMES" || exit "$?"; done; done'
+# ENV_COUNTS is an explicit sweep in 1..4096 including >=1024. One process,
+# one owner thread/EGL context per Renderer, not N independent replay processes.
+genesis = 'bash run.sh live -- python3 apps.py genesis --width "$SIZE" --height "$SIZE" --envs "$N" --segmentation --warmup "$WARMUP" --frames "$FRAMES"'
+# Genesis uses N public independent Scenes/Rasterizers and coexisting EGL
+# contexts, built/rendered/destroyed serially on one owner thread. This is not
+# overlapping batch throughput. Actual batch collection requires the existing
+# driver profile evidence; use upstream suites for backend correctness.
+# Native uses a standard trimesh-loaded external asset:
+native = 'bash run.sh live -- python3 native.py --asset "$NATIVE_ASSET" --library "$LIBGALLIUM" --envs "$N" --size "$SIZE" --warmup "$WARMUP" --frames "$FRAMES"'
+native_describe = 'python3 native.py --asset "$NATIVE_ASSET" --envs 1024 --size "$SIZE" --describe'
+# Scene graph transforms and unique mesh/texture uploads are shared across envs.
+# This Lambert slice is not the full kitchen/Franka GL renderer or Filament PBR.
+
+[B3]
+classic = 'bash run.sh live -- python3 apps.py mujoco --scene "$SHADOW_REFLECTION_XML" --camera "$CAMERA" --width 1920 --height 1080 --warmup "$WARMUP" --frames "$FRAMES"'
+pbr = 'IR_REPLAY_LOOPS="$LOOPS" bash run.sh trace -- "$FILAMENT_SHADOW_1080P_TRACE"'
+# Pin an MJCF with actual shadow/reflection flags and a loopable shading-heavy
+# Filament OpenGL final frame; ordinary kitchen geometry is not proof of B3.
+
+[B4]
+setup = 'apitrace dump "$MILLION_TRIANGLE_1080P_TRACE" > "$IR_RESULTS_DIR/draws.txt"'
+command = 'IR_REPLAY_LOOPS="$LOOPS" bash run.sh trace -- "$MILLION_TRIANGLE_1080P_TRACE"'
+# External static final frame must be 1920x1080 and >=1M triangles; check draw
+# counts/indices/topologies from the dump. --loop repeats final frame only.
+
+[B5]
+command = 'bash run.sh rocprof -- python3 native.py --asset "$NATIVE_ASSET" --library "$LIBGALLIUM" --envs "$N" --size "$SIZE" --warmup "$WARMUP" --frames "$FRAMES" --model-step "$MODEL_STEP"'
+# MODEL_STEP is a pinned external module:function, not an invented stand-in.
+# It queues work on the current consumer stream and must not retain aliases.
+# The three zero-copy tensors persist across frames with release/acquire epochs.
+# Use rocprof-sys/rocprofv3 to measure render/interop/model.
+# This concrete native path does NOT substitute for full T1/T3 GL integration.
+resnet_training = 'MODEL_STEP=resnet_step:step; bash run.sh rocprof -- python3 native.py --asset "$NATIVE_ASSET" --library "$LIBGALLIUM" --envs "$N" --size "$SIZE" --warmup "$WARMUP" --frames "$FRAMES" --model-step "$MODEL_STEP"'
+# torchvision ResNet18 weights=None, seed0, train mode, cross-entropy and SGD.
+# Standard training-compute workload only: no pretrained/policy quality claim.
+
+[B6]
+setup = '''export WARP_CACHE_PATH="$IR_RESULTS_DIR/warp-cache"; python3 -c 'import importlib.metadata; assert importlib.metadata.version("Pillow") == "11.3.0"' '''
+# Pillow 11.3.0 is present in the prior reference Genesis application venv;
+# include that existing image dependency in the pinned Newton environment.
+command = 'bash run.sh live -- python3 apps.py newton --width "$WIDTH" --height "$HEIGHT" --warmup "$WARMUP" --frames "$FRAMES"'
+# Public ViewerGL(headless=True), CPU box/ground state, get_frame readback.
+
+# M6 source resurvey, 2026-10-01: new GL-based candidate entrypoints below.
+# These are NOT installed, run, or conformance/profile-gate passes. Pin matching
+# source/build revisions and assets externally; standard tools own measurements.
+# No new renderer frontend or replacement simulator is implemented here.
+
+[M6_pybullet_egl]
+status = 'candidate; upstream source verified, runtime validation pending'
+revision = '63c4d67e337017f9d8b298c900e9aabdb69296e7'
+source = 'https://github.com/bulletphysics/bullet3/blob/63c4d67e337017f9d8b298c900e9aabdb69296e7/examples/pybullet/examples/eglRenderTest.py'
+entry_sha256 = 'cac43840f9b1325910b10464a4a6f999589b156866b1cbaa6923a9b215c0d1a6'
+backend_source = 'https://github.com/bulletphysics/bullet3/blob/63c4d67e337017f9d8b298c900e9aabdb69296e7/examples/SharedMemory/plugins/eglPlugin/eglRendererVisualShapeConverter.cpp'
+backend = 'BT_USE_EGL -> EGLOpenGLWindow + GLInstancingRenderer, pybullet DIRECT EGL plugin'
+prerequisites = 'Matching built pybullet/eglRenderer plugin, pybullet_data assets, pinned source checkout; EGL/GL loader must resolve to selected Mesa. No package install or downloads in this recipe.'
+command = 'test "$(git -C "$PYBULLET_SOURCE" rev-parse HEAD)" = 63c4d67e337017f9d8b298c900e9aabdb69296e7 && timeout -k 2 20 bash run.sh live -- python3 "$PYBULLET_SOURCE/examples/pybullet/examples/eglRenderTest.py"'
+# Upstream example is an unbounded 320x220 yaw loop with its own wall timings.
+# timeout makes this an observation/capture command, NOT a PASS (124 is expected
+# if still running). Check EGL plugin load and actual GL vendor; TinyRenderer
+# fallback would invalidate this target. Context version/profile remains measured.
+
+[M6_habitat_sim]
+status = 'candidate; upstream source verified, runtime validation pending'
+revision = '57ee4941dc4765240f0f91f70b2c97a919bf9038'
+source = 'https://github.com/facebookresearch/habitat-sim/blob/57ee4941dc4765240f0f91f70b2c97a919bf9038/examples/example.py'
+entry_sha256 = 'bbe463a3d9d61f0e9f7fd8c796f48afb3c0e22deb0f1bd3924211c6af287338f'
+backend_source = 'https://github.com/facebookresearch/habitat-sim/blob/57ee4941dc4765240f0f91f70b2c97a919bf9038/src/esp/gfx/WindowlessContext.cpp'
+backend = 'Magnum WindowlessGLContext; MAGNUM_TARGET_EGL build uses WindowlessEglApplication'
+prerequisites = 'Matching habitat_sim/headless-EGL build and Python deps, external scene/config/navmesh as required by upstream demo_runner. Default WindowlessContext device=0 calls setCudaDevice(0) even without CUDA tensor interoperability; this example has no device argument. A verified non-CUDA EGL path (device=-1 in the upstream context API) is required before any MI355 support claim; the command below is not established runnable as-is.'
+command = 'test "$(git -C "$HABITAT_SOURCE" rev-parse HEAD)" = 57ee4941dc4765240f0f91f70b2c97a919bf9038 && bash run.sh live -- python3 "$HABITAT_SOURCE/examples/example.py" --scene "$HABITAT_SCENE" --width 640 --height 480 --max_frames 10 --depth_sensor --semantic_sensor'
+# Sensor assets may lack semantic labels; do not invent segmentation ground truth.
+# Verify EGL build and actual vendor/profile on instinct AND matched llvmpipe.
+# Do not treat NVIDIA CUDA-device mapping, Magnum GLX-only builds, or a version
+# override as successful MI355 EGL integration. No --save_png source artifacts.
+
+[M6_non_gl_exclusions]
+paths = ['Isaac RTX/OVRTX Vulkan+RTX', 'Newton SensorTiledCamera Warp ray tracer', 'Genesis Nyx/Luisa', 'Madrona CUDA renderer', 'Filament Vulkan backend']
+# New GL candidates above supplement T1-T4; these excluded paths remain outside
+# Gallium/OpenGL, not missing GL target implementations or native parity claims.
