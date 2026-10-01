@@ -2,6 +2,7 @@
 #include "ir_nir.h"
 #include "ir_texture.h"
 #include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
 #include "compiler/glsl_types.h"
 #include "util/ralloc.h"
 #include <stdarg.h>
@@ -76,7 +77,11 @@ ir_nir_source(char *dst, size_t size, nir_src src, unsigned component,
               char type)
 {
    unsigned id = src.ssa->index;
-   if (type == 'f')
+   if (src.ssa->bit_size == 64 && type == 'f')
+      snprintf(dst, size, "__longlong_as_double((long long)s%u[%u])", id, component);
+   else if (src.ssa->bit_size == 64 && type == 'i')
+      snprintf(dst, size, "((long long)s%u[%u])", id, component);
+   else if (type == 'f')
       snprintf(dst, size, "__uint_as_float(s%u[%u])", id, component);
    else if (type == 'i')
       snprintf(dst, size, "((int)s%u[%u])", id, component);
@@ -151,6 +156,7 @@ ir_alu_expression(const char *op, char src[4][160], char *dst, size_t size)
       { "imax", "max(%s, %s)" },
       { "umin", "min(%s, %s)" },
       { "umax", "max(%s, %s)" },
+      { "usub_sat", "(unsigned)max((long long)%s - (long long)%s, 0ll)" },
       { "ishr", "(%s >> (%s & 31))" },
    };
 
@@ -171,8 +177,6 @@ static bool
 ir_nir_emit_integer(struct ir_nir_emitter *e, nir_alu_instr *a)
 {
    static const struct ir_alu_expression expressions[] = {
-      { "iabs", "(int)x < 0 ? 0u - x : x" },
-      { "isign", "x == 0 ? 0u : (int)x < 0 ? ~0u : 1u" },
       { "udiv", "y == 0 ? 0u : x / y" },
       { "umod", "y == 0 ? 0u : x % y" },
       { "idiv", "y == 0 || (x == 0x80000000u && y == ~0u) ? 0u : "
@@ -190,16 +194,10 @@ ir_nir_emit_integer(struct ir_nir_emitter *e, nir_alu_instr *a)
                      "31u - __clz(x ^ ((int)x < 0 ? ~0u : 0u)) : ~0u" },
       { "uclz", "x ? (unsigned)__clz(x) : 32u" },
       { "bitfield_select", "(x & y) | (~x & z)" },
-      { "ubitfield_extract", "z == 0 || y >= 32 || z > 32 - y ? 0u : "
-                             "(x >> y) & (~0u >> (32 - z))" },
-      { "ibitfield_extract", "z == 0 || y >= 32 || z > 32 - y ? 0u : "
-                             "(unsigned)((int)(x << (32 - y - z)) >> (32 - z))" },
-      { "bitfield_insert", "w == 0 ? x : z >= 32 || w > 32 - z ? 0u : "
-                           "(x & ~((~0u >> (32 - w)) << z)) | "
-                           "((y << z) & ((~0u >> (32 - w)) << z))" },
       { "uadd_carry", "(x + y) < x" },
       { "usub_borrow", "x < y" },
       { "umul_high", "(unsigned)(((unsigned long long)x * y) >> 32)" },
+      { "imul_high", "(unsigned)((unsigned long long)((long long)(int)x * (int)y) >> 32)" },
    };
    const nir_op_info *info = &nir_op_infos[a->op];
 
@@ -239,16 +237,16 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
    const char *op = info->name;
    unsigned size = a->def.bit_size;
 
-   if (ir_nir_emit_integer(e, a))
+   if (size != 64 && ir_nir_emit_integer(e, a))
       return;
 
-   if (size != 32 && size != 1) {
+   if (size != 64 && size != 32 && size != 1) {
       ir_nir_fail(e, "ALU %s: unsupported %u-bit result", op, size);
       return;
    }
    for (unsigned j = 0; j < info->num_inputs; j++) {
       unsigned bits = a->src[j].src.ssa->bit_size;
-      if (bits != 32 && bits != 1) {
+      if (bits != 64 && bits != 32 && bits != 1) {
          ir_nir_fail(e, "ALU %s: unsupported %u-bit source", op, bits);
          return;
       }
@@ -265,7 +263,55 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
                        : type == nir_type_int ? 'i'
                                               : 'u');
       }
-      if (ir_nir_op_is(op, "mov")) {
+      bool wide_float = float_result ? size == 64 :
+                        info->num_inputs && a->src[0].src.ssa->bit_size == 64 &&
+                        nir_alu_type_get_base_type(info->input_types[0]) == nir_type_float;
+      if (a->op == nir_op_pack_half_2x16_split) {
+         snprintf(expr, sizeof(expr), "(ir_float_to_half(%s) | (ir_float_to_half(%s) << 16))", v[0], v[1]);
+         float_result = false;
+      } else if (a->op == nir_op_unpack_half_x_dxil) {
+         snprintf(expr, sizeof(expr), "ir_half_to_float(%s & 0xffffu)", v[0]);
+      } else if (a->op == nir_op_frexp_exp || a->op == nir_op_frexp_sig) {
+         ir_nir_printf(e, "{ int exponent; %s value = %s(%s, &exponent); "
+                          "s%u[%u] = %s; }\n",
+                       wide_float ? "double" : "float", wide_float ? "frexp" : "frexpf",
+                       v[0], a->def.index, c,
+                       a->op == nir_op_frexp_exp ? "(unsigned)exponent" :
+                       wide_float ? "(unsigned long long)__double_as_longlong(value)" :
+                                    "__float_as_uint(value)");
+         continue;
+      } else if (a->op == nir_op_pack_64_2x32_split) {
+         snprintf(expr, sizeof(expr), "((unsigned long long)%s | ((unsigned long long)%s << 32))", v[0], v[1]);
+         float_result = false;
+      } else if (a->op == nir_op_unpack_64_2x32_split_x ||
+                 a->op == nir_op_unpack_64_2x32_split_y) {
+         snprintf(expr, sizeof(expr), "(%s >> %u)", v[0],
+                  a->op == nir_op_unpack_64_2x32_split_y ? 32 : 0);
+         float_result = false;
+      } else if (a->op == nir_op_imul_2x32_64 || a->op == nir_op_umul_2x32_64) {
+         snprintf(expr, sizeof(expr), a->op == nir_op_imul_2x32_64 ?
+                  "((long long)%s * (long long)%s)" :
+                  "((unsigned long long)%s * (unsigned long long)%s)", v[0], v[1]);
+      } else if (a->op == nir_op_f2f64 || a->op == nir_op_i2f64 || a->op == nir_op_u2f64) {
+         snprintf(expr, sizeof(expr), "((double)%s)", v[0]);
+      } else if (a->op == nir_op_f2f32) {
+         snprintf(expr, sizeof(expr), "((float)%s)", v[0]);
+      } else if (a->op == nir_op_f2i64) {
+         snprintf(expr, sizeof(expr), "((long long)%s)", v[0]);
+      } else if (a->op == nir_op_f2u64) {
+         snprintf(expr, sizeof(expr), "((unsigned long long)%s)", v[0]);
+      } else if (a->op == nir_op_i2i64 || a->op == nir_op_u2u64 ||
+                 a->op == nir_op_i2i32 || a->op == nir_op_u2u32) {
+         snprintf(expr, sizeof(expr), "%s", v[0]);
+      } else if (a->op == nir_op_b2f64 || a->op == nir_op_b2i64) {
+         snprintf(expr, sizeof(expr), "(%s ? 1 : 0)", v[0]);
+      } else if (a->op == nir_op_usub_sat && size == 64) {
+         ir_nir_source(v[0], sizeof(v[0]), a->src[0].src, a->src[0].swizzle[c], 'u');
+         ir_nir_source(v[1], sizeof(v[1]), a->src[1].src, a->src[1].swizzle[c], 'u');
+         snprintf(expr, sizeof(expr), "(%s < %s ? 0ull : %s - %s)", v[0], v[1], v[0], v[1]);
+      } else if (a->op == nir_op_ishr && size == 64) {
+         snprintf(expr, sizeof(expr), "(%s >> (%s & 63u))", v[0], v[1]);
+      } else if (ir_nir_op_is(op, "mov")) {
          ir_nir_source(expr, sizeof(expr), a->src[0].src,
                        a->src[0].swizzle[c], 'u');
          float_result = false;
@@ -274,9 +320,6 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
          ir_nir_source(expr, sizeof(expr), a->src[c].src,
                        a->src[c].swizzle[0], 'u');
          float_result = false;
-      } else if (ir_nir_op_is(op, "flrp")) {
-         snprintf(expr, sizeof(expr), "(%s * (1.0f - %s) + %s * %s)", v[0],
-                  v[2], v[1], v[2]);
       } else if (ir_nir_op_is(op, "iadd") || ir_nir_op_is(op, "isub") ||
                  ir_nir_op_is(op, "imul") || ir_nir_op_is(op, "ishl") ||
                  ir_nir_op_is(op, "ushr")) {
@@ -290,9 +333,22 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
                                                          : ">>";
          snprintf(expr, sizeof(expr),
                   ir_nir_op_is(op, "ishl") || ir_nir_op_is(op, "ushr")
-                      ? "(%s %s (%s & 31u))"
+                      ? (size == 64 ? "(%s %s (%s & 63u))" : "(%s %s (%s & 31u))")
                       : "(%s %s %s)",
                   v[0], symbol, v[1]);
+      } else if (a->op == nir_op_extract_u8 || a->op == nir_op_extract_i8 ||
+                 a->op == nir_op_extract_u16 || a->op == nir_op_extract_i16) {
+         unsigned width = a->op == nir_op_extract_u8 || a->op == nir_op_extract_i8 ? 8 : 16;
+         bool sign = a->op == nir_op_extract_i8 || a->op == nir_op_extract_i16;
+         for (unsigned j = 0; j < 2; j++)
+            ir_nir_source(v[j], sizeof(v[j]), a->src[j].src,
+                          a->src[j].swizzle[c], 'u');
+         if (sign)
+            snprintf(expr, sizeof(expr), "((int)((%s >> ((%s * %uu) & 31u)) << %u) >> %u)",
+                     v[0], v[1], width, 32 - width, 32 - width);
+         else
+            snprintf(expr, sizeof(expr), "((%s >> ((%s * %uu) & 31u)) & %uu)",
+                     v[0], v[1], width, (1u << width) - 1);
       } else if (ir_nir_op_is(op, "ineg")) {
          ir_nir_source(v[0], sizeof(v[0]), a->src[0].src,
                        a->src[0].swizzle[c], 'u');
@@ -307,61 +363,43 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
                           a->src[j].swizzle[c], 'u');
          snprintf(expr, sizeof(expr), "(%s ? %s : %s)", v[0], v[1], v[2]);
          float_result = false;
-      } else if ((strncmp(op, "ball_iequal", 11) == 0 ||
-                  strncmp(op, "bany_inequal", 12) == 0 ||
-                  strncmp(op, "ball_fequal", 11) == 0 ||
-                  strncmp(op, "bany_fnequal", 12) == 0) &&
-                 info->num_inputs == 2) {
-         unsigned n = info->input_sizes[0];
-         bool all = op[1] == 'a' && op[2] == 'l';
-         char type = nir_alu_type_get_base_type(info->input_types[0]) ==
-                     nir_type_float ? 'f' : 'u';
-         if (!n || n > 4) {
-            ir_nir_fail(e, "unsupported vector comparison %s", op);
-            return;
-         }
-         size_t len = snprintf(expr, sizeof(expr), "-(unsigned)(");
-         for (unsigned j = 0; j < n; j++) {
-            ir_nir_source(v[0], sizeof(v[0]), a->src[0].src,
-                          a->src[0].swizzle[j], type);
-            ir_nir_source(v[1], sizeof(v[1]), a->src[1].src,
-                          a->src[1].swizzle[j], type);
-            len += snprintf(expr + len, sizeof(expr) - len, "%s(%s %s %s)",
-                            j ? (all ? " && " : " || ") : "",
-                            v[0], all ? "==" : "!=", v[1]);
-         }
-         snprintf(expr + len, sizeof(expr) - len, ")");
-      } else if (strncmp(op, "fdot", 4) == 0 && info->num_inputs == 2) {
-         unsigned n = info->input_sizes[0];
-         size_t len = 0;
-
-         if (!n || n > 4) {
-            ir_nir_fail(e, "unsupported dot operation %s", op);
-            return;
-         }
-         for (unsigned j = 0; j < n; j++) {
-            ir_nir_source(v[0], sizeof(v[0]), a->src[0].src,
-                          a->src[0].swizzle[j], 'f');
-            ir_nir_source(v[1], sizeof(v[1]), a->src[1].src,
-                          a->src[1].swizzle[j], 'f');
-            len += snprintf(expr + len, sizeof(expr) - len, "%s(%s * %s)",
-                            j ? " + " : "", v[0], v[1]);
-         }
-      } else if (ir_nir_op_is(op, "fmod") || ir_nir_op_is(op, "frem")) {
-         snprintf(expr, sizeof(expr), "(%s - %s * %s(%s / %s))",
-                  v[0], v[1], ir_nir_op_is(op, "fmod") ? "floorf" : "truncf",
-                  v[0], v[1]);
-      } else if (ir_nir_op_is(op, "ffract"))
-         snprintf(expr, sizeof(expr), "(%s - floorf(%s))", v[0], v[0]);
-      else if (!ir_alu_expression(op, v, expr, sizeof(expr))) {
+      } else if (!ir_alu_expression(op, v, expr, sizeof(expr))) {
          ir_nir_fail(e, "unsupported ALU operation: %s", op);
          return;
       }
-      ir_nir_printf(e, "s%u[%u] = %s(%s)%s;\n", a->def.index, c,
-                    float_result ? "__float_as_uint(" : "(unsigned)(", expr,
-                    ")");
+      if (wide_float) {
+         static const char *const funcs[][2] = {
+            {"fmaf", "fma"}, {"fminf", "fmin"}, {"fmaxf", "fmax"},
+            {"fabsf", "fabs"}, {"rsqrtf", "rsqrt"}, {"sqrtf", "sqrt"},
+            {"exp2f", "exp2"}, {"log2f", "log2"}, {"sinf", "sin"},
+            {"cosf", "cos"}, {"floorf", "floor"}, {"ceilf", "ceil"},
+            {"truncf", "trunc"}, {"nearbyintf", "nearbyint"}, {"powf", "pow"},
+         };
+         for (unsigned j = 0; j < ARRAY_SIZE(funcs); j++) {
+            char *at;
+            while ((at = strstr(expr, funcs[j][0]))) {
+               size_t old = strlen(funcs[j][0]), len = strlen(funcs[j][1]);
+               memcpy(at, funcs[j][1], len);
+               memmove(at + len, at + old, strlen(at + old) + 1);
+            }
+         }
+      }
+      bool no_contract = nir_alu_instr_no_contract(a);
+      bool no_reassoc = nir_alu_instr_no_reassoc(a);
+      if (no_contract || no_reassoc) {
+         ir_nir_printf(e, "{\n");
+         if (no_contract)
+            ir_nir_printf(e, "#pragma clang fp contract(off)\n");
+         if (no_reassoc)
+            ir_nir_printf(e, "#pragma clang fp reassociate(off)\n");
+      }
+      ir_nir_printf(e, "s%u[%u] = %s(%s));\n", a->def.index, c,
+                    float_result ? (size == 64 ? "(unsigned long long)__double_as_longlong(" : "__float_as_uint(") :
+                                   (size == 64 ? "(unsigned long long)(" : "(unsigned)("), expr);
       if (size == 1)
          ir_nir_printf(e, "s%u[%u] &= 1u;\n", a->def.index, c);
+      if (no_contract || no_reassoc)
+         ir_nir_printf(e, "}\n");
    }
 }
 
@@ -890,6 +928,57 @@ ir_nir_io_size(const struct glsl_type *type, bool bindless)
    return glsl_count_attribute_slots(type, false);
 }
 
+static bool
+ir_nir_scalarize_alu(const nir_instr *instr, const void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_op op = nir_instr_as_alu(instr)->op;
+   const nir_op_info *info = &nir_op_infos[op];
+   return op == nir_op_pack_half_2x16 || op == nir_op_pack_uvec2_to_uint ||
+          op == nir_op_pack_uvec4_to_uint ||
+          (info->output_size == 1 && info->input_sizes[0] > 1 &&
+           (strncmp(info->name, "fdot", 4) == 0 ||
+            strncmp(info->name, "ball_", 5) == 0 ||
+            strncmp(info->name, "bany_", 5) == 0));
+}
+
+static bool
+ir_nir_lower_unpack_half(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_unpack_half_2x16)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *packed = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *result = nir_vec2(b, nir_unpack_half_x_dxil(b, packed),
+      nir_unpack_half_x_dxil(b, nir_ushr_imm(b, packed, 16)));
+   nir_def_rewrite_uses(&alu->def, result);
+   nir_instr_remove(&alu->instr);
+   return true;
+}
+
+static void
+ir_nir_lower_alu(nir_shader *nir)
+{
+   nir_shader_alu_pass(nir, ir_nir_lower_unpack_half,
+                      nir_metadata_control_flow, NULL);
+   nir_lower_flrp(nir, 32 | 64, true);
+   bool progress;
+   do {
+      progress = nir_opt_algebraic(nir);
+      progress |= nir_lower_alu_to_scalar(nir, ir_nir_scalarize_alu, NULL);
+      progress |= nir_lower_pack(nir);
+      progress |= nir_opt_copy_prop(nir);
+      progress |= nir_opt_constant_folding(nir);
+      progress |= nir_opt_dce(nir);
+   } while (progress);
+   /* iabs is a late algebraic lowering in Mesa. Run that phase only after
+    * normal algebraic convergence so its canonical form cannot be rebuilt. */
+   nir_opt_algebraic_late(nir);
+   nir_opt_copy_prop(nir);
+   nir_opt_dce(nir);
+}
+
 char *
 ir_nir_emit(const struct nir_shader *shader, const char *name,
             struct ir_nir_resources *resources, char **error)
@@ -899,6 +988,7 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
    if (error)
       *error = NULL;
    struct ir_nir_emitter e = { 0 };
+   nir_shader_compiler_options options = shader && shader->options ? *shader->options : (nir_shader_compiler_options){0};
    if (!shader || !name || (!isalpha((unsigned char)*name) && *name != '_')) {
       ir_nir_fail(&e, "invalid shader or function name");
       goto done;
@@ -918,7 +1008,28 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
       ir_nir_fail(&e, "NIR clone failed");
       goto done;
    }
+   options.lower_int64_options |= nir_lower_divmod64 | nir_lower_imul_high64 |
+      nir_lower_iabs64 | nir_lower_isign64 | nir_lower_extract64 |
+      nir_lower_ufind_msb64 | nir_lower_bit_count64 | nir_lower_find_lsb64 |
+      nir_lower_bitfield_reverse64 | nir_lower_bitfield_extract64;
+   options.lower_interpolate_at = true;
+   options.lower_iabs = options.lower_isign = true;
+   options.lower_bitfield_extract = options.lower_bitfield_insert = true;
+   options.lower_insert_byte = options.lower_insert_word = true;
+   options.lower_flrp32 = options.lower_flrp64 = true;
+   options.lower_fmod = options.lower_ffract = true;
+   options.lower_pack_unorm_2x16 = options.lower_pack_unorm_4x8 = true;
+   options.lower_pack_snorm_2x16 = options.lower_pack_snorm_4x8 = true;
+   options.lower_unpack_unorm_2x16 = options.lower_unpack_unorm_4x8 = true;
+   options.lower_unpack_snorm_2x16 = options.lower_unpack_snorm_4x8 = true;
+   options.lower_pack_half_2x16 = true;
+   /* Neither emitter retains weak FMA; Mesa materializes its selected form. */
+   options.float_mul_add32 &= ~nir_float_muladd_support_keep_weak_ffma;
+   options.float_mul_add64 &= ~nir_float_muladd_support_keep_weak_ffma;
+   options.skip_lower_packing_ops = 0;
+   e.nir->options = &options;
    nir_inline_functions(e.nir);
+   nir_lower_continue_constructs(e.nir);
    nir_lower_var_copies(e.nir);
    nir_lower_vars_to_ssa(e.nir);
    if (e.nir->info.stage == MESA_SHADER_VERTEX)
@@ -934,6 +1045,8 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
                    (1 << GLSL_SAMPLER_DIM_RECT),
    };
    nir_lower_tex(e.nir, &tex_options);
+   nir_lower_int64(e.nir);
+   ir_nir_lower_alu(e.nir);
    nir_opt_dce(e.nir);
    nir_function_impl *impl = nir_shader_get_entrypoint(e.nir);
    if (!impl) {
