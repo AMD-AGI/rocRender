@@ -3732,6 +3732,9 @@ ir_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
    if (info->render_condition_enable && !ir_check_render_condition(pipe))
       return;
+   /* Match util_blitter: channels absent from the destination are a no-op. */
+   if (!(info->mask & util_format_get_mask(info->dst.format)))
+      return;
 
    struct ir_context *ctx = ir_context(pipe);
    unsigned src_samples = MAX2(info->src.resource->nr_samples, 1);
