@@ -1841,7 +1841,17 @@ ir_derivative_can_hoist(nir_instr *instr, struct ir_derivative_hoist *state)
          break;
       }
    }
-   bool valid = safe && nir_instr_can_speculate(instr) &&
+   bool speculate = nir_instr_can_speculate(instr);
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+      /* UBOs are immutable for an invocation and this backend's loads are
+       * bounds checked, including speculative offsets outside the buffer. */
+      if ((in->intrinsic == nir_intrinsic_load_ubo ||
+           in->intrinsic == nir_intrinsic_load_ubo_vec4) &&
+          !(nir_intrinsic_access(in) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
+         speculate = nir_intrinsic_can_reorder(in);
+   }
+   bool valid = safe && speculate &&
                 nir_foreach_src(instr, ir_derivative_check_src, state);
    state->depth--;
    if (valid && !_mesa_set_add(state->eligible, instr))
@@ -1951,7 +1961,9 @@ ir_nir_hoist_derivatives(nir_shader *nir)
          /* A halt can remove quad peers even at a nondivergent merge. For
           * immutable derivatives, speculate as early as the same loop allows
           * so those peers evaluate the derivative before exiting. */
-         if (halts) {
+         if (halts && !block_loop) {
+            target = nir_start_block(impl);
+         } else if (halts) {
             while (target->imm_dom) {
                nir_cf_node *loop = target->imm_dom->cf_node.parent;
                while (loop && loop->type != nir_cf_node_loop)
