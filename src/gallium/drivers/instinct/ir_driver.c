@@ -33,7 +33,9 @@
 #include "ir_vertex.h"
 #include "ir_vertex_header.h"
 #include "ir_vertex_source.h"
+#include "ir_geometry_source.h"
 #include "ir_poly_tess_source.h"
+#include "ir_tess_source.h"
 #include "poly/geometry.h"
 #include "poly/tessellator.h"
 #include "poly/nir/poly_nir.h"
@@ -1224,7 +1226,56 @@ ir_module_source(struct ir_screen *screen, struct util_dynarray *variants,
       }
       ir_source_append(&source, "default: return false; } }\n");
    }
+   ir_source_append(&source,
+      "\n__device__ bool ir_run_gs(unsigned variant, const float4 *input, float4 *output, "
+      "const unsigned char *const *ubos, const ir_shader_resources *resources, "
+      "ir_draw_id ids, bool helper, float4 *emitted, unsigned *indices, unsigned *streams, "
+      "unsigned primitive_id, unsigned invocation_id, bool flatshade_first, const unsigned *input_indices) { switch (variant) {\n");
+   if (generic)
+      ir_source_append(&source, "default: return ir_generic_eval(input, output, ubos, resources, ids, helper, ir_sample_info{}, emitted, indices, streams, primitive_id, invocation_id, flatshade_first, input_indices); } }\n");
+   for (unsigned i = 0; i < count; i++) {
+      struct ir_shader *v = *util_dynarray_element(variants, struct ir_shader *, i);
+      if (v->nir->info.stage != MESA_SHADER_GEOMETRY)
+         continue;
+      char call[512];
+      snprintf(call, sizeof(call),
+               "case %u: return %s(input, output, ubos, resources, ids, helper, "
+               "emitted, indices, streams, primitive_id, invocation_id, flatshade_first, input_indices);\n", i, v->name);
+      ir_source_append(&source, call);
+   }
+   if (!generic)
+      ir_source_append(&source, "default: return false; } }\n");
+   for (unsigned stage = 0; stage < 2; stage++) {
+      ir_source_append(&source, stage ? "__device__ bool ir_run_tes("
+                                      : "__device__ bool ir_run_tcs(");
+      ir_source_append(&source,
+         "unsigned variant, const float4 *input, float4 *output, "
+         "const unsigned char *const *ubos, const ir_shader_resources *resources, "
+         "ir_draw_id ids, bool helper, const poly_tess_params *tp, "
+         "const poly_vertex_params *vp, unsigned id, unsigned patch_base) { switch (variant) {\n");
+      for (unsigned i = 0; i < count; i++) {
+         struct ir_shader *v =
+             *util_dynarray_element(variants, struct ir_shader *, i);
+         if (v->nir->info.stage !=
+             (stage ? MESA_SHADER_TESS_EVAL : MESA_SHADER_TESS_CTRL))
+            continue;
+         char call[512];
+         snprintf(call, sizeof(call),
+                  "case %u: return "
+                  "%s(input, output, ubos, resources, ids, helper, tp, vp, id, patch_base);\n",
+                  i, v->name);
+         ir_source_append(&source, call);
+      }
+      if (generic)
+         ir_source_append(&source, stage ?
+            "default: return ir_generic_eval(input,output,ubos,resources,ids,helper,ir_sample_info{},nullptr,nullptr,nullptr,0,0,false,nullptr,uint3{},uint3{},tp,vp,0,patch_base,id); } }\n" :
+            "default: return ir_generic_eval(input,output,ubos,resources,ids,helper,ir_sample_info{},nullptr,nullptr,nullptr,0,0,false,nullptr,uint3{},uint3{},tp,vp,id,patch_base,0); } }\n");
+      else
+         ir_source_append(&source, "default: return false; } }\n");
+   }
+   ir_source_append(&source, ir_tess_source);
    ir_source_append(&source, ir_vertex_source);
+   ir_source_append(&source, ir_geometry_source);
    ir_source_append(&source, ir_setup_source);
    ir_source_append(&source, ir_bin_source);
    ir_source_append(&source, ir_raster_source);
@@ -1530,8 +1581,24 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                   d->program->gs->nir->info.gs.invocations : 1;
                unsigned output_capacity = d->state.vertex_count;
                unsigned primitive_capacity = d->state.triangle_count;
-
-
+               if (d->program->tes && !d->program->gs) {
+                  unsigned width =
+                      d->program->tes->nir->info.tess.point_mode ? 1
+                      : d->program->tes->nir->info.tess._primitive_mode ==
+                              TESS_PRIMITIVE_ISOLINES
+                          ? 2
+                          : 3;
+                  output_capacity = 8192;
+                  primitive_capacity = 24576 / width;
+                  epoch->tess_patch_group = true;
+               }
+               if (d->program->tes && d->program->gs) {
+                  epoch->tess_patch_group = true;
+                  output_capacity = MIN2(output_capacity,
+                     MAX2(1u, IR_BIN_BATCH / gs_output_per_primitive) *
+                     gs_output_per_primitive);
+                  primitive_capacity = output_capacity;
+               }
                struct ir_epoch_command c = {
                    .state = d->state,
                    .vertex_state = d->vertex_state,
@@ -1574,7 +1641,100 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                c.state.output_stride = util_bitcount64(c.state.output_mask);
                c.output = ir_scratch_alloc(&scratch,
                   (size_t)output_capacity * c.state.output_stride * 16);
-
+               if (d->program->tes) {
+                  c.tess_evaluation =
+                      c.gs_vertices
+                          ? ir_scratch_alloc(&scratch,
+                                             (size_t)8192 * IR_MAX_SLOTS * 16)
+                          : c.output;
+                  nir_shader *tes = d->program->tes->nir,
+                             *tcs =
+                                 d->program->tcs ? d->program->tcs->nir : NULL;
+                  c.tess_patches = d->input_primitives;
+                  if (d->restart || d->indirect)
+                     c.tess_patch_map = ir_scratch_alloc(
+                         &scratch,
+                         ((size_t)c.tess_patches + 1) * sizeof(unsigned));
+                  c.tess_input = d->tess_input;
+                  c.tess_output =
+                      tcs ? tcs->info.tess.tcs_vertices_out : d->tess_input;
+                  c.tess_constants =
+                      tcs ? util_last_bit(tcs->info.patch_outputs_written) : 0;
+                  c.tess_outputs =
+                      tcs ? poly_tcs_per_vertex_outputs(tcs)
+                          : d->program->vs->nir->info.outputs_written;
+                  c.vs_outputs = d->program->vs->nir->info.outputs_written;
+                  c.tess_stride = poly_tcs_out_stride_el(
+                      c.tess_constants, c.tess_output, c.tess_outputs);
+                  c.tcs_present = tcs != NULL;
+                  c.tcs = tcs ? ir_variant_id(variants, d->program->tcs) : 0;
+                  c.tes = ir_variant_id(variants, d->program->tes);
+                  c.tess_domain =
+                      tes->info.tess._primitive_mode == TESS_PRIMITIVE_TRIANGLES
+                          ? 0
+                      : tes->info.tess._primitive_mode == TESS_PRIMITIVE_QUADS
+                          ? 1
+                          : 2;
+                  c.tess_partition =
+                      tes->info.tess.spacing == TESS_SPACING_FRACTIONAL_ODD
+                          ? POLY_TESS_PARTITIONING_FRACTIONAL_ODD
+                      : tes->info.tess.spacing == TESS_SPACING_FRACTIONAL_EVEN
+                          ? POLY_TESS_PARTITIONING_FRACTIONAL_EVEN
+                          : POLY_TESS_PARTITIONING_INTEGER;
+                  c.tess_points = tes->info.tess.point_mode;
+                  c.tess_ccw = tes->info.tess.ccw;
+                  memcpy(c.tess_outer, d->tess_outer, sizeof(c.tess_outer));
+                  memcpy(c.tess_inner, d->tess_inner, sizeof(c.tess_inner));
+                  c.vs_output = ir_scratch_alloc(
+                      &scratch, (size_t)d->input_vertices * IR_MAX_SLOTS * 16);
+                  c.tess_vs = ir_scratch_alloc(
+                      &scratch, (size_t)d->input_vertices *
+                                    util_bitcount64(c.vs_outputs) * 16);
+                  c.tess_control = ir_scratch_alloc(
+                      &scratch, (size_t)c.tess_patches * c.tess_stride * 4);
+                  c.tess_vertex_offsets =
+                      ir_scratch_alloc(&scratch, ((size_t)c.tess_patches + 1) *
+                                                     sizeof(unsigned));
+                  c.tess_counts =
+                      ir_scratch_alloc(&scratch, (size_t)c.tess_patches * 4);
+                  c.tess_allocs =
+                      ir_scratch_alloc(&scratch, (size_t)c.tess_patches * 4);
+                  c.tess_coords = ir_scratch_alloc(&scratch, (size_t)8192 * 8);
+                  c.tess_indices =
+                      ir_scratch_alloc(&scratch, (size_t)24576 * 4);
+                  if (c.gs_vertices) {
+                     unsigned width = c.tess_points        ? 1
+                                      : c.tess_domain == 2 ? 2
+                                                           : 3;
+                     c.gs_primitives = c.tess_patches * (24576 / width);
+                     c.tess_patch_group = true;
+                     c.continuation = ir_scratch_alloc(
+                         &scratch, sizeof(struct ir_epoch_continuation));
+                     unsigned input_capacity =
+                         c.count / (c.gs_vertices * c.gs_invocations);
+                     c.continuation_chunks =
+                         c.tess_patches *
+                         DIV_ROUND_UP(24576 / width, input_capacity);
+                     c.continuation_first = epoch->continuation_chunks;
+                     epoch->continuation_chunks += c.continuation_chunks;
+                  } else {
+                     c.tess_patch_group = true;
+                     c.continuation = ir_scratch_alloc(
+                         &scratch, sizeof(struct ir_epoch_continuation));
+                     c.continuation_first = epoch->continuation_chunks;
+                     c.continuation_chunks = c.tess_patches;
+                     epoch->continuation_chunks += c.continuation_chunks;
+                  }
+                  if (!c.gs_vertices && c.stream_output) {
+                     c.generated =
+                         ir_scratch_alloc(&scratch, (size_t)c.count * 4);
+                  }
+                  for (unsigned patch = 0;
+                       patch < (c.tess_patch_group ? 1u : c.tess_patches);
+                       patch++)
+                     util_dynarray_append(
+                         &tess_work, ((struct ir_epoch_work){index, patch}));
+               }
                /* A clipped convex triangle gains at most one vertex per plane.
                 * Native points/lines retain one setup record, regardless of clipping.
                 */
@@ -1974,11 +2134,22 @@ ir_submit_execute(struct ir_context *ctx, struct pipe_fence_handle **fence,
                         1, 1, 1, 1, 1, 1, 0, decode_args))
                      IR_SUBMIT_FAIL("indirect decode");
                }
-
+               if (epoch->tess_groups) {
+                  void *patch_args[] = {&frame->device, &frame->scratch,
+                                        &commands, &error};
+                  if (!ir_profile_launch(
+                          frame, frame->module, "ir_tess_patch_assemble",
+                          epoch->command_count, 1, 1, 1, 1, 1, 0, patch_args))
+                     IR_SUBMIT_FAIL("tessellation patch assembly");
+               }
                void *restart_args[] = {&frame->device, &frame->scratch, &commands, &error};
                if (epoch->restart && !ir_profile_launch(frame, frame->module, "ir_restart_kernel",
                      epoch->command_count, 1, 1, 256, 1, 1, 0, restart_args))
                   IR_SUBMIT_FAIL("epoch restart submission");
+               if (epoch->restart && epoch->geometry_groups &&
+                   !ir_profile_launch(frame, frame->module, "ir_geometry_restart",
+                     epoch->command_count, 1, 1, 256, 1, 1, 0, restart_args))
+                  IR_SUBMIT_FAIL("geometry restart assembly");
                void *vs_args[] = {&frame->device, &frame->scratch, &commands, &vertex_work, &error};
                void *gs_args[] = {&frame->device, &frame->scratch, &commands, &geometry_work, &error};
                void *setup_planes = (uint8_t *)frame->device + epoch->planes;
@@ -1986,9 +2157,29 @@ ir_submit_execute(struct ir_context *ctx, struct pipe_fence_handle **fence,
                if (epoch->vertex_groups && !ir_profile_launch(frame, frame->module, "ir_vertex_kernel",
                      epoch->vertex_groups, 1, 1, 256, 1, 1, 0, vs_args))
                   IR_SUBMIT_FAIL("epoch vertex submission");
+               if (!epoch->tess_patch_group &&
+                   !ir_tess_submit_phases(frame, epoch, commands, tess_work, error))
+                  IR_SUBMIT_FAIL("tessellation submission");
                for (unsigned tess_chunk = 0;
                     tess_chunk < MAX2(epoch->continuation_chunks, 1u);
                     tess_chunk++) {
+                  if (epoch->continuation_chunks) {
+                     void *continue_args[] = {&frame->scratch, &commands,
+                                              &tess_chunk};
+                     if (!ir_profile_launch(frame, frame->module,
+                                            "ir_tess_continue",
+                                            epoch->command_count, 1, 1, 1, 1, 1,
+                                            0, continue_args))
+                        IR_SUBMIT_FAIL("tessellation continuation");
+                  }
+                  if (epoch->tess_patch_group &&
+                      !ir_tess_submit_phases(frame, epoch, commands, tess_work, error))
+                     IR_SUBMIT_FAIL("tessellation submission");
+                  if (epoch->geometry_groups &&
+                      !ir_profile_launch(
+                          frame, frame->module, "ir_geometry_kernel",
+                          epoch->geometry_groups, 1, 1, 256, 1, 1, 0, gs_args))
+                     IR_SUBMIT_FAIL("epoch geometry submission");
                   if (epoch->target->stream_output) {
                      void *so_args[] = {&frame->device, &frame->scratch,
                                         &commands, &epoch->command_count};
@@ -3658,7 +3849,11 @@ static void ir_set_tess_state(struct pipe_context *pipe, const float *outer,
    memcpy(ir_context(pipe)->tess_inner, inner, 8);
 }
 
-
+static void
+ir_bind_gs_state(struct pipe_context *pipe, void *state)
+{
+   ir_context(pipe)->gs = state;
+}
 
 /* Worker owns a shader ref. NIR is immutable and ir_nir_emit clones it. Errors
  * are published, not fatal on the worker: unused unsupported shaders may die. */
@@ -4806,7 +5001,15 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
    d->state.needs_quads |= needs_quads;
    d->state.vertex_count = range->count;
    d->state.triangle_count = num_triangles;
-
+   if (ctx->tes) {
+      unsigned width =
+          ctx->tes->nir->info.tess.point_mode ? 1
+          : ctx->tes->nir->info.tess._primitive_mode == TESS_PRIMITIVE_ISOLINES
+              ? 2
+              : 3;
+      d->state.vertex_count = num_triangles * 8192;
+      d->state.triangle_count = num_triangles * (24576 / width);
+   }
    d->state.primitive_kind = info->mode == MESA_PRIM_POINTS ? IR_PRIMITIVE_POINT :
       (info->mode < MESA_PRIM_TRIANGLES || info->mode == MESA_PRIM_LINES_ADJACENCY ||
        info->mode == MESA_PRIM_LINE_STRIP_ADJACENCY) ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
@@ -4816,7 +5019,31 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
           : ctx->tes->nir->info.tess._primitive_mode == TESS_PRIMITIVE_ISOLINES
               ? IR_PRIMITIVE_LINE
               : IR_PRIMITIVE_TRIANGLE;
-
+   if (ctx->gs) {
+      unsigned vertices = ctx->gs->nir->info.gs.vertices_out;
+      unsigned invocations = ctx->gs->nir->info.gs.invocations;
+      if (!vertices || vertices > IR_GS_MAX_VERTICES || !invocations ||
+          invocations > IR_GS_MAX_INVOCATIONS || num_triangles > UINT_MAX / (vertices * invocations))
+         ir_reject("unsupported geometry input draw");
+      unsigned input_primitives = num_triangles;
+      if (ctx->tes) {
+         unsigned width = ctx->tes->nir->info.tess.point_mode ? 1
+                          : ctx->tes->nir->info.tess._primitive_mode ==
+                                  TESS_PRIMITIVE_ISOLINES
+                              ? 2
+                              : 3;
+         if (input_primitives > UINT_MAX / (24576 / width))
+            ir_reject("tessellation geometry primitive capacity overflow");
+         input_primitives *= 24576 / width;
+      }
+      if (input_primitives > UINT_MAX / (vertices * invocations))
+         ir_reject("tessellation geometry output capacity overflow");
+      d->state.vertex_count = input_primitives * vertices * invocations;
+      d->state.triangle_count = d->state.vertex_count;
+      d->state.primitive_kind = ctx->gs->nir->info.gs.output_primitive == MESA_PRIM_POINTS ?
+         IR_PRIMITIVE_POINT : ctx->gs->nir->info.gs.output_primitive == MESA_PRIM_LINE_STRIP ?
+         IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
+   }
    d->state.line_stipple_factor = ctx->rasterizer.line_stipple_enable &&
       ctx->rasterizer.line_stipple_pattern != 0xffff ?
       ctx->rasterizer.line_stipple_factor + 1 : 0;
@@ -5181,6 +5408,17 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    pipe->create_vs_state = ir_create_shader_state;
    pipe->bind_vs_state = ir_bind_vs_state;
    pipe->delete_vs_state = ir_delete_shader_state;
+   pipe->create_tcs_state = ir_create_shader_state;
+   pipe->bind_tcs_state = ir_bind_tcs_state;
+   pipe->delete_tcs_state = ir_delete_shader_state;
+   pipe->create_tes_state = ir_create_shader_state;
+   pipe->bind_tes_state = ir_bind_tes_state;
+   pipe->delete_tes_state = ir_delete_shader_state;
+   pipe->set_patch_vertices = ir_set_patch_vertices;
+   pipe->set_tess_state = ir_set_tess_state;
+   pipe->create_gs_state = ir_create_shader_state;
+   pipe->bind_gs_state = ir_bind_gs_state;
+   pipe->delete_gs_state = ir_delete_shader_state;
    pipe->create_fs_state = ir_create_shader_state;
    pipe->bind_fs_state = ir_bind_fs_state;
    pipe->delete_fs_state = ir_delete_shader_state;
@@ -5382,7 +5620,7 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->constant_buffer_offset_alignment = 4;
    caps->fs_coord_origin_upper_left = true;
    caps->fs_coord_pixel_center_half_integer = true;
-   caps->max_geometry_output_vertices = 0;
+   caps->max_geometry_output_vertices = IR_GS_MAX_VERTICES;
    caps->max_geometry_total_output_components = 1024;
    caps->max_gs_invocations = IR_GS_MAX_INVOCATIONS;
    caps->glsl_feature_level = 450;
@@ -5483,9 +5721,9 @@ instinct_create_screen(struct sw_winsys *winsys)
       scaps->max_inputs = 32;
       scaps->max_outputs = 32;
    }
-   caps->max_shader_patch_varyings = 0;
-   caps->primitive_restart_for_patches = false;
-
+   caps->max_shader_patch_varyings = 30;
+   caps->primitive_restart_for_patches = true;
+   caps->supported_prim_modes |= BITFIELD_BIT(MESA_PRIM_PATCHES);
    caps->supported_prim_modes_with_restart = caps->supported_prim_modes;
 
    pscreen->nir_options[MESA_SHADER_GEOMETRY] = &ir_nir_options;

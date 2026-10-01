@@ -98,6 +98,12 @@ ir_memory_source_h = custom_target(
   command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_memory_source'],
 )
 
+ir_geometry_source_h = custom_target(
+  'ir_geometry_source.h',
+  input : [files_xxd, 'ir_geometry.hip'],
+  output : 'ir_geometry_source.h',
+  command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_geometry_source'],
+)
 
 ir_generic_header_h = custom_target(
   'ir_generic_header.h',
@@ -114,6 +120,12 @@ ir_poly_tess_source_h = custom_target(
            'ir_poly_compat.hip', files_xxd],
   output : ['ir_poly_tess.hip', 'ir_poly_tess_source.h'],
   command : [prog_python, '@INPUT0@', meson.project_source_root(), '@OUTPUT0@', '@OUTPUT1@'],
+)
+ir_tess_source_h = custom_target(
+  'ir_tess_source.h',
+  input : [files_xxd, 'ir_tess.hip'],
+  output : 'ir_tess_source.h',
+  command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', 'ir_tess_source'],
 )
 
 if not cc.has_function('posix_spawn_file_actions_addclosefrom_np',
@@ -146,7 +158,8 @@ libinstinct = static_library(
   ir_texture_source_h,
   ir_vertex_header_h,
   ir_vertex_source_h,
-  ir_poly_tess_source_h[1],
+  ir_geometry_source_h,
+  ir_poly_tess_source_h[1], ir_tess_source_h,
   include_directories : [inc_gallium_aux, inc_gallium, inc_include, inc_src],
   gnu_symbol_visibility : 'hidden',
   c_args : ['-DIR_COMPILER_PATH="' + join_paths(get_option('prefix'), get_option('libexecdir'), 'instinct-compiler') + '"'],
