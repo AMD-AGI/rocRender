@@ -262,6 +262,7 @@ nir_lower_aaline_fs(struct nir_shader *shader, int *varying,
 
    nir_variable *line_width = nir_variable_create(shader, nir_var_shader_in,
                                                   glsl_vec4_type(), "aaline");
+   line_width->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
    if (highest_location == -1 || highest_location < VARYING_SLOT_VAR0) {
      line_width->data.location = VARYING_SLOT_VAR0;
      line_width->data.driver_location = highest_drv_location + 1;
@@ -361,41 +362,24 @@ nir_lower_aapoint_impl(nir_function_impl *impl, lower_aapoint *state,
    /* (1 - d) / (1 - k) */
    nir_def *coverage = nir_fmul(b, tmp, tmp2);
 
-   /* if (k >= distance)
-    *    sel = coverage;
-    * else
-    *    sel = 1.0;
+   /* The inner disk has full coverage; attenuate only the outer ring.
+    * Match the TGSI path's distance <= k ? 1.0 : coverage.
     */
    nir_def *sel;
 
    switch (bool_type) {
    case nir_type_bool1:
-      sel = nir_bcsel(b, nir_fge(b, k, dist), coverage, chan_val_one);
+      sel = nir_bcsel(b, nir_fge(b, k, dist), chan_val_one, coverage);
       break;
    case nir_type_bool32:
-      sel = nir_b32csel(b, nir_fge32(b, k, dist), coverage, chan_val_one);
+      sel = nir_b32csel(b, nir_fge32(b, k, dist), chan_val_one, coverage);
       break;
    case nir_type_float32: {
-      /* On this path, don't assume that any "fancy" instructions are
-       * supported, but also try to emit something decent.
-       *
-       *    sel = (k >= distance) ? coverage : 1.0;
-       *    sel = (k >= distance) * coverage : (1 - (k >= distance)) * 1.0
-       *    sel = (k >= distance) * coverage : (1 - (k >= distance))
-       *
-       * Since (k >= distance) * coverage is zero when (1 - (k >= distance))
-       * is not zero,
-       *
-       *    sel = (k >= distance) * coverage + (1 - (k >= distance))
-       *
-       * If we assume that coverage == fsat(coverage), this could be further
-       * optimized to fsat(coverage + (1 - (k >= distance))), but I don't feel
-       * like verifying that right now.
-       */
+      /* Float predicates are 0.0 or 1.0: c + (1-c)*coverage. */
       nir_def *cmp_result = nir_sge(b, k, dist);
-      sel = nir_fadd(b,
-                     nir_fmul(b, coverage, cmp_result),
-                     nir_fadd(b, chan_val_one, nir_fneg(b, cmp_result)));
+      sel = nir_fadd(b, cmp_result,
+                     nir_fmul(b, coverage,
+                              nir_fadd(b, chan_val_one, nir_fneg(b, cmp_result))));
       break;
    }
    default:
