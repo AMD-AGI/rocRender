@@ -2520,12 +2520,18 @@ ir_zs_clear_mask(enum pipe_format format, unsigned buffers,
    return mask;
 }
 
+static bool ir_check_render_condition(struct pipe_context *pipe);
+
+static bool ir_check_render_condition(struct pipe_context *pipe);
+
 static void
 ir_clear_render_target(struct pipe_context *pipe, struct pipe_surface *surf,
                        const union pipe_color_union *color,
                        unsigned dstx, unsigned dsty,
                        unsigned width, unsigned height, bool render_condition)
 {
+   if (render_condition && !ir_check_render_condition(pipe))
+      return;
 
    union util_color packed;
    struct pipe_box box = {
@@ -2547,6 +2553,8 @@ ir_clear_depth_stencil(struct pipe_context *pipe, struct pipe_surface *surf,
                        unsigned dstx, unsigned dsty,
                        unsigned width, unsigned height, bool render_condition)
 {
+   if (render_condition && !ir_check_render_condition(pipe))
+      return;
 
    uint64_t value = util_pack64_z_stencil(surf->format, depth, stencil);
    uint64_t mask = ir_zs_clear_mask(surf->format, clear_flags, 0xff);
@@ -2567,6 +2575,8 @@ ir_clear(struct pipe_context *pipe, unsigned buffers, uint32_t color_mask,
          uint8_t stencil_mask, const struct pipe_scissor_state *scissor,
          const union pipe_color_union *color, double depth, unsigned stencil)
 {
+   if (!ir_check_render_condition(pipe))
+      return;
 
    struct ir_context *ctx = ir_context(pipe);
    unsigned minx = scissor ? scissor->minx : 0;
@@ -3109,6 +3119,8 @@ ir_blit_stencil(struct pipe_context *pipe, const struct pipe_blit_info *info)
 static void
 ir_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
+   if (info->render_condition_enable && !ir_check_render_condition(pipe))
+      return;
    if (ir_context_device_lost(ir_context(pipe)))
       return;
 
@@ -3260,6 +3272,81 @@ struct ir_so_target {
 
 
 
+static struct pipe_stream_output_target *
+ir_create_so_target(struct pipe_context *pipe, struct pipe_resource *buffer,
+                     unsigned offset, unsigned size)
+{
+   if (ir_context_device_lost(ir_context(pipe)) ||
+       offset > buffer->width0 || size > buffer->width0 - offset)
+      return NULL;
+   struct ir_so_target *target = CALLOC_STRUCT(ir_so_target);
+   if (!target)
+      return NULL;
+   pipe_reference_init(&target->base.reference, 1);
+   target->base.context = pipe;
+   target->base.buffer_offset = offset;
+   target->base.buffer_size = size;
+   pipe_resource_reference(&target->base.buffer, buffer);
+   target->offset = pipe_buffer_create(pipe->screen, 0, PIPE_USAGE_DEFAULT,
+                                       sizeof(uint64_t));
+   if (!target->offset) {
+      pipe_resource_reference(&target->base.buffer, NULL);
+      FREE(target);
+      return NULL;
+   }
+   uint64_t zero = 0;
+   if (!ir_hip_copy_h2d(ir_device(pipe), ir_resource(target->offset)->device,
+                        &zero, sizeof(zero))) {
+      if (!ir_context_device_lost(ir_context(pipe)))
+         ir_reject("stream output offset initialization");
+      pipe_resource_reference(&target->base.buffer, NULL);
+      pipe_resource_reference(&target->offset, NULL);
+      FREE(target);
+      return NULL;
+   }
+   return &target->base;
+}
+
+static void
+ir_so_target_destroy(struct pipe_context *pipe, struct pipe_stream_output_target *base)
+{
+   struct ir_so_target *target = (struct ir_so_target *)base;
+   pipe_resource_reference(&target->base.buffer, NULL);
+   pipe_resource_reference(&target->offset, NULL);
+   FREE(target);
+}
+
+static void
+ir_set_so_targets(struct pipe_context *pipe, unsigned count,
+                   struct pipe_stream_output_target **targets,
+                   const unsigned *offsets, enum mesa_prim output_prim)
+{
+   struct ir_context *ctx = ir_context(pipe);
+   struct ir_screen *screen = ir_screen(pipe->screen);
+   simple_mtx_lock(screen->submit_mutex);
+   if (ir_context_device_lost(ctx)) goto device_lost_locked;
+   for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; i++) {
+      struct pipe_stream_output_target *base = i < count ? targets[i] : NULL;
+      if (base && offsets[i] != UINT_MAX) {
+         struct ir_so_target *target = (struct ir_so_target *)base;
+         ir_submit_users(screen, target->offset, NULL);
+         uint64_t offset = offsets[i];
+         if (offset > base->buffer_size ||
+             !ir_hip_copy_h2d(screen->hip, ir_resource(target->offset)->device,
+                               &offset, sizeof(offset)))
+            {
+               if (ir_context_device_lost(ctx)) goto device_lost_locked;
+               ir_reject("stream output offset reset");
+            }
+      }
+      pipe_so_target_reference(&ctx->so_targets[i], base);
+   }
+   ctx->num_so_targets = count;
+   ctx->so_output_prim = output_prim;
+device_lost_locked:
+   simple_mtx_unlock(screen->submit_mutex);
+}
+
 static uint32_t
 ir_so_target_offset(struct pipe_stream_output_target *base)
 {
@@ -3369,6 +3456,338 @@ struct ir_query {
 
 
 
+
+static bool
+ir_query_occlusion(unsigned type)
+{
+   return type == PIPE_QUERY_OCCLUSION_COUNTER ||
+          type == PIPE_QUERY_OCCLUSION_PREDICATE ||
+          type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE;
+}
+
+static bool
+ir_query_counter(unsigned type)
+{
+   return ir_query_occlusion(type) || type == PIPE_QUERY_PRIMITIVES_GENERATED ||
+          type == PIPE_QUERY_PRIMITIVES_EMITTED ||
+          type == PIPE_QUERY_SO_OVERFLOW_PREDICATE ||
+          type == PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE;
+}
+
+static unsigned
+ir_query_counter_offset(unsigned type, unsigned index)
+{
+   unsigned counter = type == PIPE_QUERY_PRIMITIVES_GENERATED ? IR_QUERY_GENERATED + index :
+      type == PIPE_QUERY_PRIMITIVES_EMITTED ? IR_QUERY_WRITTEN + index :
+      type == PIPE_QUERY_SO_OVERFLOW_PREDICATE ? IR_QUERY_OVERFLOW + index :
+      type == PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE ? IR_QUERY_OVERFLOW_ANY : 0;
+   return counter * sizeof(uint64_t);
+}
+
+static void
+ir_query_reset(struct ir_query *q)
+{
+   struct ir_hip_event *last = q->end ? q->end : q->start;
+   if (last && !ir_hip_event_wait(last, OS_TIMEOUT_INFINITE) && !ir_hip_event_device_reset(last))
+      ir_reject("query completion");
+   ir_hip_event_destroy(q->start);
+   ir_hip_event_destroy(q->end);
+   q->start = q->end = NULL;
+   q->timestamp_ready = false;
+}
+
+static struct pipe_query *
+ir_create_query(struct pipe_context *pipe, unsigned type, unsigned index)
+{
+   if ((type == PIPE_QUERY_TIMESTAMP &&
+        !ir_hip_timestamp_supported(ir_device(pipe))) ||
+       (index && (index >= IR_GS_MAX_STREAMS ||
+                  (type != PIPE_QUERY_PRIMITIVES_GENERATED && type != PIPE_QUERY_PRIMITIVES_EMITTED &&
+                   type != PIPE_QUERY_SO_OVERFLOW_PREDICATE))) || (!ir_query_occlusion(type) && type != PIPE_QUERY_TIME_ELAPSED &&
+                 type != PIPE_QUERY_TIMESTAMP && type != PIPE_QUERY_GPU_FINISHED &&
+                 type != PIPE_QUERY_TIMESTAMP_DISJOINT &&
+                 type != PIPE_QUERY_PRIMITIVES_GENERATED &&
+                 type != PIPE_QUERY_PRIMITIVES_EMITTED &&
+                 type != PIPE_QUERY_SO_OVERFLOW_PREDICATE &&
+                 type != PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE))
+      return NULL;
+   struct ir_query *q = CALLOC_STRUCT(ir_query);
+   if (!q)
+      return NULL;
+   q->type = type;
+   q->index = index;
+   if (ir_query_counter(type) || type == PIPE_QUERY_TIMESTAMP) {
+      q->samples = type == PIPE_QUERY_TIMESTAMP ?
+         ir_hip_timestamp_alloc(ir_device(pipe)) :
+         ir_hip_alloc_pinned(ir_device(pipe), 2 * sizeof(uint64_t));
+      if (!q->samples) {
+         FREE(q);
+         return NULL;
+      }
+   }
+   return (struct pipe_query *)q;
+}
+
+static void
+ir_destroy_query(struct pipe_context *pipe, struct pipe_query *query)
+{
+   struct ir_query *q = (struct ir_query *)query;
+   if (ir_context(pipe)->render_cond_query == query)
+      ir_context(pipe)->render_cond_query = NULL;
+   if (q->active && ir_query_counter(q->type)) {
+      if (ir_query_occlusion(q->type))
+         ir_context(pipe)->active_occlusion--;
+      else
+         ir_context(pipe)->active_primitive_queries--;
+   }
+   ir_query_reset(q);
+   ir_hip_free_pinned(ir_device(pipe), q->samples);
+   FREE(q);
+}
+
+static bool
+ir_begin_query(struct pipe_context *pipe, struct pipe_query *query)
+{
+   struct ir_query *q = (struct ir_query *)query;
+   struct ir_context *ctx = ir_context(pipe);
+   struct ir_screen *screen = ir_screen(pipe->screen);
+   bool activated = false;
+   ir_query_reset(q);
+#define IR_QUERY_FAIL(message) do { \
+   if (ir_context_device_lost(ctx)) goto device_lost; \
+   ir_reject(message); \
+} while (0)
+   simple_mtx_lock(screen->submit_mutex);
+   ir_submit(ctx, NULL);
+   if (ir_context_device_lost(ctx)) goto device_lost;
+   if (ir_query_counter(q->type)) {
+      if (!ctx->occlusion) {
+         ctx->occlusion = pipe_buffer_create(pipe->screen, 0, PIPE_USAGE_DEFAULT,
+                                             IR_QUERY_COUNTERS * sizeof(uint64_t));
+         uint64_t zero[IR_QUERY_COUNTERS] = {0};
+         if (!ctx->occlusion || !ir_hip_copy_h2d(screen->hip,
+               ir_resource(ctx->occlusion)->device, zero, sizeof(zero)))
+            IR_QUERY_FAIL("query counter allocation");
+      }
+      if (!ir_hip_copy_d2h_async(screen->hip, q->samples,
+            (uint8_t *)ir_resource(ctx->occlusion)->device +
+               ir_query_counter_offset(q->type, q->index), sizeof(uint64_t)))
+         IR_QUERY_FAIL("query start snapshot");
+      if (ir_query_occlusion(q->type))
+         ctx->active_occlusion++;
+      else
+         ctx->active_primitive_queries++;
+      activated = true;
+   }
+   q->active = true;
+   q->start = q->type == PIPE_QUERY_TIME_ELAPSED ?
+      ir_hip_event_record_timed(screen->hip) : ir_hip_event_record(screen->hip);
+   if (!q->start)
+      IR_QUERY_FAIL("query start event");
+   q->active = true;
+   simple_mtx_unlock(screen->submit_mutex);
+   return true;
+device_lost:
+   if (activated) {
+      if (ir_query_occlusion(q->type))
+         ctx->active_occlusion--;
+      else
+         ctx->active_primitive_queries--;
+   }
+   q->active = false;
+   simple_mtx_unlock(screen->submit_mutex);
+#undef IR_QUERY_FAIL
+   return false;
+}
+
+static bool
+ir_end_query(struct pipe_context *pipe, struct pipe_query *query)
+{
+   struct ir_query *q = (struct ir_query *)query;
+   struct ir_context *ctx = ir_context(pipe);
+   struct ir_screen *screen = ir_screen(pipe->screen);
+   if (q->type == PIPE_QUERY_GPU_FINISHED || q->type == PIPE_QUERY_TIMESTAMP)
+      ir_query_reset(q);
+#define IR_QUERY_FAIL(message) do { \
+   if (ir_context_device_lost(ctx)) goto device_lost; \
+   ir_reject(message); \
+} while (0)
+   simple_mtx_lock(screen->submit_mutex);
+   ir_submit(ctx, NULL);
+   if (ir_context_device_lost(ctx)) goto device_lost;
+   if (ir_query_counter(q->type)) {
+      if (!ir_hip_copy_d2h_async(screen->hip, q->samples + 1,
+            (uint8_t *)ir_resource(ctx->occlusion)->device +
+               ir_query_counter_offset(q->type, q->index), sizeof(uint64_t)))
+         IR_QUERY_FAIL("query end snapshot");
+      if (ir_query_occlusion(q->type))
+         ctx->active_occlusion--;
+      else
+         ctx->active_primitive_queries--;
+      q->active = false;
+   }
+   if (q->type == PIPE_QUERY_TIMESTAMP &&
+       !ir_hip_timestamp_record(screen->hip, q->samples))
+      IR_QUERY_FAIL("query timestamp snapshot");
+   q->end = q->type == PIPE_QUERY_TIME_ELAPSED ?
+      ir_hip_event_record_timed(screen->hip) : ir_hip_event_record(screen->hip);
+   if (!q->end)
+      IR_QUERY_FAIL("query end event");
+   q->active = false;
+   simple_mtx_unlock(screen->submit_mutex);
+   return true;
+device_lost:
+   if (q->active && ir_query_counter(q->type)) {
+      if (ir_query_occlusion(q->type))
+         ctx->active_occlusion--;
+      else
+         ctx->active_primitive_queries--;
+   }
+   q->active = false;
+   simple_mtx_unlock(screen->submit_mutex);
+#undef IR_QUERY_FAIL
+   return false;
+}
+
+static bool
+ir_get_query_result(struct pipe_context *pipe, struct pipe_query *query,
+                     bool wait, union pipe_query_result *result)
+{
+   struct ir_query *q = (struct ir_query *)query;
+   if (ir_context_device_lost(ir_context(pipe)))
+      return false;
+   if (!q->end || !(wait ? ir_hip_event_wait(q->end, OS_TIMEOUT_INFINITE) :
+                          ir_hip_event_ready(q->end)))
+      return false;
+   struct ir_screen *screen = ir_screen(pipe->screen);
+   simple_mtx_lock(screen->submit_mutex);
+   ir_check_completed(screen);
+   simple_mtx_unlock(screen->submit_mutex);
+   if (ir_context_device_lost(ir_context(pipe)))
+      return false;
+   memset(result, 0, sizeof(*result));
+   if (ir_query_counter(q->type)) {
+      uint64_t samples = q->samples[1] - q->samples[0];
+      if (q->type == PIPE_QUERY_OCCLUSION_COUNTER ||
+          q->type == PIPE_QUERY_PRIMITIVES_GENERATED ||
+          q->type == PIPE_QUERY_PRIMITIVES_EMITTED)
+         result->u64 = samples;
+      else
+         result->b = samples != 0;
+   } else if (q->type == PIPE_QUERY_TIME_ELAPSED) {
+      if (!ir_hip_event_elapsed(q->start, q->end, &result->u64)) {
+         if (ir_context_device_lost(ir_context(pipe))) return false;
+         ir_reject("query elapsed time");
+      }
+   } else if (q->type == PIPE_QUERY_TIMESTAMP) {
+      /* Convert and retain the completed GPU counter in the screen's units. */
+      if (!q->timestamp_ready) {
+         if (!ir_hip_timestamp_result(screen->hip, *q->samples, &q->timestamp))
+            ir_reject("query timestamp conversion");
+         q->timestamp_ready = true;
+      }
+      result->u64 = q->timestamp;
+   } else if (q->type == PIPE_QUERY_TIMESTAMP_DISJOINT) {
+      result->timestamp_disjoint.frequency = 1000000000;
+      result->timestamp_disjoint.disjoint = false;
+   } else if (q->type == PIPE_QUERY_GPU_FINISHED) {
+      result->b = true;
+   }
+   return true;
+}
+
+static void
+ir_get_query_result_resource(struct pipe_context *pipe, struct pipe_query *query,
+                             enum pipe_query_flags flags,
+                             enum pipe_query_value_type result_type, int index,
+                             struct pipe_resource *resource, unsigned offset)
+{
+   struct ir_context *ctx = ir_context(pipe);
+   if (ir_context_device_lost(ctx)) return;
+   if ((result_type != PIPE_QUERY_TYPE_I32 && result_type != PIPE_QUERY_TYPE_U32 &&
+        result_type != PIPE_QUERY_TYPE_I64 && result_type != PIPE_QUERY_TYPE_U64))
+      ir_reject("query result resource type");
+   unsigned bytes = result_type == PIPE_QUERY_TYPE_I64 ||
+                    result_type == PIPE_QUERY_TYPE_U64 ? 8 : 4;
+   if (!resource || resource->target != PIPE_BUFFER || offset > resource->width0 ||
+       bytes > resource->width0 - offset || index < -1 || index > 0)
+      ir_reject("query result resource bounds or index");
+   struct ir_screen *screen = ir_screen(pipe->screen);
+   if (ir_hip_device_reset(screen->hip))
+      return;
+   union pipe_query_result result;
+   bool ready = ir_get_query_result(pipe, query, flags & PIPE_QUERY_WAIT, &result);
+   if (index != -1 && !ready)
+      return;
+   struct ir_query *q = (struct ir_query *)query;
+   uint64_t value = index == -1 ? ready :
+      (q->type == PIPE_QUERY_OCCLUSION_PREDICATE ||
+       q->type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE ||
+       q->type == PIPE_QUERY_SO_OVERFLOW_PREDICATE ||
+       q->type == PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE ||
+       q->type == PIPE_QUERY_GPU_FINISHED) ? result.b : result.u64;
+   uint64_t packed = value;
+   if (result_type == PIPE_QUERY_TYPE_I32)
+      packed = MIN2(value, INT32_MAX);
+   else if (result_type == PIPE_QUERY_TYPE_U32)
+      packed = MIN2(value, UINT32_MAX);
+
+   /* One typed element avoids signed pipe_box offsets and captures all bytes
+    * together. The resource reference retains storage until GPU completion.
+    */
+   simple_mtx_lock(screen->submit_mutex);
+   ir_submit_users(screen, resource, NULL);
+   if (ir_hip_device_reset(screen->hip)) {
+      simple_mtx_unlock(screen->submit_mutex);
+      return;
+   }
+   struct ir_frame *frame = ir_recording_frame(ir_context(pipe));
+   struct ir_hip_clear_cmd *cmd =
+      util_dynarray_grow(&frame->clears, struct ir_hip_clear_cmd, 1);
+   if (!cmd)
+      ir_reject("query result record allocation");
+   *cmd = (struct ir_hip_clear_cmd) {
+      .dst = (uint8_t *)ir_resource(resource)->device + (uint64_t)offset,
+      .row_stride = bytes, .layer_stride = bytes,
+      .width = 1, .height = 1, .depth = 1,
+      .element_bytes = bytes, .sample_count = 1,
+   };
+   memcpy(cmd->value, &packed, bytes);
+   memset(cmd->mask, 0xff, bytes);
+   ir_frame_reference(frame, resource);
+   simple_mtx_unlock(screen->submit_mutex);
+}
+
+static void
+ir_render_condition(struct pipe_context *pipe, struct pipe_query *query,
+                     bool condition, enum pipe_render_cond_flag mode)
+{
+   struct ir_context *ctx = ir_context(pipe);
+   ctx->render_cond_query = query;
+   ctx->render_cond_condition = condition;
+   ctx->render_cond_mode = mode;
+}
+
+static bool
+ir_check_render_condition(struct pipe_context *pipe)
+{
+   struct ir_context *ctx = ir_context(pipe);
+   if (!ctx->render_cond_query)
+      return true;
+   bool wait = ctx->render_cond_mode == PIPE_RENDER_COND_WAIT ||
+               ctx->render_cond_mode == PIPE_RENDER_COND_BY_REGION_WAIT;
+   union pipe_query_result result;
+   /* NO_WAIT is allowed to draw when the predicate is not yet available.
+    * WAIT resolves on the CPU before recording: no queued draw retains a
+    * pointer to the query and deleting/reusing it cannot change recorded work.
+    * BY_REGION conservatively uses the whole-query predicate.
+    */
+   if (!ir_get_query_result(pipe, ctx->render_cond_query, wait, &result))
+      return true;
+   struct ir_query *q = (struct ir_query *)ctx->render_cond_query;
+   bool nonzero = q->type == PIPE_QUERY_OCCLUSION_COUNTER ? result.u64 != 0 : result.b;
+   return nonzero != ctx->render_cond_condition;
+}
 
 static void
 ir_set_active_query_state(struct pipe_context *pipe, bool enable)
@@ -5253,6 +5672,10 @@ ir_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             const struct pipe_draw_start_count_bias *draws,
             unsigned num_draws)
 {
+   if (ir_context_device_lost(ir_context(pipe)) || !ir_check_render_condition(pipe))
+      return;
+   if (ir_context_device_lost(ir_context(pipe)) || !ir_check_render_condition(pipe))
+      return;
    struct ir_context *ctx = ir_context(pipe);
 
    struct ir_program *program;
@@ -5497,6 +5920,30 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    pipe->blit = ir_blit;
    pipe->set_active_query_state = ir_set_active_query_state;
 
+   pipe->create_stream_output_target = ir_create_so_target;
+   pipe->stream_output_target_destroy = ir_so_target_destroy;
+   pipe->set_stream_output_targets = ir_set_so_targets;
+   pipe->stream_output_target_offset = ir_so_target_offset;
+   pipe->create_query = ir_create_query;
+   pipe->destroy_query = ir_destroy_query;
+   pipe->begin_query = ir_begin_query;
+   pipe->end_query = ir_end_query;
+   pipe->get_query_result = ir_get_query_result;
+   pipe->get_query_result_resource = ir_get_query_result_resource;
+   pipe->render_condition = ir_render_condition;
+
+   pipe->create_stream_output_target = ir_create_so_target;
+   pipe->stream_output_target_destroy = ir_so_target_destroy;
+   pipe->set_stream_output_targets = ir_set_so_targets;
+   pipe->stream_output_target_offset = ir_so_target_offset;
+   pipe->create_query = ir_create_query;
+   pipe->destroy_query = ir_destroy_query;
+   pipe->begin_query = ir_begin_query;
+   pipe->end_query = ir_end_query;
+   pipe->get_query_result = ir_get_query_result;
+   pipe->get_query_result_resource = ir_get_query_result_resource;
+   pipe->render_condition = ir_render_condition;
+
    pipe->set_framebuffer_state = ir_set_framebuffer_state;
    pipe->set_viewport_states = ir_set_viewport_states;
    pipe->set_scissor_states = ir_set_scissor_states;
@@ -5685,6 +6132,22 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->memobj = ir_hip_memory_supported(screen->hip);
    caps->linear_image_pitch_alignment = 64;
    caps->linear_image_base_address_alignment = 64;
+   caps->occlusion_query = true;
+   caps->conditional_render = true;
+   caps->conditional_render_inverted = true;
+   caps->query_time_elapsed = true;
+   caps->query_buffer_object = true;
+   caps->query_so_overflow = true;
+   caps->stream_output_pause_resume = true;
+   caps->stream_output_interleave_buffers = true;
+   caps->occlusion_query = true;
+   caps->conditional_render = true;
+   caps->conditional_render_inverted = true;
+   caps->query_time_elapsed = true;
+   caps->query_buffer_object = true;
+   caps->query_so_overflow = true;
+   caps->stream_output_pause_resume = true;
+   caps->stream_output_interleave_buffers = true;
    caps->user_vertex_buffers = false;
    caps->clear_scissored = true;
    caps->clear_masked = true;
