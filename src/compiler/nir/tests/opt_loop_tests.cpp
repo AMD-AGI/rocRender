@@ -22,6 +22,7 @@
  */
 
 #include "nir_test.h"
+#include "nir_control_flow.h"
 
 class nir_opt_loop_test : public nir_test {
 protected:
@@ -766,4 +767,29 @@ TEST_F(nir_opt_loop_test, opt_loop_peel_initial_break_deref)
           block b9:
       }
    )"));
+}
+
+TEST_F(nir_opt_loop_test, clone_continue_construct)
+{
+   nir_variable *counter = nir_local_variable_create(b->impl, glsl_int_type(), "counter");
+   nir_store_var(b, counter, nir_imm_int(b, 0), 1);
+   nir_loop *loop = nir_push_loop(b);
+   nir_loop_add_continue_construct(loop);
+   nir_def *value = nir_load_var(b, counter);
+   nir_if *done = nir_push_if(b, nir_ige(b, value, nir_imm_int(b, 5)));
+   nir_jump(b, nir_jump_break);
+   nir_pop_if(b, done);
+   nir_if *skip = nir_push_if(b, nir_ieq(b, nir_iand(b, value, nir_imm_int(b, 1)), nir_imm_int(b, 0)));
+   nir_jump(b, nir_jump_continue);
+   nir_pop_if(b, skip);
+   nir_push_continue(b, loop);
+   nir_store_var(b, counter, nir_iadd(b, nir_load_var(b, counter), nir_imm_int(b, 1)), 1);
+   nir_pop_loop(b, loop);
+   nir_validate_shader(b->shader, "before continue clone");
+   nir_shader *clone = nir_shader_clone(NULL, b->shader);
+   ASSERT_NE(clone, nullptr);
+   nir_validate_shader(clone, "after continue clone");
+   EXPECT_TRUE(nir_lower_continue_constructs(clone));
+   nir_validate_shader(clone, "after continue lowering");
+   ralloc_free(clone);
 }
