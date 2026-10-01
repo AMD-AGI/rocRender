@@ -59,7 +59,18 @@ tcs_out_addr(nir_builder *b, nir_intrinsic_instr *intr, nir_def *vertex_id)
 static nir_def *
 lower_tes_load(nir_builder *b, nir_intrinsic_instr *intr)
 {
-   gl_varying_slot location = nir_intrinsic_io_semantics(intr).location;
+   gl_varying_slot location;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_tess_level_inner:
+      location = VARYING_SLOT_TESS_LEVEL_INNER;
+      break;
+   case nir_intrinsic_load_tess_level_outer:
+      location = VARYING_SLOT_TESS_LEVEL_OUTER;
+      break;
+   default:
+      location = nir_intrinsic_io_semantics(intr).location;
+      break;
+   }
    nir_src *offset_src = nir_get_io_offset_src(intr);
 
    nir_def *vertex = nir_imm_int(b, 0);
