@@ -6672,6 +6672,7 @@ static const nir_shader_compiler_options ir_nir_options = {
    .lower_flrp64 = true,
    .lower_fmod = true,
    .lower_ffract = true,
+   .lower_scmp = true,
    .lower_pack_unorm_2x16 = true,
    .lower_pack_unorm_4x8 = true,
    .lower_pack_snorm_2x16 = true,

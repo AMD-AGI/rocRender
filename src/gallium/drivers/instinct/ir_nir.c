@@ -2117,6 +2117,7 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
    options.lower_insert_byte = options.lower_insert_word = true;
    options.lower_flrp32 = options.lower_flrp64 = true;
    options.lower_fmod = options.lower_ffract = true;
+   options.lower_scmp = true;
    options.lower_pack_unorm_2x16 = options.lower_pack_unorm_4x8 = true;
    options.lower_pack_snorm_2x16 = options.lower_pack_snorm_4x8 = true;
    options.lower_unpack_unorm_2x16 = options.lower_unpack_unorm_4x8 = true;
