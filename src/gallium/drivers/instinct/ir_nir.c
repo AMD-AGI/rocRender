@@ -2328,7 +2328,8 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
         * into the fetch kernel or TES output stores into the domain kernel.
         * Keep the shared module and dispatch, with a call boundary per shader.
         */
-       (e.nir->info.stage == MESA_SHADER_VERTEX)
+       (e.nir->info.stage == MESA_SHADER_VERTEX ||
+        e.nir->info.stage == MESA_SHADER_TESS_EVAL)
            ? "__attribute__((noinline)) " : "",
        name,
        e.nir->info.stage == MESA_SHADER_COMPUTE

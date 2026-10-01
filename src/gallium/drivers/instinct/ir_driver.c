@@ -904,7 +904,6 @@ ir_flush_frontbuffer(struct pipe_screen *pscreen, struct pipe_context *pipe,
    simple_mtx_unlock(screen->submit_mutex);
 }
 
-
 static void ir_compile_destroy(struct ir_screen *screen);
 
 static void
@@ -1066,13 +1065,6 @@ struct ir_epoch {
    struct ir_bins bins;
 };
 
-
-
-/* Kernel arguments copied by capture must match exactly. Device arena contents
- * (uniforms, vertices and immutable commands) are freshly uploaded on each run.
- */
-
-
 static void
 ir_frame_graph_discard(struct ir_frame *frame)
 {
@@ -1081,6 +1073,9 @@ ir_frame_graph_discard(struct ir_frame *frame)
    frame->graph_seen = false;
 }
 
+/* Kernel arguments copied by capture must match exactly. Device arena contents
+ * (uniforms, vertices and immutable commands) are freshly uploaded on each run.
+ */
 static void
 ir_frame_graph_key(struct ir_frame *frame, struct util_dynarray *epochs,
                    unsigned char key[BLAKE3_OUT_LEN])
@@ -1149,8 +1144,6 @@ ir_variant_id(struct util_dynarray *variants, struct ir_shader *shader)
    }
    ir_reject("missing frame variant");
 }
-
-static void ir_shader_emit(struct ir_shader *shader, const char *name, const char *label, const char *reject);
 
 static char *
 ir_module_source(struct ir_screen *screen, struct util_dynarray *variants,
@@ -1338,36 +1331,6 @@ ir_module_source(struct ir_screen *screen, struct util_dynarray *variants,
    return source.data;
 }
 
-
-
-
-
-/* Cache holds one module reference, each frame another. A frame drops its
- * reference only after completion and graph destruction, even on eviction. */
-
-
-static void ir_shader_release(struct ir_shader *shader);
-
-struct ir_prewarm_job {
-   struct ir_screen *screen;
-   struct ir_shader *shaders[3];
-};
-
-/* Canonical aggregate identity is shared by prewarm, demand and batch
- * screening. Screening never admits a compile job or touches module ownership.
- */
-
-
-
-
-
-
-/* Enqueue only immutable shader references, never the mutable context. The
- * single emission worker processes creation before subsequent bind prewarm. */
-
-
-
-
 static void
 ir_module_job_execute(void *data, void *gdata, int index)
 {
@@ -1389,6 +1352,8 @@ ir_module_job_destroy(struct ir_module_job *job)
    free(job);
 }
 
+/* Cache holds one module reference, each frame another. A frame drops its
+ * reference only after completion and graph destruction, even on eviction. */
 static struct ir_hip_module *
 ir_module_get(struct ir_screen *screen, struct util_dynarray *variants,
               const unsigned char key[BLAKE3_OUT_LEN], bool wait)
@@ -1520,6 +1485,16 @@ ir_module_get(struct ir_screen *screen, struct util_dynarray *variants,
    return module;
 }
 
+static void ir_shader_release(struct ir_shader *shader);
+
+struct ir_prewarm_job {
+   struct ir_screen *screen;
+   struct ir_shader *shaders[3];
+};
+
+/* Canonical aggregate identity is shared by prewarm, demand and batch
+ * screening. Screening never admits a compile job or touches module ownership.
+ */
 static void
 ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN])
 {
@@ -1575,6 +1550,8 @@ ir_prewarm_cleanup(void *data, void *gdata, int index)
    free(job);
 }
 
+/* Enqueue only immutable shader references, never the mutable context. The
+ * single emission worker processes creation before subsequent bind prewarm. */
 static void
 ir_prewarm(struct ir_context *ctx, bool compute)
 {
@@ -2676,18 +2653,6 @@ ir_submit(struct ir_context *ctx, struct pipe_fence_handle **fence)
  * immutable mesh/texture reads are allowed; imported aliases use resource_alias.
  * No frame waits for a batch window; only work already recorded is eligible.
  */
-
-
-/* Resource references added while recording vertex/UBO/sampler inputs are
- * reads. All other references (clear targets, attachments, query counters) are
- * writes. Preserve duplicates: a sampled resource may also be an attachment.
- */
-
-
-
-
-
-
 static bool
 ir_batch_eligible(struct ir_context *ctx, struct ir_bins *shape)
 {
@@ -2744,6 +2709,10 @@ ir_batch_eligible(struct ir_context *ctx, struct ir_bins *shape)
    return true;
 }
 
+/* Resource references added while recording vertex/UBO/sampler inputs are
+ * reads. All other references (clear targets, attachments, query counters) are
+ * writes. Preserve duplicates: a sampled resource may also be an attachment.
+ */
 static bool
 ir_batch_reference_reads(struct ir_frame *frame, unsigned index)
 {
@@ -3087,6 +3056,7 @@ ir_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pipe,
    return true;
 }
 
+static bool ir_check_render_condition(struct pipe_context *pipe);
 
 static void
 ir_record_clear(struct pipe_context *pipe, struct pipe_resource *pres,
@@ -3152,10 +3122,6 @@ ir_zs_clear_mask(enum pipe_format format, unsigned buffers,
 
    return mask;
 }
-
-static bool ir_check_render_condition(struct pipe_context *pipe);
-
-static bool ir_check_render_condition(struct pipe_context *pipe);
 
 static void
 ir_clear_render_target(struct pipe_context *pipe, struct pipe_surface *surf,
@@ -3752,9 +3718,9 @@ ir_blit_stencil(struct pipe_context *pipe, const struct pipe_blit_info *info)
 static void
 ir_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
-   if (info->render_condition_enable && !ir_check_render_condition(pipe))
-      return;
    if (ir_context_device_lost(ir_context(pipe)))
+      return;
+   if (info->render_condition_enable && !ir_check_render_condition(pipe))
       return;
 
    struct ir_context *ctx = ir_context(pipe);
@@ -3896,14 +3862,6 @@ struct ir_so_target {
    struct pipe_resource *offset;
    unsigned stride;
 };
-
-
-
-
-
-
-
-
 
 static struct pipe_stream_output_target *
 ir_create_so_target(struct pipe_context *pipe, struct pipe_resource *buffer,
@@ -4062,33 +4020,6 @@ struct ir_query {
    uint64_t *samples;
    struct ir_hip_event *start, *end;
 };
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-/* Query API conversion remains host-side; the captured bounded value is
- * queued to GPU storage. NO_WAIT never overwrites an unavailable result.
- */
-
-
-
-
-
 
 static bool
 ir_query_occlusion(unsigned type)
@@ -4329,6 +4260,9 @@ ir_get_query_result(struct pipe_context *pipe, struct pipe_query *query,
    return true;
 }
 
+/* Query API conversion remains host-side; the captured bounded value is
+ * queued to GPU storage. NO_WAIT never overwrites an unavailable result.
+ */
 static void
 ir_get_query_result_resource(struct pipe_context *pipe, struct pipe_query *query,
                              enum pipe_query_flags flags,
@@ -4924,10 +4858,6 @@ ir_bind_gs_state(struct pipe_context *pipe, void *state)
 
 /* Worker owns a shader ref. NIR is immutable and ir_nir_emit clones it. Errors
  * are published, not fatal on the worker: unused unsupported shaders may die. */
-
-
-
-
 static void
 ir_shader_emit_execute(void *data, void *gdata, int index)
 {
@@ -5088,6 +5018,7 @@ ir_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    if (threads > 1024)
       ir_reject("compute block size");
    ir_shader_emit(ctx->cs, "ir_cs", "CS", "compute shader compilation");
+   ir_prewarm(ctx, true);
    if (ctx->cs->resources.shared_size > 32768)
       ir_reject("compute shared memory limit");
 
@@ -5174,6 +5105,8 @@ ir_get_program(struct ir_context *ctx)
    program = CALLOC_STRUCT(ir_program);
    if (!program)
       ir_reject("program allocation");
+
+   ir_prewarm(ctx, false);
    program->refs = 1;
    ctx->vs->refs++;
    ctx->fs->refs++;
@@ -6357,11 +6290,9 @@ ir_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             const struct pipe_draw_start_count_bias *draws,
             unsigned num_draws)
 {
-   if (ir_context_device_lost(ir_context(pipe)) || !ir_check_render_condition(pipe))
-      return;
-   if (ir_context_device_lost(ir_context(pipe)) || !ir_check_render_condition(pipe))
-      return;
    struct ir_context *ctx = ir_context(pipe);
+   if (ir_context_device_lost(ctx) || !ir_check_render_condition(pipe))
+      return;
 
    struct ir_program *program;
 
@@ -6605,19 +6536,6 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    pipe->resource_copy_region = ir_resource_copy_region;
    pipe->blit = ir_blit;
    pipe->set_active_query_state = ir_set_active_query_state;
-
-   pipe->create_stream_output_target = ir_create_so_target;
-   pipe->stream_output_target_destroy = ir_so_target_destroy;
-   pipe->set_stream_output_targets = ir_set_so_targets;
-   pipe->stream_output_target_offset = ir_so_target_offset;
-   pipe->create_query = ir_create_query;
-   pipe->destroy_query = ir_destroy_query;
-   pipe->begin_query = ir_begin_query;
-   pipe->end_query = ir_end_query;
-   pipe->get_query_result = ir_get_query_result;
-   pipe->get_query_result_resource = ir_get_query_result_resource;
-   pipe->render_condition = ir_render_condition;
-
    pipe->create_stream_output_target = ir_create_so_target;
    pipe->stream_output_target_destroy = ir_so_target_destroy;
    pipe->set_stream_output_targets = ir_set_so_targets;
@@ -6825,11 +6743,19 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps = (struct pipe_caps *)&pscreen->caps;
    caps->cull_distance = true;
    caps->doubles = true;
+   caps->occlusion_query = true;
    caps->framebuffer_no_attachment = true;
+   caps->conditional_render = true;
+   caps->conditional_render_inverted = true;
    caps->device_reset_status_query = true;
    caps->robust_buffer_access_behavior = true;
+   caps->query_time_elapsed = true;
+   caps->query_buffer_object = true;
    /* Both immediate and queued timestamps use the verified GPU steady counter. */
    caps->query_timestamp = ir_hip_timestamp_supported(screen->hip);
+   caps->query_so_overflow = true;
+   caps->stream_output_pause_resume = true;
+   caps->stream_output_interleave_buffers = true;
    caps->max_vertex_streams = IR_GS_MAX_STREAMS;
    caps->max_stream_output_buffers = 4;
    caps->max_stream_output_separate_components = 64;
@@ -6837,22 +6763,6 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->memobj = ir_hip_memory_supported(screen->hip);
    caps->linear_image_pitch_alignment = 64;
    caps->linear_image_base_address_alignment = 64;
-   caps->occlusion_query = true;
-   caps->conditional_render = true;
-   caps->conditional_render_inverted = true;
-   caps->query_time_elapsed = true;
-   caps->query_buffer_object = true;
-   caps->query_so_overflow = true;
-   caps->stream_output_pause_resume = true;
-   caps->stream_output_interleave_buffers = true;
-   caps->occlusion_query = true;
-   caps->conditional_render = true;
-   caps->conditional_render_inverted = true;
-   caps->query_time_elapsed = true;
-   caps->query_buffer_object = true;
-   caps->query_so_overflow = true;
-   caps->stream_output_pause_resume = true;
-   caps->stream_output_interleave_buffers = true;
    caps->user_vertex_buffers = false;
    caps->clear_scissored = true;
    caps->clear_masked = true;
