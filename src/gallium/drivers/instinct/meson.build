@@ -1,4 +1,4 @@
-install_headers('instinct_interop.h', subdir : 'instinct')
+install_headers('instinct_interop.h', 'instinct_batch.h', subdir : 'instinct')
 
 ir_format_source_h = custom_target(
   'ir_format_source.h',
@@ -142,7 +142,7 @@ instinct_compiler = executable(
 
 libinstinct = static_library(
   'instinct',
-  files('ir_driver.c', 'ir_hip.c', 'ir_nir.c'),
+  files('ir_driver.c', 'ir_hip.c', 'ir_nir.c', 'ir_batch.c'),
   ir_format_source_h,
   ir_generic_header_h,
   ir_memory_source_h,

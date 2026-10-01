@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 sym_config = configuration_data()
+sym_config.set('instinct_batch_exports', with_gallium_instinct ? 'instinct_batch_*;' : '')
 
 foreach d : [[with_gallium_r300 or with_gallium_radeonsi or with_gallium_r600, 'radeon_drm_winsys_create'],
              [with_gallium_radeonsi, 'amdgpu_winsys_create'],

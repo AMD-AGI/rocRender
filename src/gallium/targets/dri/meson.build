@@ -12,6 +12,10 @@ gallium_dri_link_depends = []
 gallium_dri_drivers = []
 gallium_dri_link_with = []
 gallium_dri_link_whole = []
+if with_gallium_instinct
+  # The native API has no DRI caller to pull its static archive member in.
+  gallium_dri_ld_args += ['-Wl,-u,instinct_batch_create']
+endif
 
 if with_gallium_va
   gallium_dri_link_with += [libgalliumvlwinsys]
