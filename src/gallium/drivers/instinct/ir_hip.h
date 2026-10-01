@@ -239,14 +239,4 @@ ir_hip_stream_valid(struct ir_hip *hip, void *stream, const void *runtime_id);
 bool
 ir_hip_external_stream(struct ir_hip *hip, void *stream, bool acquire);
 
-bool
-ir_hip_copy2d_h2d(struct ir_hip *hip, void *dst, size_t dst_pitch,
-                  const void *src, size_t src_pitch, size_t width_bytes,
-                  size_t height);
-
-bool
-ir_hip_copy2d_d2h(struct ir_hip *hip, void *dst, size_t dst_pitch,
-                  const void *src, size_t src_pitch, size_t width_bytes,
-                  size_t height);
-
 #endif

@@ -628,7 +628,26 @@ ir_hip_create(void)
    IR_HIP_LOAD(hip->runtime, hip->event_query, "hipEventQuery");
    IR_HIP_LOAD(hip->runtime, hip->event_sync, "hipEventSynchronize");
    IR_HIP_LOAD(hip->runtime, hip->event_destroy, "hipEventDestroy");
+   IR_HIP_LOAD(hip->runtime, hip->stream_wait_event, "hipStreamWaitEvent");
+   hip->stream_device = dlsym(hip->runtime, "hipStreamGetDevice");
    hip->runtime_id = dlsym(hip->runtime, "hipGetDevice");
+   hip->device_uuid = dlsym(hip->runtime, "hipDeviceGetUuid");
+   int (*runtime_version)(int *) = dlsym(hip->runtime, "hipRuntimeGetVersion");
+   if (!runtime_version ||
+       !ir_hip_ok(hip, runtime_version(&hip->runtime_version), "hipRuntimeGetVersion") ||
+       hip->runtime_version <= 0)
+      hip->runtime_version = 0;
+   hip->vm_import = hip->runtime_version > 0 ?
+      dlsym(hip->runtime, "hipMemImportFromShareableHandle") : NULL;
+   hip->vm_export = dlsym(hip->runtime, "hipMemExportToShareableHandle");
+   hip->vm_properties = dlsym(hip->runtime, "hipMemGetAllocationPropertiesFromHandle");
+   hip->vm_granularity = dlsym(hip->runtime, "hipMemGetAllocationGranularity");
+   hip->vm_reserve = dlsym(hip->runtime, "hipMemAddressReserve");
+   hip->vm_address_free = dlsym(hip->runtime, "hipMemAddressFree");
+   hip->vm_map = dlsym(hip->runtime, "hipMemMap");
+   hip->vm_unmap = dlsym(hip->runtime, "hipMemUnmap");
+   hip->vm_access = dlsym(hip->runtime, "hipMemSetAccess");
+   hip->vm_release = dlsym(hip->runtime, "hipMemRelease");
    IR_HIP_LOAD(hip->runtime, get_device, "hipGetDevice");
    IR_HIP_LOAD(hip->runtime, primary_retain, "hipDevicePrimaryCtxRetain");
    IR_HIP_LOAD(hip->runtime, hip->primary_release, "hipDevicePrimaryCtxRelease");
@@ -701,6 +720,15 @@ ir_hip_create(void)
        !ir_hip_ok(hip, stream_create(&hip->stream, IR_HIP_STREAM_NON_BLOCKING),
                   "hipStreamCreateWithFlags"))
       goto fail;
+   struct ir_hip_properties properties = {
+      .type = 1, .handles = 1, .location = {1, hip->device},
+   };
+   if (hip->device_uuid && hip->vm_import && hip->vm_export &&
+       hip->vm_properties && hip->vm_granularity && hip->vm_reserve &&
+       hip->vm_address_free && hip->vm_map && hip->vm_unmap &&
+       hip->vm_access && hip->vm_release &&
+       ir_hip_ok(hip, hip->device_uuid(hip->uuid, hip->device), "hipDeviceGetUuid"))
+      ir_hip_ok(hip, hip->vm_granularity(&hip->vm_grain, &properties, 0), "hipMemGetAllocationGranularity");
    simple_mtx_lock(&ir_hip_registry_mutex);
    hip->registry_next = ir_hip_registry;
    hip->registered = true;
@@ -986,6 +1014,8 @@ ir_hip_alloc(struct ir_hip *hip, size_t bytes)
    return ptr;
 }
 
+static void ir_hip_drain_retired_memory(struct ir_hip *hip);
+
 static void
 ir_hip_retire_allocation(struct ir_hip *hip, void *ptr, bool host)
 {
@@ -1084,6 +1114,25 @@ ir_hip_alloc_pinned(struct ir_hip *hip, size_t bytes)
  */
 
 
+void *
+ir_hip_alloc_coherent(struct ir_hip *hip, size_t bytes, void **device)
+{
+   void *host = NULL;
+   *device = NULL;
+   if (!bytes || !hip->host_device_pointer || !ir_hip_select_device(hip) ||
+       !ir_hip_ok(hip, hip->host_alloc(&host, bytes,
+                                      IR_HIP_HOST_MAPPED | IR_HIP_HOST_COHERENT),
+                  "hipHostMalloc(coherent)"))
+      return NULL;
+   if (!ir_hip_ok(hip, hip->host_device_pointer(device, host, 0),
+                  "hipHostGetDevicePointer(coherent)")) {
+      ir_hip_free_pinned_complete(hip, host);
+      *device = NULL;
+      return NULL;
+   }
+   return host;
+}
+
 void
 ir_hip_free_pinned_complete(struct ir_hip *hip, void *ptr)
 {
@@ -1148,23 +1197,9 @@ ir_hip_copy2d_d2h_async(struct ir_hip *hip, void *dst, size_t dst_pitch,
                         height, IR_HIP_MEMCPY_D2H);
 }
 
-bool
-ir_hip_copy2d_h2d(struct ir_hip *hip, void *dst, size_t dst_pitch,
-                  const void *src, size_t src_pitch, size_t width_bytes,
-                  size_t height)
-{
-   return ir_hip_copy2d(hip, dst, dst_pitch, src, src_pitch, width_bytes,
-                        height, IR_HIP_MEMCPY_H2D);
-}
 
-bool
-ir_hip_copy2d_d2h(struct ir_hip *hip, void *dst, size_t dst_pitch,
-                  const void *src, size_t src_pitch, size_t width_bytes,
-                  size_t height)
-{
-   return ir_hip_copy2d(hip, dst, dst_pitch, src, src_pitch, width_bytes,
-                        height, IR_HIP_MEMCPY_D2H);
-}
+
+
 
 static bool
 ir_hip_clear_layout(struct ir_hip_clear_record *res, uint64_t *end)
@@ -1419,3 +1454,195 @@ static bool ir_hip_memory_release_storage(struct ir_hip_memory *memory);
 static void ir_hip_retire_memory(struct ir_hip_memory *memory);
 
 /* Import only the HIP VMM POSIX-fd contract; the caller retains the fd. */
+struct ir_hip_memory *
+ir_hip_memory_import(struct ir_hip *hip, int fd)
+{
+   struct stat st;
+   struct ir_hip_properties properties;
+   if (!hip->vm_grain || fstat(fd, &st) || st.st_size <= 0 ||
+       (uint64_t)st.st_size > SIZE_MAX || st.st_size % hip->vm_grain ||
+       !ir_hip_select_device(hip))
+      return NULL;
+   struct ir_hip_memory *memory = calloc(1, sizeof(*memory));
+   if (!memory)
+      return NULL;
+   memory->hip = hip;
+   memory->size = st.st_size;
+   /* ROCm 7.1 changed POSIX-fd imports from address-of-int to integer-as-pointer.
+    * HIP_VERSION encodes major*10000000 + minor*100000 + patch.
+    * Select once from this runtime; never probe both pointer contracts.
+    */
+   int import_fd = fd;
+   if (hip->runtime_version >= 70100000 && fd == 0) {
+      /* The runtime rejects NULL before decoding an integer fd. */
+      import_fd = fcntl(fd, F_DUPFD_CLOEXEC, 1);
+      if (import_fd < 0)
+         goto fail;
+   }
+   void *handle_arg = hip->runtime_version >= 70100000 ? (void *)(intptr_t)import_fd : &import_fd;
+   int import_status = hip->vm_import(&memory->handle, handle_arg, 1);
+   if (import_fd != fd)
+      close(import_fd);
+   if (!ir_hip_ok(hip, import_status, "hipMemImportFromShareableHandle"))
+      goto fail;
+   if (!ir_hip_ok(hip, hip->vm_properties(&properties, memory->handle), "hipMemGetAllocationPropertiesFromHandle") ||
+       properties.type != 1 || properties.location.type != 1 ||
+       properties.location.id != hip->device ||
+       !(properties.handles & 1))
+      goto release;
+   if (!ir_hip_ok(hip, hip->vm_reserve(&memory->address, memory->size, 0, NULL, 0), "hipMemAddressReserve"))
+      goto release;
+   if (!ir_hip_ok(hip, hip->vm_map(memory->address, memory->size, 0, memory->handle, 0), "hipMemMap"))
+      goto address_free;
+   memory->mapped = true;
+   struct ir_hip_access access = {{1, hip->device}, 3};
+   if (!ir_hip_ok(hip, hip->vm_access(memory->address, memory->size, &access, 1), "hipMemSetAccess")) {
+      goto address_free;
+   }
+   atomic_fetch_add_explicit(&hip->refs, 1, memory_order_relaxed);
+   return memory;
+
+address_free:
+release:
+fail:
+   if (memory->handle || memory->address) {
+      if (!ir_hip_memory_release_storage(memory)) {
+         ir_hip_reference(hip);
+         ir_hip_retire_memory(memory);
+         return NULL;
+      }
+   }
+   free(memory);
+   return NULL;
+}
+
+static bool
+ir_hip_memory_release_storage(struct ir_hip_memory *memory)
+{
+   struct ir_hip *hip = memory->hip;
+   if (!ir_hip_select_device(hip))
+      return false;
+   if (memory->mapped) {
+      if (!ir_hip_ok(hip, hip->vm_unmap(memory->address, memory->size), "hipMemUnmap"))
+         return false;
+      memory->mapped = false;
+   }
+   if (memory->address) {
+      if (!ir_hip_ok(hip, hip->vm_address_free(memory->address, memory->size), "hipMemAddressFree"))
+         return false;
+      memory->address = NULL;
+   }
+   if (memory->handle) {
+      if (!ir_hip_ok(hip, hip->vm_release(memory->handle), "hipMemRelease"))
+         return false;
+      memory->handle = NULL;
+   }
+   return true;
+}
+
+static void
+ir_hip_retire_memory(struct ir_hip_memory *memory)
+{
+   struct ir_hip *hip = memory->hip;
+   simple_mtx_lock(&hip->retired_mutex);
+   memory->retired_next = hip->retired_memory;
+   hip->retired_memory = memory;
+   simple_mtx_unlock(&hip->retired_mutex);
+}
+
+void
+ir_hip_memory_destroy(struct ir_hip_memory *memory)
+{
+   struct ir_hip *hip = memory->hip;
+   /* Copies outside a frame can still refer to the mapping. Failure retains
+    * both the VMM stages and their owner; no operation follows a fatal unmap. */
+   if (!ir_hip_synchronize(hip) || !ir_hip_memory_release_storage(memory)) {
+      ir_hip_retire_memory(memory);
+      return;
+   }
+   ir_hip_release(hip);
+   free(memory);
+}
+
+static void
+ir_hip_drain_retired_memory(struct ir_hip *hip)
+{
+   simple_mtx_lock(&hip->retired_mutex);
+   while (hip->retired_memory) {
+      struct ir_hip_memory *memory = hip->retired_memory;
+      if (!ir_hip_memory_release_storage(memory))
+         break;
+      hip->retired_memory = memory->retired_next;
+      ir_hip_release(hip);
+      free(memory);
+   }
+   simple_mtx_unlock(&hip->retired_mutex);
+}
+
+void *
+ir_hip_memory_address(struct ir_hip_memory *memory, size_t *size)
+{
+   if (ir_hip_device_reset(memory->hip)) {
+      *size = 0;
+      return NULL;
+   }
+   *size = memory->size;
+   return memory->address;
+}
+
+int
+ir_hip_memory_export(struct ir_hip_memory *memory)
+{
+   int fd = -1;
+   if (!ir_hip_select_device(memory->hip) ||
+       !ir_hip_ok(memory->hip, memory->hip->vm_export(&fd, memory->handle, 1, 0), "hipMemExportToShareableHandle"))
+      return -1;
+   return fd;
+}
+
+bool
+ir_hip_memory_supported(struct ir_hip *hip)
+{
+   return hip->vm_grain != 0;
+}
+
+void
+ir_hip_device_uuid(struct ir_hip *hip, void *uuid)
+{
+   memcpy(uuid, hip->uuid, sizeof(hip->uuid));
+}
+
+bool
+ir_hip_stream_valid(struct ir_hip *hip, void *stream, const void *runtime_id)
+{
+   if ((uintptr_t)stream <= 2 || !hip->stream_device ||
+       runtime_id != hip->runtime_id || !ir_hip_select_device(hip))
+      return false;
+
+   int device;
+   int status = hip->stream_device(stream, &device);
+   /* HIP also uses context-destroyed for an invalid external stream handle.
+    * Reject that handle without declaring the driver's shared stream lost.
+    */
+   if (status == 709)
+      return false;
+   return ir_hip_ok(hip, status, "hipStreamGetDevice") && device == hip->device;
+}
+
+bool
+ir_hip_external_stream(struct ir_hip *hip, void *stream, bool acquire)
+{
+   void *event;
+   if (!ir_hip_select_device(hip) ||
+       !ir_hip_ok(hip, hip->event_create(&event, IR_HIP_EVENT_DISABLE_TIMING),
+                  "hipEventCreateWithFlags"))
+      return false;
+   bool ok = ir_hip_ok(hip, hip->event_record(event, acquire ? stream : hip->stream),
+                       "hipEventRecord") &&
+             ir_hip_ok(hip, hip->stream_wait_event(acquire ? hip->stream : stream,
+                                              event, 0), "hipStreamWaitEvent");
+   /* HIP retains pending event work after destroying the host event handle. */
+   if (!ir_hip_device_reset(hip))
+      ir_hip_ok(hip, hip->event_destroy(event), "hipEventDestroy");
+   return ok;
+}

@@ -1,3 +1,5 @@
+install_headers('instinct_interop.h', subdir : 'instinct')
+
 ir_format_source_h = custom_target(
   'ir_format_source.h',
   input : [files_xxd, 'ir_format.hip'],

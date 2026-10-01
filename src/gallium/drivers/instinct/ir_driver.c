@@ -8,6 +8,11 @@
  */
 
 #include "ir_public.h"
+#include "instinct_interop.h"
+#include "frontend/winsys_handle.h"
+#include "util/os_time.h"
+#include <stdatomic.h>
+#include <sys/stat.h>
 #include "ir_hip.h"
 #include "ir_nir.h"
 #include "ir_raster.h"
@@ -78,10 +83,16 @@ struct ir_screen {
 struct ir_resource {
    struct pipe_resource base;
    void *device;
+   /* Persistent buffers use coherent pinned host storage instead of HBM.
+    * All kernels still access device; host is its stable CPU alias.
+    */
+   void *host;
+   struct ir_memory_object *memory;
+   uint64_t memory_offset;
    size_t size;
    size_t offset[PIPE_MAX_TEXTURE_LEVELS];
    unsigned stride[PIPE_MAX_TEXTURE_LEVELS];
-   unsigned layer[PIPE_MAX_TEXTURE_LEVELS];
+   uint64_t layer[PIPE_MAX_TEXTURE_LEVELS];
 };
 
 /* Command storage and resource references are recycled only after completion. */
@@ -121,6 +132,23 @@ struct ir_program {
    struct ir_program *next;
 };
 
+struct ir_memory_object {
+   struct pipe_memory_object base;
+   struct pipe_reference reference;
+   struct ir_hip_memory *memory;
+   dev_t device;
+   ino_t inode;
+};
+
+struct ir_staging {
+   void *data;
+   size_t capacity;
+   bool mapped;
+   struct ir_hip_event *event;
+   struct pipe_resource *resource;
+   struct ir_staging *next;
+};
+
 struct ir_context {
    struct pipe_context base;
    struct blitter_context *blitter;
@@ -150,12 +178,16 @@ struct ir_context {
 
    struct ir_frame frames[3];
    unsigned current_frame;
+   struct ir_staging staging[3];
+   struct ir_staging *extra_staging;
+   unsigned next_staging;
    struct ir_context *next;
 };
 
 struct ir_transfer {
    struct pipe_transfer base;
-   void *data;    /* pinned host staging memory */
+   struct ir_staging *staging;
+   void *data;
 };
 
 struct pipe_fence_handle {
@@ -358,7 +390,7 @@ ir_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
 }
 
 static struct pipe_resource *
-ir_resource_create(struct pipe_screen *pscreen,
+ir_resource_layout(struct pipe_screen *pscreen,
                    const struct pipe_resource *templ)
 {
    struct ir_resource *res;
@@ -389,8 +421,8 @@ ir_resource_create(struct pipe_screen *pscreen,
       uint64_t layer = stride * MAX2(1, u_minify(templ->height0, l));
       uint64_t layers = MAX2(templ->array_size, u_minify(templ->depth0, l));
 
-      /* Strides are stored as 32 bits. */
-      if (stride > UINT32_MAX || layer > UINT32_MAX)
+      /* Row strides are 32-bit; layers and total allocations are 64-bit. */
+      if (stride > UINT32_MAX)
          goto fail;
 
       res->offset[l] = size;
@@ -402,10 +434,6 @@ ir_resource_create(struct pipe_screen *pscreen,
    }
    res->size = size;
 
-   res->device = ir_hip_alloc(ir_screen(pscreen)->hip, res->size);
-   if (!res->device)
-      goto fail;
-
    return &res->base;
 
 fail:
@@ -413,12 +441,155 @@ fail:
    return NULL;
 }
 
+static bool
+ir_can_create_resource(struct pipe_screen *pscreen,
+                       const struct pipe_resource *templ)
+{
+   struct pipe_resource *resource = ir_resource_layout(pscreen, templ);
+   if (!resource)
+      return false;
+   FREE(ir_resource(resource));
+   return true;
+}
+
+static struct pipe_resource *
+ir_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *templ)
+{
+   if (ir_hip_device_reset(ir_screen(pscreen)->hip))
+      return NULL;
+   struct pipe_resource *pres = ir_resource_layout(pscreen, templ);
+   if (!pres)
+      return NULL;
+   struct ir_resource *res = ir_resource(pres);
+   if (templ->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
+                       PIPE_RESOURCE_FLAG_MAP_COHERENT)) {
+      if (templ->target != PIPE_BUFFER ||
+          !(templ->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT)) {
+         FREE(res);
+         return NULL;
+      }
+      res->host = ir_hip_alloc_coherent(ir_screen(pscreen)->hip, res->size,
+                                         &res->device);
+      unsigned alignment = MAX2(pscreen->caps.min_map_buffer_alignment, 1);
+      if (res->host && (uintptr_t)res->host % alignment) {
+         ir_hip_free_pinned_complete(ir_screen(pscreen)->hip, res->host);
+         res->host = res->device = NULL;
+      }
+   } else {
+      res->device = ir_hip_alloc(ir_screen(pscreen)->hip, res->size);
+   }
+   if (!res->device) {
+      FREE(res);
+      return NULL;
+   }
+   return pres;
+}
+
+static struct pipe_memory_object *
+ir_memobj_create(struct pipe_screen *pscreen, struct winsys_handle *handle,
+                 bool dedicated)
+{
+   struct stat st;
+   if (handle->type != WINSYS_HANDLE_TYPE_FD || fstat(handle->handle, &st))
+      return NULL;
+   struct ir_memory_object *memory = CALLOC_STRUCT(ir_memory_object);
+   if (!memory)
+      return NULL;
+   memory->memory = ir_hip_memory_import(ir_screen(pscreen)->hip, handle->handle);
+   if (!memory->memory) {
+      FREE(memory);
+      return NULL;
+   }
+   memory->device = st.st_dev;
+   memory->inode = st.st_ino;
+   pipe_reference_init(&memory->reference, 1);
+   return &memory->base;
+}
+
+static void
+ir_memobj_destroy(struct pipe_screen *pscreen, struct pipe_memory_object *object)
+{
+   struct ir_memory_object *memory = (struct ir_memory_object *)object;
+   if (memory && pipe_reference(&memory->reference, NULL)) {
+      ir_hip_memory_destroy(memory->memory);
+      FREE(memory);
+   }
+}
+
+static struct pipe_resource *
+ir_resource_from_memobj(struct pipe_screen *pscreen,
+                        const struct pipe_resource *templ,
+                        struct pipe_memory_object *object, uint64_t offset)
+{
+   /* HIP VMM imports are device-only. Never substitute a host allocation:
+    * that would break both the external owner and overlapping import aliases.
+    * EXT_memory_object buffer storage has no persistent/coherent map flags.
+    */
+   if (ir_hip_device_reset(ir_screen(pscreen)->hip) || !object || offset % 64 ||
+       (templ->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
+                        PIPE_RESOURCE_FLAG_MAP_COHERENT)))
+      return NULL;
+   struct ir_memory_object *memory = (struct ir_memory_object *)object;
+   struct pipe_resource copy = *templ;
+   /* All driver textures are linear, including the optimal-tiling choice. */
+   copy.bind &= ~PIPE_BIND_LINEAR;
+   struct pipe_resource *pres = ir_resource_layout(pscreen, &copy);
+   if (!pres)
+      return NULL;
+   struct ir_resource *res = ir_resource(pres);
+   size_t size;
+   void *address = ir_hip_memory_address(memory->memory, &size);
+   if (!address || offset > size || res->size > size - offset) {
+      FREE(res);
+      return NULL;
+   }
+   res->base.bind = templ->bind;
+   res->memory = memory;
+   res->memory_offset = offset;
+   res->device = (uint8_t *)address + offset;
+   pipe_reference(NULL, &memory->reference);
+   return pres;
+}
+
+static bool
+ir_resource_alias(struct pipe_resource *a, struct pipe_resource *b)
+{
+   if (a == b)
+      return a != NULL;
+   if (!a || !b)
+      return false;
+   const struct ir_resource *x = ir_resource(a), *y = ir_resource(b);
+   return x->memory && y->memory &&
+          x->memory->device == y->memory->device &&
+          x->memory->inode == y->memory->inode &&
+          x->memory_offset < y->memory_offset + y->size &&
+          y->memory_offset < x->memory_offset + x->size;
+}
+
+static void
+ir_get_device_uuid(struct pipe_screen *pscreen, char *uuid)
+{
+   ir_hip_device_uuid(ir_screen(pscreen)->hip, uuid);
+}
+
+static void
+ir_get_driver_uuid(struct pipe_screen *pscreen, char *uuid)
+{
+   static const char id[PIPE_UUID_SIZE] = "instinct-hip-v1";
+   memcpy(uuid, id, sizeof(id));
+}
+
 static void
 ir_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *pres)
 {
    struct ir_resource *res = ir_resource(pres);
 
-   ir_hip_free(ir_screen(pscreen)->hip, res->device);
+   if (res->memory)
+      ir_memobj_destroy(pscreen, &res->memory->base);
+   else if (res->host)
+      ir_hip_free_pinned(ir_screen(pscreen)->hip, res->host);
+   else
+      ir_hip_free(ir_screen(pscreen)->hip, res->device);
    FREE(res);
 }
 
@@ -1142,20 +1313,97 @@ ir_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
 
 /* Conservatively order mutations against every context's recorded users. */
 static void
-ir_submit_users(struct ir_screen *screen, struct pipe_resource *a,
-                struct pipe_resource *b)
+ir_submit_users_except(struct ir_screen *screen, struct pipe_resource *a,
+                       struct pipe_resource *b, struct ir_context *exclude)
 {
    for (struct ir_context *ctx = *ir_context_list(screen); ctx; ctx = ctx->next) {
       struct ir_frame *frame = &ctx->frames[ctx->current_frame];
-      if (frame->fence)
+      if (ctx == exclude || frame->fence)
          continue;
       util_dynarray_foreach(&frame->resources, struct pipe_resource *, res) {
-         if (*res == a || *res == b) {
+         if (ir_resource_alias(*res, a) || ir_resource_alias(*res, b)) {
             ir_submit(ctx, NULL);
             break;
          }
       }
    }
+}
+
+static void
+ir_submit_users(struct ir_screen *screen, struct pipe_resource *a,
+                struct pipe_resource *b)
+{
+   ir_submit_users_except(screen, a, b, NULL);
+}
+
+static uint32_t
+ir_interop_export(struct pipe_screen *pscreen, struct pipe_resource *pres,
+                  uint32_t size, void *data, bool *need_export_dmabuf)
+{
+   if (size < sizeof(struct instinct_interop) || !data)
+      return 0;
+   struct instinct_interop *interop = data;
+   if (interop->version != INSTINCT_INTEROP_VERSION)
+      return 0;
+   *need_export_dmabuf = false;
+   interop->status = -1;
+   struct ir_resource *res = ir_resource(pres);
+   struct ir_screen *screen = ir_screen(pscreen);
+   if (!res->memory || interop->operation > INSTINCT_INTEROP_RELEASE ||
+       interop->level > pres->last_level || interop->reserved ||
+       res->layer[interop->level] > UINT32_MAX)
+      return sizeof(*interop);
+   void *stream = (void *)(uintptr_t)interop->stream;
+   if (interop->operation != INSTINCT_INTEROP_QUERY &&
+       !ir_hip_stream_valid(screen->hip, stream,
+                            (void *)(uintptr_t)interop->runtime))
+      return sizeof(*interop);
+   simple_mtx_lock(screen->submit_mutex);
+   if (ir_hip_device_reset(screen->hip)) goto out;
+   if (interop->operation != INSTINCT_INTEROP_QUERY) {
+      ir_submit_users(screen, pres, NULL);
+      if (!ir_hip_external_stream(screen->hip, stream,
+                                  interop->operation == INSTINCT_INTEROP_ACQUIRE))
+         goto out;
+   }
+   interop->allocation_offset = res->memory_offset + res->offset[interop->level];
+   interop->size = (uint64_t)res->layer[interop->level] *
+      MAX2(pres->array_size, u_minify(pres->depth0, interop->level));
+   interop->row_stride = res->stride[interop->level];
+   interop->layer_stride = res->layer[interop->level];
+   interop->sample_count = MAX2(pres->nr_samples, 1);
+   interop->status = 0;
+out:
+   simple_mtx_unlock(screen->submit_mutex);
+   return sizeof(*interop);
+}
+
+static bool
+ir_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pipe,
+                        struct pipe_resource *pres, struct winsys_handle *handle,
+                        unsigned usage)
+{
+   struct ir_resource *res = ir_resource(pres);
+   if (!res->memory || handle->type != WINSYS_HANDLE_TYPE_FD ||
+       handle->plane || handle->layer || res->memory_offset > UINT_MAX ||
+       res->layer[0] > UINT32_MAX)
+      return false;
+   struct ir_screen *screen = ir_screen(pscreen);
+   simple_mtx_lock(screen->submit_mutex);
+   ir_submit_users(screen, pres, NULL);
+   int fd = ir_hip_memory_export(res->memory->memory);
+   simple_mtx_unlock(screen->submit_mutex);
+   if (fd < 0)
+      return false;
+   handle->handle = fd;
+   handle->offset = res->memory_offset;
+   handle->stride = res->stride[0];
+   handle->array_stride = res->layer[0];
+   size_t allocation_size;
+   ir_hip_memory_address(res->memory->memory, &allocation_size);
+   handle->size = allocation_size;
+   handle->modifier = 0; /* DRM_FORMAT_MOD_LINEAR */
+   return true;
 }
 
 static void
@@ -1330,27 +1578,145 @@ ir_map_needs_readback(unsigned usage)
                      PIPE_MAP_DISCARD_WHOLE_RESOURCE));
 }
 
+static void
+ir_staging_finish(struct ir_staging *slot)
+{
+   if (slot->event) {
+      if (!ir_hip_event_ready(slot->event) &&
+          !ir_hip_event_wait(slot->event, OS_TIMEOUT_INFINITE) &&
+          !ir_hip_event_device_reset(slot->event))
+         ir_reject("staging completion failure");
+      ir_hip_event_destroy(slot->event);
+      slot->event = NULL;
+   }
+   pipe_resource_reference(&slot->resource, NULL);
+}
+
+static struct ir_staging *
+ir_staging_acquire(struct ir_context *ctx, size_t bytes)
+{
+   struct ir_staging *slot = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->staging); i++) {
+      unsigned index = (ctx->next_staging + i) % ARRAY_SIZE(ctx->staging);
+      if (!ctx->staging[index].mapped) {
+         slot = &ctx->staging[index];
+         ctx->next_staging = (index + 1) % ARRAY_SIZE(ctx->staging);
+         break;
+      }
+   }
+   if (ir_context_device_lost(ctx))
+      return NULL;
+   if (!slot) {
+      for (slot = ctx->extra_staging; slot; slot = slot->next) {
+         if (!slot->mapped)
+            break;
+      }
+      if (!slot) {
+         slot = CALLOC_STRUCT(ir_staging);
+         if (!slot)
+            return NULL;
+         slot->next = ctx->extra_staging;
+         ctx->extra_staging = slot;
+      }
+   }
+   ir_staging_finish(slot);
+   if (ir_context_device_lost(ctx))
+      return NULL;
+   if (slot->capacity < bytes) {
+      ir_hip_free_pinned_complete(ir_device(&ctx->base), slot->data);
+      slot->data = NULL;
+      slot->capacity = 0;
+      size_t capacity = bytes <= SIZE_MAX / 2 ? MAX2(bytes * 2, 4096) : bytes;
+      slot->data = ir_hip_alloc_pinned(ir_device(&ctx->base), capacity);
+      if (!slot->data)
+         return NULL;
+      slot->capacity = capacity;
+   }
+   slot->mapped = true;
+   return slot;
+}
+
+static void
+ir_staging_destroy(struct ir_hip *hip, struct ir_staging *slot)
+{
+   ir_staging_finish(slot);
+   ir_hip_free_pinned_complete(hip, slot->data);
+}
+
+static void *
+ir_transfer_map_coherent(struct pipe_context *pipe, struct pipe_resource *pres,
+                         unsigned usage, const struct pipe_box *box,
+                         struct pipe_transfer **out_transfer)
+{
+   struct ir_resource *res = ir_resource(pres);
+   if (box->x < 0 || (unsigned)box->x > pres->width0 ||
+       (unsigned)box->width > pres->width0 - box->x ||
+       box->y || box->z || box->height != 1 || box->depth != 1 ||
+       ((usage & PIPE_MAP_DONTBLOCK) && !(usage & PIPE_MAP_UNSYNCHRONIZED)))
+      return NULL;
+   struct ir_transfer *trans = CALLOC_STRUCT(ir_transfer);
+   if (!trans)
+      return NULL;
+   pipe_resource_reference(&trans->base.resource, pres);
+   trans->base.usage = usage;
+   trans->base.box = *box;
+   trans->base.stride = box->width;
+   trans->base.layer_stride = box->width;
+   trans->data = (uint8_t *)res->host + box->x;
+
+   struct ir_screen *screen = ir_screen(pipe->screen);
+   simple_mtx_lock(screen->submit_mutex);
+   bool ready = !ir_hip_device_reset(screen->hip);
+   if (ready && !(usage & PIPE_MAP_UNSYNCHRONIZED)) {
+      ir_submit_users(screen, pres, NULL);
+      /* Submission alone orders GPU copies, but does not make CPU access safe.
+       * Wait even for write/discard: the allocation cannot be renamed while
+       * persistent pointers exist. Stream completion also covers prior copies.
+       */
+      ready = !ir_hip_device_reset(screen->hip) &&
+              ir_hip_synchronize(screen->hip);
+      if (ready)
+         ir_check_completed(screen);
+   }
+   ready = ready && !ir_hip_device_reset(screen->hip);
+   simple_mtx_unlock(screen->submit_mutex);
+   if (!ready) {
+      pipe_resource_reference(&trans->base.resource, NULL);
+      FREE(trans);
+      return NULL;
+   }
+   atomic_thread_fence(memory_order_seq_cst);
+   *out_transfer = &trans->base;
+   return trans->data;
+}
+
 static void *
 ir_transfer_map(struct pipe_context *pipe, struct pipe_resource *pres,
                 unsigned level, unsigned usage, const struct pipe_box *box,
                 struct pipe_transfer **out_transfer)
 {
+   if (ir_context_device_lost(ir_context(pipe)))
+      return NULL;
    struct ir_resource *res = ir_resource(pres);
    struct ir_transfer *trans;
    unsigned bpp = ir_bytes_per_element(pres);
-   if (pres->nr_samples > 1)
+   if (pres->nr_samples > 1 || box->width <= 0 || box->height <= 0 || box->depth <= 0)
       return NULL;
-
-   struct ir_screen *screen = ir_screen(pipe->screen);
-   simple_mtx_lock(screen->submit_mutex);
-   if (!(usage & PIPE_MAP_UNSYNCHRONIZED))
-      ir_submit_users(screen, pres, NULL);
-   bool ready = (usage & PIPE_MAP_UNSYNCHRONIZED) ||
-                ir_hip_synchronize(screen->hip);
-   if (ready)
-      ir_check_completed(screen);
-   simple_mtx_unlock(screen->submit_mutex);
-   if (!ready)
+   if (((usage & PIPE_MAP_PERSISTENT) &&
+        (!(pres->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) || !res->host)) ||
+       ((usage & PIPE_MAP_COHERENT) &&
+        !(pres->flags & PIPE_RESOURCE_FLAG_MAP_COHERENT)))
+      return NULL;
+   if (res->host) {
+      if (level)
+         return NULL;
+      return ir_transfer_map_coherent(pipe, pres, usage, box, out_transfer);
+   }
+   size_t stride = (size_t)box->width * bpp;
+   if (!stride || stride > UINT_MAX || (size_t)box->height > SIZE_MAX / stride)
+      return NULL;
+   size_t layer_stride = stride * box->height;
+   if ((size_t)box->depth > SIZE_MAX / layer_stride)
       return NULL;
 
    trans = CALLOC_STRUCT(ir_transfer);
@@ -1361,66 +1727,142 @@ ir_transfer_map(struct pipe_context *pipe, struct pipe_resource *pres,
    trans->base.level = level;
    trans->base.usage = usage;
    trans->base.box = *box;
-   trans->base.stride = box->width * bpp;
-   trans->base.layer_stride = (size_t)trans->base.stride * box->height;
+   trans->base.stride = stride;
+   trans->base.layer_stride = layer_stride;
 
-   trans->data = ir_hip_alloc_pinned(ir_device(pipe),
-                                     trans->base.layer_stride * box->depth);
-   if (!trans->data) {
+   size_t bytes = layer_stride * box->depth;
+   unsigned alignment = MAX2(pipe->screen->caps.min_map_buffer_alignment, 1);
+   unsigned padding = pres->target == PIPE_BUFFER ? box->x % alignment : 0;
+   if (bytes > SIZE_MAX - padding) {
+      pipe_resource_reference(&trans->base.resource, NULL);
+      FREE(trans);
+      return NULL;
+   }
+   trans->staging = ir_staging_acquire(ir_context(pipe), bytes + padding);
+   if (!trans->staging) {
       pipe_resource_reference(&trans->base.resource, NULL);
       FREE(trans);
       return NULL;
    }
 
+   trans->data = (uint8_t *)trans->staging->data + padding;
+   struct ir_screen *screen = ir_screen(pipe->screen);
+#define IR_MAP_FAIL(message) do {    if (ir_context_device_lost(ir_context(pipe))) goto device_lost_locked;    ir_reject(message); } while (0)
+   simple_mtx_lock(screen->submit_mutex);
+   struct ir_hip_event *read_done = NULL;
+   if (!(usage & PIPE_MAP_UNSYNCHRONIZED))
+      ir_submit_users(screen, pres, NULL);
+   if (ir_context_device_lost(ir_context(pipe))) goto device_lost_locked;
    if (ir_map_needs_readback(usage)) {
       for (int z = 0; z < box->depth; z++) {
          size_t offset = ir_resource_offset(res, level, box->x, box->y,
                                             box->z + z);
 
-         if (!ir_hip_copy2d_d2h(ir_device(pipe),
-                                (uint8_t *)trans->data +
-                                   z * trans->base.layer_stride,
-                                trans->base.stride,
-                                (uint8_t *)res->device + offset,
-                                res->stride[level], trans->base.stride,
-                                box->height))
-            ir_reject("readback failure");
+         if (!ir_hip_copy2d_d2h_async(ir_device(pipe),
+                                     (uint8_t *)trans->data +
+                                        z * trans->base.layer_stride,
+                                     trans->base.stride,
+                                     (uint8_t *)res->device + offset,
+                                     res->stride[level], trans->base.stride,
+                                     box->height))
+            IR_MAP_FAIL("readback failure");
       }
+      read_done = ir_hip_event_record(ir_device(pipe));
+      if (!read_done)
+         IR_MAP_FAIL("readback completion event");
    }
+   simple_mtx_unlock(screen->submit_mutex);
+   if (read_done) {
+      if (!ir_hip_event_wait(read_done, OS_TIMEOUT_INFINITE)) {
+         if (ir_context_device_lost(ir_context(pipe))) goto device_lost;
+         ir_reject("readback completion failure");
+      }
+      ir_hip_event_destroy(read_done);
+      read_done = NULL;
+   }
+   simple_mtx_lock(screen->submit_mutex);
+   ir_check_completed(screen);
+   simple_mtx_unlock(screen->submit_mutex);
 
+   if (ir_context_device_lost(ir_context(pipe))) goto device_lost;
    *out_transfer = &trans->base;
    return trans->data;
+device_lost_locked:
+   simple_mtx_unlock(screen->submit_mutex);
+device_lost:
+   ir_hip_event_destroy(read_done);
+   pipe_resource_reference(&trans->base.resource, NULL);
+   trans->staging->mapped = false;
+   FREE(trans);
+#undef IR_MAP_FAIL
+   return NULL;
+}
+
+static void
+ir_transfer_upload(struct pipe_context *pipe, struct pipe_transfer *ptrans,
+                   const struct pipe_box *box, bool wait)
+{
+   struct ir_transfer *trans = ir_transfer(ptrans);
+   struct ir_resource *res = ir_resource(ptrans->resource);
+   if (!trans->staging) {
+      atomic_thread_fence(memory_order_seq_cst);
+      return;
+   }
+   struct ir_screen *screen = ir_screen(pipe->screen);
+   simple_mtx_lock(screen->submit_mutex);
+   if (!(ptrans->usage & PIPE_MAP_UNSYNCHRONIZED))
+      ir_submit_users(screen, ptrans->resource, NULL);
+   if ((ptrans->usage & PIPE_MAP_WRITE) && !ir_context_device_lost(ir_context(pipe))) {
+      pipe_resource_reference(&trans->staging->resource, ptrans->resource);
+      size_t row_bytes = (size_t)box->width * ir_bytes_per_element(ptrans->resource);
+      for (int z = 0; z < box->depth; z++) {
+         size_t offset = ir_resource_offset(res, ptrans->level,
+                                            ptrans->box.x + box->x,
+                                            ptrans->box.y + box->y,
+                                            ptrans->box.z + box->z + z);
+         size_t source_offset = (size_t)(box->z + z) * ptrans->layer_stride +
+                                (size_t)box->y * ptrans->stride +
+                                (size_t)box->x * ir_bytes_per_element(ptrans->resource);
+         if (!ir_hip_copy2d_h2d_async(ir_device(pipe),
+                                     (uint8_t *)res->device + offset,
+                                     res->stride[ptrans->level],
+                                     (uint8_t *)trans->data + source_offset,
+                                     ptrans->stride, row_bytes, box->height)) {
+            if (ir_context_device_lost(ir_context(pipe))) goto device_lost_locked;
+            ir_reject("upload failure");
+         }
+      }
+      ir_hip_event_destroy(trans->staging->event);
+      trans->staging->event = ir_hip_event_record(ir_device(pipe));
+      if (!trans->staging->event && !ir_context_device_lost(ir_context(pipe)))
+         ir_reject("upload completion event");
+   }
+device_lost_locked:
+   simple_mtx_unlock(screen->submit_mutex);
+   /* A flush returns while the transfer stays mapped; the caller may change
+    * its CPU bytes again, so complete the copy before returning.
+    */
+   if (wait)
+      ir_staging_finish(trans->staging);
+}
+
+static void
+ir_transfer_flush_region(struct pipe_context *pipe, struct pipe_transfer *ptrans,
+                         const struct pipe_box *box)
+{
+   ir_transfer_upload(pipe, ptrans, box, true);
 }
 
 static void
 ir_transfer_unmap(struct pipe_context *pipe, struct pipe_transfer *ptrans)
 {
    struct ir_transfer *trans = ir_transfer(ptrans);
-   struct ir_resource *res = ir_resource(ptrans->resource);
-   const struct pipe_box *box = &ptrans->box;
-
-   struct ir_screen *screen = ir_screen(pipe->screen);
-   simple_mtx_lock(screen->submit_mutex);
-   if (!(ptrans->usage & PIPE_MAP_UNSYNCHRONIZED))
-      ir_submit_users(screen, ptrans->resource, NULL);
-   if (ptrans->usage & PIPE_MAP_WRITE) {
-      for (int z = 0; z < box->depth; z++) {
-         size_t offset = ir_resource_offset(res, ptrans->level, box->x, box->y,
-                                            box->z + z);
-
-         if (!ir_hip_copy2d_h2d(ir_device(pipe),
-                                (uint8_t *)res->device + offset,
-                                res->stride[ptrans->level],
-                                (uint8_t *)trans->data +
-                                   z * ptrans->layer_stride,
-                                ptrans->stride, ptrans->stride, box->height))
-            ir_reject("upload failure");
-      }
-   }
-
-   simple_mtx_unlock(screen->submit_mutex);
+   struct pipe_box box = ptrans->box;
+   box.x = box.y = box.z = 0;
+   ir_transfer_upload(pipe, ptrans, &box, false);
    pipe_resource_reference(&ptrans->resource, NULL);
-   ir_hip_free_pinned(ir_device(pipe), trans->data);
+   if (trans->staging)
+      trans->staging->mapped = false;
    FREE(trans);
 }
 
@@ -2788,6 +3230,14 @@ ir_context_destroy(struct pipe_context *pipe)
       ir_hip_module_destroy_complete(ctx->frames[i].module);
       ir_hip_free_pinned(ir_device(pipe), ctx->frames[i].host);
    }
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->staging); i++)
+      ir_staging_destroy(ir_device(pipe), &ctx->staging[i]);
+   while (ctx->extra_staging) {
+      struct ir_staging *slot = ctx->extra_staging;
+      ctx->extra_staging = slot->next;
+      ir_staging_destroy(ir_device(pipe), slot);
+      FREE(slot);
+   }
    FREE(ctx);
 }
 
@@ -2830,7 +3280,7 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    pipe->texture_unmap = ir_transfer_unmap;
    pipe->buffer_subdata = u_default_buffer_subdata;
    pipe->texture_subdata = u_default_texture_subdata;
-   pipe->transfer_flush_region = u_default_transfer_flush_region;
+   pipe->transfer_flush_region = ir_transfer_flush_region;
    pipe->resource_release = u_default_resource_release;
    pipe->resource_copy_region = ir_resource_copy_region;
    pipe->blit = ir_blit;
@@ -2933,6 +3383,16 @@ instinct_create_screen(struct sw_winsys *winsys)
    pscreen->context_create = ir_context_create;
    pscreen->is_format_supported = ir_is_format_supported;
    pscreen->resource_create = ir_resource_create;
+   pscreen->can_create_resource = ir_can_create_resource;
+   if (ir_hip_memory_supported(screen->hip)) {
+      pscreen->memobj_create_from_handle = ir_memobj_create;
+      pscreen->memobj_destroy = ir_memobj_destroy;
+      pscreen->resource_from_memobj = ir_resource_from_memobj;
+      pscreen->resource_get_handle = ir_resource_get_handle;
+      pscreen->interop_export_object = ir_interop_export;
+      pscreen->get_device_uuid = ir_get_device_uuid;
+      pscreen->get_driver_uuid = ir_get_driver_uuid;
+   }
    pscreen->resource_destroy = ir_resource_destroy;
    pscreen->flush_frontbuffer = ir_flush_frontbuffer;
    pscreen->fence_reference = ir_fence_reference;
@@ -2942,6 +3402,9 @@ instinct_create_screen(struct sw_winsys *winsys)
 
    caps = (struct pipe_caps *)&pscreen->caps;
    caps->device_reset_status_query = true;
+   caps->memobj = ir_hip_memory_supported(screen->hip);
+   caps->linear_image_pitch_alignment = 64;
+   caps->linear_image_base_address_alignment = 64;
    caps->user_vertex_buffers = false;
    caps->clear_scissored = true;
    caps->clear_masked = true;
@@ -2951,6 +3414,19 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->mixed_color_depth_bits = true;
    caps->texture_transfer_modes = 0;
    caps->buffer_map_persistent_coherent = false;
+   /* Probe the actual runtime/device path, not just the optional alias symbol.
+    * The allocation is not submitted anywhere and can be freed immediately.
+    */
+   void *coherent_device = NULL;
+   unsigned map_alignment = MAX2(caps->min_map_buffer_alignment, 1);
+   void *coherent_host = ir_hip_alloc_coherent(screen->hip, map_alignment,
+                                               &coherent_device);
+   caps->buffer_map_persistent_coherent = coherent_host && coherent_device &&
+      (uintptr_t)coherent_host % map_alignment == 0 &&
+      !ir_hip_device_reset(screen->hip);
+   ir_hip_free_pinned_complete(screen->hip, coherent_host);
+   if (ir_hip_device_reset(screen->hip))
+      caps->buffer_map_persistent_coherent = false;
    caps->shareable_shaders = false;
    caps->npot_textures = true;
    caps->texture_float_linear = true;
