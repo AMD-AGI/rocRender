@@ -964,16 +964,15 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          }
          if (load)
             ir_nir_printf(e, "s%u[%u] = 0; if (!(offset & 3u) && offset <= %u) "
-                             "__builtin_memcpy(&s%u[%u], (const unsigned char*)scratch + offset + %u, %u);\n",
+                             "s%u[%u] = ir_scratch_load<%s>(scratch, offset + %u);\n",
                           id, c, e->nir->scratch_size - displacement - bytes,
-                          id, c, displacement, bytes);
+                          id, c, bits == 64 ? "unsigned long long" : "unsigned", displacement);
          else if (nir_intrinsic_write_mask(in) & (1u << c)) {
             ir_nir_source(x, sizeof(x), in->src[0], c, 'u');
-            ir_nir_printf(e, "if (!(offset & 3u) && offset <= %u) { %s value = %s; "
-                             "__builtin_memcpy((unsigned char*)scratch + offset + %u, &value, %u); }\n",
+            ir_nir_printf(e, "if (!(offset & 3u) && offset <= %u) "
+                             "ir_scratch_store<%s>(scratch, offset + %u, %s);\n",
                           e->nir->scratch_size - displacement - bytes,
-                          bits == 64 ? "unsigned long long" : "unsigned", x,
-                          displacement, bytes);
+                          bits == 64 ? "unsigned long long" : "unsigned", displacement, x);
          }
       }
       ir_nir_printf(e, "}\n");

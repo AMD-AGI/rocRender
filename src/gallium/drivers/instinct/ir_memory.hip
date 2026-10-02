@@ -1,3 +1,23 @@
+/* Keep branch-specific scratch addresses behind a device call boundary.
+ * HIP compilation can otherwise merge copies from mutually exclusive shader
+ * branches using an address initialized only in the other branch.
+ */
+template <typename T>
+static __device__ __attribute__((noinline)) T
+ir_scratch_load(const unsigned *scratch, unsigned offset)
+{
+   T value;
+   __builtin_memcpy(&value, (const unsigned char *)scratch + offset, sizeof(value));
+   return value;
+}
+
+template <typename T>
+static __device__ __attribute__((noinline)) void
+ir_scratch_store(unsigned *scratch, unsigned offset, T value)
+{
+   __builtin_memcpy((unsigned char *)scratch + offset, &value, sizeof(value));
+}
+
 /* Bounded shader-buffer accesses, also used for compute shared memory. */
 static __device__ unsigned
 ir_buffer_load(const ir_shader_buffer &buffer, unsigned long long offset)
