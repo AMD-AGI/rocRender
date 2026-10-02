@@ -6912,6 +6912,9 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->max_point_size = 8;
    caps->min_point_size = 1;
 
+   /* Generic varyings occupy semantic slots 32..47, separately from builtins. */
+   caps->max_varyings = 16;
+
    for (unsigned s = 0; s <= IR_STAGE_GEOMETRY; s++) {
       mesa_shader_stage stage =
          s == IR_STAGE_GEOMETRY ? MESA_SHADER_GEOMETRY :
