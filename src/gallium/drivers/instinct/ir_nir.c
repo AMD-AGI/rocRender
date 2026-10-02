@@ -1426,9 +1426,9 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
                        "float lod = %s;\n", position[0], position[1], position[2], level);
       if (implicit) {
          ir_nir_printf(e,
-            "if (%s || (resources->needs_texture_gradients & (1u << %s))) {\n"
+            "if (%s || __ballot(resources->needs_texture_gradients & (1u << sampler_index))) {\n"
             "unsigned lane = threadIdx.x & 63u;\n"
-            "float3 dx, dy;\n", lod_query ? "true" : "false", "sampler_index");
+            "float3 dx, dy;\n", lod_query ? "true" : "false");
          for (unsigned c = 0; c < 3; c++) {
             char v = "xyz"[c];
             ir_nir_printf(e,
@@ -1437,9 +1437,10 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
                "dx.%c = (lane & 1u) ? v - x : x - v; "
                "dy.%c = (lane & 16u) ? v - y : y - v; }\n", v, v, v);
          }
-         ir_nir_printf(e, "lod += ir_cube_lod(resources->textures[%s], "
+         ir_nir_printf(e, "if (%s || (resources->needs_texture_gradients & (1u << sampler_index))) "
+                          "lod += ir_cube_lod(resources->textures[%s], "
                           "resources->samplers[%s], direction, dx, dy, face); }\n",
-                       "texture_index", "sampler_index");
+                       lod_query ? "true" : "false", "texture_index", "sampler_index");
       } else if (tex->op == nir_texop_txd) {
          char gradient[6][160];
          for (unsigned c = 0; c < 3; c++) {
@@ -1518,7 +1519,7 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
    ir_nir_printf(e, "{ float s = %s, t = %s, r = %s, lod = %s;\n", s, t, layer, level);
    if (implicit) {
       ir_nir_printf(e,
-         "if (%s || (resources->needs_texture_gradients & (1u << %s))) {\n"
+         "if (%s || __ballot(resources->needs_texture_gradients & (1u << sampler_index))) {\n"
          "unsigned base = (threadIdx.x & 63u) & ~17u;\n"
          "float s0 = __shfl(s, base, 64), t0 = __shfl(t, base, 64);\n"
          "float dsdx = __shfl(s, base | 1u, 64) - s0;\n"
@@ -1528,8 +1529,9 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
          "float r0 = __shfl(r, base, 64);\n"
          "float drdx = __shfl(r, base | 1u, 64) - r0;\n"
          "float drdy = __shfl(r, base | 16u, 64) - r0;\n"
+         "if (%s || (resources->needs_texture_gradients & (1u << sampler_index))) "
          "lod += ir_texture_lod(resources->textures[%s], resources->samplers[%s], dsdx, dtdx, dsdy, dtdy, drdx, drdy);\n"
-         "}\n", lod_query ? "true" : "false", "sampler_index", "texture_index", "sampler_index");
+         "}\n", lod_query ? "true" : "false", lod_query ? "true" : "false", "texture_index", "sampler_index");
    } else if (tex->op == nir_texop_txd) {
       char gradient[6][160] = {"0.0f", "0.0f", "0.0f", "0.0f", "0.0f", "0.0f"};
       ir_nir_source(gradient[0], sizeof(gradient[0]), tex->src[dx].src, 0, 'f');
@@ -1598,22 +1600,24 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
          ir_nir_fail(e, "invalid dynamic texture descriptor source");
          return;
       }
-      /* Runtime-uniform GLSL indices may originate in vertex attributes,
-       * which Mesa conservatively marks divergent. Explicit-LOD VS sampling
-       * uses the existing bounded per-lane descriptor table without shuffles;
-       * uniformity is only required for paths with quad-sensitive sampling.
-       */
-      bool uniform = !nir_src_is_divergent(&src->src);
+      /* Legal runtime-uniform GLSL indices may originate in shader inputs,
+       * which Mesa conservatively marks divergent. Retain each invocation's
+       * bounded index rather than requiring a static proof or broadcasting
+       * another lane's descriptor. Quad operations use uniform participation.
+       * Poly tessellation retains its pre-lowering pointer-keyed proofs. */
       if (e->nir->info.stage == MESA_SHADER_TESS_CTRL ||
           e->nir->info.stage == MESA_SHADER_TESS_EVAL) {
          struct hash_entry *proof = e->uniform_descriptors ?
             _mesa_hash_table_search(e->uniform_descriptors, tex) : NULL;
          struct ir_generic_descriptors *saved = proof ? proof->data : NULL;
-         uniform = saved && (texture ? saved->texture : saved->sampler) == src->src.ssa;
-      }
-      bool independent_vs = e->nir->info.stage == MESA_SHADER_VERTEX &&
-                            !nir_tex_instr_has_implicit_derivative(tex);
-      if (!uniform && !independent_vs) {
+         if (!saved || (texture ? saved->texture : saved->sampler) != src->src.ssa) {
+            ir_nir_fail(e, "non-uniform texture descriptor indexing unsupported");
+            return;
+         }
+      } else if (e->nir->info.stage != MESA_SHADER_VERTEX &&
+                 e->nir->info.stage != MESA_SHADER_FRAGMENT &&
+                 e->nir->info.stage != MESA_SHADER_GEOMETRY &&
+                 nir_src_is_divergent(&src->src)) {
          ir_nir_fail(e, "non-uniform texture descriptor indexing unsupported");
          return;
       }
