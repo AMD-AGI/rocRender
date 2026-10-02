@@ -3718,31 +3718,6 @@ device_lost_locked:
    simple_mtx_unlock(screen->submit_mutex);
 }
 
-static bool
-ir_blit_color_format(enum pipe_format format)
-{
-   format = util_format_linear(format);
-   return (ir_added_color_format(format) && format != PIPE_FORMAT_R9G9B9E5_FLOAT) ||
-          ir_integer_texture_format(format) ||
-          format == PIPE_FORMAT_R16_UNORM ||
-          format == PIPE_FORMAT_R16G16_UNORM ||
-          format == PIPE_FORMAT_R8_UNORM ||
-          format == PIPE_FORMAT_R8G8_UNORM ||
-          format == PIPE_FORMAT_R16_FLOAT ||
-          format == PIPE_FORMAT_R16G16_FLOAT ||
-          format == PIPE_FORMAT_R16G16B16A16_FLOAT ||
-          format == PIPE_FORMAT_R32_FLOAT ||
-          format == PIPE_FORMAT_R32G32_FLOAT ||
-          format == PIPE_FORMAT_R32G32B32A32_FLOAT ||
-          format == PIPE_FORMAT_R8G8B8A8_UNORM ||
-          format == PIPE_FORMAT_R8G8B8X8_UNORM ||
-          format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-          format == PIPE_FORMAT_B8G8R8X8_UNORM ||
-          format == PIPE_FORMAT_B5G6R5_UNORM ||
-          format == PIPE_FORMAT_B4G4R4A4_UNORM ||
-          format == PIPE_FORMAT_B5G5R5A1_UNORM;
-}
-
 static int
 ir_stencil_offset(enum pipe_format format)
 {
@@ -3867,15 +3842,10 @@ ir_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
    }
 
-   /* Mesa's blitter samples the source; it need not be renderable (e.g.
-    * RGBX half-float storage used by Mesa's BPTC decompression fallback).
-    * Keep destination admission limited to formats the rasterizer can store.
-    */
+   /* Mesa's blitter checks source sampling and destination rendering support. */
    bool color = !(info->mask & ~PIPE_MASK_RGBA) &&
       !util_format_is_depth_or_stencil(info->src.format) &&
-      pipe->screen->is_format_supported(pipe->screen, info->src.format,
-         info->src.resource->target, src_samples, src_samples, PIPE_BIND_SAMPLER_VIEW) &&
-      ir_blit_color_format(info->dst.format);
+      !util_format_is_depth_or_stencil(info->dst.format);
    /* util_gen_mipmap uses linear depth blits for array textures. The Mesa
     * blitter samples depth and writes it through its existing depth shader.
     * API restrictions on framebuffer depth blits belong to the frontend.
