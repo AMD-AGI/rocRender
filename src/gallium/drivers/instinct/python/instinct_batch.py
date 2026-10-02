@@ -95,10 +95,6 @@ class Output(Texture):
             raise InteropError('native output is closed')
         self.batch._check()
 
-    def _validate_stream(self, stream):
-        # Texture's stream validation only needs egl.hip, supplied by batch.
-        super()._validate_stream(stream)
-
     def release(self, stream):
         self._check()
         self._validate_stream(stream)
