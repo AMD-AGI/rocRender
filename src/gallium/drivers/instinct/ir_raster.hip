@@ -893,7 +893,8 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             bool keep = ir_run_fs(cmd.fs, vertices, primitive, state, tri, weight, centroid,
                                  make_float4(fx, fy, frag_z, reciprocal_w),
                                  (tri.top_left & IR_SETUP_FRONT) != 0, fragment_color, fragment_secondary, fragment_depth,
-                                 ir_sample_info{invocation, coverage, invocation_pos.x, invocation_pos.y},
+                                 ir_sample_info{invocation, state.multisample ? coverage : 1u,
+                                                invocation_pos.x, invocation_pos.y},
                                  coverage, ubos, resources, ir_draw_id{0,0,0,0,0,state.view_index}, !covered);
             if (!covered || !keep)
                continue;
@@ -916,8 +917,17 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                   continue;
             }
             if (state.alpha_to_coverage && samples > 1 && !IR_TEXTURE_IS_INTEGER(state.cbufs[0].format)) {
+               float alpha = fragment_color[0].w;
+               if (state.alpha_to_coverage_dither) {
+                  /* Match Mesa llvmpipe's ordered 2x2 coverage thresholds.
+                   * Coverage dithering is independent of color dithering.
+                   */
+                  const float thresholds[4] = {.125f, .625f, .875f, .375f};
+                  unsigned index = (x & 1u) | ((y & 1u) << 1);
+                  alpha -= thresholds[index] / samples;
+               }
                for (unsigned sample = 0; sample < samples; sample++) {
-                  if (!(fragment_color[0].w > (float)sample / samples))
+                  if (!(alpha > (float)sample / samples))
                      coverage &= ~(1u << sample);
                }
             }

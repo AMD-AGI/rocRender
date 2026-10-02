@@ -111,7 +111,7 @@ struct ir_raster_state {
    unsigned line_stipple_pattern, line_stipple_factor, line_stipple_reset;
    unsigned face_slot;
    unsigned sample_count, sample_mask, multisample, per_sample;
-   unsigned alpha_to_coverage, alpha_to_one;
+   unsigned alpha_to_coverage, alpha_to_coverage_dither, alpha_to_one;
    unsigned centroid_inputs[2];
    unsigned needs_quads, writes_memory, early_fragment_tests;
    unsigned active_inputs[2];

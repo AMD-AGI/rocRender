@@ -5437,6 +5437,7 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
    state->per_sample = ctx->min_samples > 1 || rast->force_persample_interp ||
                        ctx->fs->resources.per_sample || ctx->fs->nir->info.fs.uses_sample_shading;
    state->alpha_to_coverage = ctx->blend.alpha_to_coverage;
+   state->alpha_to_coverage_dither = ctx->blend.alpha_to_coverage_dither;
    state->alpha_to_one = ctx->blend.alpha_to_one;
    state->width = rast->rasterizer_discard ? MAX2(ctx->fb.width, 1) : ctx->fb.width;
    state->height = rast->rasterizer_discard ? MAX2(ctx->fb.height, 1) : ctx->fb.height;
