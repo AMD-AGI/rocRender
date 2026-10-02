@@ -6920,6 +6920,8 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->texture_float_linear = true;
    caps->texture_half_float_linear = true;
    caps->texture_mirror_clamp_to_edge = true;
+   /* Mesa selects back colors with the existing two-sided NIR lowering. */
+   caps->two_sided_color = false;
    caps->vertex_color_unclamped = true;
    caps->clip_halfz = true;
    caps->depth_clip_disable = true;
