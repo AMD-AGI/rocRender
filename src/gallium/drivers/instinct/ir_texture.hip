@@ -163,15 +163,20 @@ ir_image_atomic_valid(const ir_texture &image, const unsigned char *ptr,
 static __device__ float4
 ir_image_load(const ir_texture &image, const unsigned char *ptr)
 {
-   if (!ptr)
+   if (!image.format)
       return make_float4(0.f, 0.f, 0.f, 0.f);
-   alignas(16) unsigned char texel[16];
-   if (image.bytes >= 4 && !((unsigned long long)ptr & 3u)) {
-      for (unsigned w = 0; w < image.bytes / 4; w++)
-         ((unsigned *)texel)[w] = ((const volatile unsigned *)ptr)[w];
-   } else {
-      for (unsigned b = 0; b < image.bytes; b++)
-         texel[b] = ((const volatile unsigned char *)ptr)[b];
+   /* Invalid texels have zero stored components, then undergo the same format
+    * completion as valid loads (including absent alpha and integer bit types).
+    */
+   alignas(16) unsigned char texel[16] = {};
+   if (ptr) {
+      if (image.bytes >= 4 && !((unsigned long long)ptr & 3u)) {
+         for (unsigned w = 0; w < image.bytes / 4; w++)
+            ((unsigned *)texel)[w] = ((const volatile unsigned *)ptr)[w];
+      } else {
+         for (unsigned b = 0; b < image.bytes; b++)
+            texel[b] = ((const volatile unsigned char *)ptr)[b];
+      }
    }
    ir_texture_level level = {};
    level.address = (unsigned long long)texel;
