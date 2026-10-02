@@ -1969,43 +1969,22 @@ ir_nir_hoist_derivatives(nir_shader *nir)
              op != nir_intrinsic_ddx_fine && op != nir_intrinsic_ddy_fine &&
              op != nir_intrinsic_ddx_coarse && op != nir_intrinsic_ddy_coarse)
             continue;
-         nir_block *target = block->imm_dom;
+         nir_block *target = halts ? nir_start_block(impl) : block->imm_dom;
          while (target && target->divergent)
             target = target->imm_dom;
-         if (!target)
+         if (!target || target == block)
             continue;
-         /* Speculation must remain within the same loop nest. */
+         /* Without halts, keep speculation in the same loop nest. With
+          * halts, the entry-target dependency proof below permits only
+          * invariant immutable values (never loop phis or mutable loads). */
          nir_cf_node *block_loop = block->cf_node.parent;
          while (block_loop && block_loop->type != nir_cf_node_loop)
             block_loop = block_loop->parent;
          nir_cf_node *target_loop = target->cf_node.parent;
          while (target_loop && target_loop->type != nir_cf_node_loop)
             target_loop = target_loop->parent;
-         if (halts) {
-            while (target && block_loop != target_loop) {
-               target = target->imm_dom;
-               target_loop = target ? target->cf_node.parent : NULL;
-               while (target_loop && target_loop->type != nir_cf_node_loop)
-                  target_loop = target_loop->parent;
-            }
-         }
-         if (!target || block_loop != target_loop)
+         if (!halts && block_loop != target_loop)
             continue;
-         /* A halt can remove quad peers even at a nondivergent merge. For
-          * immutable derivatives, speculate as early as the same loop allows
-          * so those peers evaluate the derivative before exiting. */
-         if (halts && !block_loop) {
-            target = nir_start_block(impl);
-         } else if (halts) {
-            while (target->imm_dom) {
-               nir_cf_node *loop = target->imm_dom->cf_node.parent;
-               while (loop && loop->type != nir_cf_node_loop)
-                  loop = loop->parent;
-               if (loop != block_loop)
-                  break;
-               target = target->imm_dom;
-            }
-         }
          struct ir_derivative_hoist state = {
             .target = target, .eligible = _mesa_pointer_set_create(NULL),
          };
