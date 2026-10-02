@@ -122,9 +122,7 @@ ir_geometry_kernel(const unsigned char *arena, unsigned char *scratch,
       const unsigned *counts = (const unsigned *)(scratch + cmd.tess_counts);
       if (patch >= cmd.tess_patches || local >= counts[patch] / width)
          return;
-      primitive_id = local;
-      for (unsigned p = 0; p < patch; p++)
-         primitive_id += counts[p] / width;
+      primitive_id = patch + cmd.tess_patch_base;
       const unsigned *topology = (const unsigned *)(scratch + cmd.tess_indices);
       for (unsigned i = 0; i < cmd.gs_inputs; i++) {
          unsigned index =
@@ -162,7 +160,7 @@ ir_geometry_kernel(const unsigned char *arena, unsigned char *scratch,
    float4 output[IR_RASTER_SLOTS] = {};
    ir_draw_id ids = {};
    if (!ir_run_gs(cmd.gs, input, output, ubos, resources, ids, false, emitted,
-                  indices, streams, primitive_id + cmd.gs_primitive_base, invocation_id,
+                  indices, streams, primitive_id + (cmd.tess_patches ? 0 : cmd.gs_primitive_base), invocation_id,
                   cmd.state.flatshade_first, input_indices))
       atomicOr(error, IR_RASTER_ERROR_STATE);
 }

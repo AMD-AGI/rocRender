@@ -786,10 +786,8 @@ ir_setup_kernel(const ir_frame_plane *planes)
       unsigned width = cmd.tess_points ? 1 : cmd.tess_domain == 2 ? 2 : 3;
       unsigned per_patch = 24576 / width;
       unsigned patch = cmd.tess_patch_group ? tess_patch : t / per_patch;
-      primitive.primitive_id = t % per_patch + cmd.gs_primitive_base;
-      const unsigned *counts = (const unsigned *)(scratch + cmd.tess_counts);
-      for (unsigned i = 0; i < patch; i++)
-         primitive.primitive_id += counts[i] / width;
+      /* Tessellation primitives retain their input patch's PrimitiveID. */
+      primitive.primitive_id = patch + cmd.tess_patch_base;
    } else if (cmd.indirect && !cmd.gs_vertices) {
       primitive.primitive_id = ((const unsigned *)(scratch + cmd.generated))[t * 2 + 1];
    }
