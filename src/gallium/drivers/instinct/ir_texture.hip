@@ -90,22 +90,10 @@ ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
       return ir_plain_decode(p, texture.format);
    if (texture.format >= IR_FORMAT_R11G11B10F && texture.format <= IR_FORMAT_RGB10A2UI)
       return ir_packed_decode(*(const unsigned *)p, texture.format);
-   if (texture.format == IR_TEXTURE_B5G6R5 ||
-       texture.format == IR_TEXTURE_B4G4R4A4 ||
-       texture.format == IR_TEXTURE_B5G5R5A1) {
+   if (texture.format >= IR_TEXTURE_B5G6R5 &&
+       texture.format <= IR_TEXTURE_B5G5R5A1) {
       unsigned value = p[0] | ((unsigned)p[1] << 8);
-      if (texture.format == IR_TEXTURE_B5G6R5)
-         return make_float4((value >> 11) * (1.f / 31.f),
-                            ((value >> 5) & 63) * (1.f / 63.f),
-                            (value & 31) * (1.f / 31.f), 1.f);
-      if (texture.format == IR_TEXTURE_B4G4R4A4)
-         return make_float4(((value >> 8) & 15) * (1.f / 15.f),
-                            ((value >> 4) & 15) * (1.f / 15.f),
-                            (value & 15) * (1.f / 15.f),
-                            (value >> 12) * (1.f / 15.f));
-      return make_float4(((value >> 10) & 31) * (1.f / 31.f),
-                         ((value >> 5) & 31) * (1.f / 31.f),
-                         (value & 31) * (1.f / 31.f), (float)(value >> 15));
+      return ir_unpack_color(value, texture.format);
    }
    if (texture.format >= IR_TEXTURE_Z16) {
       float depth;
@@ -117,14 +105,9 @@ ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
          depth = *(const float *)p;
       return make_float4(depth, 0.f, 0.f, 1.f);
    }
-   bool bgra = texture.format == IR_TEXTURE_BGRA8 ||
-               texture.format == IR_TEXTURE_BGRX8;
-   bool opaque = texture.format == IR_TEXTURE_RGBX8 ||
-                 texture.format == IR_TEXTURE_BGRX8;
-   float4 value = make_float4(p[bgra ? 2 : 0] * (1.0f / 255.0f),
-                             p[1] * (1.0f / 255.0f),
-                             p[bgra ? 0 : 2] * (1.0f / 255.0f),
-                             opaque ? 1.0f : p[3] * (1.0f / 255.0f));
+   unsigned packed = p[0] | ((unsigned)p[1] << 8) |
+                     ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+   float4 value = ir_unpack_color(packed, texture.format);
    return texture.srgb ? ir_srgb_decode(value) : value;
 }
 

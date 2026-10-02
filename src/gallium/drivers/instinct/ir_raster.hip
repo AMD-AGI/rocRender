@@ -118,33 +118,6 @@ ir_pack_color(float4 c, unsigned format)
    return r | (g << 8) | (b << 16) | (a << 24);
 }
 
-__device__ float4
-ir_unpack_color(unsigned packed, unsigned format)
-{
-   if (format == IR_COLOR_B5G6R5)
-      return make_float4((packed >> 11) * (1.f / 31.f),
-                         ((packed >> 5) & 63) * (1.f / 63.f),
-                         (packed & 31) * (1.f / 31.f), 1.f);
-
-   if (format == IR_COLOR_B4G4R4A4)
-      return make_float4(((packed >> 8) & 15) * (1.f / 15.f),
-                         ((packed >> 4) & 15) * (1.f / 15.f),
-                         (packed & 15) * (1.f / 15.f),
-                         (packed >> 12) * (1.f / 15.f));
-   if (format == IR_COLOR_B5G5R5A1)
-      return make_float4(((packed >> 10) & 31) * (1.f / 31.f),
-                         ((packed >> 5) & 31) * (1.f / 31.f),
-                         (packed & 31) * (1.f / 31.f), (float)(packed >> 15));
-
-   unsigned r = packed & 255, b = (packed >> 16) & 255;
-   if (format & 1)
-      ir_swap(r, b);
-   float alpha = format == IR_COLOR_RGBX8 || format == IR_COLOR_BGRX8 ?
-      1.f : (packed >> 24) * (1.f / 255.f);
-   return make_float4(r * (1.f / 255.f), ((packed >> 8) & 255) * (1.f / 255.f),
-                      b * (1.f / 255.f), alpha);
-}
-
 /* Raw storage keeps masked channels and half rounding exact between draws. */
 struct ir_color_value {
    unsigned words[4];
