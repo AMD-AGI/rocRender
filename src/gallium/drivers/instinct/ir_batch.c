@@ -93,16 +93,10 @@ ir_batch_shader(struct pipe_screen *screen, mesa_shader_stage stage)
       nir_def *normal = nir_load_var(&b, ir_batch_io(&b, nir_var_shader_in, VARYING_SLOT_VAR0, 0, glsl_vector_type(GLSL_TYPE_FLOAT, 3)));
       nir_def *uv = nir_load_var(&b, ir_batch_io(&b, nir_var_shader_in, VARYING_SLOT_VAR1, 1, glsl_vec2_type()));
       nir_def *color = nir_load_var(&b, ir_batch_io(&b, nir_var_shader_in, VARYING_SLOT_VAR2, 2, glsl_vec4_type()));
-      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
-      tex->op = nir_texop_tex;
-      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-      tex->coord_components = 2;
-      tex->dest_type = nir_type_float32;
-      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
-      nir_def_init(&tex->instr, &tex->def, 4, 32);
-      nir_builder_instr_insert(&b, &tex->instr);
+      nir_def *tex = nir_tex(&b, uv, .dim = GLSL_SAMPLER_DIM_2D,
+                             .dest_type = nir_type_float32);
       b.shader->info.num_textures = 1;
-      color = nir_fmul(&b, nir_fmul(&b, color, ir_batch_constant(&b, 8)), &tex->def);
+      color = nir_fmul(&b, nir_fmul(&b, color, ir_batch_constant(&b, 8)), tex);
       /* Zero normals produce ambient-only shading, not NaNs. */
       nir_def *len2 = nir_fmax(&b, nir_fdot3(&b, normal, normal), nir_imm_float(&b, 1e-30f));
       normal = nir_fmul(&b, normal, nir_frsq(&b, len2));
