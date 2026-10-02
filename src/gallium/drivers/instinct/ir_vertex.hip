@@ -322,19 +322,9 @@ ir_indirect_triangle(unsigned mode, unsigned n, unsigned t, bool first,
 static __device__ unsigned
 ir_gs_input_primitives(unsigned mode, unsigned n)
 {
-   switch (mode) {
-   case 0: return n;
-   case 1: return n / 2;
-   case 2: return n >= 2 ? n : 0;
-   case 3: return n >= 2 ? n - 1 : 0;
-   case 4: return n / 3;
-   case 5: case 6: return n >= 3 ? n - 2 : 0;
-   case 10: return n / 4;
-   case 11: return n >= 4 ? n - 3 : 0;
-   case 12: return n / 6;
-   case 13: return n >= 6 ? n / 2 - 2 : 0;
-   default: return 0;
-   }
+   return mode == MESA_PRIM_QUADS || mode == MESA_PRIM_QUAD_STRIP ||
+          mode == MESA_PRIM_POLYGON ? 0 :
+          ir_indirect_primitives(mode, n);
 }
 
 static __device__ void ir_indirect_patch_batch(unsigned char *scratch,
