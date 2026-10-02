@@ -41,7 +41,6 @@
 #include "poly/nir/poly_nir.h"
 
 #include "compiler/nir/nir.h"
-#include "tgsi/tgsi_from_mesa.h"
 #include "nir/tgsi_to_nir.h"
 #include "util/u_blitter.h"
 #include "indices/u_indices.h"
@@ -5553,9 +5552,8 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
       state->point_size_slot = VARYING_SLOT_PSIZ + 1;
    if (state->point_quad) {
       for (unsigned slot = 0; slot < IR_MAX_SLOTS; slot++) {
-         if ((slot >= VARYING_SLOT_TEX0 && slot <= VARYING_SLOT_TEX7) ||
-             slot == VARYING_SLOT_PNTC || slot >= VARYING_SLOT_VAR0) {
-            unsigned index = tgsi_get_generic_gl_varying_index(slot, false);
+         if (slot >= VARYING_SLOT_TEX0 && slot <= VARYING_SLOT_TEX7) {
+            unsigned index = slot - VARYING_SLOT_TEX0;
             if (index < 16 && (rast->sprite_coord_enable & (1u << index)))
                state->sprite_inputs[slot / 32] |= 1u << (slot % 32);
          }
@@ -6940,6 +6938,7 @@ instinct_create_screen(struct sw_winsys *winsys)
    /* Mesa lowers fixed user planes to the same clip-distance outputs as GLSL. */
    caps->clip_planes = 0;
    caps->max_texture_lod_bias = IR_MAX_LOD_BIAS;
+   caps->tgsi_texcoord = true;
    caps->max_texture_2d_size = 16384;
    caps->max_texture_3d_levels = 12;
    caps->max_texture_cube_levels = 15;
