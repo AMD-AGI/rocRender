@@ -5025,7 +5025,7 @@ static void
 ir_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 {
    struct ir_context *ctx = ir_context(pipe);
-   if (ir_context_device_lost(ctx))
+   if (ir_context_device_lost(ctx) || !ir_check_render_condition(pipe))
       return;
    if (!ctx->cs || info->variable_shared_mem)
       ir_reject("missing shader or variable-memory compute dispatch");
