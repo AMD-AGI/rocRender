@@ -10,6 +10,7 @@
 #include "util/disk_cache.h"
 #include "util/macros.h"
 #include "util/os_file.h"
+#include "util/os_time.h"
 #include "util/simple_mtx.h"
 #include "util/u_queue.h"
 
@@ -38,7 +39,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <sys/stat.h>
 
 /* HIP constants used by this file. */
@@ -871,19 +871,12 @@ extern char **environ;
 #ifndef IR_COMPILER_PATH
 #error "Meson must define the installed compiler helper path"
 #endif
-static int64_t
-ir_compile_now(void)
-{
-   struct timespec now;
-   clock_gettime(CLOCK_MONOTONIC, &now);
-   return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-}
 static bool
 ir_compile_io(int fd, void *data, size_t size, bool writing, int64_t deadline)
 {
    char *p = data;
    while (size) {
-      int64_t left = deadline - ir_compile_now();
+      int64_t left = deadline - os_time_get_nano() / 1000000;
       if (left <= 0) return false;
       struct pollfd pollfd = {.fd = fd, .events = writing ? POLLOUT : POLLIN};
       int ready = poll(&pollfd, 1, (int)left);
@@ -902,7 +895,7 @@ ir_compile_child(struct ir_hip *hip, const char *source, char **code, size_t *by
    int input[2] = {-1,-1}, output[2] = {-1,-1};
    posix_spawn_file_actions_t actions;
    pid_t pid = -1; int status = 0; bool ok = false;
-   int64_t deadline = ir_compile_now() + 120000;
+   int64_t deadline = os_time_get_nano() / 1000000 + 120000;
    uint64_t size = strlen(source);
    if (!size || size > 64u * 1024u * 1024u ||
        socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, input) ||
@@ -957,7 +950,7 @@ wait:
       pid_t done = waitpid(pid, &status, WNOHANG);
       if (done == pid) break;
       if (done < 0 && errno != EINTR) { ok = false; break; }
-      if (!ok || ir_compile_now() >= deadline) {
+      if (!ok || os_time_get_nano() / 1000000 >= deadline) {
          ok = false;
          kill(pid, SIGKILL);
          while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
@@ -1595,15 +1588,6 @@ ir_hip_event_ready(struct ir_hip_event *event)
    return ir_hip_ok(event->hip, status, "hipEventQuery");
 }
 
-static uint64_t
-ir_hip_monotonic_ns(void)
-{
-   struct timespec now;
-
-   clock_gettime(CLOCK_MONOTONIC, &now);
-   return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
-}
-
 bool
 ir_hip_event_wait(struct ir_hip_event *event, uint64_t timeout_ns)
 {
@@ -1618,7 +1602,7 @@ ir_hip_event_wait(struct ir_hip_event *event, uint64_t timeout_ns)
       return ir_hip_ok(event->hip, event->hip->event_sync(event->event),
                        "hipEventSynchronize");
 
-   start = ir_hip_monotonic_ns();
+   start = (uint64_t)os_time_get_nano();
    for (;;) {
       int status = event->hip->event_query(event->event);
       uint64_t elapsed, delay;
@@ -1627,7 +1611,7 @@ ir_hip_event_wait(struct ir_hip_event *event, uint64_t timeout_ns)
       if (status != IR_HIP_ERROR_NOT_READY)
          return ir_hip_ok(event->hip, status, "hipEventQuery");
 
-      elapsed = ir_hip_monotonic_ns() - start;
+      elapsed = (uint64_t)os_time_get_nano() - start;
       if (elapsed >= timeout_ns)
          return false;
 
