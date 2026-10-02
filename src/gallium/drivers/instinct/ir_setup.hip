@@ -359,13 +359,8 @@ ir_line_edges(ir_setup_triangle &tri, float width)
 
          ir_swap(v1, v2);
 
-         if (true) {
-            will_draw_start = y1diff >= 0.f;
-            will_draw_end = y2diff < 0.f;
-         } else {
-            will_draw_start = y1diff > 0.f;
-            will_draw_end = y2diff <= 0.f;
-         }
+         will_draw_start = y1diff >= 0.f;
+         will_draw_end = y2diff < 0.f;
 
          if (will_draw_start != draw_start) {
             y_offset_end = -y1diff + 0.5f;
@@ -377,13 +372,8 @@ ir_line_edges(ir_setup_triangle &tri, float width)
             x_offset = y_offset * dxdy;
          }
       } else {
-         if (true) {
-            will_draw_start = y1diff < 0.f;
-            will_draw_end = y2diff >= 0.f;
-         } else {
-            will_draw_start = y1diff <= 0.f;
-            will_draw_end = y2diff > 0.f;
-         }
+         will_draw_start = y1diff < 0.f;
+         will_draw_end = y2diff >= 0.f;
 
          if (will_draw_start != draw_start) {
             y_offset = -y1diff - 0.5f;
