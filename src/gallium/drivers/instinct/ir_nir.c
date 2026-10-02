@@ -1379,15 +1379,6 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
    if (offset >= 0)
       for (unsigned c = 0; c < dimension; c++)
          ir_nir_source(offsets[c], sizeof(offsets[c]), tex->src[offset].src, c, 'i');
-   char taps[4][360];
-   if (gather) {
-      static const unsigned tap_x[4] = {0, 1, 1, 0};
-      static const unsigned tap_y[4] = {1, 1, 0, 0};
-      for (unsigned c = 0; c < 4; c++) {
-         snprintf(taps[c], sizeof(taps[c]), "make_int2((%s) + %u, (%s) + %u)",
-                  offsets[0], tap_x[c], offsets[1], tap_y[c]);
-      }
-   }
    if (size_query) {
       char level[160] = "0";
       if (lod >= 0)
@@ -1469,9 +1460,9 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
       }
       if (gather)
          ir_nir_printf(e, "float4 texel = ir_texture_gather(resources, texture_index, sampler_index, "
-                          "uv.x, uv.y, (float)face, %s, %s, %s, %s, %s, %s, %s);\n",
+                          "uv.x, uv.y, (float)face, %s, %s, %s, make_int2(%s, %s));\n",
                        tex->is_shadow ? "true" : "false", reference, e->generic ? "ins.imm[3]" : ir_generic_number(tex->component),
-                       taps[0], taps[1], taps[2], taps[3]);
+                       offsets[0], offsets[1]);
       else
          ir_nir_printf(e, "float4 texel = ir_sample_2d(resources, %s, %s, uv.x, uv.y, "
                        "(float)face, lod, %s, %s, %s, 0, 0, 0, %s);\n",
@@ -1564,9 +1555,9 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
    }
    if (gather)
       ir_nir_printf(e, "float4 texel = ir_texture_gather(resources, texture_index, sampler_index, "
-                       "s, t, r, %s, %s, %s, %s, %s, %s, %s);\n",
+                       "s, t, r, %s, %s, %s, make_int2(%s, %s));\n",
                     tex->is_shadow ? "true" : "false", reference, e->generic ? "ins.imm[3]" : ir_generic_number(tex->component),
-                    taps[0], taps[1], taps[2], taps[3]);
+                    offsets[0], offsets[1]);
    else
       ir_nir_printf(e, "float4 texel = ir_sample_2d(resources, %s, %s, s, t, %s, lod, %s, %s, %s, %s, %s, %s, %s);\n",
                  "texture_index", "sampler_index", layer,

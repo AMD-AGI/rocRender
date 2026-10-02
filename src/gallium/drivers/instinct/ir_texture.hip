@@ -636,15 +636,15 @@ static __device__ float4
 ir_texture_gather(const ir_shader_resources *resources, unsigned texture_index,
                   unsigned sampler_index, float s, float t, float layer_coord,
                   bool shadow, float reference, unsigned component,
-                  int2 a, int2 b, int2 c, int2 d)
+                  int2 offset)
 {
    const ir_texture &texture = resources->textures[texture_index];
    const ir_sampler &sampler = resources->samplers[sampler_index];
    const ir_texture_level &level = texture.levels[0];
    unsigned wrap_s = texture.cube && sampler.seamless_cube ? IR_WRAP_EDGE : sampler.wrap_s;
    unsigned wrap_t = texture.cube && sampler.seamless_cube ? IR_WRAP_EDGE : sampler.wrap_t;
-   int x = (int)floorf(ir_gather_texel(s, wrap_s, level.width, sampler.unnormalized, a.x) - .5f);
-   int y = (int)floorf(ir_gather_texel(t, wrap_t, level.height, sampler.unnormalized, a.y - 1) - .5f);
+   int x = (int)floorf(ir_gather_texel(s, wrap_s, level.width, sampler.unnormalized, offset.x) - .5f);
+   int y = (int)floorf(ir_gather_texel(t, wrap_t, level.height, sampler.unnormalized, offset.y) - .5f);
    int layer = (int)fminf(fmaxf(floorf(layer_coord + .5f), 0.f), (float)(texture.layers - 1));
    if (shadow && texture.format != IR_TEXTURE_Z32F)
       reference = fminf(fmaxf(reference, 0.f), 1.f);
