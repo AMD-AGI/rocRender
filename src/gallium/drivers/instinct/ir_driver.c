@@ -1533,7 +1533,8 @@ ir_module_get(struct ir_screen *screen, struct util_dynarray *variants,
             if (!ir_hip_device_reset(screen->hip))
                ir_reject("frame module compilation");
          }
-         ir_hip_module_reference(module);
+         if (module)
+            ir_hip_module_reference(module);
       }
    }
    mtx_unlock(&screen->compile_mutex);
