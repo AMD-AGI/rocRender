@@ -1,6 +1,7 @@
 #ifndef IR_TEXTURE_H
 #define IR_TEXTURE_H
 
+#define IR_MAX_LOD_BIAS 16.0f
 #define IR_MAX_SAMPLERS 16
 #define IR_MAX_TEXTURE_LEVELS 16
 #define IR_MAX_CONST_BUFFERS 16

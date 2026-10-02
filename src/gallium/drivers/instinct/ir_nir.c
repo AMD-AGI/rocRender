@@ -1408,13 +1408,15 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
 
    if (cube) {
       char position[3][160], level[160] = "0.0f", reference[160] = "0.0f";
+      char shader_bias[160] = "0.0f";
       char array_layer[160] = "0.0f";
       if (tex->is_array && !lod_query)
          ir_nir_source(array_layer, sizeof(array_layer), tex->src[coord].src, 3, 'f');
       for (unsigned c = 0; c < 3; c++)
          ir_nir_source(position[c], sizeof(position[c]), tex->src[coord].src, c, 'f');
       if (lod >= 0)
-         ir_nir_source(level, sizeof(level), tex->src[lod].src, 0, 'f');
+         ir_nir_source(tex->op == nir_texop_txb ? shader_bias : level,
+                       sizeof(level), tex->src[lod].src, 0, 'f');
       if (comparator >= 0)
          ir_nir_source(reference, sizeof(reference), tex->src[comparator].src, 0, 'f');
       e->resources.samplers |= e->sampler_mask;
@@ -1473,10 +1475,10 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
                        taps[0], taps[1], taps[2], taps[3]);
       else
          ir_nir_printf(e, "float4 texel = ir_sample_2d(resources, %s, %s, uv.x, uv.y, "
-                       "(float)face, lod, %s, %s, %s);\n",
+                       "(float)face, lod, %s, %s, %s, 0, 0, 0, %s);\n",
                     "texture_index", "sampler_index",
                     tex->is_shadow ? "true" : "false",
-                    tex->is_shadow && tex->is_new_style_shadow ? "true" : "false", reference);
+                    tex->is_shadow && tex->is_new_style_shadow ? "true" : "false", reference, shader_bias);
       for (unsigned c = 0; c < tex->def.num_components; c++)
          ir_nir_printf(e, "s%u[%u] = __float_as_uint(texel.%c);\n",
                        tex->def.index, c, "xyzw"[c]);
@@ -1485,6 +1487,7 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
    }
 
    char s[160], t[160] = "0.5f", layer[160] = "0", level[160] = "0.0f";
+   char shader_bias[160] = "0.0f";
    if (fetch) {
       ir_nir_source(s, sizeof(s), tex->src[coord].src, 0, 'i');
       strcpy(t, "0");
@@ -1511,7 +1514,8 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
       ir_nir_source(layer, sizeof(layer), tex->src[coord].src,
                     dimension == 3 ? 2 : dimension, 'f');
    if (lod >= 0)
-      ir_nir_source(level, sizeof(level), tex->src[lod].src, 0, 'f');
+      ir_nir_source(tex->op == nir_texop_txb ? shader_bias : level,
+                    sizeof(level), tex->src[lod].src, 0, 'f');
    e->resources.samplers |= e->sampler_mask;
    if (dimension == 3)
       e->resources.volume_samplers |= e->sampler_mask;
@@ -1565,11 +1569,11 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
                     tex->is_shadow ? "true" : "false", reference, e->generic ? "ins.imm[3]" : ir_generic_number(tex->component),
                     taps[0], taps[1], taps[2], taps[3]);
    else
-      ir_nir_printf(e, "float4 texel = ir_sample_2d(resources, %s, %s, s, t, %s, lod, %s, %s, %s, %s, %s, %s);\n",
+      ir_nir_printf(e, "float4 texel = ir_sample_2d(resources, %s, %s, s, t, %s, lod, %s, %s, %s, %s, %s, %s, %s);\n",
                  "texture_index", "sampler_index", layer,
                  tex->is_shadow ? "true" : "false",
                  tex->is_shadow && tex->is_new_style_shadow ? "true" : "false",
-                 reference, offsets[0], offsets[1], offsets[2]);
+                 reference, offsets[0], offsets[1], offsets[2], shader_bias);
    for (unsigned c = 0; c < tex->def.num_components; c++)
       ir_nir_printf(e, "s%u[%u] = __float_as_uint(texel.%c);\n",
                     tex->def.index, c, "xyzw"[c]);

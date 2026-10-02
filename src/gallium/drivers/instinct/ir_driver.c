@@ -6862,6 +6862,7 @@ instinct_create_screen(struct sw_winsys *winsys)
    caps->depth_clip_disable = true;
    /* Mesa lowers fixed user planes to the same clip-distance outputs as GLSL. */
    caps->clip_planes = 0;
+   caps->max_texture_lod_bias = IR_MAX_LOD_BIAS;
    caps->max_texture_2d_size = 16384;
    caps->max_texture_3d_levels = 12;
    caps->max_texture_cube_levels = 15;

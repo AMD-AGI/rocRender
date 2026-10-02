@@ -536,11 +536,19 @@ ir_texture_lod(const ir_texture &texture, const ir_sampler &sampler,
    return 0.5f * log2f(fmaxf(dx2, dy2));
 }
 
+/* Clamp the combined texture/shader bias before adding the footprint LOD. */
+static __device__ float
+ir_texture_lod_bias(const ir_sampler &sampler, float shader_bias)
+{
+   return fminf(fmaxf(sampler.lod_bias + shader_bias, -IR_MAX_LOD_BIAS), IR_MAX_LOD_BIAS);
+}
+
 static __device__ float4
 ir_sample_2d(const ir_shader_resources *resources, unsigned texture_index,
              unsigned sampler_index, float s, float t, float layer_coord, float lod,
              bool shadow, bool shadow_scalar, float reference,
-             int offset_s = 0, int offset_t = 0, int offset_r = 0)
+             int offset_s = 0, int offset_t = 0, int offset_r = 0,
+             float shader_bias = 0.0f)
 {
    const ir_texture &texture = resources->textures[texture_index];
    const ir_sampler &sampler = resources->samplers[sampler_index];
@@ -552,7 +560,7 @@ ir_sample_2d(const ir_shader_resources *resources, unsigned texture_index,
 
    if (sampler.mip_filter != IR_MIP_NONE ||
        sampler.min_linear != sampler.mag_linear) {
-      lod += sampler.lod_bias;
+      lod += ir_texture_lod_bias(sampler, shader_bias);
       lod = fmaxf(fminf(lod, sampler.max_lod), sampler.min_lod);
       bool minify = lod > 0.0f;
       linear = minify ? sampler.min_linear : sampler.mag_linear;
@@ -655,7 +663,7 @@ ir_texture_query_lod(const ir_texture &texture, const ir_sampler &sampler, float
    /* y is lambda before min/max LOD clamping; x is the selected relative
     * mip level (fractional for trilinear, rounded for nearest-mipmap).
     */
-   lod += sampler.lod_bias;
+   lod += ir_texture_lod_bias(sampler, 0.0f);
    float selected = fminf(fmaxf(lod, sampler.min_lod), sampler.max_lod);
    if (sampler.mip_filter == IR_MIP_NONE)
       selected = 0.f;
