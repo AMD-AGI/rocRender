@@ -2999,6 +2999,15 @@ ir_submit_users(struct ir_screen *screen, struct pipe_resource *a,
    ir_submit_users_except(screen, a, b, NULL);
 }
 
+static void
+ir_flush_resource(struct pipe_context *pipe, struct pipe_resource *resource)
+{
+   struct ir_screen *screen = ir_screen(pipe->screen);
+   simple_mtx_lock(screen->submit_mutex);
+   ir_submit_users(screen, resource, NULL);
+   simple_mtx_unlock(screen->submit_mutex);
+}
+
 /* Reuse MesaGLInteropEGLExportObject's versioned driver-data channel. */
 static uint32_t
 ir_interop_export(struct pipe_screen *pscreen, struct pipe_resource *pres,
@@ -6563,6 +6572,7 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    pipe->texture_subdata = u_default_texture_subdata;
    pipe->transfer_flush_region = u_transfer_helper_transfer_flush_region;
    pipe->resource_release = u_default_resource_release;
+   pipe->flush_resource = ir_flush_resource;
    pipe->resource_copy_region = ir_resource_copy_region;
    pipe->blit = ir_blit;
    pipe->set_active_query_state = ir_set_active_query_state;
