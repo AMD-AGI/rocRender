@@ -5778,6 +5778,16 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
       }
       if (shader->resources.textures & (1u << i)) {
          const struct pipe_sampler_view *view = ctx->views[stage][i];
+         if (!view && (shader->resources.buffer_textures & (1u << i))) {
+            /* Mesa supplies NULL for an incomplete buffer texture. A zero
+             * extent makes the shared texel-fetch bounds return raw zeros,
+             * and textureSize reports zero, without decoding any storage.
+             */
+            resources.textures[i].sample_count = 1;
+            resources.textures[i].layers = 1;
+            resources.textures[i].dimension = 1;
+            continue;
+         }
          if (view && view->target == PIPE_BUFFER) {
             struct ir_texture *texture = &resources.textures[i];
             texture->format = ir_buffer_texture_format(view->format);

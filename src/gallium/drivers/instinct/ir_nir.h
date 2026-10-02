@@ -13,6 +13,8 @@ struct ir_nir_resources {
    uint32_t images;
    uint32_t shared_size;
    uint32_t textures;
+   /* Buffer views may be NULL for legal incomplete buffer textures. */
+   uint32_t buffer_textures;
    uint32_t samplers;
    /* Gather ignores image/mipmap filtering; other sampler ops need it. */
    uint32_t filtered_samplers;

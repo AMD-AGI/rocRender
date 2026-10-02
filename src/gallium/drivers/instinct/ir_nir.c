@@ -1234,6 +1234,7 @@ ir_nir_emit_texture_buffer(struct ir_nir_emitter *e, nir_tex_instr *tex)
       return;
    }
    e->resources.textures |= e->texture_mask;
+   e->resources.buffer_textures |= e->texture_mask;
    if (fetch) {
       char coord[160];
       ir_nir_source(coord, sizeof(coord), tex->src[0].src, 0, 'i');
