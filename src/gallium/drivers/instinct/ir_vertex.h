@@ -40,7 +40,7 @@ struct ir_vertex_state {
    unsigned index_size, start, count, num_elements;
    int base_vertex;
    unsigned base_instance, view_index;
-   unsigned restart, restart_index, mode, robust;
+   unsigned restart, restart_index, mode;
    struct ir_vertex_element elements[IR_VERTEX_MAX_ELEMENTS];
 };
 

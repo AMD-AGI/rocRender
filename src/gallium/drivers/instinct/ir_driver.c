@@ -5557,10 +5557,6 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
       ir_reject("combined clip/cull distance size");
 
    state->scissor_enable = rast->scissor;
-   state->scissor_minx = ctx->scissor[0].minx;
-   state->scissor_miny = ctx->scissor[0].miny;
-   state->scissor_maxx = ctx->scissor[0].maxx;
-   state->scissor_maxy = ctx->scissor[0].maxy;
 
    state->needs_quads = ctx->fs->resources.needs_quads;
    state->writes_memory = ctx->fs->resources.writes_memory ||
@@ -6063,7 +6059,6 @@ ir_record_vertex_state(struct ir_context *ctx, struct ir_frame *frame,
       .restart_index = info->restart_index,
       .mode = info->mode,
       .num_elements = ctx->elements->count,
-      .robust = ctx->robust,
    };
    if (range->count > UINT32_MAX - range->start ||
        (info->index_size && info->index_size != 1 &&

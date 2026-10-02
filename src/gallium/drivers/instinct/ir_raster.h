@@ -90,7 +90,6 @@ struct ir_raster_state {
    unsigned depth_clip_near, depth_clip_far, depth_clamp;
    unsigned clip_plane_enable, clip_distance_slot;
    unsigned cull_distance_start, cull_distance_count;
-   unsigned scissor_minx, scissor_miny, scissor_maxx, scissor_maxy;
    /* PIPE_BLEND_* equations and PIPE_BLENDFACTOR_* factors, RGB then alpha. */
    unsigned logicop_enable, logicop_func; /* PIPE_LOGICOP_* */
    float blend_color[4];
