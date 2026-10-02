@@ -3865,8 +3865,14 @@ ir_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
    }
 
+   /* Mesa's blitter samples the source; it need not be renderable (e.g.
+    * RGBX half-float storage used by Mesa's BPTC decompression fallback).
+    * Keep destination admission limited to formats the rasterizer can store.
+    */
    bool color = !(info->mask & ~PIPE_MASK_RGBA) &&
-      ir_blit_color_format(info->src.format) &&
+      !util_format_is_depth_or_stencil(info->src.format) &&
+      pipe->screen->is_format_supported(pipe->screen, info->src.format,
+         info->src.resource->target, src_samples, src_samples, PIPE_BIND_SAMPLER_VIEW) &&
       ir_blit_color_format(info->dst.format);
    /* util_gen_mipmap uses linear depth blits for array textures. The Mesa
     * blitter samples depth and writes it through its existing depth shader.
