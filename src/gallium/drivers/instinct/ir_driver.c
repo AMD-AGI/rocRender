@@ -48,6 +48,7 @@
 #include "draw/draw_private.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
+#include "frontend/sw_winsys.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
@@ -109,6 +110,7 @@ struct ir_module_job {
 
 struct ir_screen {
    struct pipe_screen base;
+   struct sw_winsys *winsys;
    struct ir_hip *hip;
    simple_mtx_t *submit_mutex;
    struct util_queue shader_queue, compile_queue;
@@ -137,6 +139,8 @@ struct ir_resource {
     * All kernels still access device; host is its stable CPU alias.
     */
    void *host;
+   struct sw_displaytarget *displaytarget;
+   unsigned display_stride;
    struct ir_memory_object *memory;
    uint64_t memory_offset;
    size_t size;
@@ -543,6 +547,13 @@ ir_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
                        unsigned storage_sample_count, unsigned bindings)
 {
    unsigned samples = MAX2(sample_count, 1);
+   if (bindings & PIPE_BIND_DISPLAY_TARGET) {
+      struct sw_winsys *winsys = ir_screen(pscreen)->winsys;
+      if (!winsys || target != PIPE_TEXTURE_2D || samples != 1 ||
+          !winsys->is_displaytarget_format_supported(winsys, bindings, format))
+         return false;
+      bindings &= ~PIPE_BIND_DISPLAY_TARGET;
+   }
    if (bindings & PIPE_BIND_SHADER_IMAGE) {
       if (!ir_image_format(format))
          return false;
@@ -705,10 +716,27 @@ ir_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
    if (!pres)
       return NULL;
    struct ir_resource *res = ir_resource(pres);
+   struct sw_winsys *winsys = ir_screen(pscreen)->winsys;
+   if (templ->bind & PIPE_BIND_DISPLAY_TARGET) {
+      if (!winsys || templ->target != PIPE_TEXTURE_2D || templ->last_level ||
+          templ->array_size > 1 || MAX2(templ->nr_samples, 1) > 1) {
+         FREE(res);
+         return NULL;
+      }
+      res->displaytarget = winsys->displaytarget_create(
+         winsys, templ->bind, templ->format, templ->width0, templ->height0,
+         64, NULL, &res->display_stride);
+      if (!res->displaytarget) {
+         FREE(res);
+         return NULL;
+      }
+   }
    if (templ->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
                        PIPE_RESOURCE_FLAG_MAP_COHERENT)) {
       if (templ->target != PIPE_BUFFER ||
           !(templ->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT)) {
+         if (res->displaytarget)
+            winsys->displaytarget_destroy(winsys, res->displaytarget);
          FREE(res);
          return NULL;
       }
@@ -723,6 +751,8 @@ ir_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
       res->device = ir_hip_alloc(ir_screen(pscreen)->hip, res->size);
    }
    if (!res->device) {
+      if (res->displaytarget)
+         winsys->displaytarget_destroy(winsys, res->displaytarget);
       FREE(res);
       return NULL;
    }
@@ -828,6 +858,10 @@ ir_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *pres)
 {
    struct ir_resource *res = ir_resource(pres);
 
+   if (res->displaytarget) {
+      struct sw_winsys *winsys = ir_screen(pscreen)->winsys;
+      winsys->displaytarget_destroy(winsys, res->displaytarget);
+   }
    if (res->memory)
       ir_memobj_destroy(pscreen, &res->memory->base);
    else if (res->host)
@@ -911,7 +945,34 @@ ir_flush_frontbuffer(struct pipe_screen *pscreen, struct pipe_context *pipe,
    if (!ir_hip_synchronize(screen->hip) && !ir_hip_device_reset(screen->hip))
       ir_reject("frontbuffer completion");
    ir_check_completed(screen);
+   /* HIP remains the renderer. Mesa's software winsys owns the presentation
+    * staging and window-system upload; preserve its layout and damage boxes.
+    */
+   struct ir_resource *res = ir_resource(pres);
+   struct sw_winsys *winsys = screen->winsys;
+   bool presented = false;
+   if (res->displaytarget && !ir_hip_device_reset(screen->hip)) {
+      if (level || layer)
+         ir_reject("displaytarget level/layer");
+      void *map = winsys->displaytarget_map(winsys, res->displaytarget, PIPE_MAP_WRITE);
+      if (!map)
+         ir_reject("displaytarget mapping");
+      unsigned bytes = util_format_get_stride(pres->format, pres->width0);
+      unsigned rows = util_format_get_nblocksy(pres->format, pres->height0);
+      bool copied = true;
+      for (unsigned y = 0; y < rows && copied; y++)
+         copied = ir_hip_copy_d2h(screen->hip,
+            (uint8_t *)map + (size_t)y * res->display_stride,
+            (uint8_t *)res->device + (size_t)y * res->stride[0], bytes);
+      winsys->displaytarget_unmap(winsys, res->displaytarget);
+      if (!copied && !ir_hip_device_reset(screen->hip))
+         ir_reject("displaytarget readback");
+      presented = copied;
+   }
    simple_mtx_unlock(screen->submit_mutex);
+   if (presented)
+      winsys->displaytarget_display(winsys, res->displaytarget,
+                                   winsys_drawable_handle, nboxes, sub_box);
 }
 
 static void ir_compile_destroy(struct ir_screen *screen);
@@ -6736,6 +6797,7 @@ instinct_create_screen(struct sw_winsys *winsys)
       return NULL;
    }
 
+   screen->winsys = winsys;
    screen->submit_mutex = ir_hip_submission_mutex(screen->hip);
    mtx_init(&screen->compile_mutex, mtx_plain);
    atomic_init(&screen->shader_jobs, 0);
