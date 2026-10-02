@@ -6754,6 +6754,7 @@ static const nir_shader_compiler_options ir_nir_options = {
    .float_mul_add64 = nir_float_muladd_support_has_ffma,
    .lower_uniforms_to_ubo = true,
    .io_options = nir_io_use_frag_result_dual_src_blend,
+   .support_indirect_outputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL),
    .lower_fdph = true,
    .lower_iabs = true,
    .lower_isign = true,
