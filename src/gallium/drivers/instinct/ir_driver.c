@@ -5762,6 +5762,14 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
          if (sampler->unnormalized &&
              !(shader->resources.filtered_samplers & (1u << i)))
             mip_filter = PIPE_TEX_MIPFILTER_NONE;
+         /* st_convert_sampler forces NEAREST mip selection for integer
+          * formats, including single-level rectangle views. Restore the
+          * rectangle's no-mipmap state without weakening other validation. */
+         const struct pipe_sampler_view *sampler_view = ctx->views[stage][i];
+         if (sampler->unnormalized && mip_filter == PIPE_TEX_MIPFILTER_NEAREST &&
+             sampler_view && sampler_view->target == PIPE_TEXTURE_RECT &&
+             util_format_is_pure_integer(sampler_view->format))
+            mip_filter = PIPE_TEX_MIPFILTER_NONE;
          /* util_blitter's rectangle sampler uses NEAREST with LOD fixed at 0. */
          if (sampler->unnormalized && mip_filter == PIPE_TEX_MIPFILTER_NEAREST &&
              state->min_lod == 0.0f && state->max_lod == 0.0f)
