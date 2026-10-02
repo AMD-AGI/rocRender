@@ -1756,14 +1756,6 @@ ir_nir_lower_external_rgb(nir_builder *b, nir_tex_instr *tex, void *data)
        tex->is_array || tex->is_shadow ||
        nir_tex_instr_src_index(tex, nir_tex_src_plane) >= 0)
       return false;
-   /* Mesa's external size/fetch builtins may omit the level source because
-    * external images have only their base level. Materialize that level for
-    * the ordinary 2D NIR ABI instead of duplicating query/fetch semantics. */
-   if ((tex->op == nir_texop_txs || tex->op == nir_texop_txf) &&
-       nir_tex_instr_src_index(tex, nir_tex_src_lod) < 0) {
-      b->cursor = nir_before_instr(&tex->instr);
-      nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_int(b, 0));
-   }
    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
    return true;
 }
