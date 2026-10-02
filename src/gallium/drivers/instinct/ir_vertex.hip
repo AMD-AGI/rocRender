@@ -102,10 +102,7 @@ ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
       invalid_index |= !state->indices || offset > state->index_bytes ||
                        state->index_size > state->index_bytes - min(offset, state->index_bytes);
       if (invalid_index) {
-         if (!state->robust) {
-            atomicOr(error, IR_RASTER_ERROR_INDEX);
-            return;
-         }
+         /* Use the same bounded fetch fallback even without robust access. */
          raw = 0;
       } else {
          raw = ir_vertex_load((const unsigned char *)state->indices + offset,
@@ -128,10 +125,6 @@ ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
                    (!elem.stride || index <= elem.size / elem.stride);
       unsigned long long offset = valid ? index * elem.stride : 0;
       valid &= offset <= elem.size && elem.bytes <= elem.size - min(offset, elem.size);
-      if (!valid && !state->robust) {
-         atomicOr(error, IR_RASTER_ERROR_INDEX);
-         return;
-      }
       /* Invalid fetches cannot form a pointer. Preserve format-defined missing
        * channels and supply zero for all channels backed by inaccessible bytes.
        */
@@ -158,12 +151,10 @@ ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
 
 /* Segment the device index stream; topology templates remain Mesa-generated. */
 static __device__ bool
-ir_restart_token(const ir_vertex_state &state, unsigned v, unsigned *error)
+ir_restart_token(const ir_vertex_state &state, unsigned v)
 {
    unsigned long long offset = ((unsigned long long)state.start + v) * state.index_size;
    if (!state.indices || offset > state.index_bytes || state.index_size > state.index_bytes - min(offset, state.index_bytes)) {
-      if (!state.robust)
-         atomicOr(error, IR_RASTER_ERROR_INDEX);
       return true;
    }
    return ir_vertex_load((const unsigned char *)state.indices + offset,
@@ -184,7 +175,7 @@ ir_restart_kernel(const unsigned char *arena, unsigned char *scratch,
    for (unsigned base = 0; base < state.count;) {
       unsigned v = base + lane;
       bool live = lane < state.count - base;
-      bool token = live && ir_restart_token(state, v, error);
+      bool token = live && ir_restart_token(state, v);
       scan[lane] = token ? v + 1 : start;
       __syncthreads();
       for (unsigned step = 1; step < 256; step *= 2) {
@@ -202,7 +193,7 @@ ir_restart_kernel(const unsigned char *arena, unsigned char *scratch,
          case 0: n = 1; t = q; break; /* points */
          case 1: n = q % 2; t = q / 2; break; /* lines */
          case 2: /* line loop */
-            close = q && (v + 1 == state.count || ir_restart_token(state, v + 1, error));
+            close = q && (v + 1 == state.count || ir_restart_token(state, v + 1));
             n = (q != 0) + close; t = q - 1; break;
          case 3: n = q != 0; t = q - 1; break; /* line strip */
          case 4: n = q % 3 == 2; t = q / 3; break; /* triangles */
@@ -422,7 +413,7 @@ ir_indirect_kernel(unsigned char *arena, unsigned char *scratch,
             if (state.restart) {
                if (!args.scanning) {
                   while (args.scan < params[0] && budget &&
-                         ir_restart_token(state, args.scan, error)) {
+                         ir_restart_token(state, args.scan)) {
                      args.scan++; budget--;
                   }
                   if (!budget) {
@@ -442,7 +433,7 @@ ir_indirect_kernel(unsigned char *arena, unsigned char *scratch,
                   args.scanning = 1;
                }
                while (args.scan < params[0] && budget &&
-                      !ir_restart_token(state, args.scan, error)) {
+                      !ir_restart_token(state, args.scan)) {
                   args.scan++; budget--;
                }
                if (!budget) {
@@ -562,7 +553,7 @@ ir_tess_patch_assemble(const unsigned char *arena, unsigned char *scratch,
    unsigned *map = (unsigned *)(scratch + cmd.tess_patch_map);
    unsigned first = 0, patches = 0;
    for (unsigned vertex = 0; vertex <= state.count; vertex++) {
-      if (vertex != state.count && !ir_restart_token(state, vertex, error))
+      if (vertex != state.count && !ir_restart_token(state, vertex))
          continue;
       unsigned count = (vertex - first) / cmd.tess_input;
       for (unsigned patch = 0; patch < count; patch++)

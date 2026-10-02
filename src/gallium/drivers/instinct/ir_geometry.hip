@@ -16,7 +16,7 @@ ir_geometry_restart(const unsigned char *arena, unsigned char *scratch,
    for (unsigned base = 0; base < state.count;) {
       unsigned v = base + lane;
       bool live = lane < state.count - base;
-      bool token = live && ir_restart_token(state, v, error);
+      bool token = live && ir_restart_token(state, v);
       scan[lane] = token ? v + 1 : start;
       __syncthreads();
       for (unsigned step = 1; step < 256; step *= 2) {
@@ -28,7 +28,7 @@ ir_geometry_restart(const unsigned char *arena, unsigned char *scratch,
       unsigned segment = scan[lane];
       start = scan[255];
       bool end = live && !token &&
-         (v + 1 == state.count || ir_restart_token(state, v + 1, error));
+         (v + 1 == state.count || ir_restart_token(state, v + 1));
       unsigned n = end ? ir_gs_input_primitives(state.mode, v + 1 - segment) : 0;
       __syncthreads();
       scan[lane] = n;
