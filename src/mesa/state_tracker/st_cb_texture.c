@@ -3625,7 +3625,13 @@ st_TestProxyTexImage(struct gl_context *ctx, GLenum target,
                                       &pt.width0, &pt.height0,
                                       &pt.depth0, &pt.array_size);
 
-      if (numLevels > 0) {
+      if (_mesa_is_multisample_target(target) ||
+          target == GL_PROXY_TEXTURE_2D_MULTISAMPLE ||
+          target == GL_PROXY_TEXTURE_2D_MULTISAMPLE_ARRAY) {
+         /* Multisample textures have only level zero, regardless of filtering. */
+         pt.last_level = 0;
+      }
+      else if (numLevels > 0) {
          /* For immutable textures we know the final number of mip levels */
          pt.last_level = numLevels - 1;
       }
