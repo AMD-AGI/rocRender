@@ -839,15 +839,11 @@ ir_setup_kernel(const ir_frame_plane *planes)
    }
    if (cmd.gs_vertices)
       primitive.stream = ((const unsigned *)(scratch + cmd.gs_streams))[t];
-   if (state.generated_primitives) {
-      const ir_vertex_state &vertex = *(const ir_vertex_state *)(arena + cmd.vertex_state);
-      /* Setup triangulates quads/polygons; queries count original primitives. */
-      bool first = cmd.gs_vertices ? true : cmd.indirect ? (((const unsigned *)(scratch + cmd.generated))[t * 2] & 1u) != 0 :
-                   vertex.mode == 7 || vertex.mode == 8 ? !(t & 1) :
-                   vertex.mode == 9 ? t == 0 : true;
-      if (first)
-         atomicAdd((unsigned long long *)state.generated_primitives + primitive.stream, 1ull);
-   }
+   /* Mesa counts complete decomposed primitives, including triangles from
+    * quads/polygons, independently of their original raster PrimitiveID.
+    */
+   if (state.generated_primitives)
+      atomicAdd((unsigned long long *)state.generated_primitives + primitive.stream, 1ull);
    if (cmd.stream_output) {
       unsigned ordinal = (cmd.gs_vertices || cmd.tess_patches)
                              ? ((const unsigned *)(scratch + cmd.generated))[t]
