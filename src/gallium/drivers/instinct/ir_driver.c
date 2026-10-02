@@ -6113,13 +6113,18 @@ ir_record_vertex_state(struct ir_context *ctx, struct ir_frame *frame,
    for (unsigned a = 0; a < state.num_elements; a++) {
       const struct pipe_vertex_element *src = &ctx->elements->element[a];
       struct ir_vertex_element *dst = &state.elements[a];
-      if (src->vertex_buffer_index >= ctx->num_vb ||
-          ctx->vs->input_slot[a] >= IR_VERTEX_INPUT_SLOTS ||
+      if (ctx->vs->input_slot[a] >= IR_VERTEX_INPUT_SLOTS ||
           !ir_vertex_format_supported(src->src_format))
          ir_reject("vertex input format or binding");
+      dst->slot = ctx->vs->input_slot[a];
+      /* An enabled but unbound array has undefined values, not a host fault. */
+      if (src->vertex_buffer_index >= ctx->num_vb)
+         continue;
       const struct pipe_vertex_buffer *vb = &ctx->vb[src->vertex_buffer_index];
-      if (vb->is_user_buffer || !vb->buffer.resource)
+      if (vb->is_user_buffer)
          ir_reject("unstaged user vertex buffer");
+      if (!vb->buffer.resource)
+         continue;
       ir_frame_reference(frame, vb->buffer.resource);
       const struct ir_resource *res = ir_resource(vb->buffer.resource);
       size_t offset = (size_t)vb->buffer_offset + src->src_offset;

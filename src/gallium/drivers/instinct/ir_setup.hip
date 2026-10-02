@@ -103,7 +103,7 @@ ir_clip_triangle(const float4 p[3], ir_clip_vertex polygon[17],
    for (unsigned i = 0; i < 3; i++) {
       if (!isfinite(p[i].x) || !isfinite(p[i].y) ||
           !isfinite(p[i].z) || !isfinite(p[i].w)) {
-         atomicOr(error, IR_RASTER_ERROR_RANGE);
+         /* Nonfinite shader positions have no rasterizable coverage. */
          return 0;
       }
       in[i] = {p[i], make_float3(i == 0, i == 1, i == 2), (edge_mask & (1u << i)) != 0, true};
@@ -152,7 +152,7 @@ ir_clip_triangle(const float4 p[3], ir_clip_vertex polygon[17],
             db += b.position.w;
          }
          if (!isfinite(da) || !isfinite(db)) {
-            atomicOr(error, IR_RASTER_ERROR_RANGE);
+            /* Nonfinite clip distances cannot form a finite intersection. */
             return 0;
          }
          if (da >= 0.f) {
