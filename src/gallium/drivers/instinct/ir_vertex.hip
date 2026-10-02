@@ -362,6 +362,8 @@ ir_indirect_kernel(unsigned char *arena, unsigned char *scratch,
    ir_indirect &args = *(ir_indirect *)(arena + cmd.indirect);
    unsigned *fetch = (unsigned *)(scratch + cmd.fetch);
    unsigned *generated = (unsigned *)(scratch + cmd.generated);
+   unsigned vertex_width = cmd.state.primitive_kind == IR_PRIMITIVE_POINT ? 1 :
+                           cmd.state.primitive_kind == IR_PRIMITIVE_LINE ? 2 : 3;
    unsigned draws = args.draw_count;
    if (args.count_address)
       draws = min(draws, ir_vertex_load((const unsigned char *)args.count_address, 4));
@@ -425,7 +427,7 @@ ir_indirect_kernel(unsigned char *arena, unsigned char *scratch,
                         args.primitive_id += out;
                      } else {
                         cmd.state.triangle_count = out;
-                        cmd.state.vertex_count = out * 3;
+                        cmd.state.vertex_count = out * vertex_width;
                      }
                      return;
                   }
@@ -445,7 +447,7 @@ ir_indirect_kernel(unsigned char *arena, unsigned char *scratch,
                      args.primitive_id += out;
                   } else {
                      cmd.state.triangle_count = out;
-                     cmd.state.vertex_count = out * 3;
+                     cmd.state.vertex_count = out * vertex_width;
                   }
                   return;
                }
@@ -508,8 +510,8 @@ ir_indirect_kernel(unsigned char *arena, unsigned char *scratch,
                   }
                }
                generated[out * 2] |= boundary_mask << 2;
-               for (unsigned j = 0; j < 3; j++)
-                  fetch[out * 3 + j] = args.start + ids[j];
+               for (unsigned j = 0; j < vertex_width; j++)
+                  fetch[out * vertex_width + j] = args.start + ids[j];
             }
             out++;
          }
@@ -524,7 +526,7 @@ ir_indirect_kernel(unsigned char *arena, unsigned char *scratch,
          args.primitive_id += out;
       } else {
          cmd.state.triangle_count = out;
-         cmd.state.vertex_count = out * 3;
+         cmd.state.vertex_count = out * vertex_width;
       }
       if (!args.ready && args.scan >= params[0]) {
          args.instance++; args.scan = args.primitive_id = 0;

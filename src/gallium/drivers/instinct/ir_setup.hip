@@ -814,7 +814,11 @@ ir_setup_kernel(const ir_frame_plane *planes)
       unsigned id =
           cmd.tess_patches && !cmd.gs_vertices
               ? ((const unsigned *)(scratch + cmd.tess_indices))[tess_index]
-          : cmd.indirect && !cmd.gs_vertices ? first + j
+          : cmd.indirect && !cmd.gs_vertices ?
+              t * (state.primitive_kind == IR_PRIMITIVE_POINT ? 1u :
+                   state.primitive_kind == IR_PRIMITIVE_LINE ? 2u : 3u) +
+              min(j, state.primitive_kind == IR_PRIMITIVE_POINT ? 0u :
+                     state.primitive_kind == IR_PRIMITIVE_LINE ? 1u : 2u)
           : close_loop   ? (j ? start : start + t)
                          : start + indices[first + j];
       if (cmd.gs_vertices) {
