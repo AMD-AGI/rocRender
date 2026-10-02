@@ -152,10 +152,20 @@ lp_blit(struct pipe_context *pipe,
       return;
    }
 
-   /* for 32-bit unorm depth, avoid the conversions to float and back,
-      which can introduce accuracy errors. */
-   if (blit_info->src.format == PIPE_FORMAT_Z32_UNORM &&
-       blit_info->dst.format == PIPE_FORMAT_Z32_UNORM &&
+   /* Preserve integer depth codes when a nearest blit needs no conversion.
+    * D24 can also lose a bit through the MSAA fetch/float/write round trip.
+    * Z24X8 has no stencil component whose masked writes must be preserved.
+    */
+   if (((blit_info->src.format == PIPE_FORMAT_Z32_UNORM &&
+         blit_info->dst.format == PIPE_FORMAT_Z32_UNORM) ||
+        (blit_info->src.format == PIPE_FORMAT_Z24X8_UNORM &&
+         blit_info->dst.format == PIPE_FORMAT_Z24X8_UNORM &&
+         blit_info->src.resource->format == blit_info->src.format &&
+         blit_info->dst.resource->format == blit_info->dst.format &&
+         info.mask == PIPE_MASK_Z &&
+         !info.swizzle_enable &&
+         blit_info->src.resource->nr_samples > 1 &&
+         blit_info->dst.resource->nr_samples < 2)) &&
        info.filter == PIPE_TEX_FILTER_NEAREST) {
       info.src.format = PIPE_FORMAT_R32_UINT;
       info.dst.format = PIPE_FORMAT_R32_UINT;
