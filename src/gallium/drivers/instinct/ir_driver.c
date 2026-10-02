@@ -3484,6 +3484,8 @@ ir_transfer_map(struct pipe_context *pipe, struct pipe_resource *pres,
          return NULL;
       return ir_transfer_map_coherent(pipe, pres, usage, box, out_transfer);
    }
+   if (usage & PIPE_MAP_DONTBLOCK)
+      return NULL;
    size_t stride = (size_t)box->width * bpp;
    if (!stride || stride > UINT_MAX || (size_t)box->height > SIZE_MAX / stride)
       return NULL;
