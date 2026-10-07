@@ -1,22 +1,30 @@
+static __device__ __forceinline__ unsigned
+ir_edge_covered(const ir_setup_edge &edge, unsigned inclusive, int x, int y)
+{
+   long long value = (long long)edge.x * x + (long long)edge.y * y + edge.constant;
+   return (value > 0) | ((value == 0) & (inclusive != 0));
+}
+
 static __device__ bool
 ir_sample_covered(const ir_setup_triangle &tri, unsigned kind, int x, int y)
 {
-   for (unsigned j = 0; j < (kind ? 4u : 3u); j++) {
-      const ir_setup_edge &edge = tri.edges[j];
-      long long value = (long long)edge.x * x + (long long)edge.y * y + edge.constant;
-      if (value < 0 || (value == 0 && !(tri.top_left & (1u << j))))
-         return false;
-   }
-   return true;
+   unsigned inside = 1;
+#pragma unroll
+   for (unsigned j = 0; j < 3; j++)
+      inside &= ir_edge_covered(tri.edges[j], tri.top_left & (1u << j), x, y);
+   if (kind)
+      inside &= ir_edge_covered(tri.edges[3], tri.top_left & 8u, x, y);
+   return inside != 0;
 }
 
 static __device__ float3
-ir_pixel_barycentric(const ir_setup_triangle &tri, const ir_raster_state &state, float x, float y)
+ir_pixel_barycentric(const ir_setup_triangle &tri, const ir_raster_state &state,
+                     unsigned kind, float x, float y)
 {
 #pragma clang fp contract(off)
-   if (state.primitive_kind == IR_PRIMITIVE_POINT)
+   if (kind == IR_PRIMITIVE_POINT)
       return make_float3(1.f, 0.f, 0.f);
-   if (state.primitive_kind == IR_PRIMITIVE_LINE) {
+   if (kind == IR_PRIMITIVE_LINE) {
       float dx = tri.sx[1] - tri.sx[0], dy = tri.sy[1] - tri.sy[0];
       float b = state.line_smooth || (state.sample_count > 1 && state.multisample) ?
          ((x - tri.sx[0]) * dx + (y - tri.sy[0]) * dy) / (dx * dx + dy * dy) :
@@ -70,7 +78,7 @@ ir_fragment_input_slot(unsigned slot,const float4 *vertices, const ir_primitive 
                   const ir_raster_state &state, const ir_setup_triangle &tri, float3 weight, float4 fragcoord, float4 centroid, bool use_centroid = true)
 {
 #pragma clang fp contract(off)
-   if (state.primitive_kind == IR_PRIMITIVE_POINT && state.point_quad &&
+   if (primitive.raster_kind == IR_PRIMITIVE_POINT && state.point_quad &&
        (state.sprite_inputs[slot / 32] & (1u << (slot % 32)))) {
       float s = 0.5f + (fragcoord.x - tri.sx[0]) / tri.point_size;
       float t = (fragcoord.y - tri.sy[0]) / tri.point_size;
@@ -126,7 +134,8 @@ ir_fragment_explicit_input(const ir_fragment_interp *interp, unsigned slot,
    if (!interp || slot >= IR_RASTER_SLOTS)
       return make_float4(0.f, 0.f, 0.f, 0.f);
    float4 weights = centroid ? interp->centroid : ir_interpolation_weights(
-      *interp->triangle, ir_pixel_barycentric(*interp->triangle, *interp->state, x, y));
+      *interp->triangle, ir_pixel_barycentric(*interp->triangle, *interp->state,
+                                            interp->primitive->raster_kind, x, y));
    float4 coord = make_float4(x, y, interp->fragcoord.z, weights.w);
    return ir_fragment_input_slot(slot, interp->vertices, *interp->primitive, *interp->state, *interp->triangle,
       make_float3(weights.x, weights.y, weights.z), coord, weights, false);

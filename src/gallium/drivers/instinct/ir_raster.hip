@@ -377,9 +377,12 @@ ir_state_valid(const ir_raster_state &state)
           stencil.value_mask > 255 || stencil.write_mask > 255)
          return false;
    }
-   for (unsigned slot = 0; slot < 64; slot++) {
-      bool active = state.active_inputs[slot / 32] & (1u << (slot % 32));
-      if (active && state.interpolation[slot] > IR_RASTER_INTERP_LINEAR)
+   unsigned long long active = state.active_inputs[0] |
+      ((unsigned long long)state.active_inputs[1] << 32);
+   while (active) {
+      unsigned slot = __ffsll(active) - 1;
+      active &= active - 1;
+      if (state.interpolation[slot] > IR_RASTER_INTERP_LINEAR)
          return false;
    }
    return true;
@@ -417,10 +420,11 @@ ir_tile_color_store(unsigned *tile, unsigned offset, unsigned sample, unsigned b
 
 static __device__ unsigned char *
 ir_color_pointer(const ir_color_state &color, unsigned x, unsigned y, unsigned samples,
-                 bool live)
+                 bool live, unsigned layer)
 {
-   return live && color.address ? (unsigned char *)color.address + y * (size_t)color.stride +
-      (size_t)x * samples * color.bytes : nullptr;
+   return live && color.address && layer < color.layers ?
+      (unsigned char *)color.address + (size_t)layer * color.layer_stride +
+      y * (size_t)color.stride + (size_t)x * samples * color.bytes : nullptr;
 }
 
 /* Conservative 2x2 hierarchical Z: all four lanes remain active on a miss.
@@ -445,18 +449,13 @@ __device__ __forceinline__ void
 ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                  const ir_epoch_command *commands, const ir_primitive *primitives,
                  ir_bins initial_bins, unsigned char *depth,
-                 ir_raster_state initial_state, unsigned *error, unsigned layer,
+                 const ir_raster_state &initial_state, unsigned *error, unsigned layer,
                  const ir_frame_plane *planes, unsigned range_count)
 {
    /* Each frameplane owns distinct attachment slices. Bins remain spatial and
     * stable; their flat layer key selects the primitives consumed by this tile.
     * Missing slices in valid mismatched-count layered FBOs have no storage.
     */
-   for (unsigned rt = 0; rt < initial_state.nr_cbufs; rt++) {
-      ir_color_state &color = initial_state.cbufs[rt];
-      color.address = layer < color.layers ?
-         color.address + (unsigned long long)layer * color.layer_stride : 0;
-   }
    depth = depth && layer < initial_state.depth_layers ?
       depth + (size_t)layer * initial_state.depth_layer_stride : nullptr;
    const ir_raster_state &state = initial_state;
@@ -471,6 +470,22 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
       return;
    }
 
+   /* A tile with no candidates in any resident range cannot touch storage.
+    * Large primitives and clears live in the separate coarse list. */
+   bool empty = true;
+   for (unsigned range = 0; range < range_count; range++) {
+      const ir_bins &bins = planes[range].bins;
+      unsigned tile = blockIdx.y * bins.tiles_x + blockIdx.x;
+      unsigned regions = bins.regions_x * bins.regions_y;
+      if (bins.tiles[tile] != bins.tiles[tile + 1] ||
+          bins.offsets[regions * bins.chunks] != bins.offsets[(regions + 1) * bins.chunks]) {
+         empty = false;
+         break;
+      }
+   }
+   if (empty)
+      return;
+
    unsigned samples = state.sample_count;
    unsigned all_samples = (1u << samples) - 1;
    extern __shared__ unsigned tile_storage[];
@@ -482,7 +497,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
    for (unsigned rt = 0; rt < state.nr_cbufs; rt++) {
       const ir_color_state &color = state.cbufs[rt];
       color_dirty[rt * blockDim.x] = 0;
-      unsigned char *ptr = ir_color_pointer(color, x, y, samples, live);
+      unsigned char *ptr = ir_color_pointer(color, x, y, samples, live, layer);
       if (ptr) {
          unsigned offset = ir_tile_color_offset(state, rt);
          for (unsigned sample = 0; sample < samples; sample++)
@@ -578,27 +593,19 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
          }
          continue;
       }
-      /* Ordinary primitives consume the immutable command directly. Only
-       * setup-generated polygon lines/points and per-triangle point sizes need
-       * an overlay; do not materialize the large descriptor in every pixel. */
-      ir_raster_state overlay;
-      bool override_state = primitive.raster_kind != cmd.state.primitive_kind ||
-                            primitive.raster_kind == IR_PRIMITIVE_POINT;
-      if (override_state) {
-         overlay = cmd.state;
-         overlay.primitive_kind = primitive.raster_kind;
-         if (overlay.primitive_kind != cmd.state.primitive_kind)
-            overlay.primitive_size = overlay.primitive_kind == IR_PRIMITIVE_LINE ?
-               overlay.polygon_line_width : primitive.point_size;
-      }
-      const ir_raster_state &state = override_state ? overlay : cmd.state;
+      /* Setup-generated polygon lines/points override only primitive geometry,
+       * not the immutable command descriptor. */
+      const ir_raster_state &state = cmd.state;
+      unsigned kind = primitive.raster_kind;
+      float line_size = kind != state.primitive_kind ?
+         state.polygon_line_width : state.primitive_size;
       const float4 *vertices = (const float4 *)(scratch + cmd.output);
       const unsigned char *const *ubos = (const unsigned char *const *)(arena + cmd.ubos[1]);
       const ir_shader_resources *resources = cmd.resources[1] ?
          (const ir_shader_resources *)(arena + cmd.resources[1]) : nullptr;
       const ir_viewport_state &viewport = ((const ir_viewport_state *)(arena + cmd.viewports))[primitive.viewport];
       bool draw_live = live;
-      if (state.polygon_stipple_enable && state.primitive_kind == IR_PRIMITIVE_TRIANGLE &&
+      if (state.polygon_stipple_enable && kind == IR_PRIMITIVE_TRIANGLE &&
           !(state.polygon_stipple[y & 31u] & (0x80000000u >> (x & 31u))))
          draw_live = false;
       if (state.scissor_enable &&
@@ -615,8 +622,8 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
        * guard band.  Preserve its half-pixel rounding, including negative y scale.
        */
       if ((!state.depth_format && !state.stencil_bytes &&
-           !(state.primitive_kind == IR_PRIMITIVE_LINE && state.sample_count > 1 && state.multisample)) ||
-          (state.primitive_kind != IR_PRIMITIVE_TRIANGLE && state.point_line_tri_clip)) {
+           !(kind == IR_PRIMITIVE_LINE && state.sample_count > 1 && state.multisample)) ||
+          (kind != IR_PRIMITIVE_TRIANGLE && state.point_line_tri_clip)) {
          float half_height = fabsf(viewport.scale[1]);
          float x0 = viewport.translate[0] - viewport.scale[0];
          float y0 = viewport.translate[1] - half_height;
@@ -644,22 +651,21 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
          ir_setup_triangle shader_tri;
          bool override_triangle = state.line_stipple_factor &&
             state.line_stipple_pattern != 0xffffu &&
-            state.primitive_kind == IR_PRIMITIVE_LINE;
+            kind == IR_PRIMITIVE_LINE;
          if (override_triangle)
             shader_tri = primitive.triangles[k];
          const ir_setup_triangle &tri = override_triangle ?
             shader_tri : primitive.triangles[k];
-         if (state.primitive_kind == IR_PRIMITIVE_POINT) overlay.primitive_size = tri.point_size;
          const float *sx = tri.sx, *sy = tri.sy, *sz = tri.sz, *iw = tri.iw;
          unsigned geometric = 0;
          if (draw_live) {
             if (samples == 1 || !state.multisample) {
-               if (ir_sample_covered(tri, state.primitive_kind, x * 256 + 128, y * 256 + 128))
+               if (ir_sample_covered(tri, kind, x * 256 + 128, y * 256 + 128))
                   geometric = all_samples;
             } else {
                for (unsigned sample = 0; sample < samples; sample++) {
                   float2 pos = ir_sample_position(sample, samples);
-                  if (ir_sample_covered(tri, state.primitive_kind,
+                  if (ir_sample_covered(tri, kind,
                                         x * 256 + (int)(pos.x * 256),
                                         y * 256 + (int)(pos.y * 256)))
                      geometric |= 1u << sample;
@@ -668,7 +674,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
          }
          float smooth_coverage = 1.f;
          if (draw_live && state.line_stipple_factor && state.line_stipple_pattern != 0xffffu &&
-             state.primitive_kind == IR_PRIMITIVE_LINE) {
+             kind == IR_PRIMITIVE_LINE) {
             geometric = 0;
             if (state.line_smooth) smooth_coverage = 0.f;
             float dx = sx[1] - sx[0], dy = sy[1] - sy[0];
@@ -714,12 +720,12 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                segment.sx[1] = sx[0] + dx * (hi / length);
                segment.sy[1] = sy[0] + dy * (hi / length);
                if (state.line_smooth) {
-                  ir_smooth_line_edges(segment, state.primitive_size);
+                  ir_smooth_line_edges(segment, line_size);
                   if (ir_sample_covered(segment, IR_PRIMITIVE_LINE, x * 256 + 128, y * 256 + 128)) {
                      float midpoint = (lo + hi) * .5f;
                      float along = fabsf(distance - midpoint);
                      float perpendicular = fabsf((x + .5f - sx[0]) * dy - (y + .5f - sy[0]) * dx) / length;
-                     float side = fminf(fmaxf((state.primitive_size + 1.f) * .5f - perpendicular, 0.f), 1.f);
+                     float side = fminf(fmaxf((line_size + 1.f) * .5f - perpendicular, 0.f), 1.f);
                      float ends = fminf(fmaxf((hi - lo + 1.f) * .5f - along, 0.f), 1.f);
                      float coverage = side * fminf(ends, hi - lo);
                      if (coverage > smooth_coverage) {
@@ -729,7 +735,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                      geometric = all_samples;
                   }
                } else if (state.line_rectangular) {
-                  ir_multisample_line_edges(segment, state.primitive_size);
+                  ir_multisample_line_edges(segment, line_size);
                   for (unsigned sample = 0; sample < samples; sample++) {
                      float2 pos = ir_sample_position(sample, samples);
                      if (ir_sample_covered(segment, IR_PRIMITIVE_LINE,
@@ -737,7 +743,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                         geometric |= 1u << sample;
                   }
                } else {
-                  ir_line_edges(segment, state.primitive_size);
+                  ir_line_edges(segment, line_size);
                   if (ir_sample_covered(segment, IR_PRIMITIVE_LINE, x * 256 + 128, y * 256 + 128))
                      geometric = all_samples;
                }
@@ -760,17 +766,17 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                }
             }
          }
-         if (state.line_smooth && state.primitive_kind == IR_PRIMITIVE_LINE && !state.line_stipple_factor) {
+         if (state.line_smooth && kind == IR_PRIMITIVE_LINE && !state.line_stipple_factor) {
             float dx = sx[1] - sx[0], dy = sy[1] - sy[0];
             float length = sqrtf(dx * dx + dy * dy);
             if (!(length > 0.f)) continue;
             float along = fabsf(((x + .5f - sx[0]) * dx + (y + .5f - sy[0]) * dy) / length - .5f * length);
             float perpendicular = fabsf((x + .5f - sx[0]) * dy - (y + .5f - sy[0]) * dx) / length;
-            float side = fminf(fmaxf((state.primitive_size + 1.f) * .5f - perpendicular, 0.f), 1.f);
+            float side = fminf(fmaxf((line_size + 1.f) * .5f - perpendicular, 0.f), 1.f);
             float ends = fminf(fmaxf((length + 1.f) * .5f - along, 0.f), 1.f);
             smooth_coverage = side * fminf(ends, length);
          }
-         if (state.point_smooth && state.primitive_kind == IR_PRIMITIVE_POINT) {
+         if (state.point_smooth && kind == IR_PRIMITIVE_POINT) {
             float radius = tri.point_size * .5f;
             float px = (x + .5f - sx[0]) / radius;
             float py = (y + .5f - sy[0]) / radius;
@@ -791,7 +797,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                      continue;
                   float2 pos = samples > 1 && state.multisample ?
                      ir_sample_position(sample, samples) : make_float2(.5f, .5f);
-                  float3 b = ir_pixel_barycentric(tri, state, x + pos.x, y + pos.y);
+                  float3 b = ir_pixel_barycentric(tri, state, kind, x + pos.x, y + pos.y);
                   float early_z = ir_fragment_depth(sz[0] + b.y * (sz[1] - sz[0]) +
                      b.z * (sz[2] - sz[0]) + tri.depth_bias, state, viewport);
                   bool depth_pass = !depth_ptr || !state.depth_test ||
@@ -831,7 +837,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             float2 invocation_pos = per_sample && samples > 1 ?
                ir_sample_position(invocation, samples) : make_float2(.5f, .5f);
             float fx = x + invocation_pos.x, fy = y + invocation_pos.y;
-            float3 bary = ir_pixel_barycentric(tri, state, fx, fy);
+            float3 bary = ir_pixel_barycentric(tri, state, kind, fx, fy);
             float b0 = bary.x, b1 = bary.y, b2 = bary.z;
             float frag_z = sz[0] + b1 * (sz[1] - sz[0]) + b2 * (sz[2] - sz[0]) +
                            tri.depth_bias;
@@ -858,7 +864,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                unsigned sample = __ffs((int)coverage) - 1;
                float2 pos = ir_sample_position(sample, samples);
                centroid = ir_interpolation_weights(tri,
-                  ir_pixel_barycentric(tri, state, x + pos.x, y + pos.y));
+                  ir_pixel_barycentric(tri, state, kind, x + pos.x, y + pos.y));
             }
             float4 fragment_color[IR_MAX_RENDER_TARGETS] = {};
             float4 fragment_secondary = {};
@@ -872,8 +878,8 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             if (!covered || !keep)
                continue;
 
-            if ((state.point_smooth && state.primitive_kind == IR_PRIMITIVE_POINT) ||
-                (state.line_smooth && state.primitive_kind == IR_PRIMITIVE_LINE)) {
+            if ((state.point_smooth && kind == IR_PRIMITIVE_POINT) ||
+                (state.line_smooth && kind == IR_PRIMITIVE_LINE)) {
                for (unsigned rt = 0; rt < state.nr_cbufs; rt++)
                   if (!IR_TEXTURE_IS_INTEGER(state.cbufs[rt].format))
                      fragment_color[rt].w *= smooth_coverage;
@@ -916,7 +922,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                   continue;
                if (samples > 1 && state.multisample) {
                   float2 pos = ir_sample_position(sample, samples);
-                  float3 b = ir_pixel_barycentric(tri, state, x + pos.x, y + pos.y);
+                  float3 b = ir_pixel_barycentric(tri, state, kind, x + pos.x, y + pos.y);
                   z = ir_fragment_depth(sz[0] + b.y * (sz[1] - sz[0]) +
                                         b.z * (sz[2] - sz[0]) + tri.depth_bias,
                                         state, viewport);
@@ -989,7 +995,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
    } while (true);
    for (unsigned rt = 0; rt < state.nr_cbufs; rt++) {
       const ir_color_state &target = state.cbufs[rt];
-      unsigned char *ptr = ir_color_pointer(target, x, y, samples, live);
+      unsigned char *ptr = ir_color_pointer(target, x, y, samples, live, layer);
       unsigned offset = ir_tile_color_offset(state, rt);
       for (unsigned sample = 0; sample < samples; sample++) {
          if (!ptr || !(color_dirty[rt * blockDim.x] & (1u << sample)))
