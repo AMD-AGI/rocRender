@@ -694,6 +694,8 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             draw_live = false;
       }
 
+      bool early_reject = depth_ptr && !state.early_fragment_tests && !state.writes_memory &&
+                          !state.depth_output && !(state.per_sample && state.multisample);
       bool late_tests = state.writes_memory || state.needs_quads || state.depth_output ||
                         state.alpha_enable || (stencil_ptr && state.stencil_enable);
       for (unsigned k = 0; k < primitive.count; k++) {
@@ -875,6 +877,35 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                   if (state.occlusion) {
                      occlusion = (unsigned long long *)state.occlusion;
                      passed_samples++;
+                  }
+               }
+            }
+            /* Exact early rejection: the later test sees the same tile values,
+             * and stencil KEEP ops make failing samples side-effect free. */
+            if (early_reject && coverage) {
+               const ir_stencil_state &stencil = state.stencil[(tri.top_left & IR_SETUP_FRONT) ? 0 : 1];
+               bool stencil_test = stencil_ptr && state.stencil_enable;
+               if (!stencil_test || (!stencil.fail_op && !stencil.zfail_op)) {
+                  for (unsigned sample = 0; sample < samples; sample++) {
+                     if (!(coverage & (1u << sample)))
+                        continue;
+                     float sz_value;
+                     if (samples > 1 && state.multisample) {
+                        float2 pos = ir_sample_position(sample, samples);
+                        float3 b = ir_pixel_barycentric(tri, state, kind, x + pos.x, y + pos.y);
+                        sz_value = ir_fragment_depth(sz[0] + b.y * (sz[1] - sz[0]) +
+                                                     b.z * (sz[2] - sz[0]) + tri.depth_bias, state, viewport);
+                     } else {
+                        float3 b = ir_pixel_barycentric(tri, state, kind, x + .5f, y + .5f);
+                        sz_value = ir_fragment_depth(sz[0] + b.y * (sz[1] - sz[0]) +
+                                                     b.z * (sz[2] - sz[0]) + tri.depth_bias, state, viewport);
+                     }
+                     bool pass = !state.depth_test || ir_depth_compare(sz_value, dst_z[sample * blockDim.x], state.depth_func);
+                     if (stencil_test)
+                        pass &= ir_depth_compare(stencil.ref & stencil.value_mask,
+                                                 dst_stencil[sample * blockDim.x] & stencil.value_mask, stencil.func);
+                     if (!pass)
+                        coverage &= ~(1u << sample);
                   }
                }
             }
