@@ -133,17 +133,23 @@ ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
          elem.pure_integer ? 1u : __float_as_uint(1.f)};
       for (unsigned c = 0; c < 4; c++)
          channels[c] = valid ? ir_vertex_channel_value(p, elem.channel[c]) : 0;
-      input[elem.slot] = make_float4(
+      float4 value = make_float4(
          __uint_as_float(channels[elem.swizzle[0]]),
          __uint_as_float(channels[elem.swizzle[1]]),
          __uint_as_float(channels[elem.swizzle[2]]),
          __uint_as_float(channels[elem.swizzle[3]]));
+      /* Constant indices keep the shader inputs in registers. */
+#pragma unroll
+      for (unsigned slot = 0; slot < IR_VERTEX_INPUT_SLOTS; slot++)
+         if (elem.slot == slot)
+            input[slot] = value;
    }
    if (!ir_run_vs(cmd.vs, input, output, ubos, resources, ids, false))
       atomicOr(error, IR_RASTER_ERROR_STATE);
    unsigned long long mask = (cmd.gs_vertices || cmd.tess_patches) ? ~0ull : cmd.state.output_mask;
    unsigned stride = (cmd.gs_vertices || cmd.tess_patches) ? IR_RASTER_SLOTS : cmd.state.output_stride;
    unsigned compact = 0;
+#pragma unroll
    for (unsigned slot = 0; slot < IR_RASTER_SLOTS; slot++)
       if (mask & (1ull << slot))
          outputs[(size_t)v * stride + compact++] = output[slot];
