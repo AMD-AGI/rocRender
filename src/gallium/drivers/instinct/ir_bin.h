@@ -8,6 +8,7 @@
 #define IR_BIN_BATCH 4096
 #define IR_BIN_SCAN_BLOCK 4096
 #define IR_BIN_MAX_REGIONS 16
+#define IR_BIN_MAX_RANGES 64
 
 /* Half-open bounds in 16 by tile_height pixel tiles. */
 struct ir_bin_bounds {

@@ -2206,7 +2206,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
          DIV_ROUND_UP(MAX2(tiles, histogram), IR_BIN_SCAN_BLOCK) * sizeof(*bins->scan),
       };
       epoch->bin_ranges = target->state.layers == 1 ?
-         MIN2(DIV_ROUND_UP(epoch->primitives, IR_BIN_BATCH), 8) : 1;
+         MIN2(DIV_ROUND_UP(epoch->primitives, IR_BIN_BATCH), IR_BIN_MAX_RANGES) : 1;
       size_t range_bytes = 0;
       for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
          epoch->bin_strides[i] = align64(sizes[i], 256);
@@ -2219,7 +2219,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
        */
       if (range_bytes)
          epoch->bin_ranges = MIN2(epoch->bin_ranges,
-            1 + (32 * 1024 * 1024) / range_bytes);
+            1 + ((size_t)2048 * 1024 * 1024) / range_bytes);
       for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++)
          epoch->bin_offsets[i] = ir_scratch_alloc(&scratch, epoch->bin_strides[i] * epoch->bin_ranges);
       frame->scratch_bytes = MAX2(frame->scratch_bytes, scratch);
@@ -2624,7 +2624,7 @@ ir_submit_execute(struct ir_context *ctx, struct pipe_fence_handle **fence,
                         if (!(range % epoch->bin_ranges)) {
                            unsigned ranges = MIN2(epoch->bin_ranges,
                               DIV_ROUND_UP(epoch->primitives - first, IR_BIN_BATCH));
-                           struct ir_frame_plane bin_planes[8];
+                           struct ir_frame_plane bin_planes[IR_BIN_MAX_RANGES];
                            for (unsigned i = 0; i < ranges; i++)
                               bin_planes[i] = host_plane[i * target->state.layers];
                            /* Multilayer epochs retain one range slot. */
