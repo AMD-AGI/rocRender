@@ -445,6 +445,41 @@ ir_quad_depth_reject(float source, float dest, bool covered, unsigned func)
    return (func == 1 || func == 4) ? lo >= hi : lo > hi;
 }
 
+/* Conservative: false only when no triangle can cover a sample in the tile. */
+static __device__ bool
+ir_raster_candidate(const ir_bins &bins, const ir_primitive *primitives,
+                    const ir_epoch_command *commands, unsigned t, unsigned layer,
+                    unsigned tx, unsigned ty, unsigned th)
+{
+   const ir_bin_bounds &bounds = bins.bounds[t - bins.first];
+   if (bounds.layer != layer || !ir_bin_contains(bounds, blockIdx.x, blockIdx.y))
+      return false;
+   const ir_primitive &primitive = primitives[t];
+   const ir_epoch_command &cmd = commands[primitive.command];
+   if (cmd.clear || primitive.raster_kind != IR_PRIMITIVE_TRIANGLE)
+      return true;
+   bool ms = cmd.state.sample_count > 1 && cmd.state.multisample;
+   unsigned samples = ms ? cmd.state.sample_count : 1;
+   const float eps = 1.f / 64.f;
+   for (unsigned k = 0; k < primitive.count; k++) {
+      const ir_setup_triangle &tri = primitive.triangles[k];
+      float minx = fminf(fminf(tri.sx[0], tri.sx[1]), tri.sx[2]) - eps - tx;
+      float maxx = fmaxf(fmaxf(tri.sx[0], tri.sx[1]), tri.sx[2]) + eps - tx;
+      float miny = fminf(fminf(tri.sy[0], tri.sy[1]), tri.sy[2]) - eps - ty;
+      float maxy = fmaxf(fmaxf(tri.sy[0], tri.sy[1]), tri.sy[2]) + eps - ty;
+      if (!(maxx >= 0.f && maxy >= 0.f && minx < 16.f && miny < (float)th))
+         continue;
+      for (unsigned s = 0; s < samples; s++) {
+         float2 pos = ms ? ir_sample_position(s, samples) : make_float2(.5f, .5f);
+         float x0 = fmaxf(ceilf(minx - pos.x), 0.f), x1 = fminf(floorf(maxx - pos.x), 15.f);
+         float y0 = fmaxf(ceilf(miny - pos.y), 0.f), y1 = fminf(floorf(maxy - pos.y), (float)th - 1.f);
+         if (x0 <= x1 && y0 <= y1)
+            return true;
+      }
+   }
+   return false;
+}
+
 __device__ __forceinline__ void
 ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                  const ir_epoch_command *commands, const ir_primitive *primitives,
@@ -545,17 +580,34 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
    unsigned long long large_end = bins.offsets[(regions + 1) * bins.chunks];
    unsigned long long passed_samples = 0;
    unsigned long long *occlusion = nullptr;
-   while (at < end || large < large_end) {
-      unsigned a = at < end ? bins.fine[at] : ~0u;
-      unsigned b = large < large_end ? bins.coarse[large] : ~0u;
-      unsigned t = min(a, b);
-      if (a < b)
-         at++;
-      else
-         large++;
-      if (bins.bounds[t - bins.first].layer != layer ||
-          !ir_bin_contains(bins.bounds[t - bins.first], blockIdx.x, blockIdx.y))
+   /* One wave per tile: lanes merge and filter up to 64 candidates at once,
+    * then survivors run in primitive order. */
+   unsigned long long pending = 0;
+   unsigned candidate = 0;
+   while (true) {
+      if (!pending) {
+         if (at >= end && large >= large_end)
+            break;
+         unsigned b = large < large_end ? bins.coarse[large] : ~0u;
+         unsigned long long index = at + lane;
+         candidate = index < end ? bins.fine[index] : ~0u;
+         unsigned long long fine_mask = __ballot(candidate < b);
+         bool take = candidate < b;
+         if (fine_mask) {
+            at += __popcll(fine_mask);
+         } else {
+            candidate = b;
+            take = lane == 0;
+            large++;
+         }
+         pending = __ballot(take && ir_raster_candidate(bins, primitives, commands, candidate, layer,
+                                                        blockIdx.x * 16, blockIdx.y * bins.tile_height,
+                                                        bins.tile_height));
          continue;
+      }
+      unsigned source = __ffsll(pending) - 1;
+      pending &= pending - 1;
+      unsigned t = __shfl(candidate, source, 64);
       const ir_primitive &primitive = primitives[t];
       const ir_epoch_command &cmd = commands[primitive.command];
       if (cmd.clear) {
