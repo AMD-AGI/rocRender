@@ -116,7 +116,9 @@ ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
    ir_draw_id ids = {vertex, zero_base, instance,
                      state->index_size ? (unsigned)state->base_vertex : 0,
                      state->base_instance, state->view_index};
-   float4 input[IR_VERTEX_INPUT_SLOTS] = {}, output[IR_RASTER_SLOTS] = {};
+   float4 input[IR_VERTEX_INPUT_SLOTS], output[IR_RASTER_SLOTS] = {};
+#pragma unroll
+   for (unsigned i = 0; i < IR_VERTEX_INPUT_SLOTS; i++) input[i] = make_float4(0.f, 0.f, 0.f, 0.f);
    for (unsigned a = 0; a < state->num_elements; a++) {
       const ir_vertex_element &elem = state->elements[a];
       unsigned long long index = elem.divisor ?
