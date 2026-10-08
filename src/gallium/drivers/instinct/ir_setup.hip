@@ -953,15 +953,20 @@ ir_setup_kernel(const ir_frame_plane *planes)
          continue;
       }
       long long area = ir_edge(ix[0], iy[0], ix[1], iy[1], ix[2], iy[2]);
-      if (!area)
-         continue;
-      bool front = (area > 0) == (state.front_ccw != 0);
+      /* Like Mesa's draw cull/unfilled stages, zero area culls as back-facing
+       * and selects Gallium's clockwise fill mode (front_ccw is inverted here),
+       * so unfilled modes keep its edges. */
+      bool front = area && (area > 0) == (state.front_ccw != 0);
       if ((front && (state.cull_face & 1)) || (!front && (state.cull_face & 2)))
          continue;
-      unsigned mode = front ? state.fill_front : state.fill_back;
+      unsigned mode = area ? (front ? state.fill_front : state.fill_back) :
+                      state.front_ccw ? state.fill_front : state.fill_back;
+      if (!area && mode == 0)
+         continue;
       tri.denom = (tri.sx[1] - tri.sx[0]) * (tri.sy[2] - tri.sy[0]) -
                   (tri.sy[1] - tri.sy[0]) * (tri.sx[2] - tri.sx[0]);
-      if ((state.polygon_offset_mask & (1u << mode)) && (state.offset_scale != 0.f || state.offset_units != 0.f)) {
+      if ((state.polygon_offset_mask & (1u << mode)) && tri.denom != 0.f &&
+          (state.offset_scale != 0.f || state.offset_units != 0.f)) {
          float dx1 = tri.sx[1] - tri.sx[0], dx2 = tri.sx[2] - tri.sx[0];
          float dy1 = tri.sy[1] - tri.sy[0], dy2 = tri.sy[2] - tri.sy[0];
          float dz1 = tri.sz[1] - tri.sz[0], dz2 = tri.sz[2] - tri.sz[0];
