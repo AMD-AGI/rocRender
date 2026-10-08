@@ -881,7 +881,9 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                }
             }
             /* Exact early rejection: the later test sees the same tile values,
-             * and stencil KEEP ops make failing samples side-effect free. */
+             * and stencil KEEP ops make failing samples side-effect free.
+             * Centroid and sample-mask inputs keep the unrejected coverage. */
+            unsigned input_coverage = coverage;
             if (early_reject && coverage) {
                const ir_stencil_state &stencil = state.stencil[(tri.top_left & IR_SETUP_FRONT) ? 0 : 1];
                bool stencil_test = stencil_ptr && state.stencil_enable;
@@ -943,8 +945,8 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             float4 weights = ir_interpolation_weights(tri, bary);
             float3 weight = make_float3(weights.x, weights.y, weights.z);
             float4 centroid = weights;
-            if (!per_sample && samples > 1 && coverage != all_samples && coverage) {
-               unsigned sample = __ffs((int)coverage) - 1;
+            if (!per_sample && samples > 1 && input_coverage != all_samples && input_coverage) {
+               unsigned sample = __ffs((int)input_coverage) - 1;
                float2 pos = ir_sample_position(sample, samples);
                centroid = ir_interpolation_weights(tri,
                   ir_pixel_barycentric(tri, state, kind, x + pos.x, y + pos.y));
@@ -952,12 +954,14 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             float4 fragment_color[IR_MAX_RENDER_TARGETS] = {};
             float4 fragment_secondary = {};
             float fragment_depth = 0.f;
+            unsigned shader_mask = input_coverage;
             bool keep = ir_run_fs(cmd.fs, vertices, primitive, state, tri, weight, centroid,
                                  make_float4(fx, fy, frag_z, reciprocal_w),
                                  (tri.top_left & IR_SETUP_FRONT) != 0, fragment_color, fragment_secondary, fragment_depth,
-                                 ir_sample_info{invocation, state.multisample ? coverage : 1u,
+                                 ir_sample_info{invocation, state.multisample ? input_coverage : 1u,
                                                 invocation_pos.x, invocation_pos.y},
-                                 coverage, ubos, resources, ir_draw_id{0,0,0,0,0,state.view_index}, !covered);
+                                 shader_mask, ubos, resources, ir_draw_id{0,0,0,0,0,state.view_index}, !covered);
+            coverage &= shader_mask;
             if (!covered || !keep)
                continue;
 
