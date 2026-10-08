@@ -961,11 +961,9 @@ ir_flush_frontbuffer(struct pipe_screen *pscreen, struct pipe_context *pipe,
          ir_reject("displaytarget mapping");
       unsigned bytes = util_format_get_stride(pres->format, pres->width0);
       unsigned rows = util_format_get_nblocksy(pres->format, pres->height0);
-      bool copied = true;
-      for (unsigned y = 0; y < rows && copied; y++)
-         copied = ir_hip_copy_d2h(screen->hip,
-            (uint8_t *)map + (size_t)y * res->display_stride,
-            (uint8_t *)res->device + (size_t)y * res->stride[0], bytes);
+      bool copied = ir_hip_copy2d_d2h_async(screen->hip, map, res->display_stride,
+                                            res->device, res->stride[0], bytes, rows) &&
+                    ir_hip_synchronize(screen->hip);
       winsys->displaytarget_unmap(winsys, res->displaytarget);
       if (!copied && !ir_hip_device_reset(screen->hip))
          ir_reject("displaytarget readback");
