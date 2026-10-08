@@ -695,6 +695,8 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
          pending = __ballot(take && ir_raster_candidate(bins, primitives, commands, candidate, layer,
                                                         blockIdx.x * 16, blockIdx.y * bins.tile_height,
                                                         bins.tile_height));
+         /* Other waves of a tall tile may still read the previous batch. */
+         __syncthreads();
          if (pending & (1ull << lane))
             ir_fast_fill(fast[lane], primitives, commands, candidate,
                          depth && state.depth_format);
