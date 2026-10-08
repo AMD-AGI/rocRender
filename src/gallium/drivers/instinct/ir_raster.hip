@@ -544,11 +544,15 @@ ir_fast_fill(ir_fast_tri &f, const ir_primitive *primitives, const ir_epoch_comm
    f.flags = flags;
 }
 
-/* True when this lane has a sample that the full path could still write. */
+/* True when this lane has a sample that the full path could still write.
+ * covered_out receives the exact geometric sample mask. */
 static __device__ bool
 ir_fast_live(const ir_fast_tri &f, unsigned x, unsigned y, unsigned samples, bool ms,
-             const float *dst_z, const unsigned *dst_stencil, bool has_depth)
+             const float *dst_z, const unsigned *dst_stencil, bool has_depth,
+             unsigned &covered_out)
 {
+   bool any = false;
+   covered_out = 0;
    for (unsigned sample = 0; sample < samples; sample++) {
       float2 pos = ms ? ir_sample_position(sample, samples) : make_float2(.5f, .5f);
       int sx = x * 256 + (int)(pos.x * 256), sy = y * 256 + (int)(pos.y * 256);
@@ -559,16 +563,18 @@ ir_fast_live(const ir_fast_tri &f, unsigned x, unsigned y, unsigned samples, boo
       }
       if (!covered)
          continue;
-      if (!(f.flags & 2))
-         return true;
+      covered_out |= 1u << sample;
+      if (!(f.flags & 2)) {
+         any = true;
+         continue;
+      }
       bool pass = !has_depth || f.depth_func == 7 || dst_z[sample * blockDim.x] >= f.zmin;
       if (pass && (f.flags & 4))
          pass = ir_depth_compare(f.stencil_ref, dst_stencil[sample * blockDim.x] & f.stencil_mask,
                                  f.stencil_func);
-      if (pass)
-         return true;
+      any |= pass;
    }
-   return false;
+   return any;
 }
 
 __device__ __forceinline__ void
@@ -706,12 +712,15 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
       unsigned source = __ffsll(pending) - 1;
       pending &= pending - 1;
       unsigned t = __shfl(candidate, source, 64);
+      unsigned fast_coverage = ~0u;
       if (fast[source].flags & 1) {
          bool ms = samples > 1 && (fast[source].flags & 64);
+         unsigned covered = 0;
          bool hit = live && ir_fast_live(fast[source], x, y, ms ? samples : 1, ms,
-                                         dst_z, dst_stencil, depth_ptr != nullptr);
+                                         dst_z, dst_stencil, depth_ptr != nullptr, covered);
          if (!__ballot(hit))
             continue;
+         fast_coverage = live ? (ms ? covered : (covered ? all_samples : 0u)) : 0u;
       }
       const ir_primitive &primitive = primitives[t];
       const ir_epoch_command &cmd = commands[primitive.command];
@@ -817,7 +826,10 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             shader_tri : primitive.triangles[k];
          const float *sx = tri.sx, *sy = tri.sy, *sz = tri.sz, *iw = tri.iw;
          unsigned geometric = 0;
-         if (draw_live) {
+         if (fast_coverage != ~0u) {
+            /* Single-triangle records were tested exactly by the fast path. */
+            geometric = draw_live ? fast_coverage : 0u;
+         } else if (draw_live) {
             if (samples == 1 || !state.multisample) {
                if (ir_sample_covered(tri, kind, x * 256 + 128, y * 256 + 128))
                   geometric = all_samples;
