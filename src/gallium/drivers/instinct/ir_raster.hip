@@ -480,6 +480,97 @@ ir_raster_candidate(const ir_bins &bins, const ir_primitive *primitives,
    return false;
 }
 
+/* Per-candidate data for skipping triangles that cannot change the tile.
+ * The test is conservative: coverage uses the exact fixed-point edges, and
+ * depth rejection only compares a bound below every covered sample's depth. */
+struct ir_fast_tri {
+   long long constant[3];
+   int ex[3], ey[3];
+   float zmin;
+   unsigned flags; /* 1 usable, 2 depth/stencil reject, 4 stencil, 8..32 edges inclusive, 64 multisample */
+   unsigned depth_func, stencil_func, stencil_ref, stencil_mask;
+};
+
+static __device__ void
+ir_fast_fill(ir_fast_tri &f, const ir_primitive *primitives, const ir_epoch_command *commands,
+             unsigned t, bool has_depth)
+{
+   const ir_primitive &primitive = primitives[t];
+   const ir_epoch_command &cmd = commands[primitive.command];
+   f.flags = 0;
+   if (cmd.clear || primitive.raster_kind != IR_PRIMITIVE_TRIANGLE || primitive.count != 1)
+      return;
+   const ir_raster_state &state = cmd.state;
+   if (state.width > 32768 || state.height > 32768)
+      return;
+   const ir_setup_triangle &tri = primitive.triangles[0];
+   unsigned flags = 1;
+   for (unsigned j = 0; j < 3; j++) {
+      f.constant[j] = tri.edges[j].constant;
+      f.ex[j] = tri.edges[j].x;
+      f.ey[j] = tri.edges[j].y;
+      if (tri.top_left & (1u << j))
+         flags |= 8u << j;
+   }
+   const ir_stencil_state &stencil = state.stencil[(tri.top_left & IR_SETUP_FRONT) ? 0 : 1];
+   bool stencil_test = state.stencil_bytes && state.stencil_enable;
+   bool reject = has_depth && !state.early_fragment_tests && !state.writes_memory &&
+                 !state.depth_output && !(state.per_sample && state.multisample) &&
+                 !state.depth_clamp &&
+                 (!stencil_test || (!stencil.fail_op && !stencil.zfail_op)) &&
+                 (!state.depth_test || state.depth_func == 1 || state.depth_func == 3);
+   if (reject) {
+      float lo = fminf(fminf(tri.sz[0], tri.sz[1]), tri.sz[2]);
+      float hi = fmaxf(fmaxf(tri.sz[0], tri.sz[1]), tri.sz[2]);
+      float ex = fmaxf(fmaxf(tri.sx[0], tri.sx[1]), tri.sx[2]) - fminf(fminf(tri.sx[0], tri.sx[1]), tri.sx[2]);
+      float ey = fmaxf(fmaxf(tri.sy[0], tri.sy[1]), tri.sy[2]) - fminf(fminf(tri.sy[0], tri.sy[1]), tri.sy[2]);
+      float area = fabsf(tri.denom);
+      float ratio = area > 0.f ? (ex + 1.f) * (ey + 1.f) / area : __builtin_inff();
+      /* Barycentric rounding grows with the sliver ratio; keep a wide margin. */
+      float margin = 1e-6f + (hi - lo + fabsf(lo) + 1e-3f) * 1e-5f * fmaxf(ratio, 1.f);
+      f.zmin = lo + tri.depth_bias - margin;
+      if (isfinite(f.zmin) && isfinite(margin))
+         flags |= 2;
+   }
+   f.depth_func = state.depth_test ? state.depth_func : 7;
+   if (stencil_test) {
+      flags |= 4;
+      f.stencil_func = stencil.func;
+      f.stencil_ref = stencil.ref & stencil.value_mask;
+      f.stencil_mask = stencil.value_mask;
+   }
+   if (state.sample_count > 1 && state.multisample)
+      flags |= 64;
+   f.flags = flags;
+}
+
+/* True when this lane has a sample that the full path could still write. */
+static __device__ bool
+ir_fast_live(const ir_fast_tri &f, unsigned x, unsigned y, unsigned samples, bool ms,
+             const float *dst_z, const unsigned *dst_stencil, bool has_depth)
+{
+   for (unsigned sample = 0; sample < samples; sample++) {
+      float2 pos = ms ? ir_sample_position(sample, samples) : make_float2(.5f, .5f);
+      int sx = x * 256 + (int)(pos.x * 256), sy = y * 256 + (int)(pos.y * 256);
+      bool covered = true;
+      for (unsigned j = 0; j < 3; j++) {
+         long long value = (long long)f.ex[j] * sx + (long long)f.ey[j] * sy + f.constant[j];
+         covered &= value > 0 || (value == 0 && (f.flags & (8u << j)));
+      }
+      if (!covered)
+         continue;
+      if (!(f.flags & 2))
+         return true;
+      bool pass = !has_depth || f.depth_func == 7 || dst_z[sample * blockDim.x] >= f.zmin;
+      if (pass && (f.flags & 4))
+         pass = ir_depth_compare(f.stencil_ref, dst_stencil[sample * blockDim.x] & f.stencil_mask,
+                                 f.stencil_func);
+      if (pass)
+         return true;
+   }
+   return false;
+}
+
 __device__ __forceinline__ void
 ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                  const ir_epoch_command *commands, const ir_primitive *primitives,
@@ -582,6 +673,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
    unsigned long long *occlusion = nullptr;
    /* One wave per tile: lanes merge and filter up to 64 candidates at once,
     * then survivors run in primitive order. */
+   __shared__ ir_fast_tri fast[64];
    unsigned long long pending = 0;
    unsigned candidate = 0;
    while (true) {
@@ -603,11 +695,22 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
          pending = __ballot(take && ir_raster_candidate(bins, primitives, commands, candidate, layer,
                                                         blockIdx.x * 16, blockIdx.y * bins.tile_height,
                                                         bins.tile_height));
+         if (pending & (1ull << lane))
+            ir_fast_fill(fast[lane], primitives, commands, candidate,
+                         depth && state.depth_format);
+         __syncthreads();
          continue;
       }
       unsigned source = __ffsll(pending) - 1;
       pending &= pending - 1;
       unsigned t = __shfl(candidate, source, 64);
+      if (fast[source].flags & 1) {
+         bool ms = samples > 1 && (fast[source].flags & 64);
+         bool hit = live && ir_fast_live(fast[source], x, y, ms ? samples : 1, ms,
+                                         dst_z, dst_stencil, depth_ptr != nullptr);
+         if (!__ballot(hit))
+            continue;
+      }
       const ir_primitive &primitive = primitives[t];
       const ir_epoch_command &cmd = commands[primitive.command];
       if (cmd.clear) {
