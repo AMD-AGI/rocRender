@@ -1004,7 +1004,11 @@ ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error)
       disk_cache_remove(hip->cache, key);
    }
 
-   if (!ir_compile_child(hip, source, &code, &bytes, &log) ||
+   /* Children are isolated processes; only runtime loading is serialized. */
+   simple_mtx_unlock(&ir_rtc_mutex);
+   bool compiled = ir_compile_child(hip, source, &code, &bytes, &log);
+   simple_mtx_lock(&ir_rtc_mutex);
+   if (!compiled ||
        !ir_hip_ok(hip, hip->module_load(&module->module, code), "hipModuleLoadData"))
       goto fail;
    if (hip->cache) disk_cache_put(hip->cache, key, code, bytes, NULL);
