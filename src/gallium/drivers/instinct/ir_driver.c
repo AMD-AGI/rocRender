@@ -1868,6 +1868,20 @@ ir_epoch_work_append(struct util_dynarray *work, unsigned command, unsigned coun
    }
 }
 
+/* Largest tile within the LDS budget that still leaves enough tiles to fill
+ * the device; small or multisampled targets keep 16x2 tiles. */
+static unsigned
+ir_raster_tile_height(unsigned width, unsigned height, unsigned words)
+{
+   unsigned th = IR_RASTER_TILE_HEIGHT;
+   while (th > 2 && (words * 16 * th * sizeof(uint32_t) > 48 * 1024 ||
+                     (size_t)DIV_ROUND_UP(width, 16) * DIV_ROUND_UP(height, th) < 8192))
+      th /= 2;
+   while (th > 1 && words * 16 * th * sizeof(uint32_t) > 48 * 1024)
+      th /= 2;
+   return th;
+}
+
 static void
 ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                   struct util_dynarray *variants)
@@ -2185,10 +2199,8 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
       for (unsigned rt = 0; rt < target->state.nr_cbufs; rt++)
          color_words += MAX2(target->state.cbufs[rt].bytes / 4, 1);
       bins->tile_words = (color_words + 2) * target->state.sample_count + target->state.nr_cbufs;
-      bins->tile_height = IR_RASTER_TILE_HEIGHT;
-      while (bins->tile_height > 2 &&
-             bins->tile_words * 16 * bins->tile_height * sizeof(uint32_t) > 48 * 1024)
-         bins->tile_height /= 2;
+      bins->tile_height = ir_raster_tile_height(target->state.width, target->state.height,
+                                                bins->tile_words);
       if (bins->tile_words * 16 * bins->tile_height * sizeof(uint32_t) > 48 * 1024)
          ir_reject("tile storage budget");
       bins->tiles_x = DIV_ROUND_UP(target->state.width, 16);
@@ -2776,9 +2788,8 @@ ir_batch_eligible(struct ir_context *ctx, struct ir_bins *shape)
       words += MAX2(target->state.cbufs[rt].bytes / 4, 1);
    *shape = (struct ir_bins){.tile_height = IR_RASTER_TILE_HEIGHT,
       .tile_words = (words + 2) * target->state.sample_count + target->state.nr_cbufs};
-   while (shape->tile_height > 2 &&
-          shape->tile_words * 16 * shape->tile_height * sizeof(uint32_t) > 48 * 1024)
-      shape->tile_height /= 2;
+   shape->tile_height = ir_raster_tile_height(target->state.width, target->state.height,
+                                              shape->tile_words);
    shape->tiles_x = DIV_ROUND_UP(target->state.width, 16);
    shape->tiles_y = DIV_ROUND_UP(target->state.height, shape->tile_height);
    return true;
