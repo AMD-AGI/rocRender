@@ -6186,7 +6186,11 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
    /* GS and indirect assembly use Poly on the device with the actual segment
     * count. Only direct, non-tessellated raster draws need dense index uploads.
     */
-   if (!ctx->gs && !ctx->tes && !indirect) {
+   /* Point, line and triangle lists index implicitly as t * n + j; other
+    * topologies upload Mesa's generated indices. */
+   bool implicit = info->mode == MESA_PRIM_POINTS || info->mode == MESA_PRIM_LINES ||
+                   info->mode == MESA_PRIM_TRIANGLES;
+   if (!ctx->gs && !ctx->tes && !indirect && !implicit) {
       d->indices = ir_frame_alloc(frame, NULL, (size_t)num_triangles * 3 * sizeof(uint32_t));
       uint32_t *indices = (uint32_t *)((uint8_t *)frame->upload.data + d->indices);
       unsigned char *masks = NULL;
