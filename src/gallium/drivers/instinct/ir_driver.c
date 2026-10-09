@@ -93,6 +93,7 @@ enum ir_stage {
 /* Admission counts include executing jobs, so util_queue_add_job never waits
  * for a queue slot. Refuse speculative work rather than resize the queue. */
 #define IR_COMPILE_JOBS 16
+#define IR_EPOCH_SCRATCH_BUDGET ((size_t)4 << 30)
 #define IR_MODULE_CACHE_ENTRIES 32
 #define IR_COMPILE_SOURCE_LIMIT (32 * 1024 * 1024)
 
@@ -1927,6 +1928,10 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
             break;
          if (cmd->draw) {
             struct ir_draw *d = &cmd->d;
+            /* Bound per-frame scratch: later draws start a new epoch, which
+             * reuses the same storage. */
+            if (end != first && scratch > IR_EPOCH_SCRATCH_BUDGET)
+               break;
             if ((end != first && (target->stream_output || d->stream_output)) ||
                 !ir_epoch_target_equal(target, d) ||
                 (end != first && ir_epoch_dependency(frame, target, d)))
