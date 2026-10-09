@@ -2231,7 +2231,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
        */
       if (range_bytes)
          epoch->bin_ranges = MIN2(epoch->bin_ranges,
-            1 + ((size_t)2048 * 1024 * 1024) / range_bytes);
+            1 + ((size_t)16384 * 1024 * 1024) / range_bytes);
       for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++)
          epoch->bin_offsets[i] = ir_scratch_alloc(&scratch, epoch->bin_strides[i] * epoch->bin_ranges);
       frame->scratch_bytes = MAX2(frame->scratch_bytes, scratch);
@@ -2636,11 +2636,15 @@ ir_submit_execute(struct ir_context *ctx, struct pipe_fence_handle **fence,
                         if (!(range % epoch->bin_ranges)) {
                            unsigned ranges = MIN2(epoch->bin_ranges,
                               DIV_ROUND_UP(epoch->primitives - first, IR_BIN_BATCH));
-                           struct ir_frame_plane bin_planes[IR_BIN_MAX_RANGES];
+                           struct ir_frame_plane *bin_planes = malloc(ranges * sizeof(*bin_planes));
+                           if (!bin_planes)
+                              IR_SUBMIT_FAIL("bin descriptor allocation");
                            for (unsigned i = 0; i < ranges; i++)
                               bin_planes[i] = host_plane[i * target->state.layers];
                            /* Multilayer epochs retain one range slot. */
-                           if (!ir_bins_build(frame, device_planes, bin_planes, ranges))
+                           bool built = ir_bins_build(frame, device_planes, bin_planes, ranges);
+                           free(bin_planes);
+                           if (!built)
                               IR_SUBMIT_FAIL("bin submission");
                         } else {
                            first += bins.count;
