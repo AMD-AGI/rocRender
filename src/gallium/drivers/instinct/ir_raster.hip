@@ -1225,8 +1225,9 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
 }
 
 /* Host tile selection only reduces this shared maximum. Avoid reserving
- * registers for a 1024-thread group that this executor never launches. */
-extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
+ * registers for a 1024-thread group that this executor never launches, and
+ * keep two waves per SIMD so memory latency in the primitive walk overlaps. */
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) __attribute__((amdgpu_waves_per_eu(2))) void
 ir_raster_kernel(const ir_frame_plane *planes)
 {
    const ir_frame_plane &p = planes[blockIdx.z];
