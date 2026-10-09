@@ -677,9 +677,13 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
    unsigned long long large_end = bins.offsets[(regions + 1) * bins.chunks];
    unsigned long long passed_samples = 0;
    unsigned long long *occlusion = nullptr;
-   /* One wave per tile: lanes merge and filter up to 64 candidates at once,
-    * then survivors run in primitive order. */
-   __shared__ ir_fast_tri fast[64];
+   /* Each wave merges and filters up to 64 candidates against its own rows,
+    * then runs survivors in primitive order; waves of a tall tile proceed
+    * independently. */
+   __shared__ ir_fast_tri fast_storage[IR_RASTER_MAX_THREADS / 64 + 1][64];
+   ir_fast_tri *fast = fast_storage[threadIdx.x / 64];
+   unsigned wave_row = (threadIdx.x & ~63u) / 16;
+   unsigned wave_rows = min(4u, bins.tile_height - min(wave_row, bins.tile_height));
    unsigned long long pending = 0;
    unsigned candidate = 0;
    while (true) {
@@ -699,14 +703,15 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             large++;
          }
          pending = __ballot(take && ir_raster_candidate(bins, primitives, commands, candidate, layer,
-                                                        blockIdx.x * 16, blockIdx.y * bins.tile_height,
-                                                        bins.tile_height));
-         /* Other waves of a tall tile may still read the previous batch. */
-         __syncthreads();
+                                                        blockIdx.x * 16,
+                                                        blockIdx.y * bins.tile_height + wave_row,
+                                                        wave_rows));
          if (pending & (1ull << lane))
             ir_fast_fill(fast[lane], primitives, commands, candidate,
                          depth && state.depth_format);
-         __syncthreads();
+         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+         __builtin_amdgcn_wave_barrier();
+         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
          continue;
       }
       unsigned source = __ffsll(pending) - 1;
