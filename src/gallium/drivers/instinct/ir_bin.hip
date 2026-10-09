@@ -226,27 +226,34 @@ ir_bin_fine_kernel(const ir_frame_plane *planes, bool scatter)
    const ir_frame_plane &plane = planes[blockIdx.z];
    const ir_bins &bins = plane.bins;
    const unsigned *error = plane.error;
-   if (blockIdx.x >= bins.tiles_x * bins.tiles_y)
+   /* One block per 8x8-tile region: tiles only consult their region's
+    * coarse list, so empty regions finish without touching their tiles' lists
+    * beyond zero counts. */
+   if (blockIdx.x >= bins.regions_x * bins.regions_y)
       return;
    __shared__ unsigned scan[IR_BIN_CHUNK];
    if (*error)
       return;
-   unsigned tile = blockIdx.x;
-   unsigned x = tile % bins.tiles_x, y = tile / bins.tiles_x;
-   unsigned region = (y / 8) * bins.regions_x + x / 8;
+   unsigned region = blockIdx.x;
    unsigned long long begin = bins.offsets[region * bins.chunks];
    unsigned long long end = bins.offsets[(region + 1) * bins.chunks];
-   unsigned long long written = 0;
-   for (unsigned long long base = begin; base < end; base += IR_BIN_CHUNK) {
-      unsigned long long at = base + threadIdx.x;
-      unsigned id = at < end ? bins.coarse[at] : bins.first;
-      bool hit = at < end && ir_bin_contains(bins.bounds[id - bins.first], x, y);
-      unsigned rank = ir_bin_rank(hit, scan);
-      if (scatter && hit)
-         bins.fine[bins.tiles[tile] + written + rank - 1] = id;
-      written += scan[IR_BIN_CHUNK - 1];
-      __syncthreads();
+   unsigned rx = region % bins.regions_x, ry = region / bins.regions_x;
+   for (unsigned y = ry * 8; y < min(ry * 8 + 8, bins.tiles_y); y++) {
+      for (unsigned x = rx * 8; x < min(rx * 8 + 8, bins.tiles_x); x++) {
+         unsigned tile = y * bins.tiles_x + x;
+         unsigned long long written = 0;
+         for (unsigned long long base = begin; base < end; base += IR_BIN_CHUNK) {
+            unsigned long long at = base + threadIdx.x;
+            unsigned id = at < end ? bins.coarse[at] : bins.first;
+            bool hit = at < end && ir_bin_contains(bins.bounds[id - bins.first], x, y);
+            unsigned rank = ir_bin_rank(hit, scan);
+            if (scatter && hit)
+               bins.fine[bins.tiles[tile] + written + rank - 1] = id;
+            written += scan[IR_BIN_CHUNK - 1];
+            __syncthreads();
+         }
+         if (!scatter && threadIdx.x == 0)
+            bins.tiles[tile] = written;
+      }
    }
-   if (!scatter && threadIdx.x == 0)
-      bins.tiles[tile] = written;
 }

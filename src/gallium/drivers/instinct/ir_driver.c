@@ -2294,12 +2294,13 @@ static bool
 ir_bins_build(struct ir_frame *frame, void *device_planes,
               const struct ir_frame_plane *planes, unsigned count)
 {
-   unsigned chunks = 0, histogram = 0, tiles = 0;
+   unsigned chunks = 0, histogram = 0, tiles = 0, regions = 0;
    for (unsigned i = 0; i < count; i++) {
       const struct ir_bins *bins = &planes[i].bins;
       chunks = MAX2(chunks, bins->chunks);
       histogram = MAX2(histogram, (bins->regions_x * bins->regions_y + 1) * bins->chunks);
       tiles = MAX2(tiles, bins->tiles_x * bins->tiles_y);
+      regions = MAX2(regions, bins->regions_x * bins->regions_y);
    }
    bool scatter = false;
    void *bounds_args[] = {&device_planes};
@@ -2315,12 +2316,12 @@ ir_bins_build(struct ir_frame *frame, void *device_planes,
                           IR_BIN_CHUNK, 1, 1, 0, args))
       return false;
    scatter = false;
-   if (!ir_profile_launch(frame, frame->module, "ir_bin_fine_kernel", tiles, 1, count,
+   if (!ir_profile_launch(frame, frame->module, "ir_bin_fine_kernel", regions, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args) ||
        !ir_bins_prefix(frame, device_planes, count, tiles, true))
       return false;
    scatter = true;
-   if (!ir_profile_launch(frame, frame->module, "ir_bin_fine_kernel", tiles, 1, count,
+   if (!ir_profile_launch(frame, frame->module, "ir_bin_fine_kernel", regions, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args))
       return false;
    return true;
