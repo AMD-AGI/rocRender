@@ -166,6 +166,8 @@ struct ir_frame {
    struct util_dynarray resources;
    struct util_dynarray upload;
    struct util_dynarray relocations;
+   unsigned last_resources[IR_NUM_STAGES], last_generic_code[IR_NUM_STAGES];
+   const struct ir_generic_shader *last_generic[IR_NUM_STAGES];
    void *host, *device, *scratch;
    size_t capacity, scratch_capacity, scratch_bytes;
    struct pipe_fence_handle *fence;
@@ -995,6 +997,22 @@ static void
 ir_program_release(struct ir_program *program);
 
 static unsigned
+ir_frame_alloc(struct ir_frame *frame, const void *data, size_t bytes);
+
+/* Immutable per-draw tables repeat across consecutive draws; share the
+ * previous upload when the bytes are identical. Never used for storage that
+ * the host or device writes after allocation. */
+static unsigned
+ir_frame_alloc_shared(struct ir_frame *frame, unsigned *last, const void *data, size_t bytes)
+{
+   if (*last && *last + bytes <= frame->upload.size &&
+       !memcmp((const uint8_t *)frame->upload.data + *last, data, bytes))
+      return *last;
+   *last = ir_frame_alloc(frame, data, bytes);
+   return *last;
+}
+
+static unsigned
 ir_frame_alloc(struct ir_frame *frame, const void *data, size_t bytes)
 {
    size_t offset = align64(frame->upload.size, 16);
@@ -1080,6 +1098,8 @@ ir_frame_recycle(struct pipe_screen *screen, struct ir_frame *frame)
    util_dynarray_clear(&frame->commands);
    util_dynarray_clear(&frame->clears);
    util_dynarray_clear(&frame->upload);
+   memset(frame->last_resources, 0, sizeof(frame->last_resources));
+   memset(frame->last_generic, 0, sizeof(frame->last_generic));
    util_dynarray_clear(&frame->relocations);
    frame->scratch_bytes = 256;
    frame->profile = (struct ir_profile){0};
@@ -6055,12 +6075,23 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
    if (resources.needs_texture_gradients & shader->resources.divergent_implicit_samplers)
       ir_reject("implicit texture derivatives in control flow");
    *needs_quads |= resources.needs_texture_gradients;
-   unsigned offset = ir_frame_alloc(frame, &resources, sizeof(resources));
+   /* Upload each generic program once per frame and the table only when it
+    * changes; the device pointer is patched in by relocation at submit. */
+   unsigned code = 0;
    if (shader->generic) {
-      unsigned code = ir_frame_alloc(frame, shader->generic,
-         sizeof(*shader->generic) + shader->generic->instructions * sizeof(shader->generic->code[0]));
-      ir_frame_relocate(frame, offset + offsetof(struct ir_shader_resources, generic_shader), code);
+      if (frame->last_generic[stage] != shader->generic) {
+         frame->last_generic[stage] = shader->generic;
+         frame->last_generic_code[stage] = ir_frame_alloc(frame, shader->generic,
+            sizeof(*shader->generic) + shader->generic->instructions * sizeof(shader->generic->code[0]));
+      }
+      code = frame->last_generic_code[stage];
+      resources.generic_shader = code;
    }
+   unsigned last = frame->last_resources[stage];
+   unsigned offset = ir_frame_alloc_shared(frame, &frame->last_resources[stage], &resources,
+                                           sizeof(resources));
+   if (shader->generic && offset != last)
+      ir_frame_relocate(frame, offset + offsetof(struct ir_shader_resources, generic_shader), code);
    return offset;
 }
 
