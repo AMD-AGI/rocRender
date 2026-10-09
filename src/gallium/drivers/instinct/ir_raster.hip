@@ -487,7 +487,8 @@ struct ir_fast_tri {
    long long constant[3];
    int ex[3], ey[3];
    float zmin;
-   unsigned flags; /* 1 usable, 2 depth/stencil reject, 4 stencil, 8..32 edges inclusive, 64 multisample */
+   unsigned flags; /* 1 usable, 2 depth/stencil reject, 4 stencil, 8..32 edges inclusive,
+                     64 multisample, 128 writes depth or stencil */
    unsigned depth_func, stencil_func, stencil_ref, stencil_mask;
 };
 
@@ -541,6 +542,8 @@ ir_fast_fill(ir_fast_tri &f, const ir_primitive *primitives, const ir_epoch_comm
    }
    if (state.sample_count > 1 && state.multisample)
       flags |= 64;
+   if ((state.depth_test && state.depth_write) || stencil_test)
+      flags |= 128;
    f.flags = flags;
 }
 
@@ -712,6 +715,27 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
          __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
          __builtin_amdgcn_wave_barrier();
          __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+         /* Coverage and conservative depth/stencil of a fast candidate do not
+          * depend on earlier candidates' writes unless one of them can write
+          * this tile's depth or stencil; prune whole-wave rejections up front
+          * while every candidate so far is read-only for the tile's z/s. */
+         unsigned long long scan = pending;
+         while (scan) {
+            unsigned c = __ffsll(scan) - 1;
+            scan &= scan - 1;
+            const ir_fast_tri &f = fast[c];
+            if (!(f.flags & 1))
+               break;
+            bool ms = samples > 1 && (f.flags & 64);
+            unsigned covered = 0;
+            bool hit = live && ir_fast_live(f, x, y, ms ? samples : 1, ms,
+                                            dst_z, dst_stencil, depth_ptr != nullptr, covered);
+            if (!__ballot(hit))
+               pending &= ~(1ull << c);
+            /* Later tests would need the tile values this candidate may write. */
+            else if (f.flags & 128)
+               break;
+         }
          continue;
       }
       unsigned source = __ffsll(pending) - 1;
