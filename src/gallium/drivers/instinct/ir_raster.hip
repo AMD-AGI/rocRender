@@ -488,8 +488,9 @@ struct ir_fast_tri {
    int ex[3], ey[3];
    float zmin;
    unsigned flags; /* 1 usable, 2 depth/stencil reject, 4 stencil, 8..32 edges inclusive,
-                     64 multisample, 128 writes depth or stencil */
-   unsigned depth_func, stencil_func, stencil_ref, stencil_mask;
+                     64 multisample, 128 writes depth or stencil, 256 shares passes,
+                     512 needs quads */
+   unsigned depth_func, stencil_func, stencil_ref, stencil_mask, command;
 };
 
 static __device__ void
@@ -544,6 +545,13 @@ ir_fast_fill(ir_fast_tri &f, const ir_primitive *primitives, const ir_epoch_comm
       flags |= 64;
    if ((state.depth_test && state.depth_write) || stencil_test)
       flags |= 128;
+   /* Such fragments only touch their own pixel, and the depth rejection above
+    * only grows stronger as LESS/LEQUAL writes lower the tile's depth. */
+   if (!state.writes_memory && !stencil_test)
+      flags |= 256;
+   if (state.needs_quads)
+      flags |= 512;
+   f.command = primitive.command;
    f.flags = flags;
 }
 
@@ -578,6 +586,16 @@ ir_fast_live(const ir_fast_tri &f, unsigned x, unsigned y, unsigned samples, boo
       any |= pass;
    }
    return any;
+}
+
+/* Lanes a candidate occupies in one pass; derivative quads move together. */
+static __device__ unsigned long long
+ir_pass_lanes(unsigned long long hits, unsigned flags)
+{
+   if (!(flags & 512))
+      return hits;
+   hits |= ((hits & 0x5555555555555555ull) << 1) | ((hits >> 1) & 0x5555555555555555ull);
+   return hits | ((hits & 0x0000ffff0000ffffull) << 16) | ((hits >> 16) & 0x0000ffff0000ffffull);
 }
 
 __device__ __forceinline__ void
@@ -743,16 +761,47 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
       unsigned t = __shfl(candidate, source, 64);
       unsigned fast_coverage = ~0u;
       if (fast[source].flags & 1) {
-         bool ms = samples > 1 && (fast[source].flags & 64);
+         const ir_fast_tri &f = fast[source];
+         bool ms = samples > 1 && (f.flags & 64);
          unsigned covered = 0;
-         bool hit = live && ir_fast_live(fast[source], x, y, ms ? samples : 1, ms,
+         bool hit = live && ir_fast_live(f, x, y, ms ? samples : 1, ms,
                                          dst_z, dst_stencil, depth_ptr != nullptr, covered);
-         if (!__ballot(hit))
+         unsigned long long busy = ir_pass_lanes(__ballot(hit), f.flags);
+         if (!busy)
             continue;
          fast_coverage = live ? (ms ? covered : (covered ? all_samples : 0u)) : 0u;
+         /* Fragment distribution (Laine and Karras, 5.4): later triangles of the
+          * same draw take lanes this pass leaves idle. A skipped triangle keeps
+          * every pixel it covers for a later pass, so each pixel still sees its
+          * triangles in primitive order. */
+         unsigned long long scan = pending, blocked = 0, idle = ~__ballot(live);
+         while ((f.flags & 256) && scan && (busy | idle) != ~0ull) {
+            unsigned c = __ffsll(scan) - 1;
+            scan &= scan - 1;
+            const ir_fast_tri &g = fast[c];
+            if (!(g.flags & 256))
+               break;
+            hit = live && ir_fast_live(g, x, y, ms ? samples : 1, ms,
+                                       dst_z, dst_stencil, depth_ptr != nullptr, covered);
+            unsigned long long lanes = ir_pass_lanes(__ballot(hit), g.flags);
+            unsigned long long touched = __ballot(covered != 0);
+            if (g.command != f.command || (lanes & busy) || (touched & blocked)) {
+               blocked |= touched;
+               continue;
+            }
+            pending &= ~(1ull << c);
+            unsigned id = __shfl(candidate, c, 64);
+            if (lanes & (1ull << lane)) {
+               t = id;
+               fast_coverage = live ? (ms ? covered : (covered ? all_samples : 0u)) : 0u;
+            }
+            busy |= lanes;
+         }
       }
       const ir_primitive &primitive = primitives[t];
-      const ir_epoch_command &cmd = commands[primitive.command];
+      /* Packed triangles share one draw, so its state stays wave-uniform. */
+      const ir_epoch_command &cmd =
+         commands[__builtin_amdgcn_readfirstlane(primitive.command)];
       if (cmd.clear) {
          const ir_epoch_clear &c = cmd.c;
          if (live && x >= c.x && x - c.x < c.width &&
