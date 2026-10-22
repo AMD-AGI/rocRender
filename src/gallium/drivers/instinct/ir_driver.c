@@ -1887,16 +1887,23 @@ ir_epoch_work_append(struct util_dynarray *work, unsigned command, unsigned coun
    }
 }
 
+/* LDS bytes holding a 16 by th tile of the given per-pixel words. */
+static size_t
+ir_raster_tile_bytes(unsigned words, unsigned th)
+{
+   return (size_t)words * 16 * th * sizeof(uint32_t);
+}
+
 /* Largest tile within the LDS budget that still leaves enough tiles to fill
  * the device; small or multisampled targets keep 16x2 tiles. */
 static unsigned
 ir_raster_tile_height(unsigned width, unsigned height, unsigned words)
 {
    unsigned th = IR_RASTER_TILE_HEIGHT;
-   while (th > 2 && (words * 16 * th * sizeof(uint32_t) > 48 * 1024 ||
+   while (th > 2 && (ir_raster_tile_bytes(words, th) > 48 * 1024 ||
                      (size_t)DIV_ROUND_UP(width, 16) * DIV_ROUND_UP(height, th) < 8192))
       th /= 2;
-   while (th > 1 && words * 16 * th * sizeof(uint32_t) > 48 * 1024)
+   while (th > 1 && ir_raster_tile_bytes(words, th) > 48 * 1024)
       th /= 2;
    return th;
 }
@@ -2224,7 +2231,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
       bins->tile_words = (color_words + 2) * target->state.sample_count + target->state.nr_cbufs;
       bins->tile_height = ir_raster_tile_height(target->state.width, target->state.height,
                                                 bins->tile_words);
-      if (bins->tile_words * 16 * bins->tile_height * sizeof(uint32_t) > 48 * 1024)
+      if (ir_raster_tile_bytes(bins->tile_words, bins->tile_height) > 48 * 1024)
          ir_reject("tile storage budget");
       bins->tiles_x = DIV_ROUND_UP(target->state.width, 16);
       bins->tiles_y = DIV_ROUND_UP(target->state.height, bins->tile_height);
@@ -2679,8 +2686,8 @@ ir_submit_execute(struct ir_context *ctx, struct pipe_fence_handle **fence,
                                 bins.tiles_x, bins.tiles_y,
                                 target->state.layers, 16 * bins.tile_height, 1,
                                 1,
-                                bins.tile_words * 16 * bins.tile_height *
-                                    sizeof(uint32_t),
+                                ir_raster_tile_bytes(bins.tile_words,
+                                                     bins.tile_height),
                                 fs_args))
                            IR_SUBMIT_FAIL("epoch raster submission");
                      }
@@ -3022,7 +3029,7 @@ ir_submit_batch(struct ir_context *ctx, struct pipe_fence_handle **fence)
    if (!ir_profile_launch(frames[0], frames[0]->module, "ir_raster_kernel",
                           shape.tiles_x, shape.tiles_y, count,
                           16 * shape.tile_height, 1, 1,
-                          shape.tile_words * 16 * shape.tile_height * sizeof(uint32_t), args))
+                          ir_raster_tile_bytes(shape.tile_words, shape.tile_height), args))
       IR_BATCH_FAIL("batch raster submission");
    for (unsigned i = 0; i < count; i++) {
       if (!ir_hip_copy_d2h_async(hip, frames[i]->host, frames[i]->device, sizeof(uint32_t)))

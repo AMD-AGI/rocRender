@@ -513,7 +513,8 @@ ir_nir_emit_image(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
             snprintf(v[c], sizeof(v[c]), "0");
       }
       if (dim == GLSL_SAMPLER_DIM_1D && nir_intrinsic_image_array(in)) {
-         strcpy(v[2], v[1]); strcpy(v[1], "0");
+         snprintf(v[2], sizeof(v[2]), "%s", v[1]);
+         snprintf(v[1], sizeof(v[1]), "0");
       }
       char sample[128] = "0";
       if (dim == GLSL_SAMPLER_DIM_MS)
@@ -1480,7 +1481,7 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
    char shader_bias[160] = "0.0f";
    if (fetch) {
       ir_nir_source(s, sizeof(s), tex->src[coord].src, 0, 'i');
-      strcpy(t, "0");
+      snprintf(t, sizeof(t), "0");
       if (dimension >= 2)
          ir_nir_source(t, sizeof(t), tex->src[coord].src, 1, 'i');
       if (tex->is_array || dimension == 3)

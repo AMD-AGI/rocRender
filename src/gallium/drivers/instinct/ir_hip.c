@@ -10,6 +10,7 @@
 #include "util/disk_cache.h"
 #include "util/macros.h"
 #include "util/os_file.h"
+#include "util/os_misc.h"
 #include "util/os_time.h"
 #include "util/simple_mtx.h"
 #include "util/u_queue.h"
@@ -86,6 +87,7 @@ struct ir_hip {
    atomic_uint_fast64_t timestamp_last;
    struct disk_cache *cache;
    char device_lib_option[PATH_MAX];
+   char compiler_path[PATH_MAX];
    char rtc_path[PATH_MAX];
    char comgr_path[PATH_MAX];
    void *runtime, *stream, *module;
@@ -409,9 +411,12 @@ ir_hip_compiler_paths(struct ir_hip *hip)
    _mesa_blake3_init(&hash);
    snprintf(hip->comgr_path, sizeof(hip->comgr_path), "%.*s/libamd_comgr.so.3",
             (int)(slash - location.dli_fname), location.dli_fname);
-   const char *helper = getenv("INSTINCT_COMPILER_PATH");
-   helper = helper && helper[0] ? helper : IR_COMPILER_PATH;
-   size_t helper_bytes; char *helper_data = os_read_file(helper, &helper_bytes);
+   /* Privileged processes ignore the override and use the installed helper. */
+   const char *helper = os_get_option_secure("INSTINCT_COMPILER_PATH");
+   if (snprintf(hip->compiler_path, sizeof(hip->compiler_path), "%s",
+                helper && helper[0] ? helper : IR_COMPILER_PATH) >= (int)sizeof(hip->compiler_path))
+      return false;
+   size_t helper_bytes; char *helper_data = os_read_file(hip->compiler_path, &helper_bytes);
    if (!helper_data) return true;
    _mesa_blake3_update(&hash, "isolated-compiler-protocol-1", 28);
    _mesa_blake3_update(&hash, helper_data, helper_bytes); free(helper_data);
@@ -916,8 +921,7 @@ ir_compile_child(struct ir_hip *hip, const char *source, char **code, size_t *by
       posix_spawn_file_actions_destroy(&actions); close(read_fd); close(write_fd);
       goto out;
    }
-   const char *override = getenv("INSTINCT_COMPILER_PATH");
-   char *argv[] = {(char *)(override && override[0] ? override : IR_COMPILER_PATH), hip->rtc_path, hip->device_lib_option, hip->comgr_path, NULL};
+   char *argv[] = {hip->compiler_path, hip->rtc_path, hip->device_lib_option, hip->comgr_path, NULL};
    /* A compiler child must not inherit application interposers or render DSOs. */
    unsigned env_count = 0;
    while (environ[env_count]) env_count++;
