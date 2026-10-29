@@ -201,7 +201,7 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
          .address = attachment->view.address, .stride = attachment->view.row_stride,
          .layer_stride = attachment->view.layer_stride, .layers = attachment->view.layers,
          .format = attachment->view.format, .bytes = attachment->view.element_bytes,
-         .srgb = view && vk_format_is_srgb(view->vk.view_format),
+         .srgb = vk_format_is_srgb(view ? view->vk.view_format : cmd->inherited_formats[rt]),
          .mask = dyn->cb.color_write_enables & (1u << rt) ? blend->write_mask : 0,
          .blend_enable = blend->blend_enable && !IR_TEXTURE_IS_INTEGER(attachment->view.format),
          .blend_func = {blend->color_blend_op, blend->alpha_blend_op},
