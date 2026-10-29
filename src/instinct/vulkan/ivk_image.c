@@ -208,7 +208,7 @@ ivk_GetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirements
 {
    VK_FROM_HANDLE(ivk_image, image, pInfo->image);
    pRequirements->memoryRequirements = (VkMemoryRequirements){
-      .size = image->size, .alignment = 64, .memoryTypeBits = 3,
+      .size = image->size, .alignment = 64, .memoryTypeBits = image->vk.external_handle_types ? 1 : 3,
    };
    vk_foreach_struct(ext, pRequirements->pNext) {
       if (ext->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
@@ -228,7 +228,8 @@ ivk_GetDeviceImageMemoryRequirements(VkDevice device, const VkDeviceImageMemoryR
    vk_image_init(&dev->vk, &image.vk, pInfo->pCreateInfo);
    bool supported = ivk_image_layout(&image);
    pRequirements->memoryRequirements = (VkMemoryRequirements){
-      .size = supported ? image.size : 0, .alignment = 64, .memoryTypeBits = 3,
+      .size = supported ? image.size : 0, .alignment = 64,
+      .memoryTypeBits = image.vk.external_handle_types ? 1 : 3,
    };
    vk_foreach_struct(ext, pRequirements->pNext) {
       if (ext->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {

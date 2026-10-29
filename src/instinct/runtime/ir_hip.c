@@ -118,6 +118,7 @@ struct ir_hip {
 
    int (*set_device)(int);
    int (*device_uuid)(void *, int);
+   int (*vm_create)(void **, size_t, const struct ir_hip_properties *, unsigned long long);
    int (*vm_import)(void **, void *, int);
    int (*vm_export)(void *, void *, int, unsigned long long);
    int (*vm_properties)(struct ir_hip_properties *, void *);
@@ -775,6 +776,15 @@ ir_hip_get_device_info(int ordinal, struct ir_hip_device_info *info)
    char pci[32], path[128];
    unsigned device_id = 0;
    if (success && get_pci && !get_pci(pci, sizeof(pci), ordinal)) {
+      unsigned domain, bdf;
+      if (!ir_parse_pci(pci, &domain, &bdf)) {
+         dlclose(runtime);
+         return false;
+      }
+      info->pci_domain = domain;
+      info->pci_bus = bdf >> 8;
+      info->pci_device = (bdf >> 3) & 31;
+      info->pci_function = bdf & 7;
       snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/device", pci);
       FILE *file = fopen(path, "r");
       if (file) {
@@ -879,6 +889,7 @@ ir_hip_create_internal(int ordinal)
        !ir_hip_ok(hip, runtime_version(&hip->runtime_version), "hipRuntimeGetVersion") ||
        hip->runtime_version <= 0)
       hip->runtime_version = 0;
+   hip->vm_create = dlsym(hip->runtime, "hipMemCreate");
    hip->vm_import = hip->runtime_version > 0 ?
       dlsym(hip->runtime, "hipMemImportFromShareableHandle") : NULL;
    hip->vm_export = dlsym(hip->runtime, "hipMemExportToShareableHandle");
@@ -2053,6 +2064,39 @@ ir_hip_event_destroy(struct ir_hip_event *event)
 
 static bool ir_hip_memory_release_storage(struct ir_hip_memory *memory);
 static void ir_hip_retire_memory(struct ir_hip_memory *memory);
+
+struct ir_hip_memory *
+ir_hip_memory_create(struct ir_hip *hip, size_t size)
+{
+   if (!hip->vm_grain || !hip->vm_create || !size ||
+       size > SIZE_MAX - (hip->vm_grain - 1) || !ir_hip_select_device(hip))
+      return NULL;
+   struct ir_hip_memory *memory = calloc(1, sizeof(*memory));
+   if (!memory)
+      return NULL;
+   memory->hip = hip;
+   memory->size = align64(size, hip->vm_grain);
+   struct ir_hip_properties properties = {
+      .type = 1, .handles = 1, .location = {1, hip->device},
+   };
+   struct ir_hip_access access = {{1, hip->device}, 3};
+   if (ir_hip_ok(hip, hip->vm_create(&memory->handle, memory->size, &properties, 0), "hipMemCreate") &&
+       ir_hip_ok(hip, hip->vm_reserve(&memory->address, memory->size, 0, NULL, 0), "hipMemAddressReserve") &&
+       ir_hip_ok(hip, hip->vm_map(memory->address, memory->size, 0, memory->handle, 0), "hipMemMap")) {
+      memory->mapped = true;
+      if (ir_hip_ok(hip, hip->vm_access(memory->address, memory->size, &access, 1), "hipMemSetAccess")) {
+         ir_hip_reference(hip);
+         return memory;
+      }
+   }
+   if (!ir_hip_memory_release_storage(memory)) {
+      ir_hip_reference(hip);
+      ir_hip_retire_memory(memory);
+   } else {
+      free(memory);
+   }
+   return NULL;
+}
 
 /* Import only the HIP VMM POSIX-fd contract; the caller retains the fd. */
 struct ir_hip_memory *

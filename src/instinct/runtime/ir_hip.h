@@ -35,6 +35,7 @@ struct ir_hip_device_info {
    uint8_t uuid[16];
    uint64_t memory_size;
    uint32_t pci_device_id;
+   uint32_t pci_domain, pci_bus, pci_device, pci_function;
    uint32_t block_size[3], grid_size[3];
    uint32_t max_threads, shared_size, subgroup_size, timestamp_khz;
 };
@@ -277,6 +278,9 @@ struct ir_hip_memory;
 
 bool
 ir_hip_memory_supported(struct ir_hip *hip);
+
+struct ir_hip_memory *
+ir_hip_memory_create(struct ir_hip *hip, size_t size);
 
 struct ir_hip_memory *
 ir_hip_memory_import(struct ir_hip *hip, int fd);

@@ -8,11 +8,13 @@
 struct ivk_device_memory {
    struct vk_device_memory vk;
    void *host;
+   struct ir_hip_memory *external;
    ir_address address;
    bool mapped;
 };
 struct ivk_buffer {
    struct vk_buffer vk;
+   VkExternalMemoryHandleTypeFlags external_handle_types;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(ivk_device_memory, vk.base, VkDeviceMemory,
                               VK_OBJECT_TYPE_DEVICE_MEMORY)

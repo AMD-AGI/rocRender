@@ -2,6 +2,8 @@
 #include "ivk_memory.h"
 #include "ivk_entrypoints.h"
 #include "util/os_misc.h"
+#include "vk_util.h"
+#include <unistd.h>
 
 VKAPI_ATTR VkResult VKAPI_CALL
 ivk_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pInfo,
@@ -19,7 +21,28 @@ ivk_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pInfo,
                                                              pAllocator, sizeof(*memory));
    if (!memory)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   if (pInfo->memoryTypeIndex == 1) {
+   const VkImportMemoryFdInfoKHR *import = vk_find_struct_const(pInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+   if (import && import->handleType) {
+      if (import->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT || pInfo->memoryTypeIndex != 0)
+         goto invalid_import;
+      memory->external = ir_hip_memory_import(device->hip, import->fd);
+      size_t size = 0;
+      if (memory->external)
+         memory->address = (uintptr_t)ir_hip_memory_address(memory->external, &size);
+      if (!memory->address || size < pInfo->allocationSize) {
+         if (memory->external)
+            ir_hip_memory_destroy(memory->external);
+         goto invalid_import;
+      }
+      close(import->fd);
+   } else if (memory->vk.export_handle_types) {
+      if (memory->vk.export_handle_types != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT || pInfo->memoryTypeIndex != 0)
+         goto invalid_import;
+      memory->external = ir_hip_memory_create(device->hip, pInfo->allocationSize);
+      size_t size;
+      if (memory->external)
+         memory->address = (uintptr_t)ir_hip_memory_address(memory->external, &size);
+   } else if (pInfo->memoryTypeIndex == 1) {
       void *address = NULL;
       memory->host = ir_hip_alloc_coherent(device->hip, pInfo->allocationSize, &address);
       memory->address = (uintptr_t)address;
@@ -27,11 +50,17 @@ ivk_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pInfo,
       memory->address = (uintptr_t)ir_hip_alloc(device->hip, pInfo->allocationSize);
    }
    if (!memory->address) {
+      if (memory->external)
+         ir_hip_memory_destroy(memory->external);
       vk_device_memory_destroy(&device->vk, pAllocator, &memory->vk);
       return ir_hip_device_reset(device->hip) ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
    *pMemory = ivk_device_memory_to_handle(memory);
    return VK_SUCCESS;
+
+invalid_import:
+   vk_device_memory_destroy(&device->vk, pAllocator, &memory->vk);
+   return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -42,11 +71,32 @@ ivk_FreeMemory(VkDevice _device, VkDeviceMemory _memory,
    VK_FROM_HANDLE(ivk_device_memory, memory, _memory);
    if (!memory)
       return;
-   if (memory->host)
+   if (memory->external)
+      ir_hip_memory_destroy(memory->external);
+   else if (memory->host)
       ir_hip_free_pinned_complete(device->hip, memory->host);
    else
       ir_hip_free(device->hip, (void *)(uintptr_t)memory->address);
    vk_device_memory_destroy(&device->vk, pAllocator, &memory->vk);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ivk_GetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pInfo, int *pFd)
+{
+   VK_FROM_HANDLE(ivk_device_memory, memory, pInfo->memory);
+   *pFd = -1;
+   if (!memory->external || pInfo->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   *pFd = ir_hip_memory_export(memory->external);
+   return *pFd >= 0 ? VK_SUCCESS : VK_ERROR_INVALID_EXTERNAL_HANDLE;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ivk_GetMemoryFdPropertiesKHR(VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType,
+                             int fd, VkMemoryFdPropertiesKHR *pProperties)
+{
+   /* OPAQUE_FD must not be queried with this entrypoint. */
+   return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

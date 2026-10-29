@@ -46,6 +46,8 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .driverVersion = vk_get_driver_version(),
       .vendorID = 0x1002,
       .deviceID = pdev->info.pci_device_id,
+      .pciDomain = pdev->info.pci_domain, .pciBus = pdev->info.pci_bus,
+      .pciDevice = pdev->info.pci_device, .pciFunction = pdev->info.pci_function,
       /* No Khronos-registered Instinct driver ID yet; do not impersonate a
        * registered implementation. See the V2 ledger registration TODO.
        */
@@ -226,6 +228,9 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       }
       pdev->info = info;
       pdev->vk.supported_extensions.EXT_memory_budget = true;
+      pdev->vk.supported_extensions.EXT_pci_bus_info = true;
+      pdev->vk.supported_extensions.KHR_external_memory = true;
+      pdev->vk.supported_extensions.KHR_external_memory_fd = true;
       pdev->vk.supported_extensions.KHR_external_semaphore = true;
       pdev->vk.supported_extensions.KHR_external_semaphore_fd = true;
       pdev->vk.supported_extensions.KHR_swapchain = true;
@@ -507,6 +512,22 @@ ivk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
        pInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
        (pInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   const VkPhysicalDeviceExternalImageFormatInfo *external =
+      vk_find_struct_const(pInfo->pNext, PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+   if (external && external->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   vk_foreach_struct(ext, pProperties->pNext) {
+      if (ext->sType == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) {
+         VkExternalImageFormatProperties *properties = (void *)ext;
+         properties->externalMemoryProperties = (VkExternalMemoryProperties){0};
+         if (external)
+            properties->externalMemoryProperties = (VkExternalMemoryProperties){
+               .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+               .exportFromImportedHandleTypes = external->handleType,
+               .compatibleHandleTypes = external->handleType,
+            };
+      }
+   }
    uint32_t dimension = pInfo->type == VK_IMAGE_TYPE_3D ? 2048 : 16384;
    pProperties->imageFormatProperties = (VkImageFormatProperties){
       .maxExtent = {dimension, pInfo->type == VK_IMAGE_TYPE_1D ? 1 : dimension,
