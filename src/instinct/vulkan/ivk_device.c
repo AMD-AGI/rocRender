@@ -72,6 +72,14 @@ ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCre
    device->vk.command_buffer_ops = &ivk_cmd_buffer_ops;
    device->vk.command_dispatch_table = &device->vk.dispatch_table;
    vk_device_enable_threaded_submit(&device->vk);
+   for (unsigned i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
+      const VkDeviceQueueGlobalPriorityCreateInfo *global = vk_find_struct_const(
+         pCreateInfo->pQueueCreateInfos[i].pNext, DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO);
+      if (global && global->globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM) {
+         result = VK_ERROR_INITIALIZATION_FAILED;
+         goto fail_vk;
+      }
+   }
    float graphics_priority = 0.0f;
    for (unsigned i = 0; i < pCreateInfo->queueCreateInfoCount; i++)
       if (pCreateInfo->pQueueCreateInfos[i].queueFamilyIndex == 0)

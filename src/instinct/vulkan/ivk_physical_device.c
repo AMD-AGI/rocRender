@@ -400,6 +400,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.maintenance4 = true;
       pdev->vk.supported_extensions.KHR_maintenance5 = true;
       pdev->vk.supported_features.maintenance5 = true;
+      pdev->vk.supported_extensions.KHR_global_priority = true;
+      pdev->vk.supported_features.globalPriorityQuery = true;
       pdev->vk.supported_extensions.KHR_maintenance6 = true;
       pdev->vk.supported_features.maintenance6 = true;
       pdev->vk.supported_extensions.KHR_storage_buffer_storage_class = true;
@@ -491,6 +493,15 @@ ivk_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice,
             .queueCount = 1, .timestampValidBits = 64,
             .minImageTransferGranularity = {1, 1, 1},
          };
+         VkQueueFamilyGlobalPriorityProperties *priority =
+            vk_find_struct(p->pNext, QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES);
+         if (priority) {
+            /* HIP is a compute runtime, not an OS global-priority scheduler.
+             * Only its system-default class is honestly exposed. Local queue
+             * priority bands remain independently implemented on HIP streams. */
+            priority->priorityCount = 1;
+            priority->priorities[0] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
+         }
       }
    }
 }
