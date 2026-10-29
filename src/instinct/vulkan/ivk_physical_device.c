@@ -449,6 +449,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
        * loads return zero stored components with normal format completion. */
       pdev->vk.supported_extensions.EXT_image_robustness = true;
       pdev->vk.supported_features.fullDrawIndexUint32 = true;
+      pdev->vk.supported_features.independentBlend = true;
       pdev->vk.supported_features.robustImageAccess = true;
       pdev->vk.supported_extensions.EXT_pipeline_robustness = true;
       pdev->vk.supported_features.pipelineRobustness = true;
