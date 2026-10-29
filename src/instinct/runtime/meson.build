@@ -10,4 +10,3 @@ instinct_compiler = executable(
   install : true,
   install_dir : get_option('libexecdir'),
 )
-

@@ -204,7 +204,7 @@ ir_texture_swizzle(const ir_texture &texture, float4 value)
                      channels[texture.swizzle[2]], channels[texture.swizzle[3]]);
 }
 
-/* PIPE_FUNC_* compares reference against the depth sample, before filtering. */
+/* IR_FUNC_* compares reference against the depth sample, before filtering. */
 static __device__ float
 ir_shadow_compare(float reference, float depth, unsigned func)
 {

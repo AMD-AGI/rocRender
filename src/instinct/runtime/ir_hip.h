@@ -14,8 +14,8 @@ struct ir_hip_graph;
 simple_mtx_t *
 ir_hip_submission_mutex(struct ir_hip *hip);
 
-struct ir_context;
-struct ir_context **
+struct ir_exec_context;
+struct ir_exec_context **
 ir_hip_context_list(struct ir_hip *hip);
 
 struct ir_hip *

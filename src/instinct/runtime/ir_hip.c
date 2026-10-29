@@ -82,7 +82,7 @@ struct ir_hip {
    struct ir_hip *registry_next;
    bool registered, quarantined;
    simple_mtx_t submit_mutex;
-   struct ir_context *contexts;
+   struct ir_exec_context *contexts;
    atomic_bool reset;
    atomic_uint_fast64_t timestamp_last;
    struct disk_cache *cache;
@@ -255,7 +255,7 @@ ir_hip_submission_mutex(struct ir_hip *hip)
 }
 
 /* The driver accesses this head only while holding the submission mutex. */
-struct ir_context **
+struct ir_exec_context **
 ir_hip_context_list(struct ir_hip *hip)
 {
    return &hip->contexts;

@@ -159,7 +159,7 @@ ir_color_decode(ir_color_value value, const ir_color_state &target)
    return ir_unpack_color(value.words[0], target.format);
 }
 
-/* PIPE_BLENDFACTOR_* values have a common inversion bit (0x10). */
+/* IR_BLENDFACTOR_* values have a common inversion bit (0x10). */
 __device__ float
 ir_blend_factor(unsigned factor, unsigned c, const float src[4],
                  const float dst[4], const float constant[4], const float src1[4])
@@ -227,7 +227,7 @@ ir_blend_color(float4 source, float4 secondary, float4 dest, const ir_color_stat
    return make_float4(out[0], out[1], out[2], out[3]);
 }
 
-/* PIPE_LOGICOP_* values, not the GL API enum values. */
+/* IR_LOGICOP_* values, not the GL API enum values. */
 __device__ unsigned
 ir_logicop(unsigned src, unsigned dst, unsigned op)
 {

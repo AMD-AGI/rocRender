@@ -40,7 +40,7 @@
 #define IR_RASTER_ERROR_INDEX 4u
 #define IR_RASTER_ERROR_STATE 8u
 
-/* PIPE_FUNC_* and PIPE_STENCIL_OP_* values; ref and masks are eight bits. */
+/* IR_FUNC_* and IR_STENCIL_OP_* values; ref and masks are eight bits. */
 struct ir_stencil_state {
    unsigned func, fail_op, zfail_op, zpass_op;
    unsigned value_mask, write_mask, ref;
@@ -55,14 +55,14 @@ struct ir_color_state {
    unsigned advanced_blend;
 };
 
-/* Viewport and depth-range transforms are already lowered by Gallium. */
+/* Viewport and depth-range transforms are already lowered by the frontend. */
 struct ir_viewport_state {
    float scale[3], translate[3];
    unsigned minx, miny, maxx, maxy;
 };
 
 /* Immutable frameplane/command state. Strides are bytes. Color uses an
- * IR_COLOR_* packed format. Comparisons use PIPE_FUNC_* numeric values.
+ * IR_COLOR_* packed format. Comparisons use IR_FUNC_* numeric values.
  * front_ccw describes post-viewport XY coordinates; cull bits are front=1/back=2.
  * active_inputs is a semantic-slot mask. POSITION is filled
  * as gl_FragCoord. Canonical clip planes are handled before rasterization;
@@ -90,8 +90,8 @@ struct ir_raster_state {
    unsigned depth_clip_near, depth_clip_far, depth_clamp;
    unsigned clip_plane_enable, clip_distance_slot;
    unsigned cull_distance_start, cull_distance_count;
-   /* PIPE_BLEND_* equations and PIPE_BLENDFACTOR_* factors, RGB then alpha. */
-   unsigned logicop_enable, logicop_func; /* PIPE_LOGICOP_* */
+   /* IR_BLEND_* equations and IR_BLENDFACTOR_* factors, RGB then alpha. */
+   unsigned logicop_enable, logicop_func; /* IR_LOGICOP_* */
    float blend_color[4];
    unsigned stencil_bytes, stencil_enable;
    struct ir_stencil_state stencil[2];

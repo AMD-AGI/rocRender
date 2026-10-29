@@ -7,6 +7,7 @@ subdir('compiler')
 libinstinct_core = static_library(
   'instinct_core',
   ir_core_sources,
+  files('exec/ir_exec.c'),
   ir_embedded_sources,
   ir_poly_tess_source_h[1],
   include_directories : [inc_instinct, inc_include, inc_src],

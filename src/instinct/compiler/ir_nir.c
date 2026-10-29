@@ -5,6 +5,7 @@
 #include "ir_texture.h"
 #include "ir_vertex.h"
 #include "ir_raster.h"
+#include "ir_state.h"
 #include "ir_epoch.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
