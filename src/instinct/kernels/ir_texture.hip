@@ -687,7 +687,7 @@ ir_sample_2d_grad(const ir_texture &texture, const ir_sampler &sampler,
  */
 static __device__ float
 ir_cube_lod(const ir_texture &texture, const ir_sampler &sampler,
-            float3 p, float3 dx, float3 dy, unsigned face)
+            float3 p, float3 dx, float3 dy, unsigned face, bool query = false)
 {
    float3 q = ir_cube_coords(p, face);
    float3 x = ir_cube_coords(dx, face), y = ir_cube_coords(dy, face);
@@ -697,7 +697,7 @@ ir_cube_lod(const ir_texture &texture, const ir_sampler &sampler,
                          (x.x - s * x.z) * scale,
                          (x.y - t * x.z) * scale,
                          (y.x - s * y.z) * scale,
-                         (y.y - t * y.z) * scale);
+                         (y.y - t * y.z) * scale, 0.f, 0.f, query);
 }
 
 /* Preserve signed gather footprints: reflection is applied per integer tap. */

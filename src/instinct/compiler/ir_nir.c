@@ -1544,8 +1544,9 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
          }
          ir_nir_printf(e, "if (%s || (resources->needs_texture_gradients & (1u << sampler_index))) "
                           "lod += ir_cube_lod(resources->textures[%s], "
-                          "resources->samplers[%s], direction, dx, dy, face); }\n",
-                       lod_query ? "true" : "false", "texture_index", "sampler_index");
+                          "resources->samplers[%s], direction, dx, dy, face, %s); }\n",
+                       lod_query ? "true" : "false", "texture_index", "sampler_index",
+                       lod_query ? "true" : "false");
       } else if (tex->op == nir_texop_txd) {
          char gradient[6][160];
          for (unsigned c = 0; c < 3; c++) {
