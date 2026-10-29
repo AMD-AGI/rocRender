@@ -3448,7 +3448,7 @@ ir_stream_native(const struct ir_command_stream *stream)
             return false;
       } else if (cmd->type != IR_CMD_BARRIER && cmd->type != IR_CMD_COPY &&
                  cmd->type != IR_CMD_FILL && cmd->type != IR_CMD_WAIT_VALUE &&
-                 cmd->type != IR_CMD_CLEAR && cmd->type != IR_CMD_BLIT && type != IR_CMD_RESOLVE &&
+                 cmd->type != IR_CMD_CLEAR && cmd->type != IR_CMD_BLIT && cmd->type != IR_CMD_RESOLVE &&
                  cmd->type != IR_CMD_TIMESTAMP && cmd->type != IR_CMD_QUERY) {
          return false;
       }
