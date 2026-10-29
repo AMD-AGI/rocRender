@@ -463,6 +463,9 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
        * against the view before address arithmetic. OOB stores/atomics no-op;
        * loads return zero stored components with normal format completion. */
       pdev->vk.supported_extensions.EXT_image_robustness = true;
+      pdev->vk.supported_features.variablePointers = true;
+      pdev->vk.supported_features.variablePointersStorageBuffer = true;
+      pdev->vk.supported_extensions.KHR_variable_pointers = true;
       pdev->vk.supported_features.fullDrawIndexUint32 = true;
       pdev->vk.supported_features.independentBlend = true;
       pdev->vk.supported_features.depthBiasClamp = true;

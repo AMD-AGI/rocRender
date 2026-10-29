@@ -253,6 +253,11 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
          }
       }
       ivk_nir_lower_descriptors(nir, &infos[i]);
+      /* Explicit pointer phis may introduce bounded-address vector locals.
+       * Materialize SSA, then collapse small address-only selections. */
+      nir_lower_vars_to_ssa(nir);
+      const nir_opt_peephole_select_options select = {.limit = 8};
+      nir_opt_peephole_select(nir, &select);
       ivk_nir_lower_ray_queries(nir);
       /* Materialize system-value derefs before subgroup lowering, so builtin
        * mask variables take the same path as SPIR-V subgroup instructions. */
