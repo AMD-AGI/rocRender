@@ -1851,7 +1851,7 @@ ir_device_draw_submit(struct ir_exec_context *ctx, struct ir_frame *frame,
       &pulls, &roots, &root_bytes, &draw_id, &uniforms, &output_offset, &triangle_offset, &vs_output, &gs_indices, &gs_streams,
       &vertex_work, &setup_work, &geometry_work, &vg, &sg};
    void *vs_args[] = {&frame->device, &scratch, &commands, &vertex_work, &frame->device};
-   if (!ir_profile_launch(frame, frame->module, "ir_device_draw_expand", DIV_ROUND_UP(count, 256),
+   if (!ir_profile_launch(frame, frame->module, "ir_device_draw_expand", count,
                           1, 1, 256, 1, 1, 0, expand_args) ||
        !ir_profile_launch(frame, frame->module, "ir_vertex_kernel", vg, 1, 1, 256, 1, 1, 0, vs_args))
       return false;

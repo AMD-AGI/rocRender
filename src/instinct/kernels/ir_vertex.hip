@@ -466,46 +466,60 @@ ir_device_draw_expand(unsigned char *arena, const ir_device_draw *draws, unsigne
                        ir_epoch_work *vertex_work, ir_epoch_work *setup_work, ir_epoch_work *geometry_work,
                        unsigned vertex_groups, unsigned setup_groups)
 {
-   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+   unsigned i = blockIdx.x;
    if (i >= count)
       return;
    const ir_device_draw &draw = draws[i];
    prototype += draw.prototype;
-   ir_epoch_command cmd = *prototype;
-   cmd.device_draw = 1;
+   __shared__ ir_epoch_command cmd;
    ir_vertex_state *pull = pulls + i;
-   cmd.device_vertex_state = (unsigned long long)pull;
-   *pull = *(const ir_vertex_state *)(arena + prototype->vertex_state);
-   pull->count = draw.count; pull->start = draw.first;
-   pull->base_vertex = draw.base_vertex; pull->base_instance = draw.first_instance;
-   cmd.instance_vertices = draw.count; cmd.instance_primitives = draw.primitives;
-   cmd.input_vertex_count = (unsigned)draw.vertices;
-   cmd.state.vertex_count = (unsigned)(cmd.gs_vertices ? draw.primitive_total : draw.vertices);
-   cmd.gs_primitives = (unsigned)draw.input_primitives;
-   cmd.state.triangle_count = cmd.count = (unsigned)draw.primitive_total;
-   cmd.first = (unsigned)draw.primitive_prefix;
-   cmd.output = output_offset + (cmd.gs_vertices ? draw.primitive_prefix : draw.vertex_prefix) * cmd.state.output_stride * 16;
-   cmd.vs_output = vs_output_offset + draw.vertex_prefix * IR_RASTER_SLOTS * 16;
-   cmd.gs_indices = gs_indices_offset + draw.primitive_prefix * 3 * 4;
-   cmd.gs_streams = gs_streams_offset + draw.primitive_prefix * 4;
-   cmd.triangle_offset = triangle_offset + draw.primitive_prefix * cmd.triangle_capacity * sizeof(ir_setup_triangle);
+   for (unsigned b = threadIdx.x; b < sizeof(cmd); b += blockDim.x)
+      ((unsigned char *)&cmd)[b] = ((const unsigned char *)prototype)[b];
+   for (unsigned b = threadIdx.x; b < sizeof(*pull); b += blockDim.x)
+      ((unsigned char *)pull)[b] = arena[prototype->vertex_state + b];
+   __syncthreads();
+   if (!threadIdx.x) {
+      cmd.device_draw = 1;
+      cmd.device_vertex_state = (unsigned long long)pull;
+      pull->count = draw.count; pull->start = draw.first;
+      pull->base_vertex = draw.base_vertex; pull->base_instance = draw.first_instance;
+      cmd.instance_vertices = draw.count; cmd.instance_primitives = draw.primitives;
+      cmd.input_vertex_count = (unsigned)draw.vertices;
+      cmd.state.vertex_count = (unsigned)(cmd.gs_vertices ? draw.primitive_total : draw.vertices);
+      cmd.gs_primitives = (unsigned)draw.input_primitives;
+      cmd.state.triangle_count = cmd.count = (unsigned)draw.primitive_total;
+      cmd.first = (unsigned)draw.primitive_prefix;
+      cmd.output = output_offset + (cmd.gs_vertices ? draw.primitive_prefix : draw.vertex_prefix) * cmd.state.output_stride * 16;
+      cmd.vs_output = vs_output_offset + draw.vertex_prefix * IR_RASTER_SLOTS * 16;
+      cmd.gs_indices = gs_indices_offset + draw.primitive_prefix * 3 * 4;
+      cmd.gs_streams = gs_streams_offset + draw.primitive_prefix * 4;
+      cmd.triangle_offset = triangle_offset + draw.primitive_prefix * cmd.triangle_capacity * sizeof(ir_setup_triangle);
+   }
    const ir_ubo_table *original = (const ir_ubo_table *)(arena + prototype->ubos[0]);
    unsigned char *dst = roots + (size_t)i * root_bytes;
-   for (unsigned b = 0; b < root_bytes; b++)
+   for (unsigned b = threadIdx.x; b < root_bytes; b += blockDim.x)
       dst[b] = original->buffers[0][b];
-   if (draw_id_offset && draw_id_offset + 8 <= root_bytes) {
+   __syncthreads();
+   if (!threadIdx.x && draw_id_offset && draw_id_offset + 8 <= root_bytes) {
       *(unsigned *)(dst + draw_id_offset) = draw.draw_id;
       *(unsigned *)(dst + draw_id_offset + 4) = pull->index_size ? draw.base_vertex : draw.first;
    }
    ir_ubo_table *ubos = uniforms + i;
-   *ubos = *original; ubos->buffers[0] = dst;
-   cmd.device_ubos = (unsigned long long)ubos;
-   commands[i] = cmd;
-   for (unsigned long long g = 0; g < draw.vertex_groups; g++)
+   for (unsigned b = threadIdx.x; b < sizeof(*ubos); b += blockDim.x)
+      ((unsigned char *)ubos)[b] = ((const unsigned char *)original)[b];
+   __syncthreads();
+   if (!threadIdx.x) {
+      ubos->buffers[0] = dst;
+      cmd.device_ubos = (unsigned long long)ubos;
+   }
+   __syncthreads();
+   for (unsigned b = threadIdx.x; b < sizeof(cmd); b += blockDim.x)
+      ((unsigned char *)(commands + i))[b] = ((const unsigned char *)&cmd)[b];
+   for (unsigned long long g = threadIdx.x; g < draw.vertex_groups; g += blockDim.x)
       vertex_work[draw.vertex_group_prefix + g] = {(unsigned)i, (unsigned)(g * 256)};
-   for (unsigned long long g = 0; g < draw.setup_groups; g++)
+   for (unsigned long long g = threadIdx.x; g < draw.setup_groups; g += blockDim.x)
       setup_work[draw.setup_group_prefix + g] = {(unsigned)i, (unsigned)(g * 256)};
-   for (unsigned long long g = 0; g < draw.geometry_groups; g++)
+   for (unsigned long long g = threadIdx.x; g < draw.geometry_groups; g += blockDim.x)
       geometry_work[draw.geometry_group_prefix + g] = {(unsigned)i, (unsigned)(g * 256)};
 }
 
