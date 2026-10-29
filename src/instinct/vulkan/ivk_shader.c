@@ -153,6 +153,7 @@ ivk_lower_fragment_sysval(nir_builder *b, nir_intrinsic_instr *in, void *data)
    switch (in->intrinsic) {
    case nir_intrinsic_load_frag_coord: location = VARYING_SLOT_POS; break;
    case nir_intrinsic_load_primitive_id: location = VARYING_SLOT_PRIMITIVE_ID; break;
+   case nir_intrinsic_load_layer_id: location = VARYING_SLOT_LAYER; break;
    default: return false;
    }
    b->cursor = nir_before_instr(&in->instr);
