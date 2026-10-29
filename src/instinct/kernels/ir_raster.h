@@ -44,7 +44,7 @@ struct ir_color_state {
    unsigned stride, layers, format, bytes, mask, srgb;
    unsigned long long layer_stride;
    unsigned blend_enable, blend_func[2], blend_src[2], blend_dst[2];
-   unsigned advanced_blend;
+   unsigned advanced_blend, advanced_blend_clamp;
 };
 
 /* Viewport and depth-range transforms are already lowered by the frontend. */

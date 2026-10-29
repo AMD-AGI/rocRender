@@ -236,6 +236,7 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
          .mask = dyn->cb.color_write_enables & (1u << rt) ? blend->write_mask : 0,
          .blend_enable = blend->blend_enable && !IR_TEXTURE_IS_INTEGER(attachment->view.format),
          .advanced_blend = blend->blend_enable ? ivk_advanced_blend(blend->color_blend_op) : 0,
+         .advanced_blend_clamp = blend->clamp_results,
          .blend_func = {blend->color_blend_op, blend->alpha_blend_op},
          .blend_src = {ivk_blend_factor(blend->src_color_blend_factor), ivk_blend_factor(blend->src_alpha_blend_factor)},
          .blend_dst = {ivk_blend_factor(blend->dst_color_blend_factor), ivk_blend_factor(blend->dst_alpha_blend_factor)},

@@ -425,6 +425,18 @@ ivk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t count,
       cmd->shaders[stages[i]] = shaders[i];
 }
 
+static void
+ivk_cmd_set_graphics_state(struct vk_command_buffer *cmd,
+                           const struct vk_dynamic_graphics_state *state)
+{
+   vk_cmd_set_dynamic_graphics_state(cmd, state);
+   /* Static pipelines do not request result clamping. The common state copier
+    * omits clamp_results; reset it after any prior dynamic EDS3 setting. */
+   if (BITSET_TEST(state->set, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED))
+      for (unsigned a = 0; a < state->cb.attachment_count; a++)
+         cmd->dynamic_graphics_state.cb.attachments[a].clamp_results = false;
+}
+
 const struct vk_device_shader_ops ivk_device_shader_ops = {
    .get_nir_options = ivk_get_nir_options,
    .get_spirv_options = ivk_get_spirv_options,
@@ -432,5 +444,5 @@ const struct vk_device_shader_ops ivk_device_shader_ops = {
    .compile = ivk_compile_shaders,
    .deserialize = ivk_shader_deserialize,
    .cmd_bind_shaders = ivk_cmd_bind_shaders,
-   .cmd_set_dynamic_graphics_state = vk_cmd_set_dynamic_graphics_state,
+   .cmd_set_dynamic_graphics_state = ivk_cmd_set_graphics_state,
 };
