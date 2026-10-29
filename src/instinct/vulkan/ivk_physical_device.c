@@ -235,6 +235,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.shaderInt16 = true;
       pdev->vk.supported_features.shaderInt8 = true;
       pdev->vk.supported_features.shaderFloat16 = true;
+      pdev->vk.supported_features.shaderFloat64 = true;
       pdev->vk.supported_features.storageBuffer16BitAccess = true;
       pdev->vk.supported_features.uniformAndStorageBuffer16BitAccess = true;
       pdev->vk.supported_features.storagePushConstant16 = true;
