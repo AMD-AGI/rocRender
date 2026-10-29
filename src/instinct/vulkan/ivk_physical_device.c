@@ -361,6 +361,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.KHR_push_descriptor = true;
       pdev->vk.supported_extensions.EXT_inline_uniform_block = true;
       pdev->vk.supported_features.inlineUniformBlock = true;
+      pdev->vk.supported_features.descriptorBindingInlineUniformBlockUpdateAfterBind = true;
       pdev->vk.supported_extensions.KHR_shader_subgroup_extended_types = true;
       pdev->vk.supported_features.shaderSubgroupExtendedTypes = true;
       pdev->vk.supported_features.subgroupBroadcastDynamicId = true;

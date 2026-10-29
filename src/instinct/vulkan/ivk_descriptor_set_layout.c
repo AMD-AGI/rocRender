@@ -147,6 +147,7 @@ VKAPI_ATTR void VKAPI_CALL
 ivk_GetDescriptorSetLayoutSupport(VkDevice device, const VkDescriptorSetLayoutCreateInfo *pInfo,
                                    VkDescriptorSetLayoutSupport *pSupport)
 {
+   VK_FROM_HANDLE(ivk_device, dev, device);
    uint64_t size = 0, dynamic = 0;
    for (unsigned i = 0; i < pInfo->bindingCount; i++) {
       const VkDescriptorSetLayoutBinding *b = &pInfo->pBindings[i];
@@ -165,12 +166,20 @@ ivk_GetDescriptorSetLayoutSupport(VkDevice device, const VkDescriptorSetLayoutCr
       vk_find_struct(pSupport->pNext, DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT);
    if (variable) {
       variable->maxVariableDescriptorCount = 0;
-      const VkDescriptorSetLayoutBinding *last = NULL;
-      for (unsigned i = 0; i < pInfo->bindingCount; i++)
-         if (!last || pInfo->pBindings[i].binding > last->binding)
-            last = &pInfo->pBindings[i];
-      if (last && pSupport->supported)
-         variable->maxVariableDescriptorCount = last->descriptorCount;
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo *flags =
+         vk_find_struct_const(pInfo->pNext, DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO);
+      for (unsigned i = 0; flags && i < flags->bindingCount; i++) {
+         if (!(flags->pBindingFlags[i] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT))
+            continue;
+         const VkDescriptorSetLayoutBinding *b = &pInfo->pBindings[i];
+         uint64_t fixed = size - (uint64_t)b->descriptorCount * ivk_descriptor_stride(b->descriptorType);
+         uint32_t limit = b->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ?
+            dev->vk.physical->properties.maxInlineUniformBlockSize :
+            dev->vk.physical->properties.maxPerSetDescriptors;
+         if (fixed < UINT32_MAX)
+            variable->maxVariableDescriptorCount = MIN2(limit,
+               (UINT32_MAX - fixed) / ivk_descriptor_stride(b->descriptorType));
+      }
    }
 }
 
