@@ -215,13 +215,13 @@ ivk_GetDescriptorSetLayoutSupport(VkDevice device, const VkDescriptorSetLayoutCr
          if (!(flags->pBindingFlags[i] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT))
             continue;
          const VkDescriptorSetLayoutBinding *b = &pInfo->pBindings[i];
-         uint64_t fixed = size - (uint64_t)b->descriptorCount * ivk_descriptor_stride(b->descriptorType);
+         uint32_t stride = ivk_binding_stride(b);
+         uint64_t fixed = size - (uint64_t)b->descriptorCount * stride;
          uint32_t limit = b->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ?
             dev->vk.physical->properties.maxInlineUniformBlockSize :
             dev->vk.physical->properties.maxPerSetDescriptors;
          if (fixed < UINT32_MAX)
-            variable->maxVariableDescriptorCount = MIN2(limit,
-               (UINT32_MAX - fixed) / ivk_descriptor_stride(b->descriptorType));
+            variable->maxVariableDescriptorCount = MIN2(limit, (UINT32_MAX - fixed) / stride);
       }
    }
 }
