@@ -105,7 +105,10 @@ VkSampleCountFlags
 ivk_image_sample_counts(VkFormat format, VkImageType type, VkImageTiling tiling,
                         VkImageUsageFlags usage, VkImageCreateFlags flags)
 {
-   if (type != VK_IMAGE_TYPE_2D || tiling != VK_IMAGE_TILING_OPTIMAL ||
+   /* RGB9E5 is sampled/transfer-only; its optional multisample transfer
+    * paths have not been validated. Required format support is single-sample. */
+   if (format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
+       type != VK_IMAGE_TYPE_2D || tiling != VK_IMAGE_TILING_OPTIMAL ||
        (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ||
        (usage & VK_IMAGE_USAGE_STORAGE_BIT))
       return VK_SAMPLE_COUNT_1_BIT;
