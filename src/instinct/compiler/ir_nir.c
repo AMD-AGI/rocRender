@@ -1250,13 +1250,15 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
 static void
 ir_nir_emit_texture_ms(struct ir_nir_emitter *e, nir_tex_instr *tex)
 {
+   int handle = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   bool bindless = handle >= 0;
    bool fetch = tex->op == nir_texop_txf_ms;
    bool size = tex->op == nir_texop_txs;
    bool samples = tex->op == nir_texop_texture_samples;
    unsigned coordinates = 2 + tex->is_array;
    if ((!fetch && !size && !samples) || tex->is_shadow ||
        tex->is_sparse || tex->embedded_sampler ||
-       tex->texture_index >= IR_MAX_SAMPLERS || tex->def.bit_size != 32 ||
+       (!bindless && tex->texture_index >= IR_MAX_SAMPLERS) || tex->def.bit_size != 32 ||
        tex->def.num_components != (fetch ? 4 : size ? coordinates : 1) ||
        (tex->dest_type != nir_type_int32 && tex->dest_type != nir_type_uint32 &&
         (!fetch || tex->dest_type != nir_type_float32)) ||
@@ -1267,6 +1269,9 @@ ir_nir_emit_texture_ms(struct ir_nir_emitter *e, nir_tex_instr *tex)
 
    int coord = -1, sample = -1;
    for (unsigned i = 0; i < tex->num_srcs; i++) {
+      if (bindless && (int)i == handle && tex->src[i].src.ssa->bit_size == 64 &&
+          tex->src[i].src.ssa->num_components == 1)
+         continue;
       /* TGSI TXQ supplies a constant zero LOD even for multisample size. */
       if (size && tex->src[i].src_type == nir_tex_src_lod &&
           tex->src[i].src.ssa->bit_size == 32 &&
@@ -1293,7 +1298,14 @@ ir_nir_emit_texture_ms(struct ir_nir_emitter *e, nir_tex_instr *tex)
       return;
    }
 
-   e->resources.textures |= e->texture_mask;
+   e->resources.textures |= bindless ? UINT32_MAX : e->texture_mask;
+   const char *texture = "resources->textures[texture_index]";
+   if (bindless) {
+      char address[160];
+      ir_nir_source(address, sizeof(address), tex->src[handle].src, 0, 'u');
+      ir_nir_printf(e, "{ const ir_texture &texture = *(const ir_texture *)(%s);\n", address);
+      texture = "texture";
+   }
    if (fetch) {
       char x[160], y[160], layer[160] = "0", index[160];
       ir_nir_source(x, sizeof(x), tex->src[coord].src, 0, 'i');
@@ -1301,23 +1313,24 @@ ir_nir_emit_texture_ms(struct ir_nir_emitter *e, nir_tex_instr *tex)
       if (tex->is_array)
          ir_nir_source(layer, sizeof(layer), tex->src[coord].src, 2, 'i');
       ir_nir_source(index, sizeof(index), tex->src[sample].src, 0, 'i');
-      ir_nir_printf(e, "{ float4 texel = ir_texel_fetch_ms(resources->textures[%s], "
-                       "%s, %s, %s, %s);\n", "texture_index", x, y, layer, index);
+      ir_nir_printf(e, "{ float4 texel = ir_texel_fetch_ms(%s, "
+                       "%s, %s, %s, %s);\n", texture, x, y, layer, index);
       for (unsigned c = 0; c < 4; c++)
          ir_nir_printf(e, "s%u[%u] = __float_as_uint(texel.%c);\n",
                        tex->def.index, c, "xyzw"[c]);
       ir_nir_printf(e, "}\n");
    } else if (size) {
       for (unsigned c = 0; c < 2; c++)
-         ir_nir_printf(e, "s%u[%u] = resources->textures[%s].levels[0].%s;\n",
-                       tex->def.index, c, "texture_index", c ? "height" : "width");
+         ir_nir_printf(e, "s%u[%u] = %s.levels[0].%s;\n",
+                       tex->def.index, c, texture, c ? "height" : "width");
       if (tex->is_array)
-         ir_nir_printf(e, "s%u[2] = resources->textures[%s].layers;\n",
-                       tex->def.index, "texture_index");
+         ir_nir_printf(e, "s%u[2] = %s.layers;\n",
+                       tex->def.index, texture);
    } else {
-      ir_nir_printf(e, "s%u[0] = resources->textures[%s].sample_count;\n",
-                    tex->def.index, "texture_index");
+      ir_nir_printf(e, "s%u[0] = %s.sample_count;\n",
+                    tex->def.index, texture);
    }
+   if (bindless) ir_nir_printf(e, "}\n");
 }
 
 static void
@@ -1688,6 +1701,10 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
 static void
 ir_nir_emit_bindless_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
 {
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_MS) {
+      ir_nir_emit_texture_ms(e, tex);
+      return;
+   }
    bool fetch = tex->op == nir_texop_txf;
    bool size = tex->op == nir_texop_txs;
    bool levels = tex->op == nir_texop_query_levels;
