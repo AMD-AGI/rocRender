@@ -307,6 +307,9 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.EXT_extended_dynamic_state3 = true;
       pdev->vk.supported_features.extendedDynamicState3PolygonMode = true;
       pdev->vk.supported_features.extendedDynamicState3RasterizationSamples = true;
+      pdev->vk.supported_features.extendedDynamicState3SampleMask = true;
+      pdev->vk.supported_features.extendedDynamicState3AlphaToCoverageEnable = true;
+      pdev->vk.supported_features.extendedDynamicState3AlphaToOneEnable = true;
       pdev->vk.supported_extensions.EXT_vertex_input_dynamic_state = true;
       pdev->vk.supported_features.vertexInputDynamicState = true;
       pdev->vk.supported_extensions.EXT_mutable_descriptor_type = true;
