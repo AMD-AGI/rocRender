@@ -30,6 +30,22 @@ ivk_format_to_ir(VkFormat format)
    case VK_FORMAT_A2B10G10R10_UINT_PACK32: return IR_FORMAT_RGB10A2UI;
    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return IR_FORMAT_R11G11B10F;
    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: return IR_FORMAT_RGB9E5;
+   case VK_FORMAT_BC1_RGB_UNORM_BLOCK: return IR_FORMAT_BC | 0u;
+   case VK_FORMAT_BC1_RGB_SRGB_BLOCK: return IR_FORMAT_BC | 0u;
+   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return IR_FORMAT_BC | 1u;
+   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: return IR_FORMAT_BC | 1u;
+   case VK_FORMAT_BC2_UNORM_BLOCK: return IR_FORMAT_BC | 2u;
+   case VK_FORMAT_BC2_SRGB_BLOCK: return IR_FORMAT_BC | 2u;
+   case VK_FORMAT_BC3_UNORM_BLOCK: return IR_FORMAT_BC | 3u;
+   case VK_FORMAT_BC3_SRGB_BLOCK: return IR_FORMAT_BC | 3u;
+   case VK_FORMAT_BC4_UNORM_BLOCK: return IR_FORMAT_BC | 4u;
+   case VK_FORMAT_BC4_SNORM_BLOCK: return IR_FORMAT_BC | 5u | IR_TEXTURE_BUFFER_SNORM;
+   case VK_FORMAT_BC5_UNORM_BLOCK: return IR_FORMAT_BC | 6u;
+   case VK_FORMAT_BC5_SNORM_BLOCK: return IR_FORMAT_BC | 7u | IR_TEXTURE_BUFFER_SNORM;
+   case VK_FORMAT_BC6H_UFLOAT_BLOCK: return IR_FORMAT_BC | 8u;
+   case VK_FORMAT_BC6H_SFLOAT_BLOCK: return IR_FORMAT_BC | 9u;
+   case VK_FORMAT_BC7_UNORM_BLOCK: return IR_FORMAT_BC | 10u;
+   case VK_FORMAT_BC7_SRGB_BLOCK: return IR_FORMAT_BC | 10u;
    case VK_FORMAT_D16_UNORM: return IR_TEXTURE_Z16;
    case VK_FORMAT_X8_D24_UNORM_PACK32:
    case VK_FORMAT_D24_UNORM_S8_UINT: return IR_TEXTURE_Z24;
@@ -84,6 +100,11 @@ ivk_format_features(VkFormat format)
       return 0;
    /* Attachment and transfer paths share the same storage codecs. */
    unsigned ir_format = ivk_format_to_ir(format);
+   /* Compressed blocks have fetch codecs, not storage or attachment codecs. */
+   if (ir_format & IR_FORMAT_BC)
+      return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+             VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
+             VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
    /* RGB9E5 has a shared-exponent decoder, but no device store codec. */
    if (ir_format == IR_FORMAT_RGB9E5)
       return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
@@ -147,7 +168,7 @@ ivk_image_sample_counts(VkFormat format, VkImageType type, VkImageTiling tiling,
 {
    /* RGB9E5 is sampled/transfer-only; its optional multisample transfer
     * paths have not been validated. Required format support is single-sample. */
-   if (vk_format_get_plane_count(format) > 1 ||
+   if (vk_format_is_compressed(format) || vk_format_get_plane_count(format) > 1 ||
        format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
        type != VK_IMAGE_TYPE_2D || tiling != VK_IMAGE_TILING_OPTIMAL ||
        (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ||
@@ -170,15 +191,18 @@ ivk_image_layout(struct ivk_image *image)
       return false;
    uint64_t size = 0;
    for (unsigned plane = 0; plane < planes; plane++) {
-      unsigned bytes = vk_format_get_blocksize(vk_format_get_plane_format(image->vk.format, plane));
+      const struct util_format_description *desc =
+         vk_format_description(vk_format_get_plane_format(image->vk.format, plane));
+      unsigned bytes = desc->block.bits / 8;
       for (unsigned level = 0; level < image->vk.mip_levels; level++) {
          VkExtent3D extent = vk_image_mip_level_extent(&image->vk, level);
          struct ivk_image_level *l = ivk_image_plane_level(image, plane, level);
          unsigned width = MAX2(vk_format_get_plane_width(image->vk.format, plane, extent.width), 1);
          unsigned height = MAX2(vk_format_get_plane_height(image->vk.format, plane, extent.height), 1);
          l->offset = align64(size, 64);
-         l->row_stride = align64((uint64_t)width * bytes * image->vk.samples, 64);
-         l->layer_stride = l->row_stride * height;
+         l->row_stride = align64((uint64_t)DIV_ROUND_UP(width, desc->block.width) *
+                                 bytes * image->vk.samples, 64);
+         l->layer_stride = l->row_stride * DIV_ROUND_UP(height, desc->block.height);
          size = l->offset + l->layer_stride * extent.depth * image->vk.array_layers;
       }
    }
@@ -293,6 +317,12 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
       for (unsigned c = 0; c < 4; c++)
          if (view->texture.swizzle[c] == 3)
             view->texture.swizzle[c] = 5;
+   if (format & IR_FORMAT_BC) {
+      const struct util_format_description *desc = vk_format_description(first_format);
+      for (unsigned c = 0; c < 4; c++)
+         if (view->texture.swizzle[c] < 4 && desc->swizzle[view->texture.swizzle[c]] >= PIPE_SWIZZLE_0)
+            view->texture.swizzle[c] = desc->swizzle[view->texture.swizzle[c]];
+   }
    view->plane_count = planes;
    for (unsigned p = 0; p < planes; p++) {
       struct ir_texture *texture = p ? &view->chroma[p - 1] : &view->texture;
@@ -320,6 +350,12 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
          unsigned level = view->vk.base_mip_level + i;
          VkExtent3D extent = vk_image_mip_level_extent(&image->vk, level);
          const struct ivk_image_level *l = ivk_image_plane_level_const(image, plane, level);
+         if (image_planes == 1 && vk_format_is_compressed(image->vk.format) &&
+             !vk_format_is_compressed(view->vk.view_format)) {
+            const struct util_format_description *desc = vk_format_description(image->vk.format);
+            extent.width = DIV_ROUND_UP(extent.width, desc->block.width);
+            extent.height = DIV_ROUND_UP(extent.height, desc->block.height);
+         }
          texture->levels[i] = (struct ir_texture_level){
             .address = image->address + l->offset + view->vk.base_array_layer * l->layer_stride,
             .width = MAX2(vk_format_get_plane_width(image->vk.format, plane, extent.width), 1),
@@ -479,9 +515,11 @@ ivk_image_plane_address(const struct ivk_image *image, unsigned plane, unsigned 
                          unsigned layer, const VkOffset3D *offset)
 {
    const struct ivk_image_level *l = ivk_image_plane_level_const(image, plane, level);
-   unsigned bytes = vk_format_get_blocksize(vk_format_get_plane_format(image->vk.format, plane));
+   const struct util_format_description *desc =
+      vk_format_description(vk_format_get_plane_format(image->vk.format, plane));
    return image->address + l->offset + l->layer_stride * (layer + offset->z) +
-          l->row_stride * offset->y + (uint64_t)offset->x * image->vk.samples * bytes;
+          l->row_stride * (offset->y / desc->block.height) +
+          (uint64_t)(offset->x / desc->block.width) * image->vk.samples * (desc->block.bits / 8);
 }
 
 ir_address

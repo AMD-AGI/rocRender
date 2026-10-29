@@ -24,9 +24,13 @@ ivk_copy_buffer_image(struct ivk_cmd_buffer *cmd, const struct ivk_image *image,
    const struct ivk_image_level *l = ivk_image_plane_level_const(image, plane, s->mipLevel);
    ir_address image_base = ivk_image_plane_address(image, plane, s->mipLevel,
                                                    s->baseArrayLayer, &region->imageOffset);
+   const struct util_format_description *desc =
+      vk_format_description(vk_format_get_plane_format(image->vk.format, plane));
+   unsigned width = DIV_ROUND_UP(region->imageExtent.width, desc->block.width);
+   unsigned height = DIV_ROUND_UP(region->imageExtent.height, desc->block.height);
    unsigned depth = MAX2(region->imageExtent.depth, vk_image_subresource_layer_count(&image->vk, s));
    for (unsigned z = 0; z < depth; z++) {
-      for (unsigned y = 0; y < region->imageExtent.height; y++) {
+      for (unsigned y = 0; y < height; y++) {
          ir_address a = image_base + z * l->layer_stride + y * l->row_stride;
          ir_address b = buffer + region->bufferOffset + z * layout.image_stride_B + y * layout.row_stride_B;
          unsigned packed_bytes = vk_format_get_blocksize(image->vk.format);
@@ -48,7 +52,7 @@ ivk_copy_buffer_image(struct ivk_cmd_buffer *cmd, const struct ivk_image *image,
                vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          } else {
             ivk_copy_region(cmd, to_image ? a : b, to_image ? b : a,
-                             (uint64_t)region->imageExtent.width * layout.element_size_B);
+                             (uint64_t)width * layout.element_size_B);
          }
       }
    }
@@ -91,7 +95,11 @@ ivk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
       const struct ivk_image_level *sl = ivk_image_plane_level_const(src, sp, r->srcSubresource.mipLevel);
       const struct ivk_image_level *dl = ivk_image_plane_level_const(dst, dp, r->dstSubresource.mipLevel);
       unsigned depth = MAX2(r->extent.depth, vk_image_subresource_layer_count(&src->vk, &r->srcSubresource));
-      unsigned src_bytes = vk_format_get_blocksize(vk_format_get_plane_format(src->vk.format, sp));
+      const struct util_format_description *src_desc =
+         vk_format_description(vk_format_get_plane_format(src->vk.format, sp));
+      unsigned width = DIV_ROUND_UP(r->extent.width, src_desc->block.width);
+      unsigned height = DIV_ROUND_UP(r->extent.height, src_desc->block.height);
+      unsigned src_bytes = src_desc->block.bits / 8;
       unsigned dst_bytes = vk_format_get_blocksize(vk_format_get_plane_format(dst->vk.format, dp));
       VkImageAspectFlags aspects = r->srcSubresource.aspectMask;
       bool stencil = aspects == VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -107,7 +115,7 @@ ivk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
       unsigned bytes = stencil ? 1 : src->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 :
                        packed ? vk_format_get_blocksize(vk_format_get_aspect_format(src->vk.format, aspects)) : src_bytes;
       for (unsigned z = 0; z < depth; z++) {
-         for (unsigned y = 0; y < r->extent.height; y++) {
+         for (unsigned y = 0; y < height; y++) {
             ir_address source = s + z * sl->layer_stride + y * sl->row_stride;
             ir_address destination = d + z * dl->layer_stride + y * dl->row_stride;
             if (packed) {
@@ -119,7 +127,7 @@ ivk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
                if (!ir_command_stream_record(cmd->stream, &copy))
                   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
             } else {
-               ivk_copy_region(cmd, destination, source, (uint64_t)r->extent.width * src_bytes * src->vk.samples);
+               ivk_copy_region(cmd, destination, source, (uint64_t)width * src_bytes * src->vk.samples);
             }
          }
       }

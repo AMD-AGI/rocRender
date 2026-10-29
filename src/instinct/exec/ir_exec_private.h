@@ -44,6 +44,7 @@ struct ir_exec_device {
    size_t compile_bytes;
    struct ir_hip_module *generic_module;
    char *blend_source;
+   bool enable_bc;
 };
 /* Allocation identity describes imported aliases without frontend objects. */
 struct ir_profile {

@@ -325,6 +325,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.sampleRateShading = true;
       pdev->vk.supported_features.alphaToOne = true;
       pdev->vk.supported_extensions.KHR_depth_stencil_resolve = true;
+      pdev->vk.supported_features.textureCompressionBC = true;
       pdev->vk.supported_features.samplerAnisotropy = true;
       pdev->vk.supported_features.multiview = true;
       pdev->vk.supported_extensions.KHR_multiview = true;
@@ -622,7 +623,8 @@ ivk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat
    if (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT)
       buffer |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
    if (ivk_format_to_ir(format) != UINT32_MAX && !vk_format_is_depth_or_stencil(format) &&
-       !vk_format_is_srgb(format) && format != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)
+       !vk_format_is_compressed(format) && !vk_format_is_srgb(format) &&
+       format != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)
       buffer |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
    if (vk_acceleration_struct_vtx_format_supported(format))
       buffer |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;

@@ -18,6 +18,8 @@
 #include "ir_texture.h"
 #include "ir_texture_header.h"
 #include "ir_texture_source.h"
+#include "ir_bptc_source.h"
+#include "ir_bc_source.h"
 #include "ir_memory_source.h"
 #include "ir_format_source.h"
 #include "ir_vertex.h"
@@ -434,8 +436,14 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
       }
       if (sampling || format)
          ir_source_append(&source, ir_format_source);
-      if (sampling)
+      if (sampling) {
+         if (screen->enable_bc) {
+            ir_source_append(&source, "#define IR_ENABLE_BC 1\n");
+            ir_source_append(&source, ir_bptc_source);
+            ir_source_append(&source, ir_bc_source);
+         }
          ir_source_append(&source, ir_texture_source);
+      }
       util_dynarray_foreach(variants, struct ir_shader *, shader) {
          const char *body = (*shader)->source;
          /* The compute-only direct wrapper should not pay a device call/stack
@@ -475,6 +483,11 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
    ir_source_append(&source, ir_generic_header);
    ir_source_append(&source, ir_vertex_header);
    ir_source_append(&source, ir_format_source);
+   if (screen->enable_bc) {
+      ir_source_append(&source, "#define IR_ENABLE_BC 1\n");
+      ir_source_append(&source, ir_bptc_source);
+      ir_source_append(&source, ir_bc_source);
+   }
    ir_source_append(&source, ir_texture_source);
    ir_source_append(&source, ir_memory_source);
    ir_source_append(&source, ir_poly_tess_source);
@@ -2799,6 +2812,12 @@ ir_exec_context_finish(struct ir_exec_context *ctx)
       ir_hip_module_destroy_complete(frame->module);
       ir_hip_free_pinned(ctx->screen->hip, frame->host);
    }
+}
+
+void
+ir_exec_device_enable_bc(struct ir_exec_device *device)
+{
+   device->enable_bc = true;
 }
 
 struct ir_exec_device *ir_exec_device_create(struct ir_hip *hip)

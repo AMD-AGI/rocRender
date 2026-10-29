@@ -70,6 +70,10 @@ ir_texture_float(unsigned format)
 {
    return format == IR_TEXTURE_Z32F || format == IR_FORMAT_R11G11B10F ||
           format == IR_FORMAT_RGB9E5 ||
+#ifdef IR_ENABLE_BC
+          ((format & IR_FORMAT_BC) && ((format & IR_FORMAT_BC_TYPE) == 8 ||
+                                      (format & IR_FORMAT_BC_TYPE) == 9)) ||
+#endif
           ((format & IR_TEXTURE_BUFFER) &&
            (format & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_FLOAT);
 }
@@ -78,6 +82,15 @@ static __device__ float4
 ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
                 int x, int y, unsigned layer, unsigned sample = 0)
 {
+#ifdef IR_ENABLE_BC
+   if (texture.format & IR_FORMAT_BC) {
+      const unsigned char *block = (const unsigned char *)level.address +
+         (unsigned long long)layer * level.layer_stride +
+         (unsigned long long)(y >> 2) * level.stride + (unsigned long long)(x >> 2) * texture.bytes;
+      float4 value = ir_bc_decode(block, x & 3, y & 3, texture.format);
+      return texture.srgb ? ir_srgb_decode(value) : value;
+   }
+#endif
    const unsigned char *p = (const unsigned char *)level.address +
       (unsigned long long)layer * level.layer_stride +
       (unsigned long long)y * level.stride +

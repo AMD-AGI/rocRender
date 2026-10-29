@@ -65,6 +65,10 @@ enum ir_texture_format {
 #define IR_FORMAT_BGRA5551 0x40008u
 #define IR_FORMAT_ABGR1555 0x40009u
 #define IR_FORMAT_ALPHA8 0x4000au
+/* BC blocks remain raw memory. Low bits select BC1RGB/RGBA,BC2/3,BC4/5
+ * unsigned/signed,BC6 unsigned/signed,BC7; sRGB lives in the view descriptor. */
+#define IR_FORMAT_BC 0x100000u
+#define IR_FORMAT_BC_TYPE 15u
 #define IR_FORMAT_IS_PACKED16(f) ((f) >= IR_FORMAT_BGR565 && (f) <= IR_FORMAT_ABGR1555)
 
 /* Stencil views retain the packed resource stride and select one byte. */
