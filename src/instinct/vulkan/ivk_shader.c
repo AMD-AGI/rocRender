@@ -11,6 +11,8 @@ static const nir_shader_compiler_options ivk_nir_options = {
    .float_mul_add32 = nir_float_muladd_support_has_ffma,
    .float_mul_add64 = nir_float_muladd_support_has_ffma,
    .lower_uniforms_to_ubo = true,
+   /* Each enumerated physical device is a singleton device group. */
+   .lower_device_index_to_zero = true,
    .lower_fdph = true,
    .lower_iabs = true,
    .lower_isign = true,
