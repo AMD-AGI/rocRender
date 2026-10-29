@@ -303,6 +303,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.indexTypeUint8 = true;
       pdev->vk.supported_extensions.KHR_dynamic_rendering = true;
       pdev->vk.supported_features.dynamicRendering = true;
+      pdev->vk.supported_extensions.KHR_imageless_framebuffer = true;
+      pdev->vk.supported_features.imagelessFramebuffer = true;
       pdev->vk.supported_extensions.EXT_shader_object = true;
       pdev->vk.supported_features.shaderObject = true;
       pdev->vk.supported_extensions.EXT_extended_dynamic_state = true;
