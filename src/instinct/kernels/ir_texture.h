@@ -129,12 +129,16 @@ struct ir_shader_buffer {
 struct ir_compute_resources {
    struct ir_shader_buffer buffers[IR_MAX_SHADER_BUFFERS];
    unsigned grid_base[3];
+   /* Zero means workgroup counts; otherwise indirect X is invocation count. */
+   unsigned indirect_x_divisor;
    struct ir_shader_buffer indirect_grid;
 };
 
 struct ir_shader_resources {
    struct ir_shader_buffer buffers[IR_MAX_SHADER_BUFFERS];
    unsigned grid_base[3];
+   /* Zero means workgroup counts; otherwise indirect X is invocation count. */
+   unsigned indirect_x_divisor;
    struct ir_shader_buffer indirect_grid;
    struct ir_texture images[IR_MAX_IMAGES];
    struct ir_texture textures[IR_MAX_SAMPLERS];

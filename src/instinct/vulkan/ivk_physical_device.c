@@ -507,6 +507,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.descriptorBindingAccelerationStructureUpdateAfterBind = true;
       pdev->vk.supported_features.rayQuery = true;
       pdev->vk.supported_features.rayTracingPipeline = true;
+      pdev->vk.supported_features.rayTracingPipelineTraceRaysIndirect = true;
+      pdev->vk.supported_features.rayTraversalPrimitiveCulling = true;
       pdev->vk.supported_features.vulkanMemoryModel = true;
       pdev->vk.supported_features.vulkanMemoryModelDeviceScope = true;
       pdev->vk.supported_extensions.KHR_vulkan_memory_model = true;

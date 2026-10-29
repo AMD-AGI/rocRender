@@ -2353,11 +2353,17 @@ ir_nir_emit_compute_kernel(struct ir_nir_emitter *e, const char *kernel, const c
          "ir_buffer_load(resources->indirect_grid, 0), ir_buffer_load(resources->indirect_grid, 4), "
          "ir_buffer_load(resources->indirect_grid, 8));\n"
          "__syncthreads();\n"
-         "if (!counts.x || !counts.y || !counts.z || counts.x > 65535 || counts.y > 65535 || counts.z > 65535) return;\n"
-         "unsigned long long total = (unsigned long long)counts.x * counts.y * counts.z;\n"
+         "if (!counts.x || !counts.y || !counts.z) return;\n"
+         "uint3 groups = counts;\n"
+         "if (resources->indirect_x_divisor) {\n"
+         "if ((unsigned long long)counts.x > 65535ull * resources->indirect_x_divisor || counts.y > 65535 || counts.z > 65535 || "
+         "(unsigned long long)counts.x * counts.y * counts.z > (1ull << 30)) return;\n"
+         "groups.x = 1 + (counts.x - 1) / resources->indirect_x_divisor;\n"
+         "} else if (counts.x > 65535 || counts.y > 65535 || counts.z > 65535) return;\n"
+         "unsigned long long total = (unsigned long long)groups.x * groups.y * groups.z;\n"
          "for (unsigned long long group = blockIdx.x; group < total; group += gridDim.x) {\n"
-         "uint3 id = make_uint3(group %% counts.x, (group / counts.x) %% counts.y, group / ((unsigned long long)counts.x * counts.y));\n"
-         "%s(nullptr, nullptr, constants, resources, ir_draw_id{}, false, id, counts);\n"
+         "uint3 id = make_uint3(group %% groups.x, (group / groups.x) %% groups.y, group / ((unsigned long long)groups.x * groups.y));\n"
+         "%s(nullptr, nullptr, constants, resources, ir_draw_id{}, false, id, groups);\n"
          "__syncthreads(); } }\n",
          bounds, kernel, callee, callee);
 }

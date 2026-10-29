@@ -229,15 +229,18 @@ void
 ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
                        const VkTraceRaysIndirectCommand2KHR *trace, uint64_t indirect)
 {
-   struct { struct ir_descriptor_root root; VkTraceRaysIndirectCommand2KHR trace; } data = {
-      .root = cmd->descriptors[1].root, .trace = *trace,
+   struct { struct ir_descriptor_root root; VkTraceRaysIndirectCommand2KHR trace; uint64_t indirect; } data = {
+      .root = cmd->descriptors[1].root, .trace = *trace, .indirect = indirect,
    };
    ir_offset root = ir_command_stream_alloc(cmd->stream, &data, sizeof(data));
    struct ir_ubo_table ubos = {0};
    ubos.sizes[0] = sizeof(data);
    ir_offset ubo_offset = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
    ir_command_stream_relocate(cmd->stream, ubo_offset, root);
-   struct ir_compute_resources resources = {0};
+   struct ir_compute_resources resources = {
+      .indirect_grid = {.address = indirect, .size = indirect ? 12 : 0},
+      .indirect_x_divisor = indirect ? shader->block[0] : 0,
+   };
    ir_offset resource_offset = ir_command_stream_alloc(cmd->stream, &resources, sizeof(resources));
    struct ir_cmd dispatch = {
       .type = IR_CMD_DISPATCH,
@@ -245,9 +248,10 @@ ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
              .descriptor_table = {.arena_offset = root, .size = sizeof(data)}},
    };
    memcpy(dispatch.cs.block, shader->block, sizeof(shader->block));
-   dispatch.cs.grid[0] = DIV_ROUND_UP(trace->width, shader->block[0]);
-   dispatch.cs.grid[1] = trace->height;
-   dispatch.cs.grid[2] = trace->depth;
+   dispatch.cs.grid[0] = indirect ? 4096 : DIV_ROUND_UP(trace->width, shader->block[0]);
+   dispatch.cs.grid[1] = indirect ? 1 : trace->height;
+   dispatch.cs.grid[2] = indirect ? 1 : trace->depth;
+   dispatch.cs.arguments.indirect_address = indirect;
    memcpy(dispatch.cs.arguments.block, dispatch.cs.block, sizeof(dispatch.cs.block));
    memcpy(dispatch.cs.arguments.grid, dispatch.cs.grid, sizeof(dispatch.cs.grid));
    if (!ir_command_stream_record(cmd->stream, &dispatch))

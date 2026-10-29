@@ -76,9 +76,21 @@ static nir_def *
 ivk_load_trace_ray_command_field(nir_builder *b, uint32_t command_offset,
                                  uint32_t num_components, uint32_t bit_size)
 {
-   return nir_load_ubo(b, num_components, bit_size, nir_imm_int(b, 0),
+   nir_def *value = nir_load_ubo(b, num_components, bit_size, nir_imm_int(b, 0),
                         nir_imm_int(b, sizeof(struct ir_descriptor_root) + command_offset),
                         .align_mul = 4, .range = sizeof(VkTraceRaysIndirectCommand2KHR));
+   if (command_offset == offsetof(VkTraceRaysIndirectCommand2KHR, width)) {
+      nir_def *address = nir_load_ubo(b, 1, 64, nir_imm_int(b, 0),
+         nir_imm_int(b, sizeof(struct ir_descriptor_root) + sizeof(VkTraceRaysIndirectCommand2KHR)),
+         .align_mul = 8, .range = 8);
+      nir_variable *size = nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_UINT, 3), "trace dimensions");
+      nir_store_var(b, size, value, 7);
+      nir_push_if(b, nir_ine_imm(b, address, 0));
+      nir_store_var(b, size, nir_load_global(b, num_components, bit_size, address, .align_mul = 4), 7);
+      nir_pop_if(b, NULL);
+      value = nir_load_var(b, size);
+   }
+   return value;
 }
 
 struct ivk_sbt_entry {
@@ -1294,7 +1306,11 @@ ivk_CmdTraceRaysIndirectKHR(VkCommandBuffer buffer, const VkStridedDeviceAddress
    const VkStridedDeviceAddressRegionKHR *callable, VkDeviceAddress indirect)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, buffer);
-   /* The extension requires an entry point even though the optional
-    * rayTracingPipelineTraceRaysIndirect feature is not supported. */
-   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   VkTraceRaysIndirectCommand2KHR trace = {
+      .raygenShaderRecordAddress = raygen->deviceAddress, .raygenShaderRecordSize = raygen->size,
+      .missShaderBindingTableAddress = miss->deviceAddress, .missShaderBindingTableSize = miss->size, .missShaderBindingTableStride = miss->stride,
+      .hitShaderBindingTableAddress = hit->deviceAddress, .hitShaderBindingTableSize = hit->size, .hitShaderBindingTableStride = hit->stride,
+      .callableShaderBindingTableAddress = callable->deviceAddress, .callableShaderBindingTableSize = callable->size, .callableShaderBindingTableStride = callable->stride,
+   };
+   ivk_record_rt_dispatch(cmd, cmd->rt_pipeline->shader, &trace, indirect);
 }
