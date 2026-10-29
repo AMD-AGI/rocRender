@@ -109,7 +109,7 @@ struct ir_hip {
    bool preserve_current;
    int (*primary_release)(int);
    void *clear_batch, *stencil_blit, *timestamp;
-   void *transfer_module, *copy_buffer, *fill_buffer, *wait_value, *query_timestamp, *query_copy;
+   void *transfer_module, *copy_buffer, *copy_elements, *fill_buffer, *wait_value, *query_timestamp, *query_copy;
    void *blit_module, *blit_kernel;
    int timestamp_fd;
    uint32_t timestamp_gpu;
@@ -1492,6 +1492,7 @@ ir_hip_prepare_transfers(struct ir_hip *hip)
    }
    void *copy = NULL, *fill = NULL, *wait = NULL;
    if (!ir_hip_ok(hip, hip->module_function(&copy, module->module, "ir_copy_buffer"), "hipModuleGetFunction(copy)") ||
+       !ir_hip_ok(hip, hip->module_function(&hip->copy_elements, module->module, "ir_copy_elements"), "hipModuleGetFunction(copy_elements)") ||
        !ir_hip_ok(hip, hip->module_function(&fill, module->module, "ir_fill_buffer"), "hipModuleGetFunction(fill)") ||
        !ir_hip_ok(hip, hip->module_function(&wait, module->module, "ir_wait_value"), "hipModuleGetFunction(wait)") ||
        !ir_hip_ok(hip, hip->module_function(&hip->query_timestamp, module->module, "ir_query_timestamp"), "hipModuleGetFunction(query_timestamp)") ||
@@ -1614,6 +1615,22 @@ ir_hip_copy_buffer(struct ir_hip *hip, uint64_t dst, uint64_t src, uint64_t byte
    void *args[] = {&dst, &src, &bytes};
    return ir_hip_ok(hip, hip->launch(hip->copy_buffer, blocks, 1, 1, 256, 1, 1, 0,
                                     hip->stream, args, NULL), "hipModuleLaunchKernel(copy)");
+}
+
+bool
+ir_hip_copy_elements(struct ir_hip *hip, const struct ir_copy *copy)
+{
+   if (!copy->size)
+      return true;
+   if (!ir_hip_select_device(hip) || !ir_hip_prepare_transfers(hip))
+      return false;
+   uint64_t src = copy->src, dst = copy->dst, count = copy->size;
+   unsigned bytes = copy->element_bytes, src_stride = copy->src_stride;
+   unsigned dst_stride = copy->dst_stride, mask = copy->byte_mask;
+   unsigned blocks = MIN2((count - 1) / 256 + 1, 4096);
+   void *args[] = {&dst, &src, &count, &bytes, &src_stride, &dst_stride, &mask};
+   return ir_hip_ok(hip, hip->launch(hip->copy_elements, blocks, 1, 1, 256, 1, 1, 0,
+                                    hip->stream, args, NULL), "hipModuleLaunchKernel(copy_elements)");
 }
 
 bool

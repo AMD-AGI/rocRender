@@ -1790,7 +1790,8 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                if (cmd->type == IR_CMD_COPY) {
                   ir_address src = cmd->copy.src_offset ?
                      (uintptr_t)frame->device + cmd->copy.src_offset : cmd->copy.src;
-                  success = ir_hip_copy_buffer(hip, cmd->copy.dst, src, cmd->copy.size);
+                  success = cmd->copy.element_bytes ? ir_hip_copy_elements(hip, &cmd->copy) :
+                     ir_hip_copy_buffer(hip, cmd->copy.dst, src, cmd->copy.size);
                } else if (cmd->type == IR_CMD_TIMESTAMP) {
                   success = ir_hip_timestamp_write(hip, cmd->query.counter);
                } else if (cmd->type == IR_CMD_QUERY) {
@@ -2553,6 +2554,19 @@ ir_command_stream_record(struct ir_command_stream *stream, const struct ir_cmd *
         (command->copy.src_offset && (command->copy.src_offset > stream->upload.size ||
          command->copy.size > stream->upload.size - command->copy.src_offset))))
       return false;
+   if (command->type == IR_CMD_COPY && command->copy.element_bytes) {
+      const struct ir_copy *copy = &command->copy;
+      if (copy->src_offset || copy->element_bytes > 16 ||
+          copy->src_stride < copy->element_bytes || copy->dst_stride < copy->element_bytes ||
+          !copy->byte_mask || (copy->byte_mask >> copy->element_bytes) ||
+          (copy->size && (copy->size - 1 > (UINT64_MAX - copy->element_bytes) / copy->src_stride ||
+                         copy->size - 1 > (UINT64_MAX - copy->element_bytes) / copy->dst_stride)))
+         return false;
+      if (copy->size &&
+          (copy->src > UINT64_MAX - (copy->size - 1) * copy->src_stride - copy->element_bytes ||
+           copy->dst > UINT64_MAX - (copy->size - 1) * copy->dst_stride - copy->element_bytes))
+         return false;
+   }
    if (command->type == IR_CMD_FILL &&
        ((command->fill.dst | command->fill.size) & 3 ||
         (command->fill.size && !command->fill.dst)))
@@ -3108,7 +3122,9 @@ ir_submission_native(struct ir_submission *submission, struct ir_command_stream 
          case IR_CMD_COPY: {
             ir_address src = cmd->copy.src_offset ?
                (uintptr_t)stream->resident_device + cmd->copy.src_offset : cmd->copy.src;
-            if (!ir_hip_copy_buffer(hip, cmd->copy.dst, src, cmd->copy.size))
+            bool success = cmd->copy.element_bytes ? ir_hip_copy_elements(hip, &cmd->copy) :
+               ir_hip_copy_buffer(hip, cmd->copy.dst, src, cmd->copy.size);
+            if (!success)
                return false;
             break;
          }

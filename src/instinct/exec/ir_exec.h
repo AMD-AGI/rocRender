@@ -250,6 +250,11 @@ struct ir_copy {
     * Exactly one of src/src_offset is nonzero for a nonempty copy.
     */
    ir_offset src_offset;
+   /* Optional packed-element copy. size is the element count; zero bytes
+    * retains the contiguous byte copy. Unselected destination bytes survive.
+    */
+   uint8_t element_bytes, src_stride, dst_stride;
+   uint16_t byte_mask;
 };
 
 struct ir_fill {

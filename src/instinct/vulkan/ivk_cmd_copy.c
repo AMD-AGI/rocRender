@@ -27,8 +27,27 @@ ivk_copy_buffer_image(struct ivk_cmd_buffer *cmd, const struct ivk_image *image,
       for (unsigned y = 0; y < region->imageExtent.height; y++) {
          ir_address a = image_base + z * l->layer_stride + y * l->row_stride;
          ir_address b = buffer + region->bufferOffset + z * layout.image_stride_B + y * layout.row_stride_B;
-         ivk_copy_region(cmd, to_image ? a : b, to_image ? b : a,
-                          (uint64_t)region->imageExtent.width * layout.element_size_B);
+         unsigned packed_bytes = vk_format_get_blocksize(image->vk.format);
+         bool stencil = s->aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT;
+         bool packed = stencil ? packed_bytes > 1 :
+            s->aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && vk_format_has_stencil(image->vk.format);
+         if (packed) {
+            unsigned offset = stencil ? (image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 : 4) : 0;
+            unsigned bytes = stencil ? 1 : image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 : 4;
+            a += offset;
+            struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
+               .src = to_image ? b : a, .dst = to_image ? a : b,
+               .size = region->imageExtent.width, .element_bytes = bytes,
+               .src_stride = to_image ? layout.element_size_B : packed_bytes,
+               .dst_stride = to_image ? packed_bytes : layout.element_size_B,
+               .byte_mask = BITFIELD_MASK(bytes),
+            }};
+            if (!ir_command_stream_record(cmd->stream, &copy))
+               vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         } else {
+            ivk_copy_region(cmd, to_image ? a : b, to_image ? b : a,
+                             (uint64_t)region->imageExtent.width * layout.element_size_B);
+         }
       }
    }
 }
@@ -68,11 +87,38 @@ ivk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
       const struct ivk_image_level *sl = &src->levels[r->srcSubresource.mipLevel];
       const struct ivk_image_level *dl = &dst->levels[r->dstSubresource.mipLevel];
       unsigned depth = MAX2(r->extent.depth, vk_image_subresource_layer_count(&src->vk, &r->srcSubresource));
-      for (unsigned z = 0; z < depth; z++)
-         for (unsigned y = 0; y < r->extent.height; y++)
-            ivk_copy_region(cmd, d + z * dl->layer_stride + y * dl->row_stride,
-                             s + z * sl->layer_stride + y * sl->row_stride,
-                             (uint64_t)r->extent.width * vk_format_get_blocksize(src->vk.format));
+      unsigned src_bytes = vk_format_get_blocksize(src->vk.format);
+      unsigned dst_bytes = vk_format_get_blocksize(dst->vk.format);
+      VkImageAspectFlags aspects = r->srcSubresource.aspectMask;
+      bool stencil = aspects == VK_IMAGE_ASPECT_STENCIL_BIT;
+      bool packed = stencil ? src_bytes > 1 || dst_bytes > 1 :
+         aspects == VK_IMAGE_ASPECT_DEPTH_BIT &&
+         (vk_format_has_stencil(src->vk.format) || vk_format_has_stencil(dst->vk.format));
+      if (stencil) {
+         s += src->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 :
+              src->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 4 : 0;
+         d += dst->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 :
+              dst->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 4 : 0;
+      }
+      unsigned bytes = stencil ? 1 : src->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 :
+                       packed ? vk_format_get_blocksize(vk_format_get_aspect_format(src->vk.format, aspects)) : src_bytes;
+      for (unsigned z = 0; z < depth; z++) {
+         for (unsigned y = 0; y < r->extent.height; y++) {
+            ir_address source = s + z * sl->layer_stride + y * sl->row_stride;
+            ir_address destination = d + z * dl->layer_stride + y * dl->row_stride;
+            if (packed) {
+               struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
+                  .src = source, .dst = destination, .size = r->extent.width,
+                  .element_bytes = bytes, .src_stride = src_bytes, .dst_stride = dst_bytes,
+                  .byte_mask = BITFIELD_MASK(bytes),
+               }};
+               if (!ir_command_stream_record(cmd->stream, &copy))
+                  vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+            } else {
+               ivk_copy_region(cmd, destination, source, (uint64_t)r->extent.width * src_bytes);
+            }
+         }
+      }
    }
 }
 

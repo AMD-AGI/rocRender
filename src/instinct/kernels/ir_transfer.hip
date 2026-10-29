@@ -31,6 +31,18 @@ ir_query_copy(unsigned long long src, unsigned long long dst, unsigned count,
 }
 
 extern "C" __global__ void
+ir_copy_elements(unsigned char *dst, const unsigned char *src, unsigned long long count,
+                 unsigned bytes, unsigned src_stride, unsigned dst_stride, unsigned mask)
+{
+   unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+   unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+   for (unsigned long long i = index; i < count; i += stride)
+      for (unsigned c = 0; c < bytes; c++)
+         if (mask & (1u << c))
+            dst[i * dst_stride + c] = src[i * src_stride + c];
+}
+
+extern "C" __global__ void
 ir_copy_buffer(unsigned char *dst, const unsigned char *src, unsigned long long bytes)
 {
    unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
