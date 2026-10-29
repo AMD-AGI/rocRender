@@ -175,7 +175,7 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
       state->layer_slot = VARYING_SLOT_LAYER + 1;
    if (producer->nir->info.outputs_written & VARYING_BIT_VIEWPORT)
       state->viewport_slot = VARYING_SLOT_VIEWPORT + 1;
-   if (draw->program->gs)
+   if (producer->nir->info.outputs_written & VARYING_BIT_PRIMITIVE_ID)
       state->primitive_id_slot = VARYING_SLOT_PRIMITIVE_ID + 1;
    state->sprite_inputs[VARYING_SLOT_PNTC / 32] = 1u << (VARYING_SLOT_PNTC % 32);
    nir_foreach_shader_in_variable(var, fs->nir) {
@@ -305,6 +305,7 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
    struct ir_cmd draw = {.type = IR_CMD_DRAW, .d = {
       .program = program, .instances = instances, .input_vertices = count, .exact = true,
       .inherit_rendering = !cmd->rendering_active,
+      .restart = indexed && cmd->vk.dynamic_graphics_state.ia.primitive_restart_enable,
       .input_primitives = primitives,
       .arguments = {.type = IR_DRAW_DIRECT, .indexed = indexed, .count = count,
                     .instance_count = instances, .first = first, .first_instance = base_instance,
@@ -314,8 +315,22 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
    ivk_draw_raster_state(cmd, &draw.d);
    draw.d.state.vertex_count = count;
    draw.d.state.triangle_count = primitives;
+   if (program->gs) {
+      unsigned vertices = MAX2(program->gs->nir->info.gs.vertices_out, 1);
+      unsigned invocations = program->gs->nir->info.gs.invocations;
+      if (primitives > UINT32_MAX / vertices / invocations) {
+         ir_program_release(program);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      draw.d.state.vertex_count = primitives * vertices * invocations;
+      draw.d.state.triangle_count = draw.d.state.vertex_count;
+   }
    draw.d.state.primitive_kind = mode == MESA_PRIM_POINTS ? IR_PRIMITIVE_POINT :
                                 mode < MESA_PRIM_TRIANGLES ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
+   if (program->gs)
+      draw.d.state.primitive_kind = program->gs->nir->info.gs.output_primitive == MESA_PRIM_POINTS ? IR_PRIMITIVE_POINT :
+                                    program->gs->nir->info.gs.output_primitive == MESA_PRIM_LINE_STRIP ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
    bool implicit = mode == MESA_PRIM_POINTS || mode == MESA_PRIM_LINES || mode == MESA_PRIM_TRIANGLES;
    if (!implicit && !program->gs && !program->tes) {
       draw.d.indices = ir_command_stream_alloc(cmd->stream, NULL, primitives * 3 * sizeof(uint32_t));

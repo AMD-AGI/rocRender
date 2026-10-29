@@ -115,6 +115,11 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .subPixelPrecisionBits = 8,
       .subTexelPrecisionBits = 8,
       .mipmapPrecisionBits = 8,
+      .maxGeometryShaderInvocations = 32,
+      .maxGeometryInputComponents = 128,
+      .maxGeometryOutputComponents = 128,
+      .maxGeometryOutputVertices = 256,
+      .maxGeometryTotalOutputComponents = 1024,
       .maxVertexInputAttributes = 32,
       .maxVertexInputBindings = 32,
       .maxVertexInputAttributeOffset = 2047,
@@ -230,6 +235,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.synchronization2 = true;
       pdev->vk.supported_extensions.EXT_host_query_reset = true;
       pdev->vk.supported_features.hostQueryReset = true;
+      pdev->vk.supported_features.geometryShader = true;
       pdev->vk.supported_extensions.EXT_index_type_uint8 = true;
       pdev->vk.supported_extensions.KHR_index_type_uint8 = true;
       pdev->vk.supported_features.indexTypeUint8 = true;

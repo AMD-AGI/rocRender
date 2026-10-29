@@ -131,12 +131,16 @@ ivk_compile_core(struct ivk_device *device, nir_shader *nir,
 static bool
 ivk_lower_fragment_sysval(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
-   if (in->intrinsic != nir_intrinsic_load_frag_coord)
-      return false;
+   unsigned location;
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_frag_coord: location = VARYING_SLOT_POS; break;
+   case nir_intrinsic_load_primitive_id: location = VARYING_SLOT_PRIMITIVE_ID; break;
+   default: return false;
+   }
    b->cursor = nir_before_instr(&in->instr);
    nir_def *value = nir_load_input(b, in->def.num_components, in->def.bit_size,
                                   nir_imm_int(b, 0),
-                                  .io_semantics = {.location = VARYING_SLOT_POS});
+                                  .io_semantics = {.location = location});
    nir_def_rewrite_uses(&in->def, value);
    nir_instr_remove(&in->instr);
    return true;
