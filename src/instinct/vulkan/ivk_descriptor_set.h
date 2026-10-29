@@ -10,6 +10,7 @@
 struct ivk_descriptor_binding {
    VkDescriptorType type;
    uint32_t offset, stride, count, dynamic_index, immutable_offset;
+   uint32_t plane_count, ycbcr_offset;
    VkShaderStageFlags stages;
    VkDescriptorBindingFlags flags;
    uint32_t mutable_types;

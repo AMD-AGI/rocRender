@@ -127,9 +127,12 @@ ivk_AllocateDescriptorSets(VkDevice _device, const VkDescriptorSetAllocateInfo *
          uint32_t count = binding->flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT ?
                           set->variable_count : binding->count;
          for (unsigned j = 0; j < count; j++)
-            memcpy((uint8_t *)set->host + binding->offset + j * binding->stride + sampler_offset,
-                   (uint8_t *)layout + binding->immutable_offset + j * sizeof(struct ir_sampler),
-                   sizeof(struct ir_sampler));
+            for (unsigned p = 0; p < binding->plane_count; p++)
+               memcpy((uint8_t *)set->host + binding->offset + j * binding->stride + sampler_offset +
+                         p * ivk_descriptor_stride(binding->type),
+                      (uint8_t *)layout + binding->immutable_offset +
+                         (j * binding->plane_count + p) * sizeof(struct ir_sampler),
+                      sizeof(struct ir_sampler));
       }
       list_addtail(&set->link, &pool->sets);
       pool->set_count++;
@@ -230,6 +233,12 @@ ivk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
             VK_FROM_HANDLE(ivk_image_view, view, write->pImageInfo[j].imageView);
             struct ir_texture texture = view ? view->texture : (struct ir_texture){0};
             memcpy(dst, &texture, sizeof(texture));
+            if (write->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+               for (unsigned p = 1; p < set->layout->bindings[binding].plane_count; p++) {
+                  struct ir_texture chroma = view && p < view->plane_count ? view->chroma[p - 1] : texture;
+                  memcpy((uint8_t *)dst + p * ivk_descriptor_stride(write->descriptorType),
+                         &chroma, sizeof(chroma));
+               }
             break;
          }
          case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
@@ -258,9 +267,14 @@ ivk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
           * than a concrete destination binding. Do not copy its padding into
           * adjacent ordinary descriptors. */
          unsigned bytes = MIN2(src->layout->bindings[sb].stride, binding->stride);
-         if (binding->immutable_offset)
+         if (binding->immutable_offset) {
             bytes = binding->type == VK_DESCRIPTOR_TYPE_SAMPLER ? 0 : sizeof(struct ir_texture);
-         memcpy(d, s, bytes);
+            for (unsigned p = 0; p < binding->plane_count; p++)
+               memcpy((uint8_t *)d + p * ivk_descriptor_stride(binding->type),
+                      (uint8_t *)s + p * ivk_descriptor_stride(binding->type), bytes);
+         } else {
+            memcpy(d, s, bytes);
+         }
       }
    }
 }

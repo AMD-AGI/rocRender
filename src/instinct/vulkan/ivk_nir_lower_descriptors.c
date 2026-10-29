@@ -2,6 +2,8 @@
 #include "ivk_descriptor_set.h"
 #include "nir.h"
 #include "nir_builder.h"
+#include "vk_nir_convert_ycbcr.h"
+#include "vk_ycbcr_conversion.h"
 
 static nir_def *
 ivk_load_root(nir_builder *b, unsigned components, unsigned bits, nir_def *offset)
@@ -41,6 +43,10 @@ ivk_lower_texture(nir_builder *b, nir_instr *instr, void *data)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    bool progress = false;
+   int plane_src = nir_tex_instr_src_index(tex, nir_tex_src_plane);
+   unsigned plane = plane_src >= 0 ? nir_src_as_uint(tex->src[plane_src].src) : 0;
+   if (plane_src >= 0)
+      nir_tex_instr_remove_src(tex, plane_src);
    b->cursor = nir_before_instr(instr);
    for (unsigned i = tex->num_srcs; i-- > 0;) {
       nir_tex_src *src = &tex->src[i];
@@ -51,6 +57,9 @@ ivk_lower_texture(nir_builder *b, nir_instr *instr, void *data)
          nir_tex_instr_remove_src(tex, i);
       } else {
          nir_def *address = ivk_descriptor_address(b, nir_src_as_deref(src->src), data, sampler);
+         if (plane)
+            address = nir_iadd_imm(b, address,
+                                   plane * ivk_descriptor_stride(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER));
          nir_src_rewrite(&src->src, address);
          src->src_type = sampler ? nir_tex_src_sampler_handle : nir_tex_src_texture_handle;
       }
@@ -177,9 +186,28 @@ ivk_lower_bounded_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+static const struct vk_ycbcr_conversion_state *
+ivk_ycbcr_lookup(const void *data, uint32_t set, uint32_t binding, uint32_t element)
+{
+   const struct vk_shader_compile_info *info = data;
+   if (set >= info->set_layout_count || !info->set_layouts[set])
+      return NULL;
+   const struct ivk_descriptor_set_layout *layout =
+      container_of(info->set_layouts[set], struct ivk_descriptor_set_layout, vk);
+   if (binding >= layout->binding_count)
+      return NULL;
+   const struct ivk_descriptor_binding *desc = &layout->bindings[binding];
+   if (!desc->ycbcr_offset || element >= desc->count)
+      return NULL;
+   const struct vk_ycbcr_conversion_state *conversion = (const void *)
+      ((const uint8_t *)layout + desc->ycbcr_offset + element * sizeof(*conversion));
+   return conversion->format != VK_FORMAT_UNDEFINED ? conversion : NULL;
+}
+
 bool
 ivk_nir_lower_descriptors(nir_shader *nir, const struct vk_shader_compile_info *info)
 {
+   nir_vk_lower_ycbcr_tex(nir, ivk_ycbcr_lookup, info);
    nir_lower_explicit_io(nir, nir_var_mem_push_const, nir_address_format_32bit_offset);
    nir_lower_explicit_io(nir, nir_var_mem_global | nir_var_mem_constant, nir_address_format_64bit_global);
    nir_lower_explicit_io(nir, nir_var_mem_ubo | nir_var_mem_ssbo,

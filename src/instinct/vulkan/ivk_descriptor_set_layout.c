@@ -3,6 +3,8 @@
 #include "ivk_entrypoints.h"
 #include "ivk_sampler.h"
 #include "vk_common_entrypoints.h"
+#include "vk_ycbcr_conversion.h"
+#include "vk_format.h"
 #include "util/u_math.h"
 
 uint32_t
@@ -37,6 +39,27 @@ ivk_descriptor_stride(VkDescriptorType type)
    }
 }
 
+static unsigned
+ivk_binding_planes(const VkDescriptorSetLayoutBinding *binding)
+{
+   unsigned planes = 1;
+   if (binding->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+       binding->pImmutableSamplers) {
+      for (unsigned i = 0; i < binding->descriptorCount; i++) {
+         VK_FROM_HANDLE(ivk_sampler, sampler, binding->pImmutableSamplers[i]);
+         if (sampler->vk.ycbcr_conversion)
+            planes = MAX2(planes, vk_format_get_plane_count(sampler->vk.ycbcr_conversion->state.format));
+      }
+   }
+   return planes;
+}
+
+static uint32_t
+ivk_binding_stride(const VkDescriptorSetLayoutBinding *binding)
+{
+   return ivk_descriptor_stride(binding->descriptorType) * ivk_binding_planes(binding);
+}
+
 static void
 ivk_descriptor_set_layout_destroy(struct vk_device *device,
                                   struct vk_descriptor_set_layout *layout)
@@ -58,8 +81,12 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
    for (unsigned i = 0; i < pInfo->bindingCount; i++) {
       const VkDescriptorSetLayoutBinding *b = &pInfo->pBindings[i];
       if (b->pImmutableSamplers && (b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
-                                    b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER))
-         immutable_bytes += (uint64_t)b->descriptorCount * sizeof(struct ir_sampler);
+                                    b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
+         unsigned planes = ivk_binding_planes(b);
+         immutable_bytes += (uint64_t)b->descriptorCount * planes * sizeof(struct ir_sampler);
+         if (planes > 1)
+            immutable_bytes += (uint64_t)b->descriptorCount * sizeof(struct vk_ycbcr_conversion_state);
+      }
       if (pInfo->pBindings[i].binding == UINT32_MAX)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       count = MAX2(count, pInfo->pBindings[i].binding + 1);
@@ -79,7 +106,8 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
       const VkDescriptorSetLayoutBinding *b = &pInfo->pBindings[i];
       layout->bindings[b->binding] = (struct ivk_descriptor_binding){
          .type = b->descriptorType, .count = b->descriptorCount,
-         .stride = ivk_descriptor_stride(b->descriptorType), .stages = b->stageFlags,
+         .stride = ivk_binding_stride(b), .stages = b->stageFlags,
+         .plane_count = ivk_binding_planes(b),
          .flags = binding_flags && binding_flags->bindingCount ? binding_flags->pBindingFlags[i] : 0,
          .immutable_offset = b->pImmutableSamplers &&
                              (b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
@@ -105,7 +133,11 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
       b->offset = size;
       if (b->immutable_offset) {
          b->immutable_offset = header_bytes;
-         header_bytes += (uint64_t)b->count * sizeof(struct ir_sampler);
+         header_bytes += (uint64_t)b->count * b->plane_count * sizeof(struct ir_sampler);
+         if (b->plane_count > 1) {
+            b->ycbcr_offset = header_bytes;
+            header_bytes += (uint64_t)b->count * sizeof(struct vk_ycbcr_conversion_state);
+         }
       }
       size += (uint64_t)b->count * b->stride;
       if (size > UINT32_MAX - 15) {
@@ -130,8 +162,19 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
          continue;
       for (unsigned j = 0; j < b->descriptorCount; j++) {
          VK_FROM_HANDLE(ivk_sampler, sampler, b->pImmutableSamplers[j]);
-         memcpy((uint8_t *)layout + offset + j * sizeof(struct ir_sampler),
-                &sampler->descriptor, sizeof(sampler->descriptor));
+         const struct ivk_descriptor_binding *binding = &layout->bindings[b->binding];
+         const struct vk_ycbcr_conversion_state *conversion = sampler->vk.ycbcr_conversion ?
+            &sampler->vk.ycbcr_conversion->state : NULL;
+         for (unsigned p = 0; p < binding->plane_count; p++) {
+            struct ir_sampler descriptor = sampler->descriptor;
+            if (p && conversion)
+               descriptor.min_linear = descriptor.mag_linear = conversion->chroma_filter == VK_FILTER_LINEAR;
+            memcpy((uint8_t *)layout + offset + (j * binding->plane_count + p) * sizeof(descriptor),
+                   &descriptor, sizeof(descriptor));
+         }
+         if (conversion && binding->ycbcr_offset)
+            memcpy((uint8_t *)layout + binding->ycbcr_offset + j * sizeof(*conversion),
+                   conversion, sizeof(*conversion));
       }
    }
    struct mesa_blake3 hash;
@@ -151,7 +194,7 @@ ivk_GetDescriptorSetLayoutSupport(VkDevice device, const VkDescriptorSetLayoutCr
    uint64_t size = 0, dynamic = 0;
    for (unsigned i = 0; i < pInfo->bindingCount; i++) {
       const VkDescriptorSetLayoutBinding *b = &pInfo->pBindings[i];
-      uint32_t stride = ivk_descriptor_stride(b->descriptorType);
+      uint32_t stride = ivk_binding_stride(b);
       if (!stride) {
          pSupport->supported = false;
          return;

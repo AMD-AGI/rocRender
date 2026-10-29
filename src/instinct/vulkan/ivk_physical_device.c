@@ -236,6 +236,7 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .defaultRobustnessUniformBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2,
       .defaultRobustnessVertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2,
       .defaultRobustnessImages = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS,
+      .maxCombinedImageSamplerDescriptorCount = 3,
       .integerDotProduct4x8BitPackedUnsignedAccelerated = true,
       .integerDotProduct4x8BitPackedSignedAccelerated = true,
       .integerDotProductAccumulatingSaturating4x8BitPackedUnsignedAccelerated = true,
@@ -474,6 +475,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.vulkanMemoryModelDeviceScope = true;
       pdev->vk.supported_extensions.KHR_vulkan_memory_model = true;
       pdev->vk.supported_features.bufferDeviceAddress = true;
+      pdev->vk.supported_extensions.KHR_sampler_ycbcr_conversion = true;
+      pdev->vk.supported_features.samplerYcbcrConversion = true;
       pdev->vk.supported_extensions.KHR_shader_integer_dot_product = true;
       pdev->vk.supported_features.shaderIntegerDotProduct = true;
       pdev->vk.supported_features.shaderInt64 = true;
