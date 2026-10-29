@@ -41,6 +41,7 @@
 #include "poly/nir/poly_nir.h"
 
 #include "compiler/nir/nir.h"
+#include "compiler/glsl/gl_nir.h"
 #include "nir/tgsi_to_nir.h"
 #include "util/u_blitter.h"
 #include "indices/u_indices.h"
@@ -4802,6 +4803,8 @@ ir_create_shader_state(struct pipe_context *pipe,
       FREE(shader);
       return NULL;
    }
+   const struct pipe_caps image_caps = {0};
+   gl_nir_lower_images(shader->nir, &image_caps, false);
    atomic_init(&shader->refs, 1);
    atomic_init(&shader->emitted, false);
    util_queue_fence_init(&shader->emit_fence);

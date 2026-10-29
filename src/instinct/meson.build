@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+# Shared backend; future Vulkan registration enters here before Gallium.
+inc_instinct = include_directories('compiler', 'kernels', 'exec', 'runtime')
+subdir('kernels')
+subdir('runtime')
+subdir('compiler')
+libinstinct_core = static_library(
+  'instinct_core',
+  ir_core_sources,
+  ir_embedded_sources,
+  ir_poly_tess_source_h[1],
+  include_directories : [inc_instinct, inc_include, inc_src],
+  gnu_symbol_visibility : 'hidden',
+  c_args : ['-DIR_COMPILER_PATH="' + join_paths(get_option('prefix'), get_option('libexecdir'), 'instinct-compiler') + '"'],
+  dependencies : [idep_nir, idep_mesautil, idep_libpoly, dep_dl],
+  link_with : libpoly_nir,
+)
+idep_instinct_core = declare_dependency(
+  include_directories : inc_instinct,
+  sources : [ir_embedded_sources, ir_poly_tess_source_h[1]],
+  link_with : libinstinct_core,
+  dependencies : [idep_nir, idep_mesautil, idep_libpoly, dep_dl],
+)

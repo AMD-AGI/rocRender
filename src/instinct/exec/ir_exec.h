@@ -1,0 +1,362 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef IR_EXEC_H
+#define IR_EXEC_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct ir_hip;
+struct ir_hip_event;
+struct ir_exec_device;
+struct ir_command_stream;
+struct ir_submission;
+struct ir_shader;
+struct ir_raster_state;
+struct ir_vertex_state;
+struct ir_texture;
+
+/** Device virtual address, never a frontend object or a CPU pointer. */
+typedef uint64_t ir_address;
+/** Byte offset within a recording arena. Zero denotes an absent block. */
+typedef uint32_t ir_offset;
+
+enum ir_load_op {
+   IR_LOAD_OP_LOAD,
+   IR_LOAD_OP_CLEAR,
+   IR_LOAD_OP_DONT_CARE,
+};
+
+enum ir_store_op {
+   IR_STORE_OP_STORE,
+   IR_STORE_OP_DONT_CARE,
+};
+
+enum ir_command_type {
+   IR_CMD_DRAW,
+   IR_CMD_DISPATCH,
+   IR_CMD_CLEAR,
+   IR_CMD_EPOCH_BEGIN,
+   IR_CMD_EPOCH_END,
+   IR_CMD_BARRIER,
+   IR_CMD_COPY,
+   IR_CMD_FILL,
+   IR_CMD_RESOLVE,
+   IR_CMD_QUERY,
+   IR_CMD_TIMESTAMP,
+   IR_CMD_WRITE_VALUE,
+   IR_CMD_WAIT_VALUE,
+   IR_CMD_CONDITIONAL_BEGIN,
+   IR_CMD_CONDITIONAL_END,
+   IR_CMD_TRANSFORM_FEEDBACK_BEGIN,
+   IR_CMD_TRANSFORM_FEEDBACK_END,
+};
+
+/** Stages/accesses describe execution dependencies, not frontend enum values.
+ * A barrier closes the current tile epoch. The executor must complete preceding
+ * writes before issuing dependent work on the ordered HIP stream. Queue/external
+ * synchronization belongs to the frontend; this is not a host completion wait.
+ */
+enum ir_pipeline_stage {
+   IR_STAGE_FETCH_BIT = 1 << 0,
+   IR_STAGE_VERTEX_BIT = 1 << 1,
+   IR_STAGE_FRAGMENT_BIT = 1 << 2,
+   IR_STAGE_ATTACHMENT_BIT = 1 << 3,
+   IR_STAGE_COMPUTE_BIT = 1 << 4,
+   IR_STAGE_TRANSFER_BIT = 1 << 5,
+   IR_STAGE_INDIRECT_BIT = 1 << 6,
+   IR_STAGE_HOST_BIT = 1 << 7,
+   IR_STAGE_ALL_BITS = 0xff,
+};
+
+enum ir_access {
+   IR_ACCESS_READ_BIT = 1 << 0,
+   IR_ACCESS_WRITE_BIT = 1 << 1,
+};
+
+struct ir_barrier {
+   uint32_t src_stages, dst_stages;
+   uint32_t src_access, dst_access;
+   ir_address address;
+   uint64_t size;
+};
+
+/** A descriptor table can reside in the recording arena or in external device
+ * memory. Exactly one of arena_offset/device_address is nonzero. host_address
+ * is an optional coherent CPU alias, borrowed until submit has consumed it.
+ * immutable_at_submit permits specialization on the actual contents at submit,
+ * never on the table address. Without that guarantee the shader must use runtime
+ * descriptor loads. GPU-written/update-after-bind tables cannot be specialized.
+ * Set bases and byte offsets are deliberately independent of API binding models.
+ */
+struct ir_descriptor_table {
+   ir_offset arena_offset;
+   uint32_t size;
+   ir_address device_address;
+   const void *host_address;
+   bool immutable_at_submit;
+};
+
+/** Linear subresource view; format is an IR format, strides are bytes. */
+struct ir_image_view {
+   ir_address address;
+   uint64_t row_stride, layer_stride;
+   uint32_t width, height, layers, samples, format, element_bytes;
+   uint32_t base_level, level_count;
+   /** Optional device ir_texture layout for multilevel operations; otherwise
+    * this view describes one level. Packed D/S views share the storage base and
+    * format; a separate stencil plane may have its own address/stride.
+    * Component masks preserve the other aspect during packed D/S stores.
+    */
+   ir_address layout_address;
+};
+
+struct ir_attachment {
+   struct ir_image_view view;
+   enum ir_load_op load_op;
+   enum ir_store_op store_op;
+   uint32_t clear_value[4];
+};
+
+/** Offsets select immutable attachment/state blocks in the recording arena.
+ * Depth and stencil have independent load/store ops, even in packed storage.
+ * Ending an epoch makes its stores visible to subsequent ordered commands.
+ */
+struct ir_rendering {
+   ir_offset color_attachments;
+   uint32_t color_count;
+   ir_offset depth_attachment, stencil_attachment;
+   uint32_t x, y, width, height, layers;
+   uint32_t view_mask;
+};
+
+enum ir_draw_type {
+   IR_DRAW_DIRECT,
+   IR_DRAW_INDIRECT,
+   IR_DRAW_INDIRECT_COUNT,
+};
+
+/** Indirect arguments and count stay in device memory. Count is clamped to
+ * max_draw_count. Indexedness determines the argument layout (4 or 5 uint32_t
+ * words), not a frontend token. Each draw carries its own state, shader and
+ * descriptor blocks; indirect execution must not mutate the recorded stream.
+ * V1 retains GL's bounded continuation executor. Fully device-resident count
+ * execution is V3; reserving these fields does not advertise that capability.
+ */
+struct ir_draw_arguments {
+   enum ir_draw_type type;
+   bool indexed;
+   uint32_t count, instance_count, first, first_instance;
+   int32_t base_vertex;
+   ir_address argument_address, count_address;
+   uint64_t argument_size;
+   uint32_t stride, max_draw_count;
+};
+
+/** Index address/type/robust byte bound live in ir_vertex_state; indexedness
+ * selects direct/indirect argument interpretation. sample_locations live in
+ * ir_raster_state: table indexed by sample_count - 1 + sample, allowing
+ * frontend-specific sample ordering.
+ */
+struct ir_cmd_draw {
+   struct ir_draw_arguments arguments;
+   ir_offset raster_state, vertex_state, blend_state, viewports;
+   ir_offset shaders; /* core shader reference array, in core stage order */
+   ir_offset descriptors; /* ir_descriptor_table array */
+   uint32_t descriptor_count;
+   ir_offset constants;
+   uint32_t constant_bytes;
+};
+
+struct ir_dispatch_arguments {
+   uint32_t block[3], grid[3], base[3];
+   ir_address indirect_address;
+};
+
+struct ir_cmd_dispatch {
+   struct ir_dispatch_arguments arguments;
+   ir_offset shader, descriptors;
+   uint32_t descriptor_count;
+   ir_offset constants;
+   uint32_t constant_bytes;
+};
+
+enum ir_image_aspect {
+   IR_ASPECT_COLOR_BIT = 1 << 0,
+   IR_ASPECT_DEPTH_BIT = 1 << 1,
+   IR_ASPECT_STENCIL_BIT = 1 << 2,
+};
+
+/** In-epoch clears select attachment + aspects, rectangle and relative layers.
+ * Outside an epoch the explicit view selects storage (GL clear_texture).
+ * Clear values/masks are packed IR-format bits, not frontend unions.
+ */
+struct ir_cmd_clear {
+   bool attachment;
+   uint32_t attachment_index, aspects;
+   struct ir_image_view view;
+   uint32_t offset[3], extent[3];
+   uint32_t value[4], mask[4];
+};
+
+struct ir_copy {
+   ir_address src, dst;
+   uint64_t size;
+};
+
+struct ir_fill {
+   ir_address dst;
+   uint64_t size;
+   uint32_t value;
+};
+
+struct ir_image_copy {
+   struct ir_image_view src, dst;
+   uint32_t src_offset[3], dst_offset[3], extent[3];
+};
+
+enum ir_resolve_mode {
+   IR_RESOLVE_AVERAGE,
+   IR_RESOLVE_SAMPLE_ZERO,
+   IR_RESOLVE_MIN,
+   IR_RESOLVE_MAX,
+};
+
+struct ir_cmd_resolve {
+   struct ir_image_copy region;
+   uint32_t aspects;
+   enum ir_resolve_mode mode;
+};
+
+enum ir_query_type {
+   IR_QUERY_OCCLUSION_PRECISE,
+   IR_QUERY_OCCLUSION_BOOLEAN,
+   IR_QUERY_PIPELINE_STATISTICS,
+   IR_QUERY_TRANSFORM_FEEDBACK_PRIMITIVES,
+   IR_QUERY_TIMESTAMP,
+};
+
+enum ir_query_result_flags {
+   IR_QUERY_RESULT_64_BIT = 1 << 0,
+   IR_QUERY_RESULT_PARTIAL_BIT = 1 << 1,
+   IR_QUERY_RESULT_WITH_AVAILABILITY_BIT = 1 << 2,
+   IR_QUERY_RESULT_WAIT_BIT = 1 << 3,
+};
+
+enum ir_query_op {
+   IR_QUERY_RESET,
+   IR_QUERY_BEGIN,
+   IR_QUERY_END,
+   IR_QUERY_COPY_RESULTS,
+};
+
+/** Result/counter storage belongs to the frontend; no query-object references.
+ * Availability is a separate 64-bit word; timestamps use the HIP clock domain.
+ */
+struct ir_query_command {
+   enum ir_query_op op;
+   enum ir_query_type type;
+   uint32_t statistics_mask, result_flags;
+   ir_address counter, result, availability;
+   uint32_t count, stride;
+   bool wait;
+};
+
+enum ir_value_compare {
+   IR_VALUE_EQUAL,
+   IR_VALUE_NOT_EQUAL,
+   IR_VALUE_GREATER_EQUAL,
+};
+
+struct ir_cmd_value {
+   ir_address address;
+   uint64_t value;
+   uint32_t bits; /* 32 or 64 */
+   uint32_t stages;
+   enum ir_value_compare compare;
+};
+
+struct ir_cmd_conditional {
+   ir_address predicate;
+   bool inverted;
+};
+
+struct ir_cmd_transform_feedback {
+   ir_offset buffers; /* address + size buffer descriptor array */
+   ir_offset counters; /* device counter address array */
+   uint32_t first, count;
+};
+
+struct ir_cmd {
+   enum ir_command_type type;
+   union {
+      struct ir_cmd_draw draw;
+      struct ir_cmd_dispatch dispatch;
+      struct ir_cmd_clear clear;
+      struct ir_rendering rendering;
+      struct ir_barrier barrier;
+      struct ir_copy copy;
+      struct ir_fill fill;
+      struct ir_cmd_resolve resolve;
+      struct ir_query_command query;
+      struct ir_cmd_value value;
+      struct ir_cmd_conditional conditional;
+      struct ir_cmd_transform_feedback transform_feedback;
+   };
+};
+
+/** Public recording surface. Unsupported commands return false, never silently
+ * disappear. The device borrows the frontend's HIP owner. Signals and waits
+ * use HIP events supplied by frontend sync adapters; their lifetime extends
+ * through submission. No frontend sync types enter the core. Host wait returns
+ * false on timeout/device loss. These declarations are implemented as extraction
+ * proceeds; they do not advertise reserved V2/V3 functionality.
+ */
+struct ir_exec_device *ir_exec_device_create(struct ir_hip *hip);
+void ir_exec_device_destroy(struct ir_exec_device *device);
+struct ir_command_stream *ir_command_stream_create(void);
+void ir_command_stream_destroy(struct ir_command_stream *stream);
+bool ir_command_stream_begin(struct ir_command_stream *stream);
+ir_offset ir_command_stream_alloc(struct ir_command_stream *stream,
+                                 const void *data, size_t bytes);
+bool ir_command_stream_record(struct ir_command_stream *stream,
+                              const struct ir_cmd *command);
+bool ir_command_stream_seal(struct ir_command_stream *stream);
+void ir_command_stream_reset(struct ir_command_stream *stream);
+struct ir_submission *ir_submission_create(struct ir_exec_device *device);
+void ir_submission_destroy(struct ir_submission *submission);
+bool ir_submission_submit(struct ir_submission *submission,
+                          const struct ir_command_stream *const *streams,
+                          uint32_t stream_count,
+                          struct ir_hip_event *const *waits, uint32_t wait_count,
+                          struct ir_hip_event **signal);
+bool ir_submission_wait(struct ir_submission *submission, uint64_t timeout_ns);
+
+/** Recording/lifetime contract
+ *
+ * Frontends record API-neutral commands and copy immutable state into an arena.
+ * Relocations are (arena byte offset, target byte offset), never pointers into
+ * a growable CPU allocation. Device resources are addresses plus descriptors;
+ * the core never references/refcounts pipe_resource, VkImage or other frontend
+ * objects. Frontends retain resources and shader objects through completion.
+ *
+ * A sealed stream is reusable and immutable. Each submission owns its upload,
+ * scratch, status and graph state, so replay/overlapping submissions do not
+ * patch the recording. Pool reset is legal only after every using submission
+ * completes. Secondary streams may be flattened by copying arena blocks and
+ * adjusting offsets; no Gallium callback replay is required.
+ *
+ * V1 implements the existing GL draw/compute/clear executor. Remaining command
+ * classes above are reserved for V2/V3 and must be rejected explicitly until
+ * implemented. Support is not implied by an opcode's presence in this contract.
+ * The execution representation is private, not a serialized or stable ABI.
+ */
+
+#ifdef __cplusplus
+}
+#endif
+#endif

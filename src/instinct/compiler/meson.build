@@ -1,0 +1,2 @@
+# SPDX-License-Identifier: MIT
+ir_core_sources = files('ir_nir.c', '../runtime/ir_hip.c')

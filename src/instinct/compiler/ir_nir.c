@@ -10,8 +10,6 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_lower_blend.h"
 #include "poly/nir/poly_nir.h"
-#include "compiler/glsl/gl_nir.h"
-#include "pipe/p_defines.h"
 #include "compiler/glsl_types.h"
 #include "util/ralloc.h"
 #include "util/set.h"
@@ -2162,8 +2160,6 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
          nir_lower_gs_intrinsics_count_vertices_per_primitive);
       nir_lower_vars_to_ssa(e.nir);
    }
-   const struct pipe_caps image_caps = {0};
-   gl_nir_lower_images(e.nir, &image_caps, false);
    nir_lower_system_values(e.nir);
    if (e.nir->info.stage == MESA_SHADER_COMPUTE) {
       const nir_lower_compute_system_values_options options = {
