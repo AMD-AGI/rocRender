@@ -164,11 +164,13 @@ ivk_FreeDescriptorSets(VkDevice _device, VkDescriptorPool pool, uint32_t count,
 static void *
 ivk_descriptor_pointer(struct ivk_descriptor_set *set, uint32_t *binding, uint32_t *element)
 {
-   while (*element >= set->layout->bindings[*binding].count) {
+   while (*binding < set->layout->binding_count &&
+          *element >= set->layout->bindings[*binding].count) {
       *element -= set->layout->bindings[*binding].count;
       (*binding)++;
-      assert(*binding < set->layout->binding_count);
    }
+   if (*binding >= set->layout->binding_count)
+      return NULL; /* Invalid application writes must not walk past the layout. */
    const struct ivk_descriptor_binding *b = &set->layout->bindings[*binding];
    return (uint8_t *)set->host + b->offset + *element * b->stride;
 }
@@ -185,12 +187,15 @@ ivk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
       if (write->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
          const VkWriteDescriptorSetInlineUniformBlock *inline_data =
             vk_find_struct_const(write->pNext, WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK);
-         memcpy(ivk_descriptor_pointer(set, &binding, &element), inline_data->pData,
-                inline_data->dataSize);
+         void *dst = ivk_descriptor_pointer(set, &binding, &element);
+         if (dst)
+            memcpy(dst, inline_data->pData, inline_data->dataSize);
          continue;
       }
       for (unsigned j = 0; j < write->descriptorCount; j++, element++) {
          void *dst = ivk_descriptor_pointer(set, &binding, &element);
+         if (!dst)
+            break;
          switch (write->descriptorType) {
          case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
             const VkWriteDescriptorSetAccelerationStructureKHR *as =
@@ -262,6 +267,8 @@ ivk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
       for (unsigned j = 0; j < copy->descriptorCount; j++, se++, de++) {
          void *s = ivk_descriptor_pointer(src, &sb, &se);
          void *d = ivk_descriptor_pointer(dst, &db, &de);
+         if (!s || !d)
+            break;
          const struct ivk_descriptor_binding *binding = &dst->layout->bindings[db];
          /* Mutable descriptors share the same payload prefix but may be larger
           * than a concrete destination binding. Do not copy its padding into
