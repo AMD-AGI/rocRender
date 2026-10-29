@@ -701,7 +701,7 @@ ivk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
                                            VkImageFormatProperties2 *pProperties)
 {
    pProperties->imageFormatProperties = (VkImageFormatProperties){0};
-   if (!ivk_image_usage_supported(pInfo->format, pInfo->usage) ||
+   if (!ivk_image_usage_supported(pInfo->format, pInfo->usage, pInfo->flags, pInfo->pNext) ||
        (vk_format_get_plane_count(pInfo->format) > 1 &&
         (pInfo->type != VK_IMAGE_TYPE_2D || (pInfo->flags & VK_IMAGE_CREATE_DISJOINT_BIT))) ||
        pInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||

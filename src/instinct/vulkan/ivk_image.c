@@ -3,6 +3,7 @@
 #include "ivk_memory.h"
 #include "ivk_entrypoints.h"
 #include "vk_format.h"
+#include "vk_format_info.h"
 #include "util/format/u_format.h"
 #include "vulkan/wsi/wsi_common.h"
 
@@ -142,9 +143,30 @@ ivk_format_features(VkFormat format)
 }
 
 bool
-ivk_image_usage_supported(VkFormat format, VkImageUsageFlags usage)
+ivk_image_usage_supported(VkFormat format, VkImageUsageFlags usage,
+                           VkImageCreateFlags flags, const void *pNext)
 {
    VkFormatFeatureFlags2 features = ivk_format_features(format);
+   if (!features)
+      return false;
+   if (flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) {
+      const VkImageFormatListCreateInfo *list = vk_find_struct_const(pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+      const struct vk_format_class_info *class = vk_format_get_class_info(format);
+      const VkFormat *formats = list && list->viewFormatCount ? list->pViewFormats : class->formats;
+      unsigned count = list && list->viewFormatCount ? list->viewFormatCount : class->format_count;
+      if (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
+         features = 0;
+         for (unsigned i = 0; i < count; i++)
+            features |= ivk_format_features(formats[i]);
+      }
+      if (vk_format_is_compressed(format) && (flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)) {
+         const struct vk_format_class_info *uncompressed = vk_format_class_get_info(
+            vk_format_get_blocksizebits(format) == 64 ? MESA_VK_FORMAT_CLASS_64_BIT : MESA_VK_FORMAT_CLASS_128_BIT);
+         if (!list || !list->viewFormatCount)
+            for (unsigned i = 0; i < uncompressed->format_count; i++)
+               features |= ivk_format_features(uncompressed->formats[i]);
+      }
+   }
    VkFormatFeatureFlags2 required = 0;
    if (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) required |= VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT;
    if (usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) required |= VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
@@ -220,7 +242,7 @@ ivk_CreateImage(VkDevice _device, const VkImageCreateInfo *pInfo,
    struct ivk_image *image = vk_image_create(&device->vk, pInfo, pAllocator, sizeof(*image));
    if (!image)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   if (!ivk_image_layout(image) || !ivk_image_usage_supported(image->vk.format, image->vk.usage)) {
+   if (!ivk_image_layout(image) || !ivk_image_usage_supported(image->vk.format, image->vk.usage, image->vk.create_flags, pInfo->pNext)) {
       vk_image_destroy(&device->vk, pAllocator, &image->vk);
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
