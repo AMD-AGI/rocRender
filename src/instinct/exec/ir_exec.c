@@ -3162,6 +3162,20 @@ ir_command_stream_execute_rendering(struct ir_command_stream *dst,
          color->format = colors[rt].view.format;
          color->bytes = colors[rt].view.element_bytes;
       }
+      ir_offset ds = rendering->depth_attachment ? rendering->depth_attachment : rendering->stencil_attachment;
+      if (ds) {
+         const struct ir_image_view *view = &((const struct ir_attachment *)ir_command_stream_map(dst, ds))->view;
+         draw->depth = view->address;
+         draw->state.depth_stride = view->row_stride;
+         draw->state.depth_layer_stride = view->layer_stride;
+         draw->state.depth_layers = view->layers;
+         draw->state.depth_format = view->format == IR_TEXTURE_Z16 ? IR_RASTER_DEPTH_Z16 :
+            view->format == IR_TEXTURE_Z24 ? IR_RASTER_DEPTH_Z24S8 :
+            view->format == IR_TEXTURE_Z32F ? (view->element_bytes == 8 ? IR_RASTER_DEPTH_Z32FS8 : IR_RASTER_DEPTH_Z32F) : 0;
+         draw->state.stencil_bytes = rendering->stencil_attachment ? view->element_bytes : 0;
+      }
+      if (!rendering->stencil_attachment)
+         draw->state.stencil_enable = false;
       struct ir_viewport_state *viewports = ir_command_stream_map(dst, draw->viewports);
       unsigned count = draw->state.viewport_slot ? IR_MAX_VIEWPORTS : 1;
       for (unsigned v = 0; v < count; v++) {

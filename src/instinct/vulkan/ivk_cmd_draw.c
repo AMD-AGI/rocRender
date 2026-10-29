@@ -227,22 +227,22 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
       case VK_FORMAT_D32_SFLOAT_S8_UINT: state->depth_format = IR_RASTER_DEPTH_Z32FS8; break;
       default: break;
       }
-      if (cmd->rendering.stencil_attachment) {
+      if (cmd->rendering.stencil_attachment)
          state->stencil_bytes = attachment->view.element_bytes;
-         state->stencil_enable = dyn->ds.stencil.test_enable;
-         const struct vk_stencil_test_face_state *faces[2] = {&dyn->ds.stencil.front, &dyn->ds.stencil.back};
-         static const unsigned ops[] = {IR_STENCIL_OP_KEEP, IR_STENCIL_OP_ZERO,
-            IR_STENCIL_OP_REPLACE, IR_STENCIL_OP_INCR, IR_STENCIL_OP_DECR,
-            IR_STENCIL_OP_INVERT, IR_STENCIL_OP_INCR_WRAP, IR_STENCIL_OP_DECR_WRAP};
-         for (unsigned i = 0; i < 2; i++)
-            state->stencil[i] = (struct ir_stencil_state){
-               .func = faces[i]->op.compare, .fail_op = ops[faces[i]->op.fail],
-               .zfail_op = ops[faces[i]->op.depth_fail], .zpass_op = ops[faces[i]->op.pass],
-               .value_mask = faces[i]->compare_mask, .write_mask = faces[i]->write_mask,
-               .ref = faces[i]->reference,
-            };
-      }
    }
+   state->stencil_enable = dyn->ds.stencil.test_enable &&
+      (!cmd->rendering_active || cmd->rendering.stencil_attachment);
+   const struct vk_stencil_test_face_state *faces[2] = {&dyn->ds.stencil.front, &dyn->ds.stencil.back};
+   static const unsigned ops[] = {IR_STENCIL_OP_KEEP, IR_STENCIL_OP_ZERO,
+      IR_STENCIL_OP_REPLACE, IR_STENCIL_OP_INCR, IR_STENCIL_OP_DECR,
+      IR_STENCIL_OP_INVERT, IR_STENCIL_OP_INCR_WRAP, IR_STENCIL_OP_DECR_WRAP};
+   for (unsigned i = 0; i < 2; i++)
+      state->stencil[i] = (struct ir_stencil_state){
+         .func = faces[i]->op.compare, .fail_op = ops[faces[i]->op.fail],
+         .zfail_op = ops[faces[i]->op.depth_fail], .zpass_op = ops[faces[i]->op.pass],
+         .value_mask = faces[i]->compare_mask, .write_mask = faces[i]->write_mask,
+         .ref = faces[i]->reference,
+      };
    if (dyn->rs.depth_bias.enable) {
       state->polygon_offset_mask = 7;
       state->offset_scale = dyn->rs.depth_bias.slope_factor;
