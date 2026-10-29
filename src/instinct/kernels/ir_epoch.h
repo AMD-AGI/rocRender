@@ -52,6 +52,7 @@ struct ir_epoch_command {
    unsigned indirect;
    unsigned long long triangle_offset;
    unsigned triangle_capacity;
+   unsigned sample_locations;
    unsigned clear;
    struct ir_epoch_clear c;
 };

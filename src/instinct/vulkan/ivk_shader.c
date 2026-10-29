@@ -4,6 +4,7 @@
 #include "ivk_descriptor_set.h"
 #include "nir.h"
 #include "nir_serialize.h"
+#include "nir_builder.h"
 #include "util/blob.h"
 #include "util/u_math.h"
 
@@ -81,10 +82,6 @@ static VkResult
 ivk_compile_core(struct ivk_device *device, nir_shader *nir,
                   const VkAllocationCallbacks *alloc, struct vk_shader **out)
 {
-   if (nir->info.stage != MESA_SHADER_COMPUTE) {
-      ralloc_free(nir);
-      return VK_ERROR_FEATURE_NOT_PRESENT;
-   }
    struct ivk_shader *shader = vk_shader_zalloc(&device->vk, &ivk_shader_ops,
                                                nir->info.stage, alloc, sizeof(*shader));
    if (!shader) {
@@ -92,7 +89,7 @@ ivk_compile_core(struct ivk_device *device, nir_shader *nir,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
    uint64_t threads = 1;
-   for (unsigned i = 0; i < 3; i++) {
+   for (unsigned i = 0; nir->info.stage == MESA_SHADER_COMPUTE && i < 3; i++) {
       shader->block[i] = nir->info.workgroup_size[i];
       if (!shader->block[i] || shader->block[i] > device->vk.physical->properties.maxComputeWorkGroupSize[i]) {
          ralloc_free(nir);
@@ -119,12 +116,30 @@ ivk_compile_core(struct ivk_device *device, nir_shader *nir,
       ivk_shader_destroy(&device->vk, &shader->vk, alloc);
       return result;
    }
-   if (!ir_shader_prepare_compute(device->exec, shader->core)) {
+   shader->core->inputs = nir->info.inputs_read;
+   for (unsigned i = 0; i < IR_MAX_SLOTS; i++)
+      shader->core->input_slot[i] = i;
+   if (nir->info.stage == MESA_SHADER_COMPUTE &&
+       !ir_shader_prepare_compute(device->exec, shader->core)) {
       ivk_shader_destroy(&device->vk, &shader->vk, alloc);
       return ir_hip_device_reset(device->hip) ? VK_ERROR_DEVICE_LOST : VK_ERROR_UNKNOWN;
    }
    *out = &shader->vk;
    return VK_SUCCESS;
+}
+
+static bool
+ivk_lower_fragment_sysval(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   if (in->intrinsic != nir_intrinsic_load_frag_coord)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *value = nir_load_input(b, in->def.num_components, in->def.bit_size,
+                                  nir_imm_int(b, 0),
+                                  .io_semantics = {.location = VARYING_SLOT_POS});
+   nir_def_rewrite_uses(&in->def, value);
+   nir_instr_remove(&in->instr);
+   return true;
 }
 
 static VkResult
@@ -143,15 +158,13 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
          ralloc_free(nir);
          continue;
       }
-      if (nir->info.stage != MESA_SHADER_COMPUTE) {
-         ralloc_free(nir);
-         result = VK_ERROR_FEATURE_NOT_PRESENT;
-         continue;
-      }
       ivk_nir_lower_descriptors(nir, &infos[i]);
       /* Materialize system-value derefs before subgroup lowering, so builtin
        * mask variables take the same path as SPIR-V subgroup instructions. */
       nir_lower_system_values(nir);
+      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         nir_shader_intrinsics_pass(nir, ivk_lower_fragment_sysval,
+                                    nir_metadata_control_flow, NULL);
       nir_lower_flrp(nir, 16, true);
       /* The core's native half conversion is RTE. Reuse Mesa's bit-exact RTZ
        * lowering instead of silently rounding an explicitly truncated cast. */
@@ -165,6 +178,7 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
       };
       nir_lower_subgroups(nir, &subgroups);
       nir_opt_dce(nir);
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       result = ivk_compile_core(device, nir, alloc, &out[i]);
    }
    if (result != VK_SUCCESS) {
@@ -185,13 +199,14 @@ ivk_shader_deserialize(struct vk_device *vk_device, struct blob_reader *blob,
    uint32_t stage = blob_read_uint32(blob);
    uint32_t block[3];
    blob_copy_bytes(blob, block, sizeof(block));
-   if (blob->overrun || stage != MESA_SHADER_COMPUTE)
+   if (blob->overrun || stage >= MESA_SHADER_STAGES)
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    nir_shader *nir = nir_deserialize(NULL, &ivk_nir_options, blob);
    if (!nir || blob->overrun || nir->info.stage != stage ||
-       nir->info.workgroup_size[0] != block[0] ||
-       nir->info.workgroup_size[1] != block[1] ||
-       nir->info.workgroup_size[2] != block[2]) {
+       (stage == MESA_SHADER_COMPUTE &&
+        (nir->info.workgroup_size[0] != block[0] ||
+         nir->info.workgroup_size[1] != block[1] ||
+         nir->info.workgroup_size[2] != block[2]))) {
       ralloc_free(nir);
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    }
@@ -222,4 +237,5 @@ const struct vk_device_shader_ops ivk_device_shader_ops = {
    .compile = ivk_compile_shaders,
    .deserialize = ivk_shader_deserialize,
    .cmd_bind_shaders = ivk_cmd_bind_shaders,
+   .cmd_set_dynamic_graphics_state = vk_cmd_set_dynamic_graphics_state,
 };

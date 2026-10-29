@@ -127,6 +127,8 @@ struct ir_attachment {
    enum ir_load_op load_op;
    enum ir_store_op store_op;
    uint32_t clear_value[4];
+   /** Packed storage masks for independent aspects; zero means all bytes. */
+   uint32_t clear_mask[4];
 };
 
 /** Offsets select immutable attachment/state blocks in the recording arena.
@@ -190,8 +192,14 @@ struct ir_cmd_draw {
     * kept separately so it adds no device descriptor loads in V1.
     */
    struct ir_descriptor_table descriptor_tables[IR_NUM_STAGES];
+   /** Arena sample table resolved into derived immutable epoch state. */
+   ir_offset sample_locations;
    unsigned instances, input_vertices, input_primitives;
    bool restart;
+   /** Require the exact shader module, without the legacy table-based fallback. */
+   bool exact;
+   /** Secondary draws inherit attachment views/render area at composition. */
+   bool inherit_rendering;
    unsigned tess_input;
    float tess_outer[4], tess_inner[2];
    unsigned read_start, read_end;
@@ -392,6 +400,12 @@ bool ir_command_stream_seal(struct ir_command_stream *stream);
  */
 bool ir_command_stream_execute(struct ir_command_stream *dst,
                                const struct ir_command_stream *src);
+/** Compose a secondary recording and apply the inherited attachment/render-area
+ * view only to draws marked inherit_rendering. Neither source nor shader,
+ * blend, depth/stencil test or viewport transform state is modified. */
+bool ir_command_stream_execute_rendering(struct ir_command_stream *dst,
+                                         const struct ir_command_stream *src,
+                                         const struct ir_rendering *rendering);
 void ir_command_stream_reset(struct ir_command_stream *stream);
 void ir_command_stream_reference(struct ir_command_stream *stream, const struct ir_resource_use *use);
 uint32_t ir_command_stream_resource_count(const struct ir_command_stream *stream);

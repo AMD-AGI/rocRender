@@ -915,7 +915,7 @@ static bool
 ir_frame_dynamic_samples(const struct ir_frame *frame)
 {
    util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, cmd)
-      if (cmd->type == IR_CMD_DRAW && cmd->d.state.sample_locations)
+      if (cmd->type == IR_CMD_DRAW && (cmd->d.state.sample_locations || cmd->d.sample_locations))
          return true;
    return false;
 }
@@ -963,6 +963,9 @@ ir_frame_module(struct ir_exec_context *ctx, struct ir_frame *frame,
 
    struct ir_exec_device *screen = ctx->screen;
    bool admitted = screen->generic_module != NULL;
+   util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, command)
+      if (command->type == IR_CMD_DRAW && command->d.exact)
+         admitted = false;
    util_dynarray_foreach(variants, struct ir_shader *, v)
       admitted &= (*v)->generic != NULL;
    if (admitted) {
@@ -1001,6 +1004,7 @@ ir_epoch_target_equal(const struct ir_cmd_draw *a, const struct ir_cmd_draw *b)
        a->state.height != b->state.height || a->state.nr_cbufs != b->state.nr_cbufs ||
        a->state.sample_count != b->state.sample_count ||
        a->state.sample_locations != b->state.sample_locations ||
+       a->sample_locations != b->sample_locations ||
        a->state.depth_format != b->state.depth_format ||
        a->state.depth_stride != b->state.depth_stride ||
        a->state.layers != b->state.layers || a->state.layered != b->state.layered ||
@@ -1242,6 +1246,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                }
                struct ir_epoch_command c = {
                    .state = d->state,
+                   .sample_locations = d->sample_locations,
                    .vertex_state = d->vertex_state,
                    .indices = d->indices, .edge_masks = d->edge_masks,
                    .stream_output = d->stream_output,
@@ -1699,6 +1704,10 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
       util_dynarray_foreach(&epochs, struct ir_epoch, epoch) {
          if (!epoch->target)
             continue;
+         struct ir_epoch_command *commands = ir_frame_data(frame, epoch->commands);
+         for (unsigned i = 0; i < epoch->command_count; i++)
+            if (commands[i].sample_locations)
+               commands[i].state.sample_locations = (uintptr_t)frame->device + commands[i].sample_locations;
          struct ir_frame_plane *descriptors = ir_frame_data(frame, epoch->planes);
          struct ir_bins bins = epoch->bins;
          for (unsigned first = 0; first < epoch->primitives;) {
@@ -2553,6 +2562,48 @@ ir_command_stream_record(struct ir_command_stream *stream, const struct ir_cmd *
         command->value.address % (command->value.bits / 8) ||
         command->value.compare != IR_VALUE_EQUAL))
       return false;
+   if (command->type == IR_CMD_EPOCH_BEGIN || command->type == IR_CMD_EPOCH_END) {
+      /* Explicit rendering boundaries must not merge with neighboring epochs.
+       * Clear loads use the existing tiled-clear recorder, including empty
+       * renderings. Load/store traffic elision is a separate executor phase. */
+      struct ir_cmd barrier = {.type = IR_CMD_BARRIER};
+      if (!ir_command_stream_record(stream, &barrier))
+         return false;
+      if (command->type == IR_CMD_EPOCH_END)
+         return true;
+      const struct ir_rendering *r = &command->rendering;
+      if (r->color_count > IR_MAX_RENDER_TARGETS)
+         return false;
+      for (unsigned i = 0; i < r->color_count + 2; i++) {
+         ir_offset offset = i < r->color_count ?
+                            r->color_attachments + i * sizeof(struct ir_attachment) :
+                            i == r->color_count ? r->depth_attachment : r->stencil_attachment;
+         if (!offset)
+            continue;
+         if (offset > stream->upload.size || sizeof(struct ir_attachment) > stream->upload.size - offset)
+            return false;
+         struct ir_attachment attachment;
+         memcpy(&attachment, ir_command_stream_map(stream, offset), sizeof(attachment));
+         if (!attachment.view.address || attachment.load_op != IR_LOAD_OP_CLEAR)
+            continue;
+         struct ir_cmd clear = {.type = IR_CMD_CLEAR};
+         clear.clear.region.view = attachment.view;
+         clear.clear.region.offset[0] = r->x;
+         clear.clear.region.offset[1] = r->y;
+         clear.clear.region.extent[0] = r->width;
+         clear.clear.region.extent[1] = r->height;
+         clear.clear.region.extent[2] = r->layers;
+         memcpy(clear.clear.region.value, attachment.clear_value, sizeof(attachment.clear_value));
+         if (attachment.clear_mask[0] || attachment.clear_mask[1] ||
+             attachment.clear_mask[2] || attachment.clear_mask[3])
+            memcpy(clear.clear.region.mask, attachment.clear_mask, sizeof(attachment.clear_mask));
+         else
+            memset(clear.clear.region.mask, 0xff, sizeof(clear.clear.region.mask));
+         if (!ir_command_stream_record(stream, &clear))
+            return false;
+      }
+      return true;
+   }
    if (command->type == IR_CMD_CLEAR) {
       const struct ir_cmd_clear *c = &command->clear.region;
       if (c->attachment || !c->view.address || !c->view.element_bytes ||
@@ -2591,7 +2642,8 @@ ir_rebase_command(struct ir_cmd *cmd, ir_offset base)
       struct ir_cmd_draw *d = &cmd->d;
       d->constants = ir_rebase_offset(d->constants, base);
       unsigned *offsets[] = {&d->vertex_state, &d->indices, &d->edge_masks,
-                             &d->indirect, &d->stream_output, &d->viewports};
+                             &d->indirect, &d->stream_output, &d->viewports,
+                             &d->sample_locations};
       for (unsigned i = 0; i < ARRAY_SIZE(offsets); i++)
          *offsets[i] = ir_rebase_offset(*offsets[i], base);
       for (unsigned i = 0; i < IR_NUM_STAGES; i++) {
@@ -2677,6 +2729,52 @@ ir_command_stream_execute(struct ir_command_stream *dst, const struct ir_command
       dst->profile.draws += src->profile.draws;
       dst->profile.dispatches += src->profile.dispatches;
       dst->profile.clears += src->profile.clears;
+   }
+   return true;
+}
+
+bool
+ir_command_stream_execute_rendering(struct ir_command_stream *dst,
+                                     const struct ir_command_stream *src,
+                                     const struct ir_rendering *rendering)
+{
+   struct ir_attachment colors[IR_MAX_RENDER_TARGETS] = {0};
+   if (rendering->color_count > IR_MAX_RENDER_TARGETS)
+      return false;
+   if (rendering->color_count)
+      memcpy(colors, ir_command_stream_map(dst, rendering->color_attachments),
+             rendering->color_count * sizeof(colors[0]));
+   unsigned first = util_dynarray_num_elements(&dst->commands, struct ir_cmd);
+   if (!ir_command_stream_execute(dst, src))
+      return false;
+   for (unsigned i = first; i < util_dynarray_num_elements(&dst->commands, struct ir_cmd); i++) {
+      struct ir_cmd *cmd = util_dynarray_element(&dst->commands, struct ir_cmd, i);
+      if (cmd->type != IR_CMD_DRAW || !cmd->d.inherit_rendering)
+         continue;
+      struct ir_cmd_draw *draw = &cmd->d;
+      draw->inherit_rendering = false;
+      draw->state.width = rendering->x + rendering->width;
+      draw->state.height = rendering->y + rendering->height;
+      draw->state.layers = MAX2(rendering->layers, 1);
+      draw->state.layered = rendering->layers > 1;
+      draw->state.nr_cbufs = rendering->color_count;
+      for (unsigned rt = 0; rt < rendering->color_count; rt++) {
+         struct ir_color_state *color = &draw->state.cbufs[rt];
+         color->address = colors[rt].view.address;
+         color->stride = colors[rt].view.row_stride;
+         color->layer_stride = colors[rt].view.layer_stride;
+         color->layers = colors[rt].view.layers;
+         color->format = colors[rt].view.format;
+         color->bytes = colors[rt].view.element_bytes;
+      }
+      struct ir_viewport_state *viewports = ir_command_stream_map(dst, draw->viewports);
+      unsigned count = draw->state.viewport_slot ? IR_MAX_VIEWPORTS : 1;
+      for (unsigned v = 0; v < count; v++) {
+         viewports[v].minx = MAX2(viewports[v].minx, rendering->x);
+         viewports[v].miny = MAX2(viewports[v].miny, rendering->y);
+         viewports[v].maxx = MIN2(viewports[v].maxx, draw->state.width);
+         viewports[v].maxy = MIN2(viewports[v].maxy, draw->state.height);
+      }
    }
    return true;
 }

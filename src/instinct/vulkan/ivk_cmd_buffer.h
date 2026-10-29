@@ -18,6 +18,19 @@ struct ivk_cmd_buffer {
    struct ir_descriptor_root compute_snapshot;
    ir_offset compute_root, compute_ubos, compute_resources;
    struct ir_compute_resources resource_snapshot;
+   struct vk_vertex_input_state vertex_input;
+   struct vk_sample_locations_state sample_locations;
+   struct {
+      ir_address address;
+      uint64_t size;
+   } vertex_buffers[IR_VERTEX_MAX_ELEMENTS];
+   ir_address index_address;
+   uint64_t index_size;
+   VkIndexType index_type;
+   struct ir_rendering rendering;
+   VkRenderingAttachmentInfo attachments[IR_MAX_RENDER_TARGETS + 2];
+   bool rendering_active;
+   VkRenderingFlags rendering_flags;
 };
 VK_DEFINE_HANDLE_CASTS(ivk_cmd_buffer, vk.base, VkCommandBuffer,
                       VK_OBJECT_TYPE_COMMAND_BUFFER)

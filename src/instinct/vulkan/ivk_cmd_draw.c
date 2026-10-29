@@ -1,0 +1,356 @@
+/* SPDX-License-Identifier: MIT */
+#include "ivk_cmd_buffer.h"
+#include "ivk_entrypoints.h"
+#include "ivk_image.h"
+#include "ivk_memory.h"
+#include "ivk_shader.h"
+#include "ir_state.h"
+#include "nir.h"
+#include "poly/prim.h"
+#include "util/u_math.h"
+#include "util/format/u_format.h"
+#include "vk_format.h"
+#include "vk_standard_sample_locations.h"
+
+static unsigned
+ivk_blend_factor(VkBlendFactor factor)
+{
+   static const unsigned factors[] = {
+      IR_BLENDFACTOR_ZERO, IR_BLENDFACTOR_ONE,
+      IR_BLENDFACTOR_SRC_COLOR, IR_BLENDFACTOR_INV_SRC_COLOR,
+      IR_BLENDFACTOR_DST_COLOR, IR_BLENDFACTOR_INV_DST_COLOR,
+      IR_BLENDFACTOR_SRC_ALPHA, IR_BLENDFACTOR_INV_SRC_ALPHA,
+      IR_BLENDFACTOR_DST_ALPHA, IR_BLENDFACTOR_INV_DST_ALPHA,
+      IR_BLENDFACTOR_CONST_COLOR, IR_BLENDFACTOR_INV_CONST_COLOR,
+      IR_BLENDFACTOR_CONST_ALPHA, IR_BLENDFACTOR_INV_CONST_ALPHA,
+      IR_BLENDFACTOR_SRC_ALPHA_SATURATE,
+      IR_BLENDFACTOR_SRC1_COLOR, IR_BLENDFACTOR_INV_SRC1_COLOR,
+      IR_BLENDFACTOR_SRC1_ALPHA, IR_BLENDFACTOR_INV_SRC1_ALPHA,
+   };
+   assert(factor < ARRAY_SIZE(factors));
+   return factors[factor];
+}
+
+static enum mesa_prim
+ivk_topology(VkPrimitiveTopology topology)
+{
+   static const enum mesa_prim modes[] = {
+      MESA_PRIM_POINTS, MESA_PRIM_LINES, MESA_PRIM_LINE_STRIP,
+      MESA_PRIM_TRIANGLES, MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLE_FAN,
+      MESA_PRIM_LINES_ADJACENCY, MESA_PRIM_LINE_STRIP_ADJACENCY,
+      MESA_PRIM_TRIANGLES_ADJACENCY, MESA_PRIM_TRIANGLE_STRIP_ADJACENCY,
+      MESA_PRIM_PATCHES,
+   };
+   assert(topology < ARRAY_SIZE(modes));
+   return modes[topology];
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
+                          uint32_t bindingCount, const VkBuffer *buffers,
+                          const VkDeviceSize *offsets, const VkDeviceSize *sizes,
+                          const VkDeviceSize *strides)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   for (unsigned i = 0; i < bindingCount; i++) {
+      VK_FROM_HANDLE(ivk_buffer, buffer, buffers[i]);
+      cmd->vertex_buffers[firstBinding + i].address = buffer ? buffer->vk.device_address + offsets[i] : 0;
+      cmd->vertex_buffers[firstBinding + i].size = buffer ?
+         vk_buffer_range(&buffer->vk, offsets[i], sizes ? sizes[i] : VK_WHOLE_SIZE) : 0;
+   }
+   if (strides)
+      vk_cmd_set_vertex_binding_strides(&cmd->vk, firstBinding, bindingCount, strides);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdBindIndexBuffer2(VkCommandBuffer commandBuffer, VkBuffer buffer,
+                        VkDeviceSize offset, VkDeviceSize size, VkIndexType indexType)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(ivk_buffer, index, buffer);
+   cmd->index_address = index ? index->vk.device_address + offset : 0;
+   cmd->index_size = index ? vk_buffer_range(&index->vk, offset, size) : 0;
+   cmd->index_type = indexType;
+   vk_cmd_set_index_buffer_type(&cmd->vk, indexType);
+}
+
+static ir_offset
+ivk_draw_vertex_state(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
+                      unsigned first, int base_vertex, unsigned base_instance)
+{
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct ir_vertex_state vertex = {
+      .indices = indexed ? cmd->index_address : 0,
+      .index_bytes = indexed ? cmd->index_size : 0,
+      .index_size = indexed ? (cmd->index_type == VK_INDEX_TYPE_UINT8_EXT ? 1 :
+                               cmd->index_type == VK_INDEX_TYPE_UINT16 ? 2 : 4) : 0,
+      .start = first, .count = count,
+      .base_vertex = base_vertex, .base_instance = base_instance,
+      .restart = indexed && dyn->ia.primitive_restart_enable,
+      .restart_index = dyn->ia.primitive_restart_index,
+      .mode = ivk_topology(dyn->ia.primitive_topology),
+   };
+   u_foreach_bit(location, dyn->vi->attributes_valid) {
+      const struct vk_vertex_attribute_state *attribute = &dyn->vi->attributes[location];
+      const struct vk_vertex_binding_state *binding = &dyn->vi->bindings[attribute->binding];
+      const struct util_format_description *format = vk_format_description(attribute->format);
+      struct ir_vertex_element *element = &vertex.elements[vertex.num_elements++];
+      element->address = cmd->vertex_buffers[attribute->binding].address;
+      element->size = cmd->vertex_buffers[attribute->binding].size;
+      if (attribute->offset <= element->size) {
+         element->address += attribute->offset;
+         element->size -= attribute->offset;
+      } else {
+         element->address = element->size = 0;
+      }
+      element->stride = dyn->vi_binding_strides[attribute->binding];
+      element->divisor = binding->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE ? binding->divisor : 0;
+      element->slot = VERT_ATTRIB_GENERIC0 + location;
+      element->bytes = format->block.bits / 8;
+      element->pure_integer = vk_format_is_int(attribute->format);
+      for (unsigned c = 0; c < 4; c++) {
+         const struct util_format_channel_description *channel = &format->channel[c];
+         element->channel[c] = (struct ir_vertex_channel){
+            .type = channel->type == UTIL_FORMAT_TYPE_FLOAT ? IR_VERTEX_FLOAT :
+                    channel->type == UTIL_FORMAT_TYPE_SIGNED ? IR_VERTEX_SINT :
+                    channel->type == UTIL_FORMAT_TYPE_UNSIGNED ? IR_VERTEX_UINT : IR_VERTEX_VOID,
+            .size = channel->size, .shift = channel->shift,
+            .normalized = channel->normalized, .pure_integer = channel->pure_integer,
+         };
+         element->swizzle[c] = format->swizzle[c];
+      }
+   }
+   return ir_command_stream_alloc(cmd->stream, &vertex, sizeof(vertex));
+}
+
+static void
+ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
+{
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct ir_raster_state *state = &draw->state;
+   const struct ir_shader *fs = draw->program->fs;
+   const struct ir_shader *producer = draw->program->gs ? draw->program->gs :
+                                     draw->program->tes ? draw->program->tes : draw->program->vs;
+   *state = (struct ir_raster_state){
+      .width = cmd->rendering.x + cmd->rendering.width,
+      .height = cmd->rendering.y + cmd->rendering.height,
+      .layers = MAX2(cmd->rendering.layers, 1), .layered = cmd->rendering.layers > 1,
+      .nr_cbufs = cmd->rendering_active ? cmd->rendering.color_count : dyn->cb.attachment_count,
+      .position_slot = VARYING_SLOT_POS, .face_slot = VARYING_SLOT_FACE,
+      .clip_halfz = !dyn->vp.depth_clip_negative_one_to_one,
+      .depth_clip_near = vk_rasterization_state_depth_clip_enable(&dyn->rs),
+      .depth_clip_far = vk_rasterization_state_depth_clip_enable(&dyn->rs),
+      .depth_clamp = dyn->rs.depth_clamp_enable,
+      .cull_face = dyn->rs.cull_mode,
+      .front_ccw = dyn->rs.front_face == VK_FRONT_FACE_CLOCKWISE,
+      .flatshade_first = dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
+      .scissor_enable = true, .rasterizer_discard = dyn->rs.rasterizer_discard_enable,
+      .sample_count = MAX2(dyn->ms.rasterization_samples, 1), .sample_mask = dyn->ms.sample_mask,
+      .multisample = true, .per_sample = fs->resources.per_sample,
+      .alpha_to_coverage = dyn->ms.alpha_to_coverage_enable, .alpha_to_one = dyn->ms.alpha_to_one_enable,
+      .color_outputs = (fs->nir->info.outputs_written >> FRAG_RESULT_DATA0) & 0xff,
+      .needs_quads = fs->resources.needs_quads,
+      .clip_distance_slot = VARYING_SLOT_CLIP_DIST0,
+      .cull_distance_start = producer->nir->info.clip_distance_array_size,
+      .cull_distance_count = producer->nir->info.cull_distance_array_size,
+      .writes_memory = fs->resources.writes_memory || draw->program->vs->resources.writes_memory,
+      .early_fragment_tests = fs->nir->info.fs.early_fragment_tests,
+      .point_quad = true, .sprite_upper_left = true, .point_bottom_edge = true,
+      .primitive_size = dyn->rs.line.width,
+      .polygon_line_width = dyn->rs.line.width, .polygon_point_size = 1,
+      .fill_front = dyn->rs.polygon_mode, .fill_back = dyn->rs.polygon_mode,
+      .line_rectangular = dyn->rs.line.mode != VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR,
+      .line_smooth = dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_KHR,
+      .depth_test = dyn->ds.depth.test_enable, .depth_write = dyn->ds.depth.write_enable,
+      .depth_func = dyn->ds.depth.compare_op,
+   };
+   state->clip_plane_enable = BITFIELD_MASK(producer->nir->info.clip_distance_array_size);
+   state->active_inputs[0] = fs->nir->info.inputs_read;
+   state->active_inputs[1] = fs->nir->info.inputs_read >> 32;
+   if (fs->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH))
+      state->depth_output = FRAG_RESULT_DEPTH + 1;
+   if (producer->nir->info.outputs_written & VARYING_BIT_PSIZ)
+      state->point_size_slot = VARYING_SLOT_PSIZ + 1;
+   if (producer->nir->info.outputs_written & VARYING_BIT_LAYER)
+      state->layer_slot = VARYING_SLOT_LAYER + 1;
+   if (producer->nir->info.outputs_written & VARYING_BIT_VIEWPORT)
+      state->viewport_slot = VARYING_SLOT_VIEWPORT + 1;
+   if (draw->program->gs)
+      state->primitive_id_slot = VARYING_SLOT_PRIMITIVE_ID + 1;
+   state->sprite_inputs[VARYING_SLOT_PNTC / 32] = 1u << (VARYING_SLOT_PNTC % 32);
+   nir_foreach_shader_in_variable(var, fs->nir) {
+      unsigned count = glsl_count_attribute_slots(var->type, false);
+      for (unsigned i = 0; i < count; i++) {
+         unsigned slot = var->data.location + i;
+         state->interpolation[slot] = var->data.interpolation == INTERP_MODE_FLAT ? IR_RASTER_INTERP_FLAT :
+                                      var->data.interpolation == INTERP_MODE_NOPERSPECTIVE ? IR_RASTER_INTERP_LINEAR : IR_RASTER_INTERP_SMOOTH;
+         if (var->data.centroid)
+            state->centroid_inputs[slot / 32] |= 1u << (slot % 32);
+      }
+   }
+   for (unsigned rt = 0; rt < state->nr_cbufs; rt++) {
+      const struct ir_attachment empty = {0};
+      const struct ir_attachment *attachment = cmd->rendering_active ?
+         ir_command_stream_map(cmd->stream, cmd->rendering.color_attachments + rt * sizeof(struct ir_attachment)) : &empty;
+      const struct vk_color_blend_attachment_state *blend = &dyn->cb.attachments[rt];
+      struct ir_color_state *color = &state->cbufs[rt];
+      *color = (struct ir_color_state){
+         .address = attachment->view.address, .stride = attachment->view.row_stride,
+         .layer_stride = attachment->view.layer_stride, .layers = attachment->view.layers,
+         .format = attachment->view.format, .bytes = attachment->view.element_bytes,
+         .mask = dyn->cb.color_write_enables & (1u << rt) ? blend->write_mask : 0,
+         .blend_enable = blend->blend_enable && !IR_TEXTURE_IS_INTEGER(attachment->view.format),
+         .blend_func = {blend->color_blend_op, blend->alpha_blend_op},
+         .blend_src = {ivk_blend_factor(blend->src_color_blend_factor), ivk_blend_factor(blend->src_alpha_blend_factor)},
+         .blend_dst = {ivk_blend_factor(blend->dst_color_blend_factor), ivk_blend_factor(blend->dst_alpha_blend_factor)},
+      };
+   }
+   ir_offset depth_offset = cmd->rendering.depth_attachment ? cmd->rendering.depth_attachment :
+                           cmd->rendering.stencil_attachment;
+   if (depth_offset) {
+      const struct ir_attachment *attachment = ir_command_stream_map(cmd->stream, depth_offset);
+      draw->depth = attachment->view.address;
+      state->depth_stride = attachment->view.row_stride;
+      state->depth_layer_stride = attachment->view.layer_stride;
+      state->depth_layers = attachment->view.layers;
+      VK_FROM_HANDLE(ivk_image_view, view,
+         cmd->attachments[cmd->rendering.depth_attachment ? IR_MAX_RENDER_TARGETS : IR_MAX_RENDER_TARGETS + 1].imageView);
+      switch (view->vk.view_format) {
+      case VK_FORMAT_D16_UNORM: state->depth_format = IR_RASTER_DEPTH_Z16; break;
+      case VK_FORMAT_X8_D24_UNORM_PACK32:
+      case VK_FORMAT_D24_UNORM_S8_UINT: state->depth_format = IR_RASTER_DEPTH_Z24S8; break;
+      case VK_FORMAT_D32_SFLOAT: state->depth_format = IR_RASTER_DEPTH_Z32F; break;
+      case VK_FORMAT_D32_SFLOAT_S8_UINT: state->depth_format = IR_RASTER_DEPTH_Z32FS8; break;
+      default: break;
+      }
+      if (cmd->rendering.stencil_attachment) {
+         state->stencil_bytes = attachment->view.element_bytes;
+         state->stencil_enable = dyn->ds.stencil.test_enable;
+         const struct vk_stencil_test_face_state *faces[2] = {&dyn->ds.stencil.front, &dyn->ds.stencil.back};
+         static const unsigned ops[] = {IR_STENCIL_OP_KEEP, IR_STENCIL_OP_ZERO,
+            IR_STENCIL_OP_REPLACE, IR_STENCIL_OP_INCR, IR_STENCIL_OP_DECR,
+            IR_STENCIL_OP_INVERT, IR_STENCIL_OP_INCR_WRAP, IR_STENCIL_OP_DECR_WRAP};
+         for (unsigned i = 0; i < 2; i++)
+            state->stencil[i] = (struct ir_stencil_state){
+               .func = faces[i]->op.compare, .fail_op = ops[faces[i]->op.fail],
+               .zfail_op = ops[faces[i]->op.depth_fail], .zpass_op = ops[faces[i]->op.pass],
+               .value_mask = faces[i]->compare_mask, .write_mask = faces[i]->write_mask,
+               .ref = faces[i]->reference,
+            };
+      }
+   }
+   if (dyn->rs.depth_bias.enable) {
+      state->polygon_offset_mask = 7;
+      state->offset_scale = dyn->rs.depth_bias.slope_factor;
+      state->offset_clamp = dyn->rs.depth_bias.clamp;
+      state->offset_units = dyn->rs.depth_bias.constant_factor;
+      state->offset_float = dyn->rs.depth_bias.representation != VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT &&
+         (state->depth_format == IR_RASTER_DEPTH_Z32F || state->depth_format == IR_RASTER_DEPTH_Z32FS8);
+      if (!state->offset_float && dyn->rs.depth_bias.representation != VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT)
+         state->offset_units /= state->depth_format == IR_RASTER_DEPTH_Z16 ? 65535.0f : 16777215.0f;
+   }
+   memcpy(state->blend_color, dyn->cb.blend_constants, sizeof(state->blend_color));
+   struct ir_viewport_state viewports[IR_MAX_VIEWPORTS] = {0};
+   for (unsigned i = 0; i < dyn->vp.viewport_count; i++) {
+      const VkViewport *vp = &dyn->vp.viewports[i];
+      const VkRect2D *sc = &dyn->vp.scissors[i];
+      viewports[i] = (struct ir_viewport_state){
+         .scale = {vp->width * 0.5f, vp->height * 0.5f, vp->maxDepth - vp->minDepth},
+         .translate = {vp->x + vp->width * 0.5f, vp->y + vp->height * 0.5f, vp->minDepth},
+         .minx = MAX2(sc->offset.x, (int)cmd->rendering.x),
+         .miny = MAX2(sc->offset.y, (int)cmd->rendering.y),
+         .maxx = cmd->rendering_active ? MIN2(sc->offset.x + sc->extent.width, state->width) : sc->offset.x + sc->extent.width,
+         .maxy = cmd->rendering_active ? MIN2(sc->offset.y + sc->extent.height, state->height) : sc->offset.y + sc->extent.height,
+      };
+   }
+   memcpy(state->viewport_scale, viewports[0].scale, sizeof(state->viewport_scale));
+   memcpy(state->viewport_translate, viewports[0].translate, sizeof(state->viewport_translate));
+   draw->viewports = ir_command_stream_alloc(cmd->stream, viewports, sizeof(viewports));
+   float samples[15][2];
+   for (unsigned count = 1; count <= 8; count *= 2) {
+      const struct vk_sample_locations_state *locations = vk_standard_sample_locations_state(count);
+      for (unsigned i = 0; i < count; i++) {
+         samples[count - 1 + i][0] = locations->locations[i].x;
+         samples[count - 1 + i][1] = locations->locations[i].y;
+      }
+   }
+   draw->sample_locations = ir_command_stream_alloc(cmd->stream, samples, sizeof(samples));
+}
+
+static void
+ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
+                 unsigned instances, unsigned first, int base_vertex, unsigned base_instance)
+{
+   if (!count || !instances)
+      return;
+   struct ir_shader *stages[IR_NUM_STAGES] = {0};
+   static const mesa_shader_stage mesa_stages[IR_NUM_STAGES] = {
+      MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE,
+      MESA_SHADER_GEOMETRY, MESA_SHADER_TESS_CTRL, MESA_SHADER_TESS_EVAL,
+   };
+   for (unsigned i = 0; i < IR_NUM_STAGES; i++)
+      if (i != IR_STAGE_COMPUTE && cmd->shaders[mesa_stages[i]])
+         stages[i] = container_of(cmd->shaders[mesa_stages[i]], struct ivk_shader, vk)->core;
+   struct ir_program *program = ir_program_create(stages);
+   if (!program) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   enum mesa_prim mode = ivk_topology(cmd->vk.dynamic_graphics_state.ia.primitive_topology);
+   unsigned primitives = u_decomposed_prims_for_vertices(mode, count);
+   if (!primitives) {
+      ir_program_release(program);
+      return;
+   }
+   struct ir_cmd draw = {.type = IR_CMD_DRAW, .d = {
+      .program = program, .instances = instances, .input_vertices = count, .exact = true,
+      .inherit_rendering = !cmd->rendering_active,
+      .input_primitives = primitives,
+      .arguments = {.type = IR_DRAW_DIRECT, .indexed = indexed, .count = count,
+                    .instance_count = instances, .first = first, .first_instance = base_instance,
+                    .base_vertex = base_vertex},
+   }};
+   draw.d.vertex_state = ivk_draw_vertex_state(cmd, indexed, count, first, base_vertex, base_instance);
+   ivk_draw_raster_state(cmd, &draw.d);
+   draw.d.state.vertex_count = count;
+   draw.d.state.triangle_count = primitives;
+   draw.d.state.primitive_kind = mode == MESA_PRIM_POINTS ? IR_PRIMITIVE_POINT :
+                                mode < MESA_PRIM_TRIANGLES ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
+   bool implicit = mode == MESA_PRIM_POINTS || mode == MESA_PRIM_LINES || mode == MESA_PRIM_TRIANGLES;
+   if (!implicit && !program->gs && !program->tes) {
+      draw.d.indices = ir_command_stream_alloc(cmd->stream, NULL, primitives * 3 * sizeof(uint32_t));
+      uint32_t *indices = ir_command_stream_map(cmd->stream, draw.d.indices);
+      for (unsigned p = 0; p < primitives; p++)
+         for (unsigned v = 0; v < 3; v++)
+            indices[p * 3 + v] = poly_vertex_id_for_topology(mode, draw.d.state.flatshade_first, p,
+               mode == MESA_PRIM_LINE_STRIP ? MIN2(v, 1) : v, primitives);
+   }
+   struct ir_descriptor_root root = cmd->descriptors[0].root;
+   ir_offset root_offset = ir_command_stream_alloc(cmd->stream, &root, sizeof(root));
+   struct ir_ubo_table ubos = {0};
+   ubos.sizes[0] = sizeof(root);
+   ir_offset uniform_offset = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
+   ir_command_stream_relocate(cmd->stream, uniform_offset, root_offset);
+   for (unsigned i = 0; i < IR_NUM_STAGES; i++)
+      if (stages[i])
+         draw.d.ubos[i] = uniform_offset;
+   if (!ir_command_stream_record(cmd->stream, &draw))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   ir_program_release(program);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount,
+            uint32_t firstVertex, uint32_t firstInstance)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   ivk_record_draw(cmd, false, vertexCount, instanceCount, firstVertex, 0, firstInstance);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount,
+                   uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   ivk_record_draw(cmd, true, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+}

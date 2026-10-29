@@ -115,6 +115,15 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .subPixelPrecisionBits = 8,
       .subTexelPrecisionBits = 8,
       .mipmapPrecisionBits = 8,
+      .maxVertexInputAttributes = 32,
+      .maxVertexInputBindings = 32,
+      .maxVertexInputAttributeOffset = 2047,
+      .maxVertexInputBindingStride = 2048,
+      .maxVertexOutputComponents = 128,
+      .maxFragmentInputComponents = 128,
+      .maxFragmentOutputAttachments = 8,
+      .maxFragmentDualSrcAttachments = 1,
+      .maxFragmentCombinedOutputResources = 128,
       .maxDrawIndexedIndexValue = UINT32_MAX,
       .maxDrawIndirectCount = 1,
       .minTexelOffset = -8, .maxTexelOffset = 7,
@@ -177,6 +186,7 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
    memcpy(p->deviceUUID, pdev->info.uuid, VK_UUID_SIZE);
    memcpy(p->driverUUID, instance->driver_uuid, VK_UUID_SIZE);
    memcpy(p->pipelineCacheUUID, instance->driver_uuid, VK_UUID_SIZE);
+   memcpy(p->shaderBinaryUUID, instance->driver_uuid, VK_UUID_SIZE);
 }
 
 VkResult
@@ -220,6 +230,19 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.synchronization2 = true;
       pdev->vk.supported_extensions.EXT_host_query_reset = true;
       pdev->vk.supported_features.hostQueryReset = true;
+      pdev->vk.supported_extensions.EXT_index_type_uint8 = true;
+      pdev->vk.supported_extensions.KHR_index_type_uint8 = true;
+      pdev->vk.supported_features.indexTypeUint8 = true;
+      pdev->vk.supported_extensions.KHR_dynamic_rendering = true;
+      pdev->vk.supported_features.dynamicRendering = true;
+      pdev->vk.supported_extensions.EXT_shader_object = true;
+      pdev->vk.supported_features.shaderObject = true;
+      pdev->vk.supported_extensions.EXT_extended_dynamic_state = true;
+      pdev->vk.supported_features.extendedDynamicState = true;
+      pdev->vk.supported_extensions.EXT_extended_dynamic_state2 = true;
+      pdev->vk.supported_features.extendedDynamicState2 = true;
+      pdev->vk.supported_extensions.EXT_vertex_input_dynamic_state = true;
+      pdev->vk.supported_features.vertexInputDynamicState = true;
       pdev->vk.supported_extensions.EXT_mutable_descriptor_type = true;
       pdev->vk.supported_features.mutableDescriptorType = true;
       pdev->vk.supported_extensions.EXT_descriptor_indexing = true;
@@ -447,7 +470,7 @@ ivk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
    if (!ivk_format_features(pInfo->format) ||
        ((pInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
         !(ivk_format_features(pInfo->format) & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) ||
-       (pInfo->usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) ||
+       (pInfo->usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) ||
        pInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
        (pInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;

@@ -18,6 +18,12 @@ ivk_format_to_ir(VkFormat format)
    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return IR_FORMAT_RGB10A2;
    case VK_FORMAT_A2B10G10R10_UINT_PACK32: return IR_FORMAT_RGB10A2UI;
    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return IR_FORMAT_R11G11B10F;
+   case VK_FORMAT_D16_UNORM: return IR_TEXTURE_Z16;
+   case VK_FORMAT_X8_D24_UNORM_PACK32:
+   case VK_FORMAT_D24_UNORM_S8_UINT: return IR_TEXTURE_Z24;
+   case VK_FORMAT_D32_SFLOAT:
+   case VK_FORMAT_D32_SFLOAT_S8_UINT: return IR_TEXTURE_Z32F;
+   case VK_FORMAT_S8_UINT: return IR_TEXTURE_STENCIL;
    default: break;
    }
    const struct util_format_description *desc = vk_format_description(format);
@@ -56,10 +62,16 @@ ivk_format_features(VkFormat format)
 {
    if (ivk_format_to_ir(format) == UINT32_MAX)
       return 0;
-   /* Attachment support waits for graphics; native blits share these codecs. */
+   /* Attachment and transfer paths share the same storage codecs. */
    unsigned ir_format = ivk_format_to_ir(format);
+   if (vk_format_is_depth_or_stencil(format))
+      return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+             VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT |
+             (vk_format_has_depth(format) ? VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
    bool filterable = !IR_TEXTURE_IS_INTEGER(ir_format);
    return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+          VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+          (filterable ? VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT : 0) |
           VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
           ((ir_format & IR_TEXTURE_BUFFER) || ir_format <= IR_TEXTURE_BGRX8 ||
            ir_format >= IR_FORMAT_R11G11B10F ?
@@ -101,7 +113,7 @@ ivk_CreateImage(VkDevice _device, const VkImageCreateInfo *pInfo,
    if (!ivk_image_layout(image) ||
        ((image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
         !(ivk_format_features(image->vk.format) & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) ||
-       (image->vk.usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))) {
+       (image->vk.usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))) {
       vk_image_destroy(&device->vk, pAllocator, &image->vk);
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
@@ -142,10 +154,15 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    struct ivk_image *image = container_of(view->vk.image, struct ivk_image, vk);
    uint32_t format = ivk_format_to_ir(view->vk.view_format);
-   if (format == UINT32_MAX || view->vk.aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
+   if (format == UINT32_MAX ||
        vk_format_get_blocksize(view->vk.view_format) != vk_format_get_blocksize(image->vk.format)) {
       vk_image_view_destroy(&device->vk, pAllocator, &view->vk);
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
+   if (view->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT) {
+      unsigned offset = view->vk.view_format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 :
+                        view->vk.view_format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 4 : 0;
+      format = IR_TEXTURE_STENCIL | offset;
    }
    unsigned dimension = view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D ||
                         view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? 1 :

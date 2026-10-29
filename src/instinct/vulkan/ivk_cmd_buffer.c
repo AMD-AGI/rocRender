@@ -16,6 +16,9 @@ ivk_cmd_buffer_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
       vk_free(&pool->alloc, cmd);
       return result;
    }
+   vk_dynamic_graphics_state_init(&cmd->vk.dynamic_graphics_state);
+   cmd->vk.dynamic_graphics_state.vi = &cmd->vertex_input;
+   cmd->vk.dynamic_graphics_state.ms.sample_locations = &cmd->sample_locations;
    cmd->stream = ir_command_stream_create();
    if (!cmd->stream) {
       vk_command_buffer_finish(&cmd->vk);
@@ -66,6 +69,10 @@ ivk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd, VkCommandBufferResetFlags
    memset(cmd->shaders, 0, sizeof(cmd->shaders));
    memset(cmd->descriptors, 0, sizeof(cmd->descriptors));
    cmd->compute_root = cmd->compute_ubos = cmd->compute_resources = 0;
+   memset(cmd->vertex_buffers, 0, sizeof(cmd->vertex_buffers));
+   cmd->index_address = cmd->index_size = 0;
+   cmd->rendering_active = false;
+   vk_dynamic_graphics_state_clear(&cmd->vk.dynamic_graphics_state);
    vk_command_buffer_reset(vk_cmd);
 }
 
@@ -113,7 +120,10 @@ ivk_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCoun
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    for (unsigned i = 0; i < commandBufferCount; i++) {
       VK_FROM_HANDLE(ivk_cmd_buffer, secondary, pCommandBuffers[i]);
-      if (!ir_command_stream_execute(cmd->stream, secondary->stream)) {
+      bool success = cmd->rendering_active ?
+         ir_command_stream_execute_rendering(cmd->stream, secondary->stream, &cmd->rendering) :
+         ir_command_stream_execute(cmd->stream, secondary->stream);
+      if (!success) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;
       }
@@ -123,30 +133,34 @@ ivk_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCoun
 }
 
 VKAPI_ATTR void VKAPI_CALL
-ivk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount,
-             uint32_t firstVertex, uint32_t firstInstance)
+ivk_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
+                    VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
 }
 
 VKAPI_ATTR void VKAPI_CALL
-ivk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount,
-                    uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance)
+ivk_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
+                           VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
 }
 
 VKAPI_ATTR void VKAPI_CALL
-ivk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pInfo)
+ivk_CmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+                         VkBuffer countBuffer, VkDeviceSize countBufferOffset,
+                         uint32_t maxDrawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
 }
 
 VKAPI_ATTR void VKAPI_CALL
-ivk_CmdEndRendering(VkCommandBuffer commandBuffer)
+ivk_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+                                VkBuffer countBuffer, VkDeviceSize countBufferOffset,
+                                uint32_t maxDrawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);

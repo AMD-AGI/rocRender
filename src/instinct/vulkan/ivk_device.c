@@ -8,18 +8,6 @@
 #include "vk_common_entrypoints.h"
 #include "vulkan/wsi/wsi_common_entrypoints.h"
 
-VKAPI_ATTR VkResult VKAPI_CALL
-ivk_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
-                            uint32_t createInfoCount, const VkGraphicsPipelineCreateInfo *pCreateInfos,
-                            const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
-{
-   /* V2 is compute-only. Reject graphics before common graphics-state/shader
-    * callbacks are reached; never expose a half-constructed graphics pipeline.
-    */
-   memset(pPipelines, 0, createInfoCount * sizeof(*pPipelines));
-   return VK_ERROR_FEATURE_NOT_PRESENT;
-}
-
 static VkResult
 ivk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
