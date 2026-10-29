@@ -51,6 +51,7 @@ enum ir_command_type {
    IR_CMD_COPY,
    IR_CMD_FILL,
    IR_CMD_RESOLVE,
+   IR_CMD_BLIT,
    IR_CMD_QUERY,
    IR_CMD_TIMESTAMP,
    IR_CMD_WRITE_VALUE,
@@ -261,6 +262,14 @@ enum ir_resolve_mode {
    IR_RESOLVE_MAX,
 };
 
+struct ir_cmd_blit {
+   struct ir_image_view src, dst;
+   int32_t src_offset[2][3], dst_offset[2][3];
+   uint32_t src_layer, dst_layer, layer_count;
+   uint8_t src_swizzle[4], dst_swizzle[4];
+   bool linear, src_srgb, dst_srgb, src_3d, dst_3d;
+};
+
 struct ir_cmd_resolve {
    struct ir_image_copy region;
    uint32_t aspects;
@@ -341,6 +350,7 @@ struct ir_cmd {
       struct ir_copy copy;
       struct ir_fill fill;
       struct ir_cmd_resolve resolve;
+      struct ir_cmd_blit blit;
       struct ir_query_command query;
       struct ir_cmd_value value;
       struct ir_cmd_conditional conditional;

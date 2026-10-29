@@ -40,6 +40,7 @@ struct ir_hip_device_info {
 };
 bool ir_hip_enumerate_devices(uint32_t *count);
 bool ir_hip_get_device_info(int ordinal, struct ir_hip_device_info *info);
+bool ir_hip_get_memory_info(int ordinal, uint64_t *free_bytes, uint64_t *total_bytes);
 
 /* Explicit device owner with one ordered stream. Shares HIP's primary context
  * and on-disk compiler cache with other owners, but not GL's recorder registry
@@ -125,7 +126,8 @@ bool ir_hip_prepare_transfers(struct ir_hip *hip);
 bool ir_hip_copy_buffer(struct ir_hip *hip, uint64_t dst, uint64_t src, uint64_t bytes);
 bool ir_hip_fill_buffer(struct ir_hip *hip, uint64_t dst, uint32_t value, uint64_t bytes);
 bool ir_hip_wait_value(struct ir_hip *hip, uint64_t address, uint64_t value, uint32_t bits);
-
+struct ir_cmd_blit;
+bool ir_hip_blit_image(struct ir_hip *hip, const struct ir_cmd_blit *blit);
 bool ir_hip_timestamp_write(struct ir_hip *hip, uint64_t address);
 bool ir_hip_query_copy(struct ir_hip *hip, uint64_t src, uint64_t dst, uint32_t count,
                         uint32_t stride, uint32_t flags);

@@ -8,6 +8,8 @@ foreach source : [
   ['ir_raster.hip', 'ir_raster_source.h', 'ir_raster_source'],
   ['ir_clear.hip', 'ir_clear_source.h', 'ir_hip_clear_source'],
   ['ir_transfer.hip', 'ir_transfer_source.h', 'ir_hip_transfer_source'],
+  ['ir_blit.h', 'ir_blit_header.h', 'ir_blit_header'],
+  ['ir_blit.hip', 'ir_blit_source.h', 'ir_blit_source'],
   ['ir_texture.h', 'ir_texture_header.h', 'ir_texture_header'],
   ['ir_texture.hip', 'ir_texture_source.h', 'ir_texture_source'],
   ['ir_vertex.h', 'ir_vertex_header.h', 'ir_vertex_header'],

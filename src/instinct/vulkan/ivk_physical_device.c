@@ -6,11 +6,31 @@
 #include "util/os_misc.h"
 #include "util/u_math.h"
 #include "vulkan/wsi/wsi_common_entrypoints.h"
+
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 ivk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *name)
 {
    VK_FROM_HANDLE(ivk_physical_device, pdev, physicalDevice);
    return vk_instance_get_proc_addr_unchecked(pdev->vk.instance, name);
+}
+
+static uint64_t
+ivk_host_heap_size(void)
+{
+   uint64_t size = 0, limit = UINT64_MAX;
+   os_get_total_physical_memory(&size);
+   FILE *file = fopen("/sys/fs/cgroup/memory.max", "r");
+   if (!file)
+      file = fopen("/sys/fs/cgroup/memory/memory.limit_in_bytes", "r");
+   if (file) {
+      unsigned long long value;
+      if (fscanf(file, "%llu", &value) == 1)
+         limit = value;
+      fclose(file);
+   }
+   uint64_t available = size;
+   os_get_available_system_memory(&available);
+   return os_gpu_heap_size_calculate(MIN3(size, limit, available), 0.75f, NULL);
 }
 
 static void
@@ -74,6 +94,8 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .mipmapPrecisionBits = 8,
       .maxDrawIndexedIndexValue = UINT32_MAX,
       .maxDrawIndirectCount = 1,
+      .minTexelOffset = -8, .maxTexelOffset = 7,
+      .discreteQueuePriorities = 1,
       .maxSamplerLodBias = 16,
       .maxSamplerAnisotropy = 1,
       .maxViewports = 1,
@@ -161,17 +183,22 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
          return result;
       }
       pdev->info = info;
+      pdev->vk.supported_extensions.EXT_memory_budget = true;
       pdev->vk.supported_extensions.KHR_swapchain = true;
       pdev->vk.supported_extensions.KHR_driver_properties = true;
       pdev->vk.supported_extensions.KHR_timeline_semaphore = true;
       pdev->vk.supported_features.timelineSemaphore = true;
-      pdev->vk.supported_extensions.KHR_push_descriptor = true;
-      pdev->vk.supported_extensions.EXT_inline_uniform_block = true;
-      pdev->vk.supported_features.inlineUniformBlock = true;
+      pdev->vk.supported_extensions.KHR_synchronization2 = true;
+      pdev->vk.supported_features.synchronization2 = true;
+      pdev->vk.supported_extensions.EXT_host_query_reset = true;
+      pdev->vk.supported_features.hostQueryReset = true;
       pdev->vk.supported_extensions.KHR_uniform_buffer_standard_layout = true;
       pdev->vk.supported_features.uniformBufferStandardLayout = true;
       pdev->vk.supported_extensions.EXT_scalar_block_layout = true;
       pdev->vk.supported_features.scalarBlockLayout = true;
+      pdev->vk.supported_extensions.KHR_push_descriptor = true;
+      pdev->vk.supported_extensions.EXT_inline_uniform_block = true;
+      pdev->vk.supported_features.inlineUniformBlock = true;
       pdev->vk.supported_extensions.KHR_shader_subgroup_extended_types = true;
       pdev->vk.supported_features.shaderSubgroupExtendedTypes = true;
       pdev->vk.supported_features.subgroupBroadcastDynamicId = true;
@@ -180,10 +207,6 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.computeFullSubgroups = true;
       pdev->vk.supported_extensions.KHR_maintenance4 = true;
       pdev->vk.supported_features.maintenance4 = true;
-      pdev->vk.supported_extensions.KHR_synchronization2 = true;
-      pdev->vk.supported_features.synchronization2 = true;
-      pdev->vk.supported_extensions.EXT_host_query_reset = true;
-      pdev->vk.supported_features.hostQueryReset = true;
       pdev->vk.supported_extensions.KHR_storage_buffer_storage_class = true;
       pdev->vk.supported_extensions.KHR_16bit_storage = true;
       pdev->vk.supported_extensions.KHR_8bit_storage = true;
@@ -259,14 +282,30 @@ ivk_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
                                       VkPhysicalDeviceMemoryProperties2 *pProperties)
 {
    VK_FROM_HANDLE(ivk_physical_device, pdev, physicalDevice);
+   uint64_t host_size = ivk_host_heap_size();
    pProperties->memoryProperties = (VkPhysicalDeviceMemoryProperties){
-      .memoryHeapCount = 1,
+      .memoryHeapCount = 2,
       .memoryHeaps[0] = {.size = pdev->info.memory_size, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT},
+      .memoryHeaps[1] = {.size = host_size},
       .memoryTypeCount = 2,
       .memoryTypes[0] = {.propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, .heapIndex = 0},
       .memoryTypes[1] = {.propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, .heapIndex = 0},
+                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, .heapIndex = 1},
    };
+   VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget =
+      vk_find_struct(pProperties->pNext, PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT);
+   if (budget) {
+      memset(budget->heapBudget, 0, sizeof(budget->heapBudget));
+      memset(budget->heapUsage, 0, sizeof(budget->heapUsage));
+      uint64_t available = pdev->info.memory_size, total = pdev->info.memory_size;
+      ir_hip_get_memory_info(pdev->info.ordinal, &available, &total);
+      budget->heapBudget[0] = MIN2(total, pdev->info.memory_size);
+      budget->heapUsage[0] = total - MIN2(total, available);
+      available = host_size;
+      os_get_available_system_memory(&available);
+      budget->heapBudget[1] = host_size;
+      budget->heapUsage[1] = host_size - MIN2(host_size, available);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL

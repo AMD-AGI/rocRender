@@ -56,15 +56,18 @@ ivk_format_features(VkFormat format)
 {
    if (ivk_format_to_ir(format) == UINT32_MAX)
       return 0;
-   /* No attachment or blit feature until V3; linear image memory/copies exist.
-    * Storage/sampling become enabled with the descriptor lowering path.
-    */
+   /* Attachment support waits for graphics; native blits share these codecs. */
    unsigned ir_format = ivk_format_to_ir(format);
    bool filterable = !IR_TEXTURE_IS_INTEGER(ir_format);
    return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
           VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+          ((ir_format & IR_TEXTURE_BUFFER) || ir_format <= IR_TEXTURE_BGRX8 ||
+           ir_format >= IR_FORMAT_R11G11B10F ?
+           VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT : 0) |
           (filterable ? VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0) |
-          (vk_format_is_srgb(format) ? 0 : VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT);
+          (vk_format_is_srgb(format) ? 0 : VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT) |
+          (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT ?
+           VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT : 0);
 }
 
 static bool

@@ -1,12 +1,18 @@
 /* SPDX-License-Identifier: MIT */
 #include "ivk_memory.h"
 #include "ivk_entrypoints.h"
+#include "util/os_misc.h"
 
 VKAPI_ATTR VkResult VKAPI_CALL
 ivk_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pInfo,
                    const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMemory)
 {
    VK_FROM_HANDLE(ivk_device, device, _device);
+   *pMemory = VK_NULL_HANDLE;
+   uint64_t available = 0;
+   if (pInfo->memoryTypeIndex == 1 && os_get_available_system_memory(&available) &&
+       pInfo->allocationSize > available / 2)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
    if (pInfo->allocationSize > device->vk.physical->properties.maxMemoryAllocationSize)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    struct ivk_device_memory *memory = vk_device_memory_create(&device->vk, pInfo,

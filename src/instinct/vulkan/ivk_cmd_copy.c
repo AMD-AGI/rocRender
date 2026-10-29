@@ -110,12 +110,55 @@ ivk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image, VkImageLay
    }
 }
 
+static struct ir_image_view
+ivk_transfer_view(const struct ivk_image *image, unsigned level)
+{
+   VkExtent3D extent = vk_image_mip_level_extent(&image->vk, level);
+   const struct ivk_image_level *l = &image->levels[level];
+   return (struct ir_image_view){
+      .address = image->address + l->offset, .row_stride = l->row_stride, .layer_stride = l->layer_stride,
+      .width = extent.width, .height = extent.height, .layers = MAX2(extent.depth, image->vk.array_layers),
+      .samples = image->vk.samples, .format = ivk_format_to_ir(image->vk.format),
+      .element_bytes = vk_format_get_blocksize(image->vk.format),
+   };
+}
+
 VKAPI_ATTR void VKAPI_CALL
 ivk_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pInfo)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
-   /* Blits require format conversion/filtering and are enabled with V3 meta. */
-   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   VK_FROM_HANDLE(ivk_image, src, pInfo->srcImage);
+   VK_FROM_HANDLE(ivk_image, dst, pInfo->dstImage);
+   for (unsigned i = 0; i < pInfo->regionCount; i++) {
+      const VkImageBlit2 *r = &pInfo->pRegions[i];
+      struct ir_cmd blit = {.type = IR_CMD_BLIT, .blit = {
+         .src = ivk_transfer_view(src, r->srcSubresource.mipLevel),
+         .dst = ivk_transfer_view(dst, r->dstSubresource.mipLevel),
+         .src_layer = r->srcSubresource.baseArrayLayer, .dst_layer = r->dstSubresource.baseArrayLayer,
+         .layer_count = vk_image_subresource_layer_count(&src->vk, &r->srcSubresource),
+         .linear = pInfo->filter == VK_FILTER_LINEAR,
+         .src_srgb = vk_format_is_srgb(src->vk.format), .dst_srgb = vk_format_is_srgb(dst->vk.format),
+         .src_3d = src->vk.image_type == VK_IMAGE_TYPE_3D, .dst_3d = dst->vk.image_type == VK_IMAGE_TYPE_3D,
+      }};
+      const struct util_format_description *src_format = vk_format_description(src->vk.format);
+      const struct util_format_description *dst_format = vk_format_description(dst->vk.format);
+      for (unsigned c = 0; c < 4; c++) {
+         blit.blit.src_swizzle[c] = src_format->swizzle[c];
+         blit.blit.dst_swizzle[c] = c;
+         for (unsigned channel = 0; channel < 4; channel++)
+            if (dst_format->swizzle[channel] == c)
+               blit.blit.dst_swizzle[c] = channel;
+      }
+      /* Packed codecs already expose logical RGBA channels. */
+      if (!(blit.blit.src.format & IR_TEXTURE_BUFFER))
+         for (unsigned c = 0; c < 4; c++) blit.blit.src_swizzle[c] = c;
+      if (!(blit.blit.dst.format & IR_TEXTURE_BUFFER))
+         for (unsigned c = 0; c < 4; c++) blit.blit.dst_swizzle[c] = c;
+      memcpy(blit.blit.src_offset, r->srcOffsets, sizeof(blit.blit.src_offset));
+      memcpy(blit.blit.dst_offset, r->dstOffsets, sizeof(blit.blit.dst_offset));
+      if (!ir_command_stream_record(cmd->stream, &blit))
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL

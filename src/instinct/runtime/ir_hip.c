@@ -8,6 +8,16 @@
 #include "ir_hip.h"
 #include "ir_clear_source.h"
 #include "ir_transfer_source.h"
+#include "ir_texture.h"
+#include "ir_blit.h"
+#include "ir_blit_header.h"
+#include "ir_blit_source.h"
+#include "ir_state_header.h"
+#include "ir_raster_header.h"
+#include "ir_format_source.h"
+#include "ir_texture_header.h"
+#include "ir_texture_source.h"
+#include "ir_exec.h"
 #include "util/disk_cache.h"
 #include "util/macros.h"
 #include "util/os_file.h"
@@ -100,6 +110,7 @@ struct ir_hip {
    int (*primary_release)(int);
    void *clear_batch, *stencil_blit, *timestamp;
    void *transfer_module, *copy_buffer, *fill_buffer, *wait_value, *query_timestamp, *query_copy;
+   void *blit_module, *blit_kernel;
    int timestamp_fd;
    uint32_t timestamp_gpu;
    uint64_t timestamp_frequency;
@@ -311,6 +322,11 @@ ir_hip_release(struct ir_hip *hip)
       if (!ir_hip_ok(hip, hip->module_unload(hip->transfer_module), "hipModuleUnload(transfer)"))
          goto quarantine;
       hip->transfer_module = NULL;
+   }
+   if (hip->blit_module && hip->module_unload) {
+      if (!ir_hip_ok(hip, hip->module_unload(hip->blit_module), "hipModuleUnload(blit)"))
+         goto quarantine;
+      hip->blit_module = NULL;
    }
    if (hip->module && hip->module_unload) {
       if (!ir_hip_ok(hip, hip->module_unload(hip->module), "hipModuleUnload"))
@@ -773,6 +789,30 @@ ir_hip_get_device_info(int ordinal, struct ir_hip_device_info *info)
    info->pci_device_id = device_id;
    dlclose(runtime);
    return success && info->subgroup_size == 64;
+}
+
+bool
+ir_hip_get_memory_info(int ordinal, uint64_t *free_bytes, uint64_t *total_bytes)
+{
+   void *runtime = ir_hip_open_runtime();
+   if (!runtime)
+      return false;
+   int (*get_context)(void **) = dlsym(runtime, "hipCtxGetCurrent");
+   int (*set_context)(void *) = dlsym(runtime, "hipCtxSetCurrent");
+   int (*set_device)(int) = dlsym(runtime, "hipSetDevice");
+   int (*get_memory)(size_t *, size_t *) = dlsym(runtime, "hipMemGetInfo");
+   void *previous = NULL;
+   size_t available = 0, total = 0;
+   bool saved = get_context && set_context && set_device && get_memory && !get_context(&previous);
+   bool success = saved && !set_device(ordinal) && !get_memory(&available, &total);
+   if (saved)
+      success = !set_context(previous) && success;
+   dlclose(runtime);
+   if (success) {
+      *free_bytes = available;
+      *total_bytes = total;
+   }
+   return success;
 }
 
 static struct ir_hip *
@@ -1480,6 +1520,72 @@ ir_hip_query_copy(struct ir_hip *hip, uint64_t src, uint64_t dst, uint32_t count
    void *args[] = {&src, &dst, &count, &stride, &flags};
    return ir_hip_ok(hip, hip->launch(hip->query_copy, MIN2(DIV_ROUND_UP(count, 256), 65535), 1, 1,
                                     256, 1, 1, 0, hip->stream, args, NULL), "hipModuleLaunchKernel(query_copy)");
+}
+
+static struct ir_texture
+ir_blit_texture(const struct ir_image_view *view, bool srgb, bool is_3d)
+{
+   return (struct ir_texture){
+      .levels[0] = {.address = view->address, .width = view->width, .height = view->height,
+                    .depth = view->layers, .stride = view->row_stride, .layer_stride = view->layer_stride},
+      .layers = view->layers, .dimension = is_3d ? 3 : 2,
+      .sample_count = view->samples, .format = view->format,
+      .bytes = view->element_bytes, .srgb = srgb, .swizzle = {0, 1, 2, 3},
+   };
+}
+
+bool
+ir_hip_blit_image(struct ir_hip *hip, const struct ir_cmd_blit *blit)
+{
+   if (!ir_hip_select_device(hip))
+      return false;
+   if (!hip->blit_module) {
+      const char *parts[] = {ir_state_header, ir_raster_header, ir_texture_header,
+                             ir_format_source, ir_texture_source, ir_blit_header, ir_blit_source};
+      size_t size = 1;
+      for (unsigned i = 0; i < ARRAY_SIZE(parts); i++)
+         size += strlen(parts[i]);
+      char *source = calloc(size, 1);
+      if (!source)
+         return false;
+      for (unsigned i = 0; i < ARRAY_SIZE(parts); i++)
+         strcat(source, parts[i]);
+      char *error = NULL;
+      struct ir_hip_module *module = ir_hip_compile(hip, source, &error);
+      free(source);
+      if (!module) {
+         fprintf(stderr, "instinct: blit compilation failed: %s\n", error ? error : "out of memory");
+         free(error);
+         return false;
+      }
+      if (!ir_hip_ok(hip, hip->module_function(&hip->blit_kernel, module->module, "ir_blit_image"), "hipModuleGetFunction(blit)")) {
+         ir_hip_module_destroy_complete(module);
+         return false;
+      }
+      hip->blit_module = module->module;
+      free(module);
+      atomic_fetch_sub(&hip->refs, 1);
+   }
+   struct ir_blit_params params = {
+      .src = ir_blit_texture(&blit->src, blit->src_srgb, blit->src_3d),
+      .dst = ir_blit_texture(&blit->dst, false, blit->dst_3d),
+      .src_layer = blit->src_layer, .dst_layer = blit->dst_layer,
+      .layer_count = blit->layer_count, .linear = blit->linear, .dst_srgb = blit->dst_srgb,
+   };
+   for (unsigned c = 0; c < 4; c++)
+      params.src.swizzle[c] = blit->src_swizzle[c];
+   memcpy(params.dst_swizzle, blit->dst_swizzle, sizeof(params.dst_swizzle));
+   memcpy(params.src_offset, blit->src_offset, sizeof(params.src_offset));
+   memcpy(params.dst_offset, blit->dst_offset, sizeof(params.dst_offset));
+   uint64_t pixels = blit->layer_count;
+   for (unsigned c = 0; c < 3; c++)
+      pixels *= abs(blit->dst_offset[1][c] - blit->dst_offset[0][c]);
+   if (!pixels)
+      return true;
+   void *args[] = {&params};
+   unsigned blocks = MIN2(DIV_ROUND_UP(pixels, 256), 65535);
+   return ir_hip_ok(hip, hip->launch(hip->blit_kernel, blocks, 1, 1, 256, 1, 1, 0,
+                                    hip->stream, args, NULL), "hipModuleLaunchKernel(blit)");
 }
 
 bool
