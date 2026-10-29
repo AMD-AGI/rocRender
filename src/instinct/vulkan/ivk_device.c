@@ -6,6 +6,7 @@
 #include "ivk_shader.h"
 #include "vk_pipeline_cache.h"
 #include "vk_common_entrypoints.h"
+#include "vulkan/wsi/wsi_common_entrypoints.h"
 
 VKAPI_ATTR VkResult VKAPI_CALL
 ivk_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
@@ -71,6 +72,7 @@ ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCre
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    struct vk_device_dispatch_table dispatch;
    vk_device_dispatch_table_from_entrypoints(&dispatch, &ivk_device_entrypoints, true);
+   vk_device_dispatch_table_from_entrypoints(&dispatch, &wsi_device_entrypoints, false);
    vk_device_dispatch_table_from_entrypoints(&dispatch, &vk_common_device_entrypoints, false);
    VkResult result = vk_device_init(&device->vk, &pdev->vk, &dispatch, pCreateInfo, pAllocator);
    if (result != VK_SUCCESS)

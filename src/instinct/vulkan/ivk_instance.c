@@ -3,6 +3,7 @@
 #include "ivk_entrypoints.h"
 #include "util/build_id.h"
 #include "util/mesa-blake3.h"
+#include "vulkan/wsi/wsi_common_entrypoints.h"
 
 static const struct vk_instance_extension_table ivk_instance_extensions = {
    .KHR_device_group_creation = true,
@@ -12,6 +13,9 @@ static const struct vk_instance_extension_table ivk_instance_extensions = {
    .KHR_get_physical_device_properties2 = true,
    .EXT_debug_report = true,
    .EXT_debug_utils = true,
+   .KHR_surface = true,
+   .KHR_get_surface_capabilities2 = true,
+   .EXT_headless_surface = true,
 };
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -47,6 +51,7 @@ ivk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    struct vk_instance_dispatch_table dispatch;
    vk_instance_dispatch_table_from_entrypoints(&dispatch,
                                                &ivk_instance_entrypoints, true);
+   vk_instance_dispatch_table_from_entrypoints(&dispatch, &wsi_instance_entrypoints, false);
    VkResult result = vk_instance_init(&instance->vk, &ivk_instance_extensions,
                                       &dispatch, pCreateInfo, pAllocator);
    if (result != VK_SUCCESS) {

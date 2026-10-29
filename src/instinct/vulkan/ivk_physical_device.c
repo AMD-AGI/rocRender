@@ -5,6 +5,14 @@
 #include "vk_util.h"
 #include "util/os_misc.h"
 #include "util/u_math.h"
+#include "vulkan/wsi/wsi_common_entrypoints.h"
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ivk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *name)
+{
+   VK_FROM_HANDLE(ivk_physical_device, pdev, physicalDevice);
+   return vk_instance_get_proc_addr_unchecked(pdev->vk.instance, name);
+}
+
 static void
 ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instance)
 {
@@ -144,6 +152,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       struct vk_physical_device_dispatch_table dispatch;
       vk_physical_device_dispatch_table_from_entrypoints(&dispatch,
                                                          &ivk_physical_device_entrypoints, true);
+      vk_physical_device_dispatch_table_from_entrypoints(&dispatch, &wsi_physical_device_entrypoints, false);
       VkResult result = vk_physical_device_init(&pdev->vk, &instance->vk,
                                                NULL, NULL, NULL, &dispatch);
       if (result != VK_SUCCESS) {
@@ -151,6 +160,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
          return result;
       }
       pdev->info = info;
+      pdev->vk.supported_extensions.KHR_swapchain = true;
       pdev->vk.supported_extensions.KHR_driver_properties = true;
       pdev->vk.supported_extensions.KHR_timeline_semaphore = true;
       pdev->vk.supported_features.timelineSemaphore = true;
@@ -201,6 +211,17 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->sync_types[0] = &ivk_sync_type;
       pdev->sync_types[1] = &pdev->timeline_type.sync;
       pdev->vk.supported_sync_types = pdev->sync_types;
+      result = wsi_device_init(&pdev->wsi, ivk_physical_device_to_handle(pdev), ivk_wsi_proc_addr,
+                               &instance->vk.alloc, -1, NULL,
+                               &(struct wsi_device_options){.sw_device = true});
+      if (result != VK_SUCCESS) {
+         vk_physical_device_finish(&pdev->vk);
+         vk_free(&instance->vk.alloc, pdev);
+         return result;
+      }
+      /* Headless linear images need no external-memory export or blit queue. */
+      pdev->wsi.wants_linear = true;
+      pdev->vk.wsi_device = &pdev->wsi;
       list_addtail(&pdev->vk.link, &instance->vk.physical_devices.list);
    }
    return VK_SUCCESS;
@@ -210,6 +231,8 @@ void
 ivk_physical_device_destroy(struct vk_physical_device *vk_pdev)
 {
    struct ivk_physical_device *pdev = container_of(vk_pdev, struct ivk_physical_device, vk);
+   pdev->vk.wsi_device = NULL;
+   wsi_device_finish(&pdev->wsi, &pdev->vk.instance->alloc);
    vk_physical_device_finish(&pdev->vk);
    vk_free(&vk_pdev->instance->alloc, pdev);
 }
@@ -268,6 +291,37 @@ ivk_GetPhysicalDeviceSparseImageFormatProperties2(VkPhysicalDevice physicalDevic
 {
    /* Sparse residency is unsupported for every format and tiling. */
    *pCount = 0;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ivk_GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physicalDevice,
+                                            const VkPhysicalDeviceSurfaceInfo2KHR *pInfo,
+                                            VkSurfaceCapabilities2KHR *pCaps)
+{
+   VkResult result = wsi_GetPhysicalDeviceSurfaceCapabilities2KHR(physicalDevice, pInfo, pCaps);
+   if (result == VK_SUCCESS) {
+      VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                               VK_IMAGE_USAGE_SAMPLED_BIT;
+      /* Every advertised surface format must support the reported usage. */
+      pCaps->surfaceCapabilities.supportedUsageFlags &= usage;
+      VkImageUsageFlags2CreateInfoKHR *usage2 = vk_find_struct(pCaps->pNext, IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR);
+      if (usage2)
+         usage2->usage &= usage;
+   }
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ivk_GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface,
+                                           VkSurfaceCapabilitiesKHR *pCaps)
+{
+   VkPhysicalDeviceSurfaceInfo2KHR info = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, .surface = surface,
+   };
+   VkSurfaceCapabilities2KHR caps = {.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR};
+   VkResult result = ivk_GetPhysicalDeviceSurfaceCapabilities2KHR(physicalDevice, &info, &caps);
+   *pCaps = caps.surfaceCapabilities;
+   return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

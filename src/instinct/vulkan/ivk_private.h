@@ -9,6 +9,7 @@
 #include "vk_physical_device.h"
 #include "vk_queue.h"
 #include "vk_sync_timeline.h"
+#include "vulkan/wsi/wsi_common.h"
 
 #define IVK_API_VERSION VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION)
 #define IVK_MAX_SETS 8
@@ -23,6 +24,7 @@ struct ivk_instance {
 struct ivk_physical_device {
    struct vk_physical_device vk;
    struct ir_hip_device_info info;
+   struct wsi_device wsi;
    struct vk_sync_timeline_type timeline_type;
    const struct vk_sync_type *sync_types[3];
 };
