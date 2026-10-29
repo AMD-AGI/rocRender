@@ -18,8 +18,10 @@ static const nir_shader_compiler_options ivk_nir_options = {
    .lower_isign = true,
    .lower_bitfield_extract = true,
    .lower_bitfield_insert = true,
+   .lower_flrp16 = true,
    .lower_flrp32 = true,
    .lower_flrp64 = true,
+   .lower_fquantize2f16 = true,
    .lower_fmod = true,
    .lower_ffract = true,
    .lower_scmp = true,
@@ -147,6 +149,13 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
          continue;
       }
       ivk_nir_lower_descriptors(nir, &infos[i]);
+      /* Materialize system-value derefs before subgroup lowering, so builtin
+       * mask variables take the same path as SPIR-V subgroup instructions. */
+      nir_lower_system_values(nir);
+      nir_lower_flrp(nir, 16, true);
+      /* The core's native half conversion is RTE. Reuse Mesa's bit-exact RTZ
+       * lowering instead of silently rounding an explicitly truncated cast. */
+      nir_lower_fp16_casts(nir, nir_lower_fp16_rtz);
       const nir_lower_subgroups_options subgroups = {
          .subgroup_size = 64, .ballot_bit_size = 32, .ballot_components = 4,
          .lower_to_scalar = true, .lower_subgroup_masks = true,
