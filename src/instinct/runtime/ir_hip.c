@@ -83,6 +83,7 @@ struct ir_hip {
    bool registered, quarantined;
    simple_mtx_t submit_mutex;
    struct ir_exec_context *contexts;
+   void *frontend_contexts;
    atomic_bool reset;
    atomic_uint_fast64_t timestamp_last;
    struct disk_cache *cache;
@@ -164,6 +165,7 @@ struct ir_hip_memory {
 };
 
 struct ir_hip_event {
+   atomic_uint refs;
    struct ir_hip *hip;
    void *event;
 };
@@ -259,6 +261,11 @@ struct ir_exec_context **
 ir_hip_context_list(struct ir_hip *hip)
 {
    return &hip->contexts;
+}
+
+void *ir_hip_frontend_context_list(struct ir_hip *hip)
+{
+   return &hip->frontend_contexts;
 }
 
 /* Drop one reference; last-reference teardown remains under the registry lock
@@ -1543,6 +1550,7 @@ ir_hip_event_record_flags(struct ir_hip *hip, unsigned flags)
       return NULL;
    }
 
+   atomic_init(&event->refs, 1);
    event->hip = hip;
    atomic_fetch_add(&hip->refs, 1);
    return event;
@@ -1634,9 +1642,20 @@ ir_hip_event_wait(struct ir_hip_event *event, uint64_t timeout_ns)
 }
 
 void
+ir_hip_event_reference(struct ir_hip_event *event)
+{
+   if (event) atomic_fetch_add(&event->refs, 1);
+}
+bool
+ir_hip_event_queue_wait(struct ir_hip *hip, struct ir_hip_event *event)
+{
+   if (!event || event->hip != hip || !ir_hip_select_device(hip)) return false;
+   return ir_hip_ok(hip, hip->stream_wait_event(hip->stream, event->event, 0), "hipStreamWaitEvent");
+}
+void
 ir_hip_event_destroy(struct ir_hip_event *event)
 {
-   if (!event)
+   if (!event || atomic_fetch_sub(&event->refs, 1) != 1)
       return;
 
    if (ir_hip_select_device(event->hip))

@@ -8,7 +8,7 @@
  */
 
 #include "ir_public.h"
-#include "ir_exec_private.h"
+#include "ir_exec.h"
 #include "instinct_interop.h"
 #include "frontend/winsys_handle.h"
 #include "ir_hip.h"
@@ -166,6 +166,13 @@ static_assert((unsigned)IR_SWIZZLE_X == (unsigned)PIPE_SWIZZLE_X, "state ABI");
 static_assert((unsigned)IR_SWIZZLE_Y == (unsigned)PIPE_SWIZZLE_Y, "state ABI");
 static_assert((unsigned)IR_SWIZZLE_Z == (unsigned)PIPE_SWIZZLE_Z, "state ABI");
 
+/* Indexed by sample_count - 1 + sample; 4x/8x match llvmpipe exactly. */
+#define IR_GL_SAMPLE_POSITIONS { { .5f, .5f }, \
+   { .25f, .25f }, { .75f, .75f }, \
+   { .375f, .125f }, { .875f, .375f }, { .125f, .625f }, { .625f, .875f }, \
+   { .5625f, .3125f }, { .4375f, .6875f }, { .8125f, .5625f }, { .3125f, .1875f }, \
+   { .1875f, .8125f }, { .0625f, .4375f }, { .6875f, .9375f }, { .9375f, .0625f } }
+
 #define IR_MAX_SLOTS IR_RASTER_SLOTS
 
 
@@ -174,7 +181,7 @@ struct ir_screen {
    struct sw_winsys *winsys;
    struct ir_hip *hip;
    simple_mtx_t *submit_mutex;
-   struct ir_exec_device exec;
+   struct ir_exec_device *exec;
 };
 struct ir_memory_object {
    struct pipe_memory_object base;
@@ -266,7 +273,9 @@ struct ir_context {
    bool render_cond_condition;
    enum pipe_render_cond_flag render_cond_mode;
 
-   struct ir_exec_context exec;
+   struct ir_exec_context *exec;
+   unsigned recording_slot;
+   struct ir_context *next;
    struct util_dynarray frame_refs[3];
    struct ir_staging staging[3];
    struct ir_staging *extra_staging;
@@ -281,13 +290,10 @@ struct ir_transfer {
 
 struct pipe_fence_handle {
    struct pipe_reference reference;
-   struct ir_fence *core;
+   struct ir_hip_event *event;
 };
 
 /* Offsets remain valid when the recording arena grows. */
-
-
-
 
 static inline struct ir_screen *
 ir_screen(struct pipe_screen *pscreen)
@@ -305,10 +311,9 @@ ir_context(struct pipe_context *pipe)
  * is protected by that owner's submission mutex, not by a screen lifetime.
  * Gallium callers keep each screen alive until its contexts are destroyed.
  */
-static inline struct ir_context *
-ir_frontend_context(struct ir_exec_context *ctx)
+static struct ir_context **ir_context_list(struct ir_screen *screen)
 {
-   return container_of(ctx, struct ir_context, exec);
+   return ir_hip_frontend_context_list(screen->hip);
 }
 
 static inline struct ir_resource *
@@ -849,7 +854,7 @@ ir_pipe_fence_reference(struct pipe_screen *pscreen,
 
    if (pipe_reference(old ? &old->reference : NULL,
                       fence ? &fence->reference : NULL)) {
-      ir_fence_reference(&old->core, NULL);
+      ir_hip_event_destroy(old->event);
       FREE(old);
    }
    *ptr = fence;
@@ -867,11 +872,11 @@ ir_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
 {
    if (ir_hip_device_reset(ir_screen(pscreen)->hip))
       return false;
-   if (fence && !ir_hip_event_wait(fence->core->event, timeout))
+   if (fence && !ir_hip_event_wait(fence->event, timeout))
       return false;
    struct ir_screen *screen = ir_screen(pscreen);
    simple_mtx_lock(screen->submit_mutex);
-   ir_exec_check_completed(&screen->exec);
+   ir_exec_device_check_completed(screen->exec);
    simple_mtx_unlock(screen->submit_mutex);
    return true;
 }
@@ -888,7 +893,7 @@ ir_flush_frontbuffer(struct pipe_screen *pscreen, struct pipe_context *pipe,
    simple_mtx_lock(screen->submit_mutex);
    if (!ir_hip_synchronize(screen->hip) && !ir_hip_device_reset(screen->hip))
       ir_reject("frontbuffer completion");
-   ir_exec_check_completed(&screen->exec);
+   ir_exec_device_check_completed(screen->exec);
    /* HIP remains the renderer. Mesa's software winsys owns the presentation
     * staging and window-system upload; preserve its layout and damage boxes.
     */
@@ -922,7 +927,7 @@ static void
 ir_screen_destroy(struct pipe_screen *pscreen)
 {
    u_transfer_helper_destroy(pscreen->transfer_helper);
-   ir_exec_device_finish(&ir_screen(pscreen)->exec);
+   ir_exec_device_destroy(ir_screen(pscreen)->exec);
    ir_hip_destroy(ir_screen(pscreen)->hip);
    FREE(pscreen);
 }
@@ -930,10 +935,6 @@ ir_screen_destroy(struct pipe_screen *pscreen)
 /*
  * Flush and clears
  */
-
-
-
-
 
 static struct ir_resource_use
 ir_resource_use(struct pipe_resource *resource)
@@ -951,55 +952,53 @@ ir_resource_use(struct pipe_resource *resource)
 }
 
 static void
-ir_frame_reference(struct ir_context *ctx, struct ir_frame *frame, struct pipe_resource *resource)
+ir_frame_reference(struct ir_context *ctx, struct ir_command_stream *frame, struct pipe_resource *resource)
 {
    if (!resource)
       return;
-   struct pipe_resource **ref = util_dynarray_grow(&ctx->frame_refs[frame - ctx->exec.frames], struct pipe_resource *, 1);
+   struct pipe_resource **ref = util_dynarray_grow(&ctx->frame_refs[ctx->recording_slot], struct pipe_resource *, 1);
    if (!ref)
       ir_reject("frame resource allocation");
    *ref = NULL;
    pipe_resource_reference(ref, resource);
-   util_dynarray_append(&frame->resources, ir_resource_use(resource));
+   struct ir_resource_use use = ir_resource_use(resource);
+   ir_command_stream_reference(frame, &use);
 }
 
 static void
-ir_frontend_frame_recycle(struct ir_context *ctx, struct ir_frame *frame)
+ir_frontend_frame_recycle(struct ir_context *ctx, unsigned slot)
 {
-   ir_frame_recycle(&ir_screen(ctx->base.screen)->exec, frame);
-   struct util_dynarray *refs = &ctx->frame_refs[frame - ctx->exec.frames];
+   ir_exec_context_recycle(ctx->exec, slot);
+   struct util_dynarray *refs = &ctx->frame_refs[slot];
    util_dynarray_foreach(refs, struct pipe_resource *, res)
       pipe_resource_reference(res, NULL);
    util_dynarray_clear(refs);
 }
 
-static struct ir_frame *
+static struct ir_command_stream *
 ir_frontend_recording_frame(struct ir_context *ctx)
 {
-   struct ir_frame *frame = &ctx->exec.frames[ctx->exec.current_frame];
-   if (frame->fence)
-      ir_frontend_frame_recycle(ctx, frame);
-   return ir_recording_frame(&ctx->exec);
+   struct ir_command_stream *stream = ir_exec_context_recording(ctx->exec, &ctx->recording_slot);
+   if (ir_exec_context_inflight(ctx->exec, ctx->recording_slot)) {
+      ir_frontend_frame_recycle(ctx, ctx->recording_slot);
+      stream = ir_exec_context_recording(ctx->exec, &ctx->recording_slot);
+   }
+   return stream;
 }
 
 static void
 ir_submit_adapter(struct ir_context *ctx, struct pipe_fence_handle **fence, bool batch)
 {
-   ctx->exec.robust = ctx->robust;
-   ctx->exec.active_occlusion = ctx->active_occlusion;
-   ctx->exec.active_primitive_queries = ctx->active_primitive_queries;
-   struct ir_fence *core = NULL;
-   if (batch)
-      ir_exec_submit_batch(&ctx->exec, fence ? &core : NULL);
-   else
-      ir_exec_submit(&ctx->exec, fence ? &core : NULL);
+   ir_exec_context_queries(ctx->exec, ctx->active_occlusion, ctx->active_primitive_queries);
+   struct ir_hip_event *event = NULL;
+   ir_exec_context_submit(ctx->exec, batch, fence ? &event : NULL);
    if (fence) {
-      struct pipe_fence_handle *f = core ? CALLOC_STRUCT(pipe_fence_handle) : NULL;
-      if (core && !f)
+      struct pipe_fence_handle *f = event ? CALLOC_STRUCT(pipe_fence_handle) : NULL;
+      if (event && !f)
          ir_reject("fence allocation");
       if (f) {
          pipe_reference_init(&f->reference, 1);
-         f->core = core;
+         f->event = event;
       }
       ir_pipe_fence_reference(ctx->base.screen, fence, f);
       ir_pipe_fence_reference(ctx->base.screen, &f, NULL);
@@ -1019,10 +1018,8 @@ static void ir_prewarm(struct ir_context *ctx, bool compute)
    struct ir_shader *shaders[] = {compute ? ctx->cs : ctx->vs,
                                   compute ? NULL : ctx->fs,
                                   compute ? NULL : ctx->gs};
-   ir_exec_prewarm(&ir_screen(ctx->base.screen)->exec, shaders);
+   ir_shader_prewarm(ir_screen(ctx->base.screen)->exec, shaders);
 }
-
-
 
 static void
 ir_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
@@ -1039,12 +1036,11 @@ static void
 ir_submit_users_except(struct ir_screen *screen, struct pipe_resource *a,
                        struct pipe_resource *b, struct ir_context *exclude)
 {
-   for (struct ir_exec_context *exec = *ir_hip_context_list(screen->hip); exec; exec = exec->next) {
-      struct ir_context *ctx = ir_frontend_context(exec);
-      struct ir_frame *frame = &ctx->exec.frames[ctx->exec.current_frame];
-      if (ctx == exclude || frame->fence)
+   for (struct ir_context *ctx = *ir_context_list(screen); ctx; ctx = ctx->next) {
+      ctx->recording_slot = ir_exec_context_recording_slot(ctx->exec);
+      if (ctx == exclude || ir_exec_context_inflight(ctx->exec, ctx->recording_slot))
          continue;
-      util_dynarray_foreach(&ctx->frame_refs[ctx->exec.current_frame], struct pipe_resource *, res) {
+      util_dynarray_foreach(&ctx->frame_refs[ctx->recording_slot], struct pipe_resource *, res) {
          if (ir_resource_alias(*res, a) || ir_resource_alias(*res, b)) {
             ir_submit(ctx, NULL);
             break;
@@ -1155,8 +1151,8 @@ ir_record_clear(struct pipe_context *pipe, struct pipe_resource *pres,
       simple_mtx_unlock(screen->submit_mutex);
       return;
    }
-   struct ir_frame *frame = ir_frontend_recording_frame(ir_context(pipe));
-   int64_t record_start = frame->profile.enabled ? os_time_get_nano() : 0;
+   struct ir_command_stream *frame = ir_frontend_recording_frame(ir_context(pipe));
+   int64_t record_start = ir_command_stream_record_begin(frame);
    struct ir_resource *res = ir_resource(pres);
    unsigned bytes = ir_bytes_per_element(pres);
    struct ir_hip_clear_cmd clear = {
@@ -1172,16 +1168,9 @@ ir_record_clear(struct pipe_context *pipe, struct pipe_resource *pres,
       memcpy(clear.mask, mask, bytes);
    else
       memset(clear.mask, 0xff, bytes);
-   struct ir_hip_clear_cmd *cmd =
-      util_dynarray_grow(&frame->clears, struct ir_hip_clear_cmd, 1);
-   if (!cmd)
-      ir_reject("clear record allocation");
-   *cmd = clear;
+   ir_command_stream_clear(frame, &clear);
    ir_frame_reference(ir_context(pipe), frame, pres);
-   if (frame->profile.enabled) {
-      frame->profile.clears++;
-      frame->profile.record_ns += os_time_get_nano() - record_start;
-   }
+   ir_command_stream_record_end(frame, record_start);
    simple_mtx_unlock(screen->submit_mutex);
 }
 
@@ -1448,7 +1437,7 @@ ir_transfer_map_coherent(struct pipe_context *pipe, struct pipe_resource *pres,
       ready = !ir_hip_device_reset(screen->hip) &&
               ir_hip_synchronize(screen->hip);
       if (ready)
-         ir_exec_check_completed(&screen->exec);
+         ir_exec_device_check_completed(screen->exec);
    }
    ready = ready && !ir_hip_device_reset(screen->hip);
    simple_mtx_unlock(screen->submit_mutex);
@@ -1555,7 +1544,7 @@ ir_transfer_map(struct pipe_context *pipe, struct pipe_resource *pres,
       read_done = NULL;
    }
    simple_mtx_lock(screen->submit_mutex);
-   ir_exec_check_completed(&screen->exec);
+   ir_exec_device_check_completed(screen->exec);
    simple_mtx_unlock(screen->submit_mutex);
 
    if (ir_context_device_lost(ir_context(pipe))) goto device_lost;
@@ -2019,14 +2008,14 @@ ir_so_target_offset(struct pipe_stream_output_target *base)
          if (ir_hip_device_reset(screen->hip)) goto device_lost_locked;
          ir_reject("stream output offset readback");
       }
-   ir_exec_check_completed(&screen->exec);
+   ir_exec_device_check_completed(screen->exec);
 device_lost_locked:
    simple_mtx_unlock(screen->submit_mutex);
    return offset;
 }
 
 static unsigned
-ir_record_stream_output(struct ir_context *ctx, struct ir_frame *frame,
+ir_record_stream_output(struct ir_context *ctx, struct ir_command_stream *frame,
                          const struct pipe_draw_info *info)
 {
    const struct ir_shader *shader = ctx->gs ? ctx->gs : ctx->tes ? ctx->tes : ctx->vs;
@@ -2075,7 +2064,7 @@ ir_record_stream_output(struct ir_context *ctx, struct ir_frame *frame,
          .offset = out->offset * 4, .stream = out->stream,
       };
    }
-   return ir_frame_alloc(frame, &state, sizeof(state));
+   return ir_command_stream_alloc(frame, &state, sizeof(state));
 }
 
 struct ir_query {
@@ -2290,7 +2279,7 @@ ir_get_query_result(struct pipe_context *pipe, struct pipe_query *query,
       return false;
    struct ir_screen *screen = ir_screen(pipe->screen);
    simple_mtx_lock(screen->submit_mutex);
-   ir_exec_check_completed(&screen->exec);
+   ir_exec_device_check_completed(screen->exec);
    simple_mtx_unlock(screen->submit_mutex);
    if (ir_context_device_lost(ir_context(pipe)))
       return false;
@@ -2373,19 +2362,16 @@ ir_get_query_result_resource(struct pipe_context *pipe, struct pipe_query *query
       simple_mtx_unlock(screen->submit_mutex);
       return;
    }
-   struct ir_frame *frame = ir_frontend_recording_frame(ir_context(pipe));
-   struct ir_hip_clear_cmd *cmd =
-      util_dynarray_grow(&frame->clears, struct ir_hip_clear_cmd, 1);
-   if (!cmd)
-      ir_reject("query result record allocation");
-   *cmd = (struct ir_hip_clear_cmd) {
+   struct ir_command_stream *frame = ir_frontend_recording_frame(ir_context(pipe));
+   struct ir_hip_clear_cmd clear = (struct ir_hip_clear_cmd) {
       .dst = (uint8_t *)ir_resource(resource)->device + (uint64_t)offset,
       .row_stride = bytes, .layer_stride = bytes,
       .width = 1, .height = 1, .depth = 1,
       .element_bytes = bytes, .sample_count = 1,
    };
-   memcpy(cmd->value, &packed, bytes);
-   memset(cmd->mask, 0xff, bytes);
+   memcpy(clear.value, &packed, bytes);
+   memset(clear.mask, 0xff, bytes);
+   ir_command_stream_clear(frame, &clear);
    ir_frame_reference(ctx, frame, resource);
    simple_mtx_unlock(screen->submit_mutex);
 }
@@ -2611,7 +2597,7 @@ static void
 ir_get_sample_position(struct pipe_context *pipe, unsigned sample_count,
                        unsigned sample_index, float *out_value)
 {
-   static const float positions[][2] = IR_SAMPLE_POSITIONS;
+   static const float positions[][2] = IR_GL_SAMPLE_POSITIONS;
    unsigned index = sample_count - 1 + sample_index;
    if ((sample_count == 1 || sample_count == 2 || sample_count == 4 || sample_count == 8) &&
        sample_index < sample_count) {
@@ -2732,9 +2718,17 @@ ir_set_vertex_buffers(struct pipe_context *pipe, unsigned count,
 /*
  * Shaders
  */
-
-
-
+static void
+ir_frontend_shader_compile(struct ir_shader *shader, const char *name,
+                           const char *label, const char *reject)
+{
+   char *error = NULL;
+   if (!ir_shader_compile(shader, &error)) {
+      fprintf(stderr, "instinct %s: %s\n", label, error ? error : "out of memory");
+      free(error);
+      ir_reject(reject);
+   }
+}
 
 static void *
 ir_create_shader_state(struct pipe_context *pipe,
@@ -2745,22 +2739,15 @@ ir_create_shader_state(struct pipe_context *pipe,
    if (templ->type != PIPE_SHADER_IR_NIR && templ->type != PIPE_SHADER_IR_TGSI)
       ir_reject("shader IR");
 
-   shader = CALLOC_STRUCT(ir_shader);
+   struct nir_shader *nir = templ->type == PIPE_SHADER_IR_NIR ? templ->ir.nir :
+      tgsi_to_nir(templ->tokens, pipe->screen, false);
+   if (!nir)
+      return NULL;
+   const struct pipe_caps image_caps = {0};
+   gl_nir_lower_images(nir, &image_caps, false);
+   shader = ir_shader_create(ir_screen(pipe->screen)->exec, nir);
    if (!shader)
       return NULL;
-
-   /* util_blitter supplies TGSI; both paths use the same owned NIR compiler. */
-   shader->nir = templ->type == PIPE_SHADER_IR_NIR ? templ->ir.nir :
-      tgsi_to_nir(templ->tokens, pipe->screen, false);
-   if (!shader->nir) {
-      FREE(shader);
-      return NULL;
-   }
-   const struct pipe_caps image_caps = {0};
-   gl_nir_lower_images(shader->nir, &image_caps, false);
-   atomic_init(&shader->refs, 1);
-   atomic_init(&shader->emitted, false);
-   util_queue_fence_init(&shader->emit_fence);
    shader->stream_output.num_outputs = templ->stream_output.num_outputs;
    for (unsigned i = 0; i < 4; i++)
       shader->stream_output.stride[i] = templ->stream_output.stride[i];
@@ -2812,18 +2799,6 @@ ir_create_shader_state(struct pipe_context *pipe,
       }
    }
 
-   struct ir_screen *screen = ir_screen(pipe->screen);
-   unsigned pending = atomic_load(&screen->exec.shader_jobs);
-   while (pending < IR_COMPILE_JOBS && util_queue_is_initialized(&screen->exec.shader_queue)) {
-      if (atomic_compare_exchange_weak(&screen->exec.shader_jobs, &pending, pending + 1)) {
-         shader->emit_screen = &screen->exec;
-         shader->emit_queued = true;
-         atomic_fetch_add(&shader->refs, 1);
-         util_queue_add_job(&screen->exec.shader_queue, shader, &shader->emit_fence,
-                            ir_shader_emit_execute, ir_shader_emit_cleanup, 0);
-         break;
-      }
-   }
    return shader;
 }
 
@@ -2963,11 +2938,11 @@ ir_set_shader_images(struct pipe_context *pipe, mesa_shader_stage stage,
 }
 
 static unsigned
-ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsigned stage,
+ir_record_shader_resources(struct ir_context *ctx, struct ir_command_stream *frame, unsigned stage,
                            const struct ir_shader *shader, unsigned *needs_quads);
 
 static unsigned
-ir_record_uniforms(struct ir_context *ctx, struct ir_frame *frame, unsigned stage)
+ir_record_uniforms(struct ir_context *ctx, struct ir_command_stream *frame, unsigned stage)
 {
    STATIC_ASSERT(offsetof(struct ir_ubo_table, sizes) ==
                  IR_MAX_CONST_BUFFERS * sizeof(void *));
@@ -2980,14 +2955,14 @@ ir_record_uniforms(struct ir_context *ctx, struct ir_frame *frame, unsigned stag
          table.buffers[i] = (uint8_t *)ir_resource(cb->buffer)->device + cb->buffer_offset;
          table.sizes[i] = MIN2(cb->buffer_size, cb->buffer->width0 - cb->buffer_offset);
       } else if (cb->user_buffer && cb->buffer_size) {
-         offsets[i] = ir_frame_alloc(frame, cb->user_buffer, cb->buffer_size);
+         offsets[i] = ir_command_stream_alloc(frame, cb->user_buffer, cb->buffer_size);
          table.sizes[i] = cb->buffer_size;
       }
    }
-   unsigned offset = ir_frame_alloc(frame, &table, sizeof(table));
+   unsigned offset = ir_command_stream_alloc(frame, &table, sizeof(table));
    for (unsigned i = 0; i < IR_MAX_CONST_BUFFERS; i++) {
       if (offsets[i])
-         ir_frame_relocate(frame, offset + i * sizeof(void *), offsets[i]);
+         ir_command_stream_relocate(frame, offset + i * sizeof(void *), offsets[i]);
    }
    return offset;
 }
@@ -3014,7 +2989,7 @@ ir_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    }
    if (threads > 1024)
       ir_reject("compute block size");
-   ir_shader_emit(ctx->cs, "ir_cs", "CS", "compute shader compilation");
+   ir_frontend_shader_compile(ctx->cs, "ir_cs", "CS", "compute shader compilation");
    ir_prewarm(ctx, true);
    if (ctx->cs->resources.shared_size > 32768)
       ir_reject("compute shared memory limit");
@@ -3038,14 +3013,18 @@ ir_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       simple_mtx_unlock(screen->submit_mutex);
       return;
    }
-   struct ir_frame *frame = ir_frontend_recording_frame(ctx);
-   ir_finish_clears(frame);
-   struct ir_compute cs = {.shader = ctx->cs};
+   struct ir_command_stream *frame = ir_frontend_recording_frame(ctx);
+   ir_command_stream_finish_clears(frame);
+   struct ir_cmd_dispatch cs = {.shader = ctx->cs};
    cs.ubos = ir_record_uniforms(ctx, frame, IR_STAGE_COMPUTE);
    unsigned needs_quads = 0;
    cs.resources = ir_record_shader_resources(ctx, frame, IR_STAGE_COMPUTE, ctx->cs, &needs_quads);
-   struct ir_shader_resources *resources =
-      (void *)((uint8_t *)frame->upload.data + cs.resources);
+   struct ir_descriptor_table descriptor = {
+      .arena_offset = cs.resources, .size = sizeof(struct ir_shader_resources),
+      .immutable_at_submit = true,
+   };
+   cs.descriptor_table = descriptor;
+   struct ir_shader_resources *resources = ir_command_stream_map(frame, cs.resources);
    memcpy(resources->grid_base, info->grid_base, sizeof(resources->grid_base));
    if (info->indirect) {
       struct ir_resource *res = ir_resource(info->indirect);
@@ -3057,6 +3036,10 @@ ir_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       };
       ir_frame_reference(ctx, frame, info->indirect);
    }
+   memcpy(cs.arguments.block, info->block, sizeof(cs.arguments.block));
+   memcpy(cs.arguments.grid, info->grid, sizeof(cs.arguments.grid));
+   memcpy(cs.arguments.base, info->grid_base, sizeof(cs.arguments.base));
+   if (info->indirect) cs.arguments.indirect_address = resources->indirect_grid.address;
    memcpy(cs.block, info->block, sizeof(cs.block));
    if (info->indirect) {
       /* Bounded physical launch; GPU scheduler covers every logical group. */
@@ -3065,13 +3048,11 @@ ir_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    } else {
       memcpy(cs.grid, info->grid, sizeof(cs.grid));
    }
-   struct ir_command *cmd = util_dynarray_grow(&frame->commands, struct ir_command, 1);
+   struct ir_cmd *cmd = ir_command_stream_append(frame, IR_CMD_DISPATCH);
    if (!cmd)
       ir_reject("compute command allocation");
-   *cmd = (struct ir_command){.compute = true, .cs = cs};
+   cmd->cs = cs;
    cs.shader->refs++;
-   if (frame->profile.enabled)
-      frame->profile.dispatches++;
    simple_mtx_unlock(screen->submit_mutex);
 }
 
@@ -3091,33 +3072,21 @@ ir_get_program(struct ir_context *ctx)
          return program;
    }
 
-   ir_shader_emit(ctx->vs, "ir_vs", "VS", "vertex shader compilation");
-   ir_shader_emit(ctx->fs, "ir_fs", "FS", "fragment shader compilation");
+   ir_frontend_shader_compile(ctx->vs, "ir_vs", "VS", "vertex shader compilation");
+   ir_frontend_shader_compile(ctx->fs, "ir_fs", "FS", "fragment shader compilation");
    if (ctx->gs)
-      ir_shader_emit(ctx->gs, "ir_gs", "GS", "geometry shader compilation");
+      ir_frontend_shader_compile(ctx->gs, "ir_gs", "GS", "geometry shader compilation");
    if (ctx->tcs)
-      ir_shader_emit(ctx->tcs, "ir_tcs", "TCS", "tess control compilation");
+      ir_frontend_shader_compile(ctx->tcs, "ir_tcs", "TCS", "tess control compilation");
    if (ctx->tes)
-      ir_shader_emit(ctx->tes, "ir_tes", "TES", "tess eval compilation");
-   program = CALLOC_STRUCT(ir_program);
+      ir_frontend_shader_compile(ctx->tes, "ir_tes", "TES", "tess eval compilation");
+   struct ir_shader *shaders[IR_NUM_STAGES] = {
+      ctx->vs, ctx->fs, NULL, ctx->gs, ctx->tcs, ctx->tes,
+   };
+   program = ir_program_create(shaders);
    if (!program)
       ir_reject("program allocation");
-
    ir_prewarm(ctx, false);
-   program->refs = 1;
-   ctx->vs->refs++;
-   ctx->fs->refs++;
-   program->vs = ctx->vs;
-   program->fs = ctx->fs;
-   program->gs = ctx->gs;
-   program->tcs = ctx->tcs;
-   program->tes = ctx->tes;
-   if (ctx->tcs)
-      ctx->tcs->refs++;
-   if (ctx->tes)
-      ctx->tes->refs++;
-   if (ctx->gs)
-      ctx->gs->refs++;
    program->next = ctx->programs;
    ctx->programs = program;
    return program;
@@ -3342,6 +3311,8 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
 
    state->view_index = ctx->view_index;
    state->sample_count = util_framebuffer_get_num_samples(&ctx->fb);
+   static const float sample_locations[15][2] = IR_GL_SAMPLE_POSITIONS;
+   memcpy(state->sample_locations, sample_locations, sizeof(sample_locations));
    state->sample_mask = ctx->sample_mask;
    state->multisample = rast->multisample;
    state->per_sample = ctx->min_samples > 1 || rast->force_persample_interp ||
@@ -3625,7 +3596,7 @@ ir_texture_wrap(unsigned wrap)
 }
 
 static void
-ir_record_image(struct ir_context *ctx, struct ir_frame *frame, const struct pipe_image_view *view,
+ir_record_image(struct ir_context *ctx, struct ir_command_stream *frame, const struct pipe_image_view *view,
                 unsigned max_buffer_elements,
                 struct ir_texture *image)
 {
@@ -3678,7 +3649,7 @@ ir_record_image(struct ir_context *ctx, struct ir_frame *frame, const struct pip
 }
 
 static unsigned
-ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsigned stage,
+ir_record_shader_resources(struct ir_context *ctx, struct ir_command_stream *frame, unsigned stage,
                             const struct ir_shader *shader, unsigned *needs_quads)
 {
    struct ir_shader_resources resources = {0};
@@ -3966,28 +3937,11 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_frame *frame, unsig
    if (resources.needs_texture_gradients & shader->resources.divergent_implicit_samplers)
       ir_reject("implicit texture derivatives in control flow");
    *needs_quads |= resources.needs_texture_gradients;
-   /* Upload each generic program once per frame and the table only when it
-    * changes; the device pointer is patched in by relocation at submit. */
-   unsigned code = 0;
-   if (shader->generic) {
-      if (frame->last_generic[stage] != shader->generic) {
-         frame->last_generic[stage] = shader->generic;
-         frame->last_generic_code[stage] = ir_frame_alloc(frame, shader->generic,
-            sizeof(*shader->generic) + shader->generic->instructions * sizeof(shader->generic->code[0]));
-      }
-      code = frame->last_generic_code[stage];
-      resources.generic_shader = code;
-   }
-   unsigned last = frame->last_resources[stage];
-   unsigned offset = ir_frame_alloc_shared(frame, &frame->last_resources[stage], &resources,
-                                           sizeof(resources));
-   if (shader->generic && offset != last)
-      ir_frame_relocate(frame, offset + offsetof(struct ir_shader_resources, generic_shader), code);
-   return offset;
+   return ir_command_stream_resources(frame, stage, &resources, shader->generic);
 }
 
 static unsigned
-ir_record_vertex_state(struct ir_context *ctx, struct ir_frame *frame,
+ir_record_vertex_state(struct ir_context *ctx, struct ir_command_stream *frame,
                        const struct pipe_draw_info *info,
                        const struct pipe_draw_start_count_bias *range)
 {
@@ -4015,7 +3969,7 @@ ir_record_vertex_state(struct ir_context *ctx, struct ir_frame *frame,
          size_t bytes = (size_t)range->count * info->index_size;
          const uint8_t *src = (const uint8_t *)info->index.user +
                              (size_t)range->start * info->index_size;
-         user_offset = ir_frame_alloc(frame, src, bytes);
+         user_offset = ir_command_stream_alloc(frame, src, bytes);
          state.index_bytes = bytes;
          state.start = 0;
       } else {
@@ -4071,9 +4025,9 @@ ir_record_vertex_state(struct ir_context *ctx, struct ir_frame *frame,
                            desc->swizzle[c];
       }
    }
-   unsigned offset = ir_frame_alloc(frame, &state, sizeof(state));
+   unsigned offset = ir_command_stream_alloc(frame, &state, sizeof(state));
    if (user_offset)
-      ir_frame_relocate(frame, offset + offsetof(struct ir_vertex_state, indices), user_offset);
+      ir_command_stream_relocate(frame, offset + offsetof(struct ir_vertex_state, indices), user_offset);
    return offset;
 }
 
@@ -4086,17 +4040,23 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
 {
    if (ir_context_device_lost(ctx))
       return;
-   struct ir_frame *frame = ir_frontend_recording_frame(ctx);
-   int64_t record_start = frame->profile.enabled ? os_time_get_nano() : 0;
-   ir_finish_clears(frame);
-   struct ir_command *cmd =
-      util_dynarray_grow(&frame->commands, struct ir_command, 1);
+   struct ir_command_stream *frame = ir_frontend_recording_frame(ctx);
+   int64_t record_start = ir_command_stream_record_begin(frame);
+   ir_command_stream_finish_clears(frame);
+   struct ir_cmd *cmd = ir_command_stream_append(frame, IR_CMD_DRAW);
    if (!cmd)
       ir_reject("draw record allocation");
-   *cmd = (struct ir_command){.draw = true};
-   struct ir_draw *d = &cmd->d;
+
+   struct ir_cmd_draw *d = &cmd->d;
    d->program = program;
    program->refs++;
+   d->arguments = (struct ir_draw_arguments){
+      .type = indirect ? (indirect->indirect_draw_count ? IR_DRAW_INDIRECT_COUNT : IR_DRAW_INDIRECT) : IR_DRAW_DIRECT,
+      .indexed = info->index_size != 0,
+      .count = range->count, .instance_count = info->instance_count,
+      .first = range->start, .first_instance = info->start_instance,
+      .base_vertex = range->index_bias,
+   };
    d->instances = info->instance_count;
    d->restart = !indirect && info->primitive_restart && info->index_size;
    d->input_vertices = range->count;
@@ -4104,7 +4064,7 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
    memcpy(d->tess_outer, ctx->tess_outer, sizeof(d->tess_outer));
    memcpy(d->tess_inner, ctx->tess_inner, sizeof(d->tess_inner));
    d->input_primitives = num_triangles;
-   d->read_start = util_dynarray_num_elements(&frame->resources, struct ir_resource_use);
+   d->read_start = ir_command_stream_resource_count(frame);
    /* GS and indirect assembly use Poly on the device with the actual segment
     * count. Only direct, non-tessellated raster draws need dense index uploads.
     */
@@ -4113,8 +4073,8 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
    bool implicit = info->mode == MESA_PRIM_POINTS || info->mode == MESA_PRIM_LINES ||
                    info->mode == MESA_PRIM_TRIANGLES;
    if (!ctx->gs && !ctx->tes && !indirect && !implicit) {
-      d->indices = ir_frame_alloc(frame, NULL, (size_t)num_triangles * 3 * sizeof(uint32_t));
-      uint32_t *indices = (uint32_t *)((uint8_t *)frame->upload.data + d->indices);
+      d->indices = ir_command_stream_alloc(frame, NULL, (size_t)num_triangles * 3 * sizeof(uint32_t));
+      uint32_t *indices = ir_command_stream_map(frame, d->indices);
       unsigned char *masks = NULL;
       if ((info->mode == MESA_PRIM_QUADS || info->mode == MESA_PRIM_QUAD_STRIP || info->mode == MESA_PRIM_POLYGON) &&
           (ctx->rasterizer.fill_front != PIPE_POLYGON_MODE_FILL || ctx->rasterizer.fill_back != PIPE_POLYGON_MODE_FILL)) {
@@ -4125,7 +4085,7 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
       ir_build_triangles(info->mode, range->count, num_triangles,
                          ctx->rasterizer.flatshade_first, indices, masks);
       if (masks) {
-         d->edge_masks = ir_frame_alloc(frame, masks, num_triangles);
+         d->edge_masks = ir_command_stream_alloc(frame, masks, num_triangles);
          free(masks);
       }
    }
@@ -4137,6 +4097,10 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
          .offset = indirect->offset, .stride = indirect->stride,
          .draw_count = indirect->draw_count,
       };
+      d->arguments.argument_address = args.address + indirect->offset;
+      d->arguments.argument_size = res->size - indirect->offset;
+      d->arguments.stride = indirect->stride;
+      d->arguments.max_draw_count = indirect->draw_count;
       ir_frame_reference(ctx, frame, indirect->buffer);
       if (indirect->indirect_draw_count) {
          res = ir_resource(indirect->indirect_draw_count);
@@ -4144,9 +4108,10 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
              res->size - indirect->indirect_draw_count_offset < 4)
             ir_reject("indirect count range");
          args.count_address = (uintptr_t)res->device + indirect->indirect_draw_count_offset;
+         d->arguments.count_address = args.count_address;
          ir_frame_reference(ctx, frame, indirect->indirect_draw_count);
       }
-      d->indirect = ir_frame_alloc(frame, &args, sizeof(args));
+      d->indirect = ir_command_stream_alloc(frame, &args, sizeof(args));
    }
    unsigned needs_quads = 0;
    for (unsigned s = 0; s < IR_NUM_STAGES; s++) {
@@ -4161,12 +4126,19 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
       d->ubos[s] = ir_record_uniforms(ctx, frame, s);
       d->resources[s] = ir_record_shader_resources(ctx, frame, s,
          shader, &needs_quads);
+      d->descriptor_tables[s] = (struct ir_descriptor_table){
+         .arena_offset = d->resources[s],
+         .size = d->resources[s] ? sizeof(struct ir_shader_resources) : 0,
+         .immutable_at_submit = true,
+      };
    }
-   d->read_end = util_dynarray_num_elements(&frame->resources, struct ir_resource_use);
+   d->read_end = ir_command_stream_resource_count(frame);
    for (unsigned rt = 0; rt < ctx->fb.nr_cbufs; rt++)
       d->color_resources[rt] = ir_resource_use(ctx->fb.cbufs[rt].texture);
    d->depth_resource = ir_resource_use(ctx->fb.zsbuf.texture);
-   ir_fill_raster_state(ctx, &d->state, &d->depth);
+   void *depth;
+   ir_fill_raster_state(ctx, &d->state, &depth);
+   d->depth = (uintptr_t)depth;
    /* Indexed scissors include enable/disable normalization from Mesa. Keep
     * their transforms in the upload arena, not duplicated into each primitive
     * or frameplane. Ordinary draws need only viewport zero.
@@ -4181,7 +4153,7 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
       viewports[i].maxx = ctx->scissor[i].maxx;
       viewports[i].maxy = ctx->scissor[i].maxy;
    }
-   d->viewports = ir_frame_alloc(frame, viewports, num_viewports * sizeof(*viewports));
+   d->viewports = ir_command_stream_alloc(frame, viewports, num_viewports * sizeof(*viewports));
    if (ctx->queries_enabled && (ctx->active_occlusion || ctx->active_primitive_queries)) {
       uintptr_t counter = (uintptr_t)ir_resource(ctx->occlusion)->device;
       if (ctx->active_occlusion)
@@ -4271,10 +4243,7 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
       ir_frame_reference(ctx, frame, ctx->fb.cbufs[i].texture);
    ir_frame_reference(ctx, frame, ctx->fb.zsbuf.texture);
 
-   if (frame->profile.enabled) {
-      frame->profile.draws++;
-      frame->profile.record_ns += os_time_get_nano() - record_start;
-   }
+   ir_command_stream_record_end(frame, record_start);
 }
 
 /* Match Gallium draw's multiview loop: replay each view, not each instance.
@@ -4458,7 +4427,7 @@ ir_context_destroy(struct pipe_context *pipe)
    ir_submit(ctx, NULL);
    if (!ir_hip_synchronize(screen->hip) && !ir_context_device_lost(ctx))
       ir_reject("context completion");
-   ir_exec_check_completed(&screen->exec);
+   ir_exec_device_check_completed(screen->exec);
    simple_mtx_unlock(screen->submit_mutex);
 
    pipe_resource_reference(&ctx->occlusion, NULL);
@@ -4484,12 +4453,16 @@ ir_context_destroy(struct pipe_context *pipe)
    if (pipe->stream_uploader)
       u_upload_destroy(pipe->stream_uploader);
 
-   for (unsigned i = 0; i < ARRAY_SIZE(ctx->exec.frames); i++) {
-      ir_frontend_frame_recycle(ctx, &ctx->exec.frames[i]);
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->frame_refs); i++) {
+      ir_frontend_frame_recycle(ctx, i);
       util_dynarray_fini(&ctx->frame_refs[i]);
    }
    simple_mtx_lock(screen->submit_mutex);
-   ir_exec_context_finish(&ctx->exec);
+   struct ir_context **link = ir_context_list(screen);
+   while (*link != ctx)
+      link = &(*link)->next;
+   *link = ctx->next;
+   ir_exec_context_destroy(ctx->exec);
    simple_mtx_unlock(screen->submit_mutex);
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->staging); i++)
       ir_staging_destroy(ir_device(pipe), &ctx->staging[i]);
@@ -4531,8 +4504,8 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    ctx->robust = (flags & PIPE_CONTEXT_ROBUST_BUFFER_ACCESS) != 0;
    ctx->sample_mask = ~0u;
    ctx->queries_enabled = true;
-   ctx->exec.profile_enabled = debug_get_bool_option("INSTINCT_PROFILE", false);
-   ctx->exec.graph_enabled = debug_get_bool_option("INSTINCT_GRAPH", false);
+
+
    pipe = &ctx->base;
    pipe->screen = pscreen;
    pipe->priv = priv;
@@ -4648,7 +4621,13 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    util_blitter_set_texture_multisample(ctx->blitter, true);
    struct ir_screen *screen = ir_screen(pscreen);
    simple_mtx_lock(screen->submit_mutex);
-   ir_exec_context_init(&ctx->exec, &screen->exec);
+   ctx->exec = ir_exec_context_create(screen->exec, ctx->robust,
+      debug_get_bool_option("INSTINCT_PROFILE", false),
+      debug_get_bool_option("INSTINCT_GRAPH", false));
+   if (!ctx->exec)
+      ir_reject("executor context allocation");
+   ctx->next = *ir_context_list(screen);
+   *ir_context_list(screen) = ctx;
    simple_mtx_unlock(screen->submit_mutex);
    return pipe;
 }
@@ -4714,7 +4693,9 @@ instinct_create_screen(struct sw_winsys *winsys)
 
    screen->winsys = winsys;
    screen->submit_mutex = ir_hip_submission_mutex(screen->hip);
-   ir_exec_device_init(&screen->exec, screen->hip);
+   screen->exec = ir_exec_device_create(screen->hip);
+   if (!screen->exec)
+      ir_reject("executor allocation");
    pscreen = &screen->base;
    pscreen->destroy = ir_screen_destroy;
    pscreen->get_name = ir_get_name;

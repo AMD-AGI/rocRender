@@ -2,6 +2,19 @@
 #define IR_NIR_H
 
 #include <stdint.h>
+#include <stdbool.h>
+#include <stdatomic.h>
+#include "util/u_queue.h"
+#include "util/mesa-blake3.h"
+#include "ir_raster.h"
+#include "ir_epoch.h"
+
+#define IR_MAX_SLOTS IR_RASTER_SLOTS
+enum ir_stage {
+   IR_STAGE_VERTEX, IR_STAGE_FRAGMENT, IR_STAGE_COMPUTE, IR_STAGE_GEOMETRY,
+   IR_STAGE_TESS_CTRL, IR_STAGE_TESS_EVAL, IR_NUM_STAGES,
+};
+
 
 struct nir_shader;
 struct ir_generic_shader;
@@ -26,6 +39,54 @@ struct ir_nir_resources {
    uint32_t divergent_implicit_samplers;
    uint32_t per_sample;
 };
+
+struct ir_stream_output_info {
+   unsigned num_outputs;
+   unsigned stride[4];
+   struct ir_stream_output_decl output[64];
+};
+struct ir_shader {
+   atomic_uint refs;
+   struct util_queue_fence emit_fence;
+   atomic_bool emitted;
+   bool emit_queued;
+   char *emit_error;
+   struct ir_exec_device *emit_screen;
+   struct nir_shader *nir;
+   char *source;
+   struct ir_generic_shader *generic;
+   char name[BLAKE3_HEX_LEN + 8];
+   unsigned input_slot[IR_MAX_SLOTS];
+   uint64_t inputs;
+   struct ir_nir_resources resources;
+   struct ir_stream_output_info stream_output;
+   unsigned output_slot[IR_MAX_SLOTS];
+};
+struct ir_program {
+   unsigned refs;
+   struct ir_shader *vs;
+   struct ir_shader *fs;
+   struct ir_shader *gs, *tcs, *tes;
+   struct ir_program *next;
+};
+
+/** Frontend NIR must have API-specific image/descriptor/I/O lowering applied.
+ * Creation takes NIR ownership and schedules CPU emission off the critical path.
+ * Metadata is immutable once emission completes. Frontends may prewarm shader
+ * groups at pipeline creation; demand compilation uses the identical cache key.
+ * No frontend state objects are accepted by these entry points.
+ */
+struct ir_exec_device;
+struct ir_shader *ir_shader_create(struct ir_exec_device *device, struct nir_shader *nir);
+bool ir_shader_compile(struct ir_shader *shader, char **error);
+void ir_shader_release(struct ir_shader *shader);
+/** Build a graphics shader group from emitted core shaders. Array order is
+ * IR_STAGE_*. Vertex and fragment are required; compute is not a member.
+ * The group retains each shader and can be reused by recorded draws.
+ */
+struct ir_program *ir_program_create(struct ir_shader *const shaders[IR_NUM_STAGES]);
+void ir_program_release(struct ir_program *program);
+void ir_shader_prewarm(struct ir_exec_device *device, struct ir_shader *const shaders[3]);
 
 /* Returns malloc-owned HIP source, or NULL and a malloc-owned diagnostic.
  * Does not modify the input shader. Generated ABI:

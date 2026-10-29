@@ -5,6 +5,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "ir_hip.h"
+#include "ir_nir.h"
+#include "ir_raster.h"
+#include "ir_vertex.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -19,6 +23,7 @@ struct ir_shader;
 struct ir_raster_state;
 struct ir_vertex_state;
 struct ir_texture;
+struct ir_shader_resources;
 
 /** Device virtual address, never a frontend object or a CPU pointer. */
 typedef uint64_t ir_address;
@@ -88,8 +93,9 @@ struct ir_barrier {
 /** A descriptor table can reside in the recording arena or in external device
  * memory. Exactly one of arena_offset/device_address is nonzero. host_address
  * is an optional coherent CPU alias, borrowed until submit has consumed it.
- * immutable_at_submit permits specialization on the actual contents at submit,
- * never on the table address. Without that guarantee the shader must use runtime
+ * immutable_at_submit reserves permission for future specialization on submit
+ * contents, never on the table address. V1 always preserves runtime-format
+ * sampling; it adds no specialization. Without that guarantee shaders use runtime
  * descriptor loads. GPU-written/update-after-bind tables cannot be specialized.
  * Set bases and byte offsets are deliberately independent of API binding models.
  */
@@ -157,19 +163,37 @@ struct ir_draw_arguments {
    uint32_t stride, max_draw_count;
 };
 
+struct ir_resource_use {
+   uint64_t address, size, offset, identity[2];
+};
+
 /** Index address/type/robust byte bound live in ir_vertex_state; indexedness
  * selects direct/indirect argument interpretation. sample_locations live in
  * ir_raster_state: table indexed by sample_count - 1 + sample, allowing
  * frontend-specific sample ordering.
  */
 struct ir_cmd_draw {
+   struct ir_program *program;
+   /* API arguments plus the lowered V1 work bounds below. V3 will derive
+    * indirect work bounds entirely on device rather than host continuation. */
    struct ir_draw_arguments arguments;
-   ir_offset raster_state, vertex_state, blend_state, viewports;
-   ir_offset shaders; /* core shader reference array, in core stage order */
-   ir_offset descriptors; /* ir_descriptor_table array */
-   uint32_t descriptor_count;
    ir_offset constants;
    uint32_t constant_bytes;
+   struct ir_raster_state state;
+   ir_address depth;
+   unsigned vertex_state, indices, edge_masks, indirect, stream_output, viewports;
+   unsigned ubos[IR_NUM_STAGES], resources[IR_NUM_STAGES];
+   /* Submit visibility for the per-stage table records. resources[] is the
+    * lowered table binding currently consumed by HIP; visibility metadata is
+    * kept separately so it adds no device descriptor loads in V1.
+    */
+   struct ir_descriptor_table descriptor_tables[IR_NUM_STAGES];
+   unsigned instances, input_vertices, input_primitives;
+   bool restart;
+   unsigned tess_input;
+   float tess_outer[4], tess_inner[2];
+   unsigned read_start, read_end;
+   struct ir_resource_use color_resources[IR_MAX_RENDER_TARGETS], depth_resource;
 };
 
 struct ir_dispatch_arguments {
@@ -178,11 +202,13 @@ struct ir_dispatch_arguments {
 };
 
 struct ir_cmd_dispatch {
+   struct ir_shader *shader;
    struct ir_dispatch_arguments arguments;
-   ir_offset shader, descriptors;
-   uint32_t descriptor_count;
    ir_offset constants;
    uint32_t constant_bytes;
+   unsigned block[3], grid[3];
+   unsigned ubos, resources;
+   struct ir_descriptor_table descriptor_table;
 };
 
 enum ir_image_aspect {
@@ -294,9 +320,13 @@ struct ir_cmd_transform_feedback {
 struct ir_cmd {
    enum ir_command_type type;
    union {
-      struct ir_cmd_draw draw;
-      struct ir_cmd_dispatch dispatch;
-      struct ir_cmd_clear clear;
+      struct ir_cmd_draw d;
+      struct ir_cmd_dispatch cs;
+      struct {
+         struct ir_hip_clear_batch batch;
+         unsigned offset;
+         struct ir_cmd_clear region;
+      } clear;
       struct ir_rendering rendering;
       struct ir_barrier barrier;
       struct ir_copy copy;
@@ -309,12 +339,12 @@ struct ir_cmd {
    };
 };
 
-/** Public recording surface. Unsupported commands return false, never silently
- * disappear. The device borrows the frontend's HIP owner. Signals and waits
- * use HIP events supplied by frontend sync adapters; their lifetime extends
- * through submission. No frontend sync types enter the core. Host wait returns
- * false on timeout/device loss. These declarations are implemented as extraction
- * proceeds; they do not advertise reserved V2/V3 functionality.
+/** Public recording surface. Append reserves a command in place (no per-draw
+ * copy); callers finish its state before another append and transfer one owned
+ * core program/shader reference to each draw/dispatch. record() instead retains
+ * its own reference. Allocations/maps are
+ * invalidated by subsequent arena growth. Offsets remain valid. Seal forbids
+ * modification; reset requires completion of all using submissions.
  */
 struct ir_exec_device *ir_exec_device_create(struct ir_hip *hip);
 void ir_exec_device_destroy(struct ir_exec_device *device);
@@ -323,18 +353,52 @@ void ir_command_stream_destroy(struct ir_command_stream *stream);
 bool ir_command_stream_begin(struct ir_command_stream *stream);
 ir_offset ir_command_stream_alloc(struct ir_command_stream *stream,
                                  const void *data, size_t bytes);
-bool ir_command_stream_record(struct ir_command_stream *stream,
-                              const struct ir_cmd *command);
+void *ir_command_stream_map(struct ir_command_stream *stream, ir_offset offset);
+void ir_command_stream_relocate(struct ir_command_stream *stream, ir_offset offset, ir_offset target);
+struct ir_cmd *ir_command_stream_append(struct ir_command_stream *stream, enum ir_command_type type);
+bool ir_command_stream_record(struct ir_command_stream *stream, const struct ir_cmd *command);
 bool ir_command_stream_seal(struct ir_command_stream *stream);
 void ir_command_stream_reset(struct ir_command_stream *stream);
+void ir_command_stream_reference(struct ir_command_stream *stream, const struct ir_resource_use *use);
+uint32_t ir_command_stream_resource_count(const struct ir_command_stream *stream);
+void ir_command_stream_clear(struct ir_command_stream *stream, const struct ir_hip_clear_cmd *clear);
+void ir_command_stream_finish_clears(struct ir_command_stream *stream);
+ir_offset ir_command_stream_resources(struct ir_command_stream *stream, unsigned stage,
+                                     const struct ir_shader_resources *resources,
+                                     const struct ir_generic_shader *generic);
+void ir_command_stream_profile(struct ir_command_stream *stream, bool enabled, const void *context);
+int64_t ir_command_stream_record_begin(struct ir_command_stream *stream);
+void ir_command_stream_record_end(struct ir_command_stream *stream, int64_t start);
+bool ir_command_stream_pending(const struct ir_command_stream *stream);
 struct ir_submission *ir_submission_create(struct ir_exec_device *device);
 void ir_submission_destroy(struct ir_submission *submission);
+/** Consumable one-shot recordings move into the submission, avoiding an extra
+ * arena copy. Reusable sealed recordings remain immutable and must outlive all
+ * submissions using them (including wait/reset/destruction). Wait events order
+ * queue work; signal is a borrowed completion event held by the submission.
+ */
 bool ir_submission_submit(struct ir_submission *submission,
-                          const struct ir_command_stream *const *streams,
-                          uint32_t stream_count,
-                          struct ir_hip_event *const *waits, uint32_t wait_count,
-                          struct ir_hip_event **signal);
+                          struct ir_command_stream *const *streams, uint32_t count,
+                          bool consume, struct ir_hip_event *const *waits,
+                          uint32_t wait_count, struct ir_hip_event **signal);
 bool ir_submission_wait(struct ir_submission *submission, uint64_t timeout_ns);
+/** GL recorder rings use the same public submit path, collecting already
+ * recorded independent streams without a batch window. Frontends retain their
+ * resource references per returned slot until recycle. Queue operations and
+ * recorder create/destroy/recycle are externally serialized by the HIP owner
+ * submission mutex (ir_hip_submission_mutex); recording is single-writer.
+ * Registration is queue-local; no frontend pointer is inspected by the executor.
+ */
+struct ir_exec_context;
+struct ir_exec_context *ir_exec_context_create(struct ir_exec_device *device, bool robust, bool profile, bool graph);
+void ir_exec_context_destroy(struct ir_exec_context *context);
+struct ir_command_stream *ir_exec_context_recording(struct ir_exec_context *context, unsigned *slot);
+unsigned ir_exec_context_recording_slot(const struct ir_exec_context *context);
+bool ir_exec_context_inflight(struct ir_exec_context *context, unsigned slot);
+void ir_exec_context_recycle(struct ir_exec_context *context, unsigned slot);
+void ir_exec_context_queries(struct ir_exec_context *context, unsigned occlusion, unsigned primitives);
+void ir_exec_context_submit(struct ir_exec_context *context, bool batch, struct ir_hip_event **event);
+void ir_exec_device_check_completed(struct ir_exec_device *device);
 
 /** Recording/lifetime contract
  *
@@ -350,8 +414,9 @@ bool ir_submission_wait(struct ir_submission *submission, uint64_t timeout_ns);
  * completes. Secondary streams may be flattened by copying arena blocks and
  * adjusting offsets; no Gallium callback replay is required.
  *
- * V1 implements the existing GL draw/compute/clear executor. Remaining command
- * classes above are reserved for V2/V3 and must be rejected explicitly until
+ * V1 implements the existing GL draw/compute/clear executor and explicit epoch-
+ * breaking barriers. Remaining command classes are reserved for V2/V3 and must
+ * be rejected explicitly until
  * implemented. Support is not implied by an opcode's presence in this contract.
  * The execution representation is private, not a serialized or stable ABI.
  */

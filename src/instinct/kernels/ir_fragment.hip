@@ -53,12 +53,12 @@ ir_interpolation_weights(const ir_setup_triangle &tri, float3 b)
       b.x * tri.iw[0] + b.y * tri.iw[1] + b.z * tri.iw[2]);
 }
 
-/* Fixed sample locations shared with get_sample_position. */
+/* Frontend sample locations are immutable raster state. */
 static __device__ float2
-ir_sample_position(unsigned sample, unsigned samples)
+ir_sample_position(unsigned sample, unsigned samples, const ir_raster_state &state)
 {
-   const float2 positions[] = IR_SAMPLE_POSITIONS;
-   return positions[samples - 1 + sample];
+   const float *position = state.sample_locations[samples - 1 + sample];
+   return make_float2(position[0], position[1]);
 }
 
 /* Keep constant components exact without subtracting potentially huge values. */

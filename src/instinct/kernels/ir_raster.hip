@@ -5,21 +5,21 @@ __device__ bool
 ir_depth_compare(float a, float b, unsigned func)
 {
    switch (func) {
-   case 0:
+   case IR_FUNC_NEVER:
       return false;
-   case 1:
+   case IR_FUNC_LESS:
       return a < b;
-   case 2:
+   case IR_FUNC_EQUAL:
       return a == b;
-   case 3:
+   case IR_FUNC_LEQUAL:
       return a <= b;
-   case 4:
+   case IR_FUNC_GREATER:
       return a > b;
-   case 5:
+   case IR_FUNC_NOTEQUAL:
       return a != b;
-   case 6:
+   case IR_FUNC_GEQUAL:
       return a >= b;
-   case 7:
+   case IR_FUNC_ALWAYS:
       return true;
    default:
       return false;
@@ -165,21 +165,21 @@ ir_blend_factor(unsigned factor, unsigned c, const float src[4],
                  const float dst[4], const float constant[4], const float src1[4])
 {
    float value;
-   switch (factor & ~0x10u) {
-   case 1: value = 1.f; break;                         /* ONE */
-   case 2: value = src[c]; break;                      /* SRC_COLOR */
-   case 3: value = src[3]; break;                      /* SRC_ALPHA */
-   case 4: value = dst[3]; break;                      /* DST_ALPHA */
-   case 5: value = dst[c]; break;                      /* DST_COLOR */
-   case 6:                                           /* SRC_ALPHA_SATURATE */
+   switch (factor & ~IR_BLENDFACTOR_INVERT_BIT) {
+   case IR_BLENDFACTOR_ONE: value = 1.f; break;
+   case IR_BLENDFACTOR_SRC_COLOR: value = src[c]; break;
+   case IR_BLENDFACTOR_SRC_ALPHA: value = src[3]; break;
+   case IR_BLENDFACTOR_DST_ALPHA: value = dst[3]; break;
+   case IR_BLENDFACTOR_DST_COLOR: value = dst[c]; break;
+   case IR_BLENDFACTOR_SRC_ALPHA_SATURATE:
       value = c == 3 ? 1.f : fminf(src[3], 1.f - dst[3]);
       break;
-   case 7: value = constant[c]; break;                 /* CONST_COLOR */
-   case 8: value = constant[3]; break;                 /* CONST_ALPHA */
-   case 9: value = src1[c]; break;                      /* SRC1_COLOR */
+   case IR_BLENDFACTOR_CONST_COLOR: value = constant[c]; break;
+   case IR_BLENDFACTOR_CONST_ALPHA: value = constant[3]; break;
+   case IR_BLENDFACTOR_SRC1_COLOR: value = src1[c]; break;
    default: value = src1[3]; break;                     /* SRC1_ALPHA */
    }
-   return (factor & 0x10u) ? 1.f - value : value;
+   return (factor & IR_BLENDFACTOR_INVERT_BIT) ? 1.f - value : value;
 }
 
 __device__ float4
@@ -210,15 +210,15 @@ ir_blend_color(float4 source, float4 secondary, float4 dest, const ir_color_stat
    for (unsigned c = 0; c < 4; c++) {
       unsigned i = c == 3;
       switch (target.blend_func[i]) {
-      case 3: out[c] = fminf(src[c], dst[c]); break;    /* MIN */
-      case 4: out[c] = fmaxf(src[c], dst[c]); break;    /* MAX */
+      case IR_BLEND_MIN: out[c] = fminf(src[c], dst[c]); break;
+      case IR_BLEND_MAX: out[c] = fmaxf(src[c], dst[c]); break;
       default: {
-         float s = target.blend_src[i] == 0x11 ? 0.f :
+         float s = target.blend_src[i] == IR_BLENDFACTOR_ZERO ? 0.f :
             src[c] * ir_blend_factor(target.blend_src[i], c, src, dst, blend_constant, src1);
-         float d = target.blend_dst[i] == 0x11 ? 0.f :
+         float d = target.blend_dst[i] == IR_BLENDFACTOR_ZERO ? 0.f :
             dst[c] * ir_blend_factor(target.blend_dst[i], c, src, dst, blend_constant, src1);
-         out[c] = target.blend_func[i] == 1 ? s - d :  /* SUBTRACT */
-                  target.blend_func[i] == 2 ? d - s :  /* REVERSE_SUBTRACT */
+         out[c] = target.blend_func[i] == IR_BLEND_SUBTRACT ? s - d :  /* SUBTRACT */
+                  target.blend_func[i] == IR_BLEND_REVERSE_SUBTRACT ? d - s :  /* REVERSE_SUBTRACT */
                                              s + d; /* ADD */
          break;
       }
@@ -232,21 +232,21 @@ __device__ unsigned
 ir_logicop(unsigned src, unsigned dst, unsigned op)
 {
    switch (op) {
-   case 0: return 0;               /* CLEAR */
-   case 1: return ~(src | dst);    /* NOR */
-   case 2: return ~src & dst;      /* AND_INVERTED */
-   case 3: return ~src;            /* COPY_INVERTED */
-   case 4: return src & ~dst;      /* AND_REVERSE */
-   case 5: return ~dst;            /* INVERT */
-   case 6: return src ^ dst;       /* XOR */
-   case 7: return ~(src & dst);    /* NAND */
-   case 8: return src & dst;       /* AND */
-   case 9: return ~(src ^ dst);    /* EQUIV */
-   case 10: return dst;            /* NOOP */
-   case 11: return ~src | dst;     /* OR_INVERTED */
-   case 12: return src;            /* COPY */
-   case 13: return src | ~dst;     /* OR_REVERSE */
-   case 14: return src | dst;      /* OR */
+   case IR_LOGICOP_CLEAR: return 0;
+   case IR_LOGICOP_NOR: return ~(src | dst);
+   case IR_LOGICOP_AND_INVERTED: return ~src & dst;
+   case IR_LOGICOP_COPY_INVERTED: return ~src;
+   case IR_LOGICOP_AND_REVERSE: return src & ~dst;
+   case IR_LOGICOP_INVERT: return ~dst;
+   case IR_LOGICOP_XOR: return src ^ dst;
+   case IR_LOGICOP_NAND: return ~(src & dst);
+   case IR_LOGICOP_AND: return src & dst;
+   case IR_LOGICOP_EQUIV: return ~(src ^ dst);
+   case IR_LOGICOP_NOOP: return dst;
+   case IR_LOGICOP_OR_INVERTED: return ~src | dst;
+   case IR_LOGICOP_COPY: return src;
+   case IR_LOGICOP_OR_REVERSE: return src | ~dst;
+   case IR_LOGICOP_OR: return src | dst;
    default: return ~0u;            /* SET */
    }
 }
@@ -288,13 +288,13 @@ ir_stencil_op(unsigned old, unsigned op, const ir_stencil_state &state)
 {
    unsigned value;
    switch (op) {
-   case 0: value = old; break;                       /* KEEP */
-   case 1: value = 0; break;                         /* ZERO */
-   case 2: value = state.ref; break;                 /* REPLACE */
-   case 3: value = min(old + 1, 255u); break;        /* INCR */
-   case 4: value = old ? old - 1 : 0; break;         /* DECR */
-   case 5: value = (old + 1) & 255u; break;          /* INCR_WRAP */
-   case 6: value = (old - 1) & 255u; break;          /* DECR_WRAP */
+   case IR_STENCIL_OP_KEEP: value = old; break;
+   case IR_STENCIL_OP_ZERO: value = 0; break;
+   case IR_STENCIL_OP_REPLACE: value = state.ref; break;
+   case IR_STENCIL_OP_INCR: value = min(old + 1, 255u); break;
+   case IR_STENCIL_OP_DECR: value = old ? old - 1 : 0; break;
+   case IR_STENCIL_OP_INCR_WRAP: value = (old + 1) & 255u; break;
+   case IR_STENCIL_OP_DECR_WRAP: value = (old - 1) & 255u; break;
    default: value = old ^ 255u; break;              /* INVERT */
    }
    return (old & ~state.write_mask) | (value & state.write_mask);
@@ -470,7 +470,7 @@ ir_raster_candidate(const ir_bins &bins, const ir_primitive *primitives,
       if (!(maxx >= 0.f && maxy >= 0.f && minx < 16.f && miny < (float)th))
          continue;
       for (unsigned s = 0; s < samples; s++) {
-         float2 pos = ms ? ir_sample_position(s, samples) : make_float2(.5f, .5f);
+         float2 pos = ms ? ir_sample_position(s, samples, cmd.state) : make_float2(.5f, .5f);
          float x0 = fmaxf(ceilf(minx - pos.x), 0.f), x1 = fminf(floorf(maxx - pos.x), 15.f);
          float y0 = fmaxf(ceilf(miny - pos.y), 0.f), y1 = fminf(floorf(maxy - pos.y), (float)th - 1.f);
          if (x0 <= x1 && y0 <= y1)
@@ -560,12 +560,12 @@ ir_fast_fill(ir_fast_tri &f, const ir_primitive *primitives, const ir_epoch_comm
 static __device__ bool
 ir_fast_live(const ir_fast_tri &f, unsigned x, unsigned y, unsigned samples, bool ms,
              const float *dst_z, const unsigned *dst_stencil, bool has_depth,
-             unsigned &covered_out)
+             unsigned &covered_out, const ir_raster_state &state)
 {
    bool any = false;
    covered_out = 0;
    for (unsigned sample = 0; sample < samples; sample++) {
-      float2 pos = ms ? ir_sample_position(sample, samples) : make_float2(.5f, .5f);
+      float2 pos = ms ? ir_sample_position(sample, samples, state) : make_float2(.5f, .5f);
       int sx = x * 256 + (int)(pos.x * 256), sy = y * 256 + (int)(pos.y * 256);
       bool covered = true;
       for (unsigned j = 0; j < 3; j++) {
@@ -747,7 +747,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             bool ms = samples > 1 && (f.flags & 64);
             unsigned covered = 0;
             bool hit = live && ir_fast_live(f, x, y, ms ? samples : 1, ms,
-                                            dst_z, dst_stencil, depth_ptr != nullptr, covered);
+                                            dst_z, dst_stencil, depth_ptr != nullptr, covered, state);
             if (!__ballot(hit))
                pending &= ~(1ull << c);
             /* Later tests would need the tile values this candidate may write. */
@@ -765,7 +765,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
          bool ms = samples > 1 && (f.flags & 64);
          unsigned covered = 0;
          bool hit = live && ir_fast_live(f, x, y, ms ? samples : 1, ms,
-                                         dst_z, dst_stencil, depth_ptr != nullptr, covered);
+                                         dst_z, dst_stencil, depth_ptr != nullptr, covered, state);
          unsigned long long busy = ir_pass_lanes(__ballot(hit), f.flags);
          if (!busy)
             continue;
@@ -782,7 +782,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             if (!(g.flags & 256))
                break;
             hit = live && ir_fast_live(g, x, y, ms ? samples : 1, ms,
-                                       dst_z, dst_stencil, depth_ptr != nullptr, covered);
+                                       dst_z, dst_stencil, depth_ptr != nullptr, covered, state);
             unsigned long long lanes = ir_pass_lanes(__ballot(hit), g.flags);
             unsigned long long touched = __ballot(covered != 0);
             if (g.command != f.command || (lanes & busy) || (touched & blocked)) {
@@ -913,7 +913,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                   geometric = all_samples;
             } else {
                for (unsigned sample = 0; sample < samples; sample++) {
-                  float2 pos = ir_sample_position(sample, samples);
+                  float2 pos = ir_sample_position(sample, samples, state);
                   if (ir_sample_covered(tri, kind,
                                         x * 256 + (int)(pos.x * 256),
                                         y * 256 + (int)(pos.y * 256)))
@@ -986,7 +986,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                } else if (state.line_rectangular) {
                   ir_multisample_line_edges(segment, line_size);
                   for (unsigned sample = 0; sample < samples; sample++) {
-                     float2 pos = ir_sample_position(sample, samples);
+                     float2 pos = ir_sample_position(sample, samples, state);
                      if (ir_sample_covered(segment, IR_PRIMITIVE_LINE,
                            x * 256 + (int)(pos.x * 256), y * 256 + (int)(pos.y * 256)))
                         geometric |= 1u << sample;
@@ -1045,7 +1045,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                   if (!(coverage & (1u << sample)))
                      continue;
                   float2 pos = samples > 1 && state.multisample ?
-                     ir_sample_position(sample, samples) : make_float2(.5f, .5f);
+                     ir_sample_position(sample, samples, state) : make_float2(.5f, .5f);
                   float3 b = ir_pixel_barycentric(tri, state, kind, x + pos.x, y + pos.y);
                   float early_z = ir_fragment_depth(sz[0] + b.y * (sz[1] - sz[0]) +
                      b.z * (sz[2] - sz[0]) + tri.depth_bias, state, viewport);
@@ -1088,7 +1088,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                         continue;
                      float sz_value;
                      if (samples > 1 && state.multisample) {
-                        float2 pos = ir_sample_position(sample, samples);
+                        float2 pos = ir_sample_position(sample, samples, state);
                         float3 b = ir_pixel_barycentric(tri, state, kind, x + pos.x, y + pos.y);
                         sz_value = ir_fragment_depth(sz[0] + b.y * (sz[1] - sz[0]) +
                                                      b.z * (sz[2] - sz[0]) + tri.depth_bias, state, viewport);
@@ -1115,7 +1115,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             }
 
             float2 invocation_pos = per_sample && samples > 1 ?
-               ir_sample_position(invocation, samples) : make_float2(.5f, .5f);
+               ir_sample_position(invocation, samples, state) : make_float2(.5f, .5f);
             float fx = x + invocation_pos.x, fy = y + invocation_pos.y;
             float3 bary = ir_pixel_barycentric(tri, state, kind, fx, fy);
             float b0 = bary.x, b1 = bary.y, b2 = bary.z;
@@ -1142,7 +1142,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             float4 centroid = weights;
             if (!per_sample && samples > 1 && input_coverage != all_samples && input_coverage) {
                unsigned sample = __ffs((int)input_coverage) - 1;
-               float2 pos = ir_sample_position(sample, samples);
+               float2 pos = ir_sample_position(sample, samples, state);
                centroid = ir_interpolation_weights(tri,
                   ir_pixel_barycentric(tri, state, kind, x + pos.x, y + pos.y));
             }
@@ -1203,7 +1203,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                if (!(coverage & (1u << sample)))
                   continue;
                if (samples > 1 && state.multisample) {
-                  float2 pos = ir_sample_position(sample, samples);
+                  float2 pos = ir_sample_position(sample, samples, state);
                   float3 b = ir_pixel_barycentric(tri, state, kind, x + pos.x, y + pos.y);
                   z = ir_fragment_depth(sz[0] + b.y * (sz[1] - sz[0]) +
                                         b.z * (sz[2] - sz[0]) + tri.depth_bias,

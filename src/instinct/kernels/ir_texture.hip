@@ -209,13 +209,13 @@ static __device__ float
 ir_shadow_compare(float reference, float depth, unsigned func)
 {
    switch (func) {
-   case 0: return 0.f;
-   case 1: return reference < depth;
-   case 2: return reference == depth;
-   case 3: return reference <= depth;
-   case 4: return reference > depth;
-   case 5: return reference != depth;
-   case 6: return reference >= depth;
+   case IR_FUNC_NEVER: return 0.f;
+   case IR_FUNC_LESS: return reference < depth;
+   case IR_FUNC_EQUAL: return reference == depth;
+   case IR_FUNC_LEQUAL: return reference <= depth;
+   case IR_FUNC_GREATER: return reference > depth;
+   case IR_FUNC_NOTEQUAL: return reference != depth;
+   case IR_FUNC_GEQUAL: return reference >= depth;
    default: return 1.f;
    }
 }

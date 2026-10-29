@@ -58,6 +58,30 @@ ir_fence_reference(struct ir_fence **ptr, struct ir_fence *fence)
    *ptr = fence;
 }
 
+/* Reusable streams keep the immutable prefix in the original recording.
+ * Derived epoch blocks live in the submission and retain logical offsets after
+ * that prefix. Staging upload concatenates both once, as in the one-shot path.
+ */
+static size_t
+ir_frame_upload_size(const struct ir_frame *frame)
+{
+   return (frame->recorded ? align64(frame->recorded->upload.size, 16) : 0) + frame->stream.upload.size;
+}
+static void *ir_frame_data(struct ir_frame *frame, unsigned offset)
+{
+   if (frame->recorded && offset < frame->recorded->upload.size)
+      return (uint8_t *)frame->recorded->upload.data + offset;
+   size_t prefix = frame->recorded ? align64(frame->recorded->upload.size, 16) : 0;
+   return (uint8_t *)frame->stream.upload.data + offset - prefix;
+}
+static unsigned
+ir_frame_derived_alloc(struct ir_frame *frame, const void *data, size_t bytes)
+{
+   size_t prefix = frame->recorded ? align64(frame->recorded->upload.size, 16) : 0;
+   unsigned offset = ir_command_stream_alloc(&frame->stream, data, bytes);
+   if (prefix > UINT_MAX - offset) ir_reject("recording arena size");
+   return prefix + offset;
+}
 static bool
 ir_resource_use_alias(const struct ir_resource_use *a, const struct ir_resource_use *b)
 {
@@ -76,9 +100,9 @@ ir_check_frame(struct ir_frame *frame)
       memcpy(&error, frame->host, sizeof(error));
       if (error)
          ir_reject("asynchronous raster failure");
-      if (frame->profile.enabled && !frame->profile.completion_ns)
-         frame->profile.completion_ns =
-            os_time_get_nano() - frame->profile.submit_start;
+      if (frame->stream.profile.enabled && !frame->stream.profile.completion_ns)
+         frame->stream.profile.completion_ns =
+            os_time_get_nano() - frame->stream.profile.submit_start;
    }
 }
 
@@ -96,26 +120,27 @@ ir_exec_check_completed(struct ir_exec_device *screen)
 /* Immutable per-draw tables repeat across consecutive draws; share the
  * previous upload when the bytes are identical. Never used for storage that
  * the host or device writes after allocation. */
-unsigned
-ir_frame_alloc_shared(struct ir_frame *frame, unsigned *last, const void *data, size_t bytes)
+static unsigned
+ir_stream_alloc_shared(struct ir_command_stream *stream, unsigned *last, const void *data, size_t bytes)
 {
-   if (*last && *last + bytes <= frame->upload.size &&
-       !memcmp((const uint8_t *)frame->upload.data + *last, data, bytes))
+   if (*last && *last + bytes <= stream->upload.size &&
+       !memcmp((const uint8_t *)stream->upload.data + *last, data, bytes))
       return *last;
-   *last = ir_frame_alloc(frame, data, bytes);
+   *last = ir_command_stream_alloc(stream, data, bytes);
    return *last;
 }
 
 unsigned
-ir_frame_alloc(struct ir_frame *frame, const void *data, size_t bytes)
+ir_command_stream_alloc(struct ir_command_stream *stream, const void *data, size_t bytes)
 {
-   size_t offset = align64(frame->upload.size, 16);
+   assert(!stream->sealed);
+   size_t offset = align64(stream->upload.size, 16);
    if (offset > UINT_MAX || bytes > UINT_MAX - offset)
       ir_reject("frame upload size");
-   void *p = util_dynarray_resize_bytes(&frame->upload, offset + bytes, 1);
+   void *p = util_dynarray_resize_bytes(&stream->upload, offset + bytes, 1);
    if (!p)
       ir_reject("frame upload allocation");
-   p = (uint8_t *)frame->upload.data + offset;
+   p = (uint8_t *)stream->upload.data + offset;
    if (data)
       memcpy(p, data, bytes);
    else
@@ -124,10 +149,11 @@ ir_frame_alloc(struct ir_frame *frame, const void *data, size_t bytes)
 }
 
 void
-ir_frame_relocate(struct ir_frame *frame, unsigned offset, unsigned target)
+ir_command_stream_relocate(struct ir_command_stream *stream, unsigned offset, unsigned target)
 {
+   assert(!stream->sealed && offset <= stream->upload.size && sizeof(void *) <= stream->upload.size - offset && target < stream->upload.size);
    struct ir_relocation *rel =
-      util_dynarray_grow(&frame->relocations, struct ir_relocation, 1);
+      util_dynarray_grow(&stream->relocations, struct ir_relocation, 1);
    if (!rel)
       ir_reject("frame relocation allocation");
    *rel = (struct ir_relocation){offset, target};
@@ -144,6 +170,22 @@ ir_shader_release(struct ir_shader *shader)
    free(shader->source);
    free(shader->generic);
    FREE(shader);
+}
+
+struct ir_program *ir_program_create(struct ir_shader *const shaders[IR_NUM_STAGES])
+{
+   if (!shaders[IR_STAGE_VERTEX] || !shaders[IR_STAGE_FRAGMENT]) return NULL;
+   struct ir_program *program = calloc(1, sizeof(*program));
+   if (!program) return NULL;
+   program->refs = 1;
+   program->vs = shaders[IR_STAGE_VERTEX];
+   program->fs = shaders[IR_STAGE_FRAGMENT];
+   program->gs = shaders[IR_STAGE_GEOMETRY];
+   program->tcs = shaders[IR_STAGE_TESS_CTRL];
+   program->tes = shaders[IR_STAGE_TESS_EVAL];
+   for (unsigned i = 0; i < IR_NUM_STAGES; i++)
+      if (i != IR_STAGE_COMPUTE && shaders[i]) atomic_fetch_add(&shaders[i]->refs, 1);
+   return program;
 }
 
 void
@@ -198,36 +240,20 @@ ir_shader_emit_cleanup(void *data, void *gdata, int index)
 }
 
 void
-ir_shader_emit(struct ir_shader *shader, const char *name, const char *label,
-               const char *reject)
-{
-   if (shader->emit_queued)
-      util_queue_fence_wait(&shader->emit_fence);
-   else if (!atomic_load_explicit(&shader->emitted, memory_order_acquire))
-      ir_shader_emit_execute(shader, NULL, -1);
-   atomic_load_explicit(&shader->emitted, memory_order_acquire);
-   if (!shader->source) {
-      fprintf(stderr, "instinct %s: %s\n", label,
-              shader->emit_error ? shader->emit_error : "out of memory");
-      ir_reject(reject);
-   }
-}
-
-void
 ir_frame_recycle(struct ir_exec_device *screen, struct ir_frame *frame)
 {
    if (frame->fence) {
       bool lost = ir_hip_device_reset(screen->hip);
-      int64_t start = frame->profile.enabled ? os_time_get_nano() : 0;
+      int64_t start = frame->stream.profile.enabled ? os_time_get_nano() : 0;
       if (!lost && !ir_hip_event_wait(frame->fence->event, OS_TIMEOUT_INFINITE) &&
           !ir_hip_device_reset(screen->hip))
          ir_reject("frame completion failure");
-      if (frame->profile.enabled)
-         frame->profile.recycle_wait_ns = os_time_get_nano() - start;
+      if (frame->stream.profile.enabled)
+         frame->stream.profile.recycle_wait_ns = os_time_get_nano() - start;
       if (!ir_hip_device_reset(screen->hip))
          ir_check_frame(frame);
-      if (frame->profile.enabled) {
-         const struct ir_profile *p = &frame->profile;
+      if (frame->stream.profile.enabled) {
+         const struct ir_profile *p = &frame->stream.profile;
          /* Host observation includes queueing and delayed polling, not GPU time.
           * IDs are per context; output is emitted once when a slot is retired.
           */
@@ -245,62 +271,40 @@ ir_frame_recycle(struct ir_exec_device *screen, struct ir_frame *frame)
       }
       ir_fence_reference(&frame->fence, NULL);
    }
-   util_dynarray_foreach(&frame->commands, struct ir_command, cmd) {
-      if (cmd->draw)
-         ir_program_release(cmd->d.program);
-      else if (cmd->compute)
-         ir_shader_release(cmd->cs.shader);
+   if (frame->recorded) {
+      frame->stream.commands = (struct util_dynarray){0};
+      frame->stream.resources = (struct util_dynarray){0};
+      frame->stream.relocations = (struct util_dynarray){0};
+      frame->recorded = NULL;
    }
-   util_dynarray_clear(&frame->resources);
-   util_dynarray_clear(&frame->commands);
-   util_dynarray_clear(&frame->clears);
-   util_dynarray_clear(&frame->upload);
-   memset(frame->last_resources, 0, sizeof(frame->last_resources));
-   memset(frame->last_generic, 0, sizeof(frame->last_generic));
-   util_dynarray_clear(&frame->relocations);
-   frame->scratch_bytes = 256;
-   frame->profile = (struct ir_profile){0};
-}
-
-struct ir_frame *
-ir_recording_frame(struct ir_exec_context *ctx)
-{
-   struct ir_frame *frame = &ctx->frames[ctx->current_frame];
-   if (frame->fence)
-      ir_frame_recycle(ctx->screen, frame);
-   if (!frame->upload.size) {
-      frame->profile.enabled = ctx->profile_enabled;
-      frame->profile.context = ctx;
-      ir_frame_alloc(frame, NULL, 16);
-      frame->scratch_bytes = 256;
-   }
-   return frame;
+   ir_command_stream_reset(&frame->stream);
 }
 
 void
-ir_finish_clears(struct ir_frame *frame)
+ir_command_stream_finish_clears(struct ir_command_stream *stream)
 {
    unsigned count =
-      util_dynarray_num_elements(&frame->clears, struct ir_hip_clear_cmd);
+      util_dynarray_num_elements(&stream->clears, struct ir_hip_clear_cmd);
    if (!count)
       return;
-   struct ir_command *cmd =
-      util_dynarray_grow(&frame->commands, struct ir_command, 1);
+   struct ir_cmd *cmd =
+      util_dynarray_grow(&stream->commands, struct ir_cmd, 1);
    if (!cmd)
       ir_reject("clear record allocation");
-   *cmd = (struct ir_command){0};
-   cmd->clear.offset = ir_frame_alloc(
-      frame, NULL, (size_t)count * 2 * sizeof(struct ir_hip_clear_record));
+   *cmd = (struct ir_cmd){.type = IR_CMD_CLEAR};
+   cmd->clear.offset = ir_command_stream_alloc(
+      stream, NULL, (size_t)count * 2 * sizeof(struct ir_hip_clear_record));
    struct ir_hip_clear_record *records =
-      (void *)((uint8_t *)frame->upload.data + cmd->clear.offset);
-   if (!ir_hip_pack_clears(frame->clears.data, count, records, &cmd->clear.batch))
+      (void *)((uint8_t *)stream->upload.data + cmd->clear.offset);
+   if (!ir_hip_pack_clears(stream->clears.data, count, records, &cmd->clear.batch))
       ir_reject("clear packing");
-   util_dynarray_clear(&frame->clears);
+   util_dynarray_clear(&stream->clears);
 }
 
 struct ir_epoch {
-   struct ir_draw *target;
-   struct ir_command *clear, *compute;
+   struct ir_cmd_draw *target;
+   struct ir_cmd *clear, *compute;
+   bool barrier;
    unsigned commands, vertex_work, geometry_work, tess_work, tess_groups,
        setup_work, planes;
    unsigned vertex_groups, geometry_groups, setup_groups, primitives, command_count;
@@ -344,7 +348,7 @@ ir_frame_graph_key(struct ir_frame *frame, struct util_dynarray *epochs,
       bool compute = epoch->compute != NULL;
       _mesa_blake3_update(&hash, &compute, sizeof(compute));
       if (compute) {
-         const struct ir_compute *cs = &epoch->compute->cs;
+         const struct ir_cmd_dispatch *cs = &epoch->compute->cs;
          _mesa_blake3_update(&hash, cs->shader->name, strlen(cs->shader->name) + 1);
          _mesa_blake3_update(&hash, cs->grid, sizeof(cs->grid));
          _mesa_blake3_update(&hash, cs->block, sizeof(cs->block));
@@ -354,7 +358,7 @@ ir_frame_graph_key(struct ir_frame *frame, struct util_dynarray *epochs,
          _mesa_blake3_update(&hash, &cs->resources, sizeof(cs->resources));
       } else if (clear) {
          _mesa_blake3_update(&hash, &epoch->clear->clear, sizeof(epoch->clear->clear));
-      } else {
+      } else if (!epoch->barrier) {
          bool stream_output = epoch->target->stream_output != 0;
          _mesa_blake3_update(&hash, &stream_output, sizeof(stream_output));
          _mesa_blake3_update(&hash, &epoch->target->depth, sizeof(epoch->target->depth));
@@ -735,7 +739,8 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
    return module;
 }
 
-void ir_shader_release(struct ir_shader *shader);
+void
+ir_shader_release(struct ir_shader *shader);
 
 struct ir_prewarm_job {
    struct ir_exec_device *screen;
@@ -850,11 +855,11 @@ static void
 ir_frame_variants(struct ir_frame *frame, struct util_dynarray *variants,
                   unsigned char key[BLAKE3_OUT_LEN])
 {
-   util_dynarray_foreach(&frame->commands, struct ir_command, cmd) {
-      if (!cmd->draw && !cmd->compute)
+   util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, cmd) {
+      if (!(cmd->type == IR_CMD_DRAW) && !(cmd->type == IR_CMD_DISPATCH))
          continue;
       struct ir_shader *shaders[5] = {0};
-      if (cmd->compute) {
+      if ((cmd->type == IR_CMD_DISPATCH)) {
          shaders[0] = cmd->cs.shader;
       } else {
          shaders[0] = cmd->d.program->vs;
@@ -892,10 +897,10 @@ ir_frame_module(struct ir_exec_context *ctx, struct ir_frame *frame,
    util_dynarray_foreach(variants, struct ir_shader *, v)
       admitted &= (*v)->generic != NULL;
    if (admitted) {
-      util_dynarray_foreach(&frame->commands, struct ir_command, cmd) {
-         if (!cmd->compute)
+      util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, cmd) {
+         if (!(cmd->type == IR_CMD_DISPATCH))
             continue;
-         const struct ir_compute *cs = &cmd->cs;
+         const struct ir_cmd_dispatch *cs = &cmd->cs;
          unsigned threads = cs->block[0] * cs->block[1] * cs->block[2];
          if (!ir_hip_kernel_admitted(screen->generic_module, "kernel_ir_generic_cs",
                                      threads, cs->shader->resources.shared_size)) {
@@ -921,11 +926,12 @@ ir_frame_module(struct ir_exec_context *ctx, struct ir_frame *frame,
 }
 
 static bool
-ir_epoch_target_equal(const struct ir_draw *a, const struct ir_draw *b)
+ir_epoch_target_equal(const struct ir_cmd_draw *a, const struct ir_cmd_draw *b)
 {
    if (a->depth != b->depth || a->state.width != b->state.width ||
        a->state.height != b->state.height || a->state.nr_cbufs != b->state.nr_cbufs ||
        a->state.sample_count != b->state.sample_count ||
+       memcmp(a->state.sample_locations, b->state.sample_locations, sizeof(a->state.sample_locations)) ||
        a->state.depth_format != b->state.depth_format ||
        a->state.depth_stride != b->state.depth_stride ||
        a->state.layers != b->state.layers || a->state.layered != b->state.layered ||
@@ -944,8 +950,8 @@ ir_epoch_target_equal(const struct ir_draw *a, const struct ir_draw *b)
 }
 
 static bool
-ir_epoch_dependency(struct ir_frame *frame, const struct ir_draw *target,
-                    const struct ir_draw *draw)
+ir_epoch_dependency(struct ir_frame *frame, const struct ir_cmd_draw *target,
+                    const struct ir_cmd_draw *draw)
 {
    /* Vertex/setup work for a later draw cannot run ahead of earlier fragment
     * memory writes. Keep memory-writing draws isolated, conservatively, even
@@ -955,7 +961,7 @@ ir_epoch_dependency(struct ir_frame *frame, const struct ir_draw *target,
       return true;
    for (unsigned i = draw->read_start; i < draw->read_end; i++) {
       struct ir_resource_use res =
-         *util_dynarray_element(&frame->resources, struct ir_resource_use, i);
+         *util_dynarray_element(&frame->stream.resources, struct ir_resource_use, i);
       if (ir_resource_use_alias(&res, &target->depth_resource))
          return true;
       for (unsigned rt = 0; rt < target->state.nr_cbufs; rt++) {
@@ -967,7 +973,7 @@ ir_epoch_dependency(struct ir_frame *frame, const struct ir_draw *target,
 }
 
 static int
-ir_clear_target(const struct ir_draw *target, uint64_t address)
+ir_clear_target(const struct ir_cmd_draw *target, uint64_t address)
 {
    int found = -1;
    for (unsigned rt = 0; rt < target->state.nr_cbufs; rt++) {
@@ -981,11 +987,11 @@ ir_clear_target(const struct ir_draw *target, uint64_t address)
 }
 
 static bool
-ir_epoch_clear_compatible(struct ir_frame *frame, struct ir_command *clear,
-                          const struct ir_draw *target)
+ir_epoch_clear_compatible(struct ir_frame *frame, struct ir_cmd *clear,
+                          const struct ir_cmd_draw *target)
 {
    const struct ir_hip_clear_record *records =
-      (const void *)((const uint8_t *)frame->upload.data + clear->clear.offset);
+      ir_frame_data(frame, clear->clear.offset);
    for (unsigned i = 0; i < clear->clear.batch.commands; i++) {
       const struct ir_hip_clear_record *c = &records[clear->clear.batch.resources + i];
       const struct ir_hip_clear_record *r = &records[c->resource];
@@ -1068,13 +1074,13 @@ static void
 ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                   struct util_dynarray *variants)
 {
-   unsigned total = util_dynarray_num_elements(&frame->commands, struct ir_command);
+   unsigned total = util_dynarray_num_elements(&frame->stream.commands, struct ir_cmd);
    for (unsigned first = 0; first < total;) {
-      struct ir_command *head = util_dynarray_element(&frame->commands, struct ir_command, first);
-      struct ir_draw *target = head->draw ? &head->d : NULL;
-      if (!target && !head->compute && first + 1 < total) {
-         struct ir_command *next = util_dynarray_element(&frame->commands, struct ir_command, first + 1);
-         if (next->draw && ir_epoch_clear_compatible(frame, head, &next->d) &&
+      struct ir_cmd *head = util_dynarray_element(&frame->stream.commands, struct ir_cmd, first);
+      struct ir_cmd_draw *target = (head->type == IR_CMD_DRAW) ? &head->d : NULL;
+      if (!target && head->type == IR_CMD_CLEAR && first + 1 < total) {
+         struct ir_cmd *next = util_dynarray_element(&frame->stream.commands, struct ir_cmd, first + 1);
+         if ((next->type == IR_CMD_DRAW) && ir_epoch_clear_compatible(frame, head, &next->d) &&
              !ir_epoch_dependency(frame, &next->d, &next->d))
             target = &next->d;
       }
@@ -1082,7 +1088,12 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
       if (!epoch)
          ir_reject("epoch allocation");
       *epoch = (struct ir_epoch){.target = target};
-      if (head->compute) {
+      if (head->type == IR_CMD_BARRIER) {
+         epoch->barrier = true;
+         first++;
+         continue;
+      }
+      if ((head->type == IR_CMD_DISPATCH)) {
          epoch->compute = head;
          first++;
          continue;
@@ -1104,11 +1115,11 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
           * overwrite those targets, even when the framebuffer is unchanged. */
          if (end != first && ir_epoch_dependency(frame, target, target))
             break;
-         struct ir_command *cmd = util_dynarray_element(&frame->commands, struct ir_command, end);
-         if (cmd->compute)
+         struct ir_cmd *cmd = util_dynarray_element(&frame->stream.commands, struct ir_cmd, end);
+         if (cmd->type == IR_CMD_DISPATCH || cmd->type == IR_CMD_BARRIER)
             break;
-         if (cmd->draw) {
-            struct ir_draw *d = &cmd->d;
+         if ((cmd->type == IR_CMD_DRAW)) {
+            struct ir_cmd_draw *d = &cmd->d;
             /* Bound per-frame scratch: later draws start a new epoch, which
              * reuses the same storage. */
             if (end != first && scratch > IR_EPOCH_SCRATCH_BUDGET)
@@ -1343,7 +1354,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
             if (!ir_epoch_clear_compatible(frame, cmd, target))
                break;
             const struct ir_hip_clear_record *records =
-               (const void *)((const uint8_t *)frame->upload.data + cmd->clear.offset);
+               ir_frame_data(frame, cmd->clear.offset);
             for (unsigned i = 0; i < cmd->clear.batch.commands; i++) {
                const struct ir_hip_clear_record *c = &records[cmd->clear.batch.resources + i];
                const struct ir_hip_clear_record *r = &records[c->resource];
@@ -1365,17 +1376,17 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
             }
          }
       }
-      epoch->commands = ir_frame_alloc(frame, commands.data, commands.size);
+      epoch->commands = ir_frame_derived_alloc(frame, commands.data, commands.size);
       epoch->command_count = util_dynarray_num_elements(&commands, struct ir_epoch_command);
       epoch->vertex_groups = util_dynarray_num_elements(&vertex_work, struct ir_epoch_work);
       epoch->geometry_groups = util_dynarray_num_elements(&geometry_work, struct ir_epoch_work);
       epoch->setup_groups = util_dynarray_num_elements(&setup_work, struct ir_epoch_work);
-      epoch->vertex_work = ir_frame_alloc(frame, vertex_work.data, vertex_work.size);
-      epoch->geometry_work = ir_frame_alloc(frame, geometry_work.data, geometry_work.size);
+      epoch->vertex_work = ir_frame_derived_alloc(frame, vertex_work.data, vertex_work.size);
+      epoch->geometry_work = ir_frame_derived_alloc(frame, geometry_work.data, geometry_work.size);
       epoch->tess_groups =
           util_dynarray_num_elements(&tess_work, struct ir_epoch_work);
-      epoch->tess_work = ir_frame_alloc(frame, tess_work.data, tess_work.size);
-      epoch->setup_work = ir_frame_alloc(frame, setup_work.data, setup_work.size);
+      epoch->tess_work = ir_frame_derived_alloc(frame, tess_work.data, tess_work.size);
+      epoch->setup_work = ir_frame_derived_alloc(frame, setup_work.data, setup_work.size);
       epoch->primitive_offset = ir_scratch_alloc(&scratch,
          (size_t)epoch->primitives * sizeof(struct ir_primitive));
       struct ir_bins *bins = &epoch->bins;
@@ -1421,7 +1432,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
       for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++)
          epoch->bin_offsets[i] = ir_scratch_alloc(&scratch, epoch->bin_strides[i] * epoch->bin_ranges);
       frame->scratch_bytes = MAX2(frame->scratch_bytes, scratch);
-      epoch->planes = ir_frame_alloc(frame, NULL,
+      epoch->planes = ir_frame_derived_alloc(frame, NULL,
          (size_t)DIV_ROUND_UP(epoch->primitives, IR_BIN_BATCH) * target->state.layers *
          sizeof(struct ir_frame_plane));
       util_dynarray_fini(&commands);
@@ -1440,8 +1451,8 @@ ir_profile_launch(struct ir_frame *frame, struct ir_hip_module *module,
                   void **args)
 {
    bool ok = ir_hip_launch(module, name, gx, gy, gz, bx, by, bz, shared_bytes, args);
-   if (ok && frame->profile.enabled)
-      frame->profile.launches++;
+   if (ok && frame->stream.profile.enabled)
+      frame->stream.profile.launches++;
    return ok;
 }
 
@@ -1508,7 +1519,8 @@ ir_bins_build(struct ir_frame *frame, void *device_planes,
    return true;
 }
 
-static bool ir_tess_submit_phases(struct ir_frame *frame,
+static bool
+ir_tess_submit_phases(struct ir_frame *frame,
                                   const struct ir_epoch *epoch, void *commands,
                                   void *work, void *error)
 {
@@ -1550,23 +1562,23 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
          ir_fence_reference(fence, NULL);
       return;
    }
-   int64_t submit_start = !frame->fence && frame->profile.enabled ?
+   int64_t submit_start = !frame->fence && frame->stream.profile.enabled ?
                           os_time_get_nano() : 0;
    if (!frame->fence)
-      ir_finish_clears(frame);
+      ir_command_stream_finish_clears(&frame->stream);
 #define IR_SUBMIT_FAIL(message) do { \
    if (ir_hip_device_reset(hip)) goto device_lost; \
    ir_reject(message); \
 } while (0)
-   bool pending = !frame->fence && frame->commands.size;
+   bool pending = !frame->fence && frame->stream.commands.size;
    if (!pending && !fence)
       return;
    struct util_dynarray epochs = UTIL_DYNARRAY_INIT;
    struct util_dynarray variants = UTIL_DYNARRAY_INIT;
    if (pending) {
-      if (frame->profile.enabled) {
-         frame->profile.id = ctx->next_profile_id++;
-         frame->profile.submit_start = submit_start;
+      if (frame->stream.profile.enabled) {
+         frame->stream.profile.id = ctx->next_profile_id++;
+         frame->stream.profile.submit_start = submit_start;
       }
       if (plan) {
          ir_frame_graph_discard(frame);
@@ -1584,7 +1596,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
       if (plane && (util_dynarray_num_elements(&epochs, struct ir_epoch) != 1 ||
                     util_dynarray_element(&epochs, struct ir_epoch, 0)->clear))
          ir_reject("batch eligibility/executor mismatch");
-      size_t upload_capacity = frame->upload.size + (plane ? 8 * sizeof(*plane) : 0);
+      size_t upload_capacity = ir_frame_upload_size(frame) + (plane ? 8 * sizeof(*plane) : 0);
       if (frame->capacity < upload_capacity) {
          ir_frame_graph_discard(frame);
          ir_hip_free(hip, frame->device);
@@ -1610,7 +1622,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
       util_dynarray_foreach(&epochs, struct ir_epoch, epoch) {
          if (!epoch->target)
             continue;
-         struct ir_frame_plane *descriptors = (void *)((uint8_t *)frame->upload.data + epoch->planes);
+         struct ir_frame_plane *descriptors = ir_frame_data(frame, epoch->planes);
          struct ir_bins bins = epoch->bins;
          for (unsigned first = 0; first < epoch->primitives;) {
             unsigned slot = (first / IR_BIN_BATCH) % epoch->bin_ranges;
@@ -1629,7 +1641,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                   .arena = frame->device, .scratch = frame->scratch,
                   .commands = (void *)((uint8_t *)frame->device + epoch->commands),
                   .primitives = (void *)((uint8_t *)frame->scratch + epoch->primitive_offset),
-                  .bins = bins, .depth = epoch->target->depth,
+                  .bins = bins, .depth = (void *)(uintptr_t)epoch->target->depth,
                   .state = epoch->target->state, .error = frame->device, .layer = layer,
                   .setup_work = (void *)((uint8_t *)frame->device + epoch->setup_work),
                   .setup_groups = epoch->setup_groups,
@@ -1640,17 +1652,22 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
             first += bins.count;
          }
       }
-      if (frame->profile.enabled) {
-         frame->profile.epochs = util_dynarray_num_elements(&epochs, struct ir_epoch);
-         frame->profile.upload_bytes = frame->upload.size;
-         frame->profile.uploads = 1;
+      if (frame->stream.profile.enabled) {
+         frame->stream.profile.epochs = util_dynarray_num_elements(&epochs, struct ir_epoch);
+         frame->stream.profile.upload_bytes = ir_frame_upload_size(frame);
+         frame->stream.profile.uploads = 1;
       }
-      memcpy(frame->host, frame->upload.data, frame->upload.size);
-      util_dynarray_foreach(&frame->relocations, struct ir_relocation, rel) {
+      size_t prefix = frame->recorded ? align64(frame->recorded->upload.size, 16) : 0;
+      if (frame->recorded) {
+         memcpy(frame->host, frame->recorded->upload.data, frame->recorded->upload.size);
+         memset((uint8_t *)frame->host + frame->recorded->upload.size, 0, prefix - frame->recorded->upload.size);
+      }
+      memcpy((uint8_t *)frame->host + prefix, frame->stream.upload.data, frame->stream.upload.size);
+      util_dynarray_foreach(&frame->stream.relocations, struct ir_relocation, rel) {
          void *ptr = (uint8_t *)frame->device + rel->target;
          memcpy((uint8_t *)frame->host + rel->offset, &ptr, sizeof(ptr));
       }
-      if (!ir_hip_copy_h2d_async(hip, frame->device, frame->host, frame->upload.size))
+      if (!ir_hip_copy_h2d_async(hip, frame->device, frame->host, ir_frame_upload_size(frame)))
          IR_SUBMIT_FAIL("frame upload");
       void *error = frame->device;
       unsigned char graph_key[BLAKE3_OUT_LEN];
@@ -1676,8 +1693,10 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
          IR_SUBMIT_FAIL("frame graph capture");
       if (!replay) {
          util_dynarray_foreach(&epochs, struct ir_epoch, epoch) {
+            if (epoch->barrier)
+               continue;
             if (epoch->compute) {
-               struct ir_compute *cs = &epoch->compute->cs;
+               struct ir_cmd_dispatch *cs = &epoch->compute->cs;
                char entry[sizeof(cs->shader->name) + 8];
                snprintf(entry, sizeof(entry), "kernel_%s", frame->module == ctx->screen->generic_module ? "ir_generic_cs" : cs->shader->name);
                void *args[] = {&frame->device, &cs->ubos, &cs->resources};
@@ -1692,8 +1711,8 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                void *records = (uint8_t *)frame->device + epoch->clear->clear.offset;
                if (!ir_hip_clear_batch(hip, records, &epoch->clear->clear.batch))
                   IR_SUBMIT_FAIL("clear submission");
-               if (frame->profile.enabled && epoch->clear->clear.batch.pixels)
-                  frame->profile.launches++;
+               if (frame->stream.profile.enabled && epoch->clear->clear.batch.pixels)
+                  frame->stream.profile.launches++;
                continue;
             }
             void *commands = (uint8_t *)frame->device + epoch->commands;
@@ -1788,7 +1807,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                                        epoch->bin_offsets[5]);
                   bins.scan = (void *)((uint8_t *)frame->scratch +
                                        epoch->bin_offsets[6]);
-                  struct ir_draw *target = epoch->target;
+                  struct ir_cmd_draw *target = epoch->target;
                   for (unsigned first = 0; first < epoch->primitives;) {
                      bins.first = first;
                      bins.count = MIN2(epoch->primitives - first, IR_BIN_BATCH);
@@ -1807,7 +1826,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                             .commands = commands,
                             .primitives = primitives,
                             .bins = bins,
-                            .depth = target->depth,
+                            .depth = (void *)(uintptr_t)target->depth,
                             .state = target->state,
                             .error = error,
                             .setup_work = (void *)((uint8_t *)frame->device +
@@ -1816,8 +1835,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                         };
                      } else {
                         const struct ir_frame_plane *host_plane =
-                            (void *)((uint8_t *)frame->upload.data +
-                                     descriptor_offset);
+                            ir_frame_data(frame, descriptor_offset);
                         unsigned range = first / IR_BIN_BATCH;
                         if (!(range % epoch->bin_ranges)) {
                            unsigned ranges = MIN2(epoch->bin_ranges,
@@ -1858,12 +1876,12 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                if (epoch->indirect) {
                   void *done = (uint8_t *)frame->device + epoch->indirect +
                                offsetof(struct ir_indirect, done);
-                  int64_t wait_start = frame->profile.enabled ? os_time_get_nano() : 0;
+                  int64_t wait_start = frame->stream.profile.enabled ? os_time_get_nano() : 0;
                   if (!ir_hip_copy_d2h(hip, &indirect_done, done, sizeof(indirect_done)))
                      IR_SUBMIT_FAIL("indirect continuation");
-                  if (frame->profile.enabled) {
-                     frame->profile.indirect_batches++;
-                     frame->profile.indirect_wait_ns += os_time_get_nano() - wait_start;
+                  if (frame->stream.profile.enabled) {
+                     frame->stream.profile.indirect_batches++;
+                     frame->stream.profile.indirect_wait_ns += os_time_get_nano() - wait_start;
                   }
                }
             } while (epoch->indirect && !indirect_done);
@@ -1875,13 +1893,13 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
             if (!frame->graph)
                IR_SUBMIT_FAIL("frame graph compilation");
             memcpy(frame->graph_key, graph_key, sizeof(graph_key));
-            frame->graph_kernels = frame->profile.launches;
+            frame->graph_kernels = frame->stream.profile.launches;
          }
          if (!ir_hip_graph_launch(frame->graph))
             IR_SUBMIT_FAIL("frame graph replay");
-         if (frame->profile.enabled) {
-            frame->profile.launches = frame->graph_kernels;
-            frame->profile.graph_launches = 1;
+         if (frame->stream.profile.enabled) {
+            frame->stream.profile.launches = frame->graph_kernels;
+            frame->stream.profile.graph_launches = 1;
          }
       }
       if (!plane && !ir_hip_copy_d2h_async(hip, frame->host, error, sizeof(uint32_t)))
@@ -1901,8 +1919,8 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
       IR_SUBMIT_FAIL("frame event submission");
    }
    if (pending) {
-      if (frame->profile.enabled)
-         frame->profile.submit_ns = os_time_get_nano() - submit_start;
+      if (frame->stream.profile.enabled)
+         frame->stream.profile.submit_ns = os_time_get_nano() - submit_start;
       ir_fence_reference(&frame->fence, f);
       ctx->current_frame = (ctx->current_frame + 1) % ARRAY_SIZE(ctx->frames);
    }
@@ -1936,13 +1954,13 @@ ir_batch_eligible(struct ir_exec_context *ctx, struct ir_bins *shape)
    struct ir_frame *frame = &ctx->frames[ctx->current_frame];
    if (ctx->robust || frame->fence || ctx->active_occlusion || ctx->active_primitive_queries)
       return false;
-   ir_finish_clears(frame);
-   struct ir_draw *target = NULL;
+   ir_command_stream_finish_clears(&frame->stream);
+   struct ir_cmd_draw *target = NULL;
    unsigned primitives = 0;
-   util_dynarray_foreach(&frame->commands, struct ir_command, cmd) {
-      if (cmd->compute)
+   util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, cmd) {
+      if (cmd->type == IR_CMD_DISPATCH || cmd->type == IR_CMD_BARRIER)
          return false;
-      if (cmd->draw) {
+      if ((cmd->type == IR_CMD_DRAW)) {
          if (!target)
             target = &cmd->d;
          if (cmd->d.program->gs || cmd->d.indirect || cmd->d.stream_output ||
@@ -1961,12 +1979,12 @@ ir_batch_eligible(struct ir_exec_context *ctx, struct ir_bins *shape)
    }
    if (!target)
       return false;
-   struct ir_command *head = util_dynarray_element(&frame->commands, struct ir_command, 0);
-   if (!head->draw && (util_dynarray_num_elements(&frame->commands, struct ir_command) < 2 ||
-       !util_dynarray_element(&frame->commands, struct ir_command, 1)->draw))
+   struct ir_cmd *head = util_dynarray_element(&frame->stream.commands, struct ir_cmd, 0);
+   if (!(head->type == IR_CMD_DRAW) && (util_dynarray_num_elements(&frame->stream.commands, struct ir_cmd) < 2 ||
+       !(util_dynarray_element(&frame->stream.commands, struct ir_cmd, 1)->type == IR_CMD_DRAW)))
       return false;
-   util_dynarray_foreach(&frame->commands, struct ir_command, cmd) {
-      if (!cmd->draw) {
+   util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, cmd) {
+      if (!(cmd->type == IR_CMD_DRAW)) {
          if (!ir_epoch_clear_compatible(frame, cmd, target) ||
              cmd->clear.batch.commands > IR_BIN_BATCH - primitives)
             return false;
@@ -1992,8 +2010,8 @@ ir_batch_eligible(struct ir_exec_context *ctx, struct ir_bins *shape)
 static bool
 ir_batch_reference_reads(struct ir_frame *frame, unsigned index)
 {
-   util_dynarray_foreach(&frame->commands, struct ir_command, cmd) {
-      if (cmd->draw && index >= cmd->d.read_start && index < cmd->d.read_end)
+   util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, cmd) {
+      if ((cmd->type == IR_CMD_DRAW) && index >= cmd->d.read_start && index < cmd->d.read_end)
          return true;
    }
    return false;
@@ -2003,10 +2021,10 @@ static bool
 ir_batch_disjoint(struct ir_frame *a, struct ir_frame *b)
 {
    unsigned i = 0;
-   util_dynarray_foreach(&a->resources, struct ir_resource_use, x) {
+   util_dynarray_foreach(&a->stream.resources, struct ir_resource_use, x) {
       unsigned j = 0;
       bool read = ir_batch_reference_reads(a, i++);
-      util_dynarray_foreach(&b->resources, struct ir_resource_use, y) {
+      util_dynarray_foreach(&b->stream.resources, struct ir_resource_use, y) {
          bool other_read = ir_batch_reference_reads(b, j++);
          if (!(read && other_read) && ir_resource_use_alias(x, y))
             return false;
@@ -2070,7 +2088,7 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
          if (pending == other || pending == ctx)
             continue;
          struct ir_frame *recorded = &pending->frames[pending->current_frame];
-         if (!recorded->fence && (recorded->commands.size || recorded->clears.size))
+         if (!recorded->fence && (recorded->stream.commands.size || recorded->stream.clears.size))
             independent &= ir_batch_disjoint(frame, recorded);
       }
       if (!independent)
@@ -2150,7 +2168,7 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
    plan.module = NULL;
    util_dynarray_fini(&aggregate_variants);
    /* Reserved beyond upload.size: never mutate bytes in an in-flight upload. */
-   size_t offset = frames[0]->upload.size;
+   size_t offset = ir_frame_upload_size(frames[0]);
    /* The descriptor is owned by the first frame slot, retained through the
     * shared completion event. Each other slot owns its arena/module/resources.
     */
@@ -2159,17 +2177,17 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
    if (!ir_hip_copy_h2d_async(hip, device_planes,
                             (uint8_t *)frames[0]->host + offset, count * sizeof(planes[0])))
       IR_BATCH_FAIL("batch descriptor upload");
-   if (frames[0]->profile.enabled) {
-      frames[0]->profile.uploads++;
-      frames[0]->profile.upload_bytes += count * sizeof(planes[0]);
+   if (frames[0]->stream.profile.enabled) {
+      frames[0]->stream.profile.uploads++;
+      frames[0]->stream.profile.upload_bytes += count * sizeof(planes[0]);
    }
    void *args[] = {&device_planes};
    unsigned setup_groups = 0;
    bool line_stipple = false;
    for (unsigned i = 0; i < count; i++) {
       setup_groups = MAX2(setup_groups, planes[i].setup_groups);
-      util_dynarray_foreach(&frames[i]->commands, struct ir_command, cmd)
-         line_stipple |= cmd->draw && cmd->d.state.line_stipple_factor &&
+      util_dynarray_foreach(&frames[i]->stream.commands, struct ir_cmd, cmd)
+         line_stipple |= (cmd->type == IR_CMD_DRAW) && cmd->d.state.line_stipple_factor &&
                          (cmd->d.state.primitive_kind == IR_PRIMITIVE_LINE ||
                           cmd->d.state.fill_front == IR_POLYGON_MODE_LINE || cmd->d.state.fill_back == IR_POLYGON_MODE_LINE);
    }
@@ -2201,10 +2219,10 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
    for (unsigned i = 0; i < count; i++) {
       ir_fence_reference(&frames[i]->fence, f);
       contexts[i]->current_frame = (contexts[i]->current_frame + 1) % ARRAY_SIZE(contexts[i]->frames);
-      if (frames[i]->profile.enabled)
-         frames[i]->profile.submit_ns = os_time_get_nano() - frames[i]->profile.submit_start;
+      if (frames[i]->stream.profile.enabled)
+         frames[i]->stream.profile.submit_ns = os_time_get_nano() - frames[i]->stream.profile.submit_start;
    }
-   if (frames[0]->profile.enabled)
+   if (frames[0]->stream.profile.enabled)
       fprintf(stderr, "instinct batch planes=%u setup_dispatches=1 bin_dispatches=shared raster_dispatches=1 screen=%p context=%p\n", count, screen, ctx);
    if (fence)
       ir_fence_reference(fence, f);
@@ -2266,6 +2284,8 @@ void
 ir_exec_context_init(struct ir_exec_context *ctx, struct ir_exec_device *screen)
 {
    ctx->screen = screen;
+   ctx->submission.device = screen;
+   ctx->submission.context = ctx;
    ctx->next = *ir_hip_context_list(screen->hip);
    *ir_hip_context_list(screen->hip) = ctx;
 }
@@ -2276,18 +2296,383 @@ ir_exec_context_finish(struct ir_exec_context *ctx)
    while (*link != ctx)
       link = &(*link)->next;
    *link = ctx->next;
+   ir_hip_event_destroy(ctx->submission.event);
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->frames); i++) {
       struct ir_frame *frame = &ctx->frames[i];
       ir_frame_recycle(ctx->screen, frame);
-      util_dynarray_fini(&frame->commands);
-      util_dynarray_fini(&frame->clears);
-      util_dynarray_fini(&frame->resources);
-      util_dynarray_fini(&frame->upload);
-      util_dynarray_fini(&frame->relocations);
+      util_dynarray_fini(&frame->stream.commands);
+      util_dynarray_fini(&frame->stream.clears);
+      util_dynarray_fini(&frame->stream.resources);
+      util_dynarray_fini(&frame->stream.upload);
+      util_dynarray_fini(&frame->stream.relocations);
       ir_frame_graph_discard(frame);
       ir_hip_free(ctx->screen->hip, frame->device);
       ir_hip_free(ctx->screen->hip, frame->scratch);
       ir_hip_module_destroy_complete(frame->module);
       ir_hip_free_pinned(ctx->screen->hip, frame->host);
    }
+}
+
+struct ir_exec_device *ir_exec_device_create(struct ir_hip *hip)
+{
+   struct ir_exec_device *device = calloc(1, sizeof(*device));
+   if (device)
+      ir_exec_device_init(device, hip);
+   return device;
+}
+void
+ir_exec_device_destroy(struct ir_exec_device *device)
+{
+   if (device) {
+      ir_exec_device_finish(device);
+      free(device);
+   }
+}
+struct ir_command_stream *ir_command_stream_create(void)
+{
+   return calloc(1, sizeof(struct ir_command_stream));
+}
+void
+ir_command_stream_reset(struct ir_command_stream *stream)
+{
+   util_dynarray_foreach(&stream->commands, struct ir_cmd, cmd) {
+      if ((cmd->type == IR_CMD_DRAW))
+         ir_program_release(cmd->d.program);
+      else if ((cmd->type == IR_CMD_DISPATCH))
+         ir_shader_release(cmd->cs.shader);
+   }
+   util_dynarray_clear(&stream->resources);
+   util_dynarray_clear(&stream->commands);
+   util_dynarray_clear(&stream->clears);
+   util_dynarray_clear(&stream->upload);
+   memset(stream->last_resources, 0, sizeof(stream->last_resources));
+   memset(stream->last_generic, 0, sizeof(stream->last_generic));
+   util_dynarray_clear(&stream->relocations);
+   stream->profile = (struct ir_profile){0};
+   stream->sealed = false;
+}
+void
+ir_command_stream_destroy(struct ir_command_stream *stream)
+{
+   if (!stream) return;
+   ir_command_stream_reset(stream);
+   util_dynarray_fini(&stream->commands);
+   util_dynarray_fini(&stream->clears);
+   util_dynarray_fini(&stream->resources);
+   util_dynarray_fini(&stream->upload);
+   util_dynarray_fini(&stream->relocations);
+   free(stream);
+}
+bool
+ir_command_stream_begin(struct ir_command_stream *stream)
+{
+   if (stream->sealed || stream->commands.size || stream->clears.size)
+      return false;
+   if (!stream->upload.size)
+      ir_command_stream_alloc(stream, NULL, 16);
+   return true;
+}
+void *ir_command_stream_map(struct ir_command_stream *stream, ir_offset offset)
+{
+   assert(!stream->sealed && offset < stream->upload.size);
+   return (uint8_t *)stream->upload.data + offset;
+}
+struct ir_cmd *ir_command_stream_append(struct ir_command_stream *stream, enum ir_command_type type)
+{
+   assert(!stream->sealed);
+   if (type != IR_CMD_DRAW && type != IR_CMD_DISPATCH && type != IR_CMD_BARRIER)
+      return NULL;
+   if (!stream->upload.size) ir_command_stream_begin(stream);
+   ir_command_stream_finish_clears(stream);
+   struct ir_cmd *cmd = util_dynarray_grow(&stream->commands, struct ir_cmd, 1);
+   if (cmd) {
+      *cmd = (struct ir_cmd){.type = type};
+      if (stream->profile.enabled) {
+         stream->profile.draws += type == IR_CMD_DRAW;
+         stream->profile.dispatches += type == IR_CMD_DISPATCH;
+      }
+   }
+   return cmd;
+}
+bool
+ir_command_stream_record(struct ir_command_stream *stream, const struct ir_cmd *command)
+{
+   if (stream->sealed) return false;
+   if (command->type == IR_CMD_DRAW && !command->d.program) return false;
+   if (command->type == IR_CMD_DISPATCH && !command->cs.shader) return false;
+   if (command->type == IR_CMD_CLEAR) {
+      const struct ir_cmd_clear *c = &command->clear.region;
+      if (c->attachment || !c->view.address || !c->view.element_bytes ||
+          c->view.element_bytes > 16 || !c->view.samples)
+         return false;
+      struct ir_hip_clear_cmd clear = {
+         .dst = (void *)(uintptr_t)c->view.address,
+         .row_stride = c->view.row_stride, .layer_stride = c->view.layer_stride,
+         .x = c->offset[0], .y = c->offset[1], .z = c->offset[2],
+         .width = c->extent[0], .height = c->extent[1], .depth = c->extent[2],
+         .element_bytes = c->view.element_bytes, .sample_count = c->view.samples,
+      };
+      memcpy(clear.value, c->value, sizeof(clear.value));
+      memcpy(clear.mask, c->mask, sizeof(clear.mask));
+      ir_command_stream_clear(stream, &clear);
+      return true;
+   }
+   struct ir_cmd *cmd = ir_command_stream_append(stream, command->type);
+   if (!cmd) return false;
+   *cmd = *command;
+   if (cmd->type == IR_CMD_DRAW) cmd->d.program->refs++;
+   else if (cmd->type == IR_CMD_DISPATCH) atomic_fetch_add(&cmd->cs.shader->refs, 1);
+   return true;
+}
+bool
+ir_command_stream_seal(struct ir_command_stream *stream)
+{
+   if (stream->sealed) return false;
+   ir_command_stream_finish_clears(stream);
+   stream->sealed = true;
+   return true;
+}
+void
+ir_command_stream_reference(struct ir_command_stream *stream, const struct ir_resource_use *use)
+{
+   assert(!stream->sealed);
+   if (!stream->upload.size) ir_command_stream_begin(stream);
+   util_dynarray_append(&stream->resources, *use);
+}
+uint32_t
+ir_command_stream_resource_count(const struct ir_command_stream *stream)
+{
+   return util_dynarray_num_elements(&stream->resources, struct ir_resource_use);
+}
+void
+ir_command_stream_clear(struct ir_command_stream *stream, const struct ir_hip_clear_cmd *clear)
+{
+   assert(!stream->sealed);
+   if (!stream->upload.size) ir_command_stream_begin(stream);
+   util_dynarray_append(&stream->clears, *clear);
+   if (stream->profile.enabled) stream->profile.clears++;
+}
+ir_offset ir_command_stream_resources(struct ir_command_stream *stream, unsigned stage,
+                                     const struct ir_shader_resources *resources,
+                                     const struct ir_generic_shader *generic)
+{
+   struct ir_shader_resources table = *resources;
+   unsigned code = 0;
+   if (generic) {
+      if (stream->last_generic[stage] != generic) {
+         stream->last_generic[stage] = generic;
+         stream->last_generic_code[stage] = ir_command_stream_alloc(stream, generic,
+            sizeof(*generic) + generic->instructions * sizeof(generic->code[0]));
+      }
+      code = stream->last_generic_code[stage];
+      table.generic_shader = code;
+   }
+   unsigned last = stream->last_resources[stage];
+   unsigned offset = ir_stream_alloc_shared(stream, &stream->last_resources[stage], &table, sizeof(table));
+   if (generic && offset != last)
+      ir_command_stream_relocate(stream, offset + offsetof(struct ir_shader_resources, generic_shader), code);
+   return offset;
+}
+void
+ir_command_stream_profile(struct ir_command_stream *stream, bool enabled, const void *context)
+{
+   stream->profile.enabled = enabled;
+   stream->profile.context = context;
+}
+int64_t
+ir_command_stream_record_begin(struct ir_command_stream *stream)
+{
+   return stream->profile.enabled ? os_time_get_nano() : 0;
+}
+void
+ir_command_stream_record_end(struct ir_command_stream *stream, int64_t start)
+{
+   if (start) stream->profile.record_ns += os_time_get_nano() - start;
+}
+bool
+ir_command_stream_pending(const struct ir_command_stream *stream)
+{
+   return stream->commands.size || stream->clears.size;
+}
+struct ir_exec_context *ir_exec_context_create(struct ir_exec_device *screen, bool robust, bool profile, bool graph)
+{
+   struct ir_exec_context *ctx = calloc(1, sizeof(*ctx));
+   if (!ctx) return NULL;
+   ctx->robust = robust;
+   ctx->profile_enabled = profile;
+   ctx->graph_enabled = graph;
+   ir_exec_context_init(ctx, screen);
+   return ctx;
+}
+void
+ir_exec_context_destroy(struct ir_exec_context *ctx)
+{
+   ir_exec_context_finish(ctx);
+   free(ctx);
+}
+struct ir_command_stream *ir_exec_context_recording(struct ir_exec_context *ctx, unsigned *slot)
+{
+   *slot = ctx->current_frame;
+   struct ir_frame *frame = &ctx->frames[*slot];
+   if (!frame->fence && !frame->stream.upload.size) {
+      frame->stream.profile.enabled = ctx->profile_enabled;
+      frame->stream.profile.context = ctx;
+      ir_command_stream_begin(&frame->stream);
+      frame->scratch_bytes = 256;
+   }
+   return &frame->stream;
+}
+unsigned
+ir_exec_context_recording_slot(const struct ir_exec_context *ctx)
+{
+   return ctx->current_frame;
+}
+bool
+ir_exec_context_inflight(struct ir_exec_context *ctx, unsigned slot)
+{
+   return ctx->frames[slot].fence != NULL;
+}
+void
+ir_exec_context_recycle(struct ir_exec_context *ctx, unsigned slot)
+{
+   ir_frame_recycle(ctx->screen, &ctx->frames[slot]);
+}
+void
+ir_exec_context_queries(struct ir_exec_context *ctx, unsigned occlusion, unsigned primitives)
+{
+   ctx->active_occlusion = occlusion;
+   ctx->active_primitive_queries = primitives;
+}
+void
+ir_exec_context_submit(struct ir_exec_context *ctx, bool batch, struct ir_hip_event **event)
+{
+   struct ir_frame *frame = &ctx->frames[ctx->current_frame];
+   if (!event && (frame->fence || !ir_command_stream_pending(&frame->stream)))
+      return;
+   struct ir_command_stream *stream = &frame->stream;
+   struct ir_submission *submission = &ctx->submission;
+   submission->batch = batch;
+   if (!ir_submission_submit(submission, &stream, 1, true, NULL, 0, event) &&
+       !ir_hip_device_reset(ctx->screen->hip))
+      ir_reject("queue submission");
+   if (event && *event) ir_hip_event_reference(*event);
+}
+void
+ir_exec_device_check_completed(struct ir_exec_device *screen)
+{
+   ir_exec_check_completed(screen);
+}
+struct ir_shader *ir_shader_create(struct ir_exec_device *device, struct nir_shader *nir)
+{
+   struct ir_shader *shader = calloc(1, sizeof(*shader));
+   if (!shader) { ralloc_free(nir); return NULL; }
+   shader->nir = nir;
+   atomic_init(&shader->refs, 1);
+   atomic_init(&shader->emitted, false);
+   util_queue_fence_init(&shader->emit_fence);
+   unsigned pending = atomic_load(&device->shader_jobs);
+   while (pending < IR_COMPILE_JOBS && util_queue_is_initialized(&device->shader_queue)) {
+      if (atomic_compare_exchange_weak(&device->shader_jobs, &pending, pending + 1)) {
+         shader->emit_screen = device;
+         shader->emit_queued = true;
+         atomic_fetch_add(&shader->refs, 1);
+         util_queue_add_job(&device->shader_queue, shader, &shader->emit_fence,
+                            ir_shader_emit_execute, ir_shader_emit_cleanup, 0);
+         break;
+      }
+   }
+   return shader;
+}
+bool
+ir_shader_compile(struct ir_shader *shader, char **error)
+{
+   if (shader->emit_queued) util_queue_fence_wait(&shader->emit_fence);
+   else if (!atomic_load_explicit(&shader->emitted, memory_order_acquire))
+      ir_shader_emit_execute(shader, NULL, -1);
+   if (error) *error = shader->source ? NULL : (shader->emit_error ? strdup(shader->emit_error) : NULL);
+   return shader->source != NULL;
+}
+void
+ir_shader_prewarm(struct ir_exec_device *device, struct ir_shader *const shaders[3])
+{
+   ir_exec_prewarm(device, shaders);
+}
+
+struct ir_submission *ir_submission_create(struct ir_exec_device *device)
+{
+   struct ir_submission *submission = calloc(1, sizeof(*submission));
+   if (!submission) return NULL;
+   submission->context = ir_exec_context_create(device, false, false, false);
+   if (!submission->context) { free(submission); return NULL; }
+   submission->device = device;
+   submission->context_owned = true;
+   return submission;
+}
+void
+ir_submission_destroy(struct ir_submission *submission)
+{
+   if (!submission) return;
+   ir_submission_wait(submission, OS_TIMEOUT_INFINITE);
+   ir_hip_event_destroy(submission->event);
+   if (submission->context_owned) ir_exec_context_destroy(submission->context);
+   free(submission);
+}
+bool
+ir_submission_wait(struct ir_submission *submission, uint64_t timeout_ns)
+{
+   if (ir_hip_device_reset(submission->device->hip)) return false;
+   return !submission->event || ir_hip_event_wait(submission->event, timeout_ns);
+}
+bool
+ir_submission_submit(struct ir_submission *submission,
+                          struct ir_command_stream *const *streams, uint32_t count,
+                          bool consume, struct ir_hip_event *const *waits,
+                          uint32_t wait_count, struct ir_hip_event **signal)
+{
+   struct ir_exec_context *ctx = submission->context;
+   struct ir_hip *hip = submission->device->hip;
+   if (signal) *signal = NULL;
+   if (ir_hip_device_reset(hip)) return false;
+   for (unsigned i = 0; i < wait_count; i++)
+      if (!ir_hip_event_queue_wait(hip, waits[i])) return false;
+   struct ir_fence *fence = NULL;
+   for (unsigned i = 0; i < count; i++) {
+      struct ir_frame *frame = &ctx->frames[ctx->current_frame];
+      struct ir_command_stream *stream = streams[i];
+      if (!consume && stream == &frame->stream) return false;
+      if (stream != &frame->stream) {
+         if (frame->fence || frame->recorded) ir_frame_recycle(ctx->screen, frame);
+         if (ir_command_stream_pending(&frame->stream)) return false;
+         if (!consume && !stream->sealed) return false;
+         if (consume) {
+            struct ir_command_stream empty = frame->stream;
+            frame->stream = *stream;
+            *stream = empty;
+            frame->stream.sealed = false;
+         } else {
+            util_dynarray_fini(&frame->stream.commands);
+            util_dynarray_fini(&frame->stream.resources);
+            util_dynarray_fini(&frame->stream.relocations);
+            frame->recorded = stream;
+            frame->stream.commands = stream->commands;
+            frame->stream.resources = stream->resources;
+            frame->stream.relocations = stream->relocations;
+         }
+         frame->scratch_bytes = 256;
+      }
+      if (submission->batch) ir_exec_submit_batch(ctx, &fence);
+      else ir_exec_submit(ctx, &fence);
+      if (ir_hip_device_reset(hip)) { ir_fence_reference(&fence, NULL); return false; }
+   }
+   ir_hip_event_destroy(submission->event);
+   submission->event = NULL;
+   if (fence) {
+      submission->event = fence->event;
+      ir_hip_event_reference(submission->event);
+      ir_fence_reference(&fence, NULL);
+   } else if (count || wait_count || signal) {
+      submission->event = ir_hip_event_record(hip);
+   }
+   if (signal) *signal = submission->event;
+   return !(count || wait_count || signal) || submission->event != NULL;
 }

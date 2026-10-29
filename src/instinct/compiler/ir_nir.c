@@ -1075,7 +1075,7 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       } else if (in->intrinsic == nir_intrinsic_load_barycentric_at_sample) {
          ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
          ir_nir_printf(e, "unsigned index = %s; unsigned count = interp ? interp->state->sample_count : 1u; "
-                          "float2 sample_pos = index < count ? ir_sample_position(index,count) : make_float2(.5f,.5f); "
+                          "float2 sample_pos = interp && index < count ? ir_sample_position(index,count,*interp->state) : make_float2(.5f,.5f); "
                           "pos.x += sample_pos.x-.5f; pos.y += sample_pos.y-.5f;\n", x);
       } else if (in->intrinsic == nir_intrinsic_load_barycentric_sample) {
          e->resources.per_sample = 1;
@@ -2451,7 +2451,10 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
    return ir_nir_emit_with_generic(shader, name, resources, NULL, error);
 }
 
-/* Build separate blend functions from Mesa's shared lowering rather than copy
+/* Mesa NIR blend lowering uses util/blend.h enum types (named PIPE_* for
+ * historical reasons); these are compiler utilities, not Gallium dependencies.
+ * Core/kernel state still uses IR enums, checked in the frontend adapter.
+ * Build separate blend functions from Mesa's shared lowering rather than copy
  * the advanced equations into the HIP rasterizer. Source and destination are
  * supplied by the tile's existing color storage, not a second rendering path.
  */
@@ -2462,7 +2465,7 @@ ir_nir_blend_source(char **error)
    if (error)
       *error = NULL;
    const nir_shader_compiler_options compiler_options = {0};
-   for (unsigned mode = PIPE_ADVANCED_BLEND_MULTIPLY; mode <= PIPE_ADVANCED_BLEND_HSL_LUMINOSITY; mode++) {
+   for (unsigned mode = IR_ADVANCED_BLEND_MULTIPLY; mode <= IR_ADVANCED_BLEND_HSL_LUMINOSITY; mode++) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &compiler_options,
                                                      "instinct advanced blend");
       nir_def *src = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
@@ -2505,7 +2508,7 @@ ir_nir_blend_source(char **error)
       "float4 inputs[64] = {}, outputs[64] = {};\n"
       "inputs[%u] = src; outputs[%u] = dst;\n"
       "switch(mode) {\n", VARYING_SLOT_VAR0, FRAG_RESULT_DATA0);
-   for (unsigned mode = PIPE_ADVANCED_BLEND_MULTIPLY; mode <= PIPE_ADVANCED_BLEND_HSL_LUMINOSITY; mode++)
+   for (unsigned mode = IR_ADVANCED_BLEND_MULTIPLY; mode <= IR_ADVANCED_BLEND_HSL_LUMINOSITY; mode++)
       ir_nir_printf(&text,
          "case %u: ir_advanced_blend_%u(inputs, outputs, nullptr, nullptr, {}, false); break;\n",
          mode, mode);

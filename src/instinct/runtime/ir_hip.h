@@ -18,6 +18,9 @@ struct ir_exec_context;
 struct ir_exec_context **
 ir_hip_context_list(struct ir_hip *hip);
 
+/* Opaque frontend recorder registry; only the frontend interprets it. */
+void *ir_hip_frontend_context_list(struct ir_hip *hip);
+
 struct ir_hip *
 ir_hip_create(void);
 
@@ -208,6 +211,9 @@ ir_hip_event_wait(struct ir_hip_event *event, uint64_t timeout_ns);
 
 bool
 ir_hip_event_ready(struct ir_hip_event *event);
+
+void ir_hip_event_reference(struct ir_hip_event *event);
+bool ir_hip_event_queue_wait(struct ir_hip *hip, struct ir_hip_event *event);
 
 void
 ir_hip_event_destroy(struct ir_hip_event *event);

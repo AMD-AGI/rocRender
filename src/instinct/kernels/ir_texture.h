@@ -64,7 +64,13 @@ enum ir_texture_format {
     (((format) & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_UINT || \
      ((format) & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_SINT)))
 
-/* Shared verbatim by the host and runtime-compiled HIP source. */
+/* Fixed-size device-memory descriptor ABI, shared verbatim by host and HIP.
+ * ir_texture is both a sampled-image descriptor and storage-image descriptor;
+ * image views use one level and no sampler swizzle. ir_sampler is separate so
+ * frontends can independently bind image/sampler arrays. ir_shader_buffer is a
+ * bounded buffer descriptor (address + byte size). All unused fields are zero.
+ * Address fields are device VAs; they never name frontend objects.
+ */
 struct ir_texture_level {
    unsigned long long address;
    unsigned width, height, stride, depth;
@@ -94,6 +100,11 @@ struct ir_shader_buffer {
    unsigned size, reserved;
 };
 
+/* V1 GL descriptor tables are copied from bound state into the recording arena
+ * and uploaded unchanged with the submission. Dynamic format/filter dispatch
+ * remains exactly the baseline path. Shader descriptor-index loads address these
+ * fixed arrays; future set-base/byte-offset lowering can point at the same ABI.
+ */
 struct ir_shader_resources {
    struct ir_shader_buffer buffers[IR_MAX_SHADER_BUFFERS];
    unsigned grid_base[3];
@@ -107,11 +118,13 @@ struct ir_shader_resources {
 };
 
 #ifdef __cplusplus
+static_assert(sizeof(ir_shader_buffer) == 16, "buffer descriptor ABI");
 static_assert(sizeof(void *) == 8 && sizeof(ir_ubo_table) == 192,
               "uniform table descriptor ABI");
 static_assert(sizeof(ir_texture_level) == 32 && sizeof(ir_texture) == 560 &&
               sizeof(ir_sampler) == 68, "texture descriptor ABI");
 #else
+_Static_assert(sizeof(struct ir_shader_buffer) == 16, "buffer descriptor ABI");
 _Static_assert(sizeof(void *) == 8 && sizeof(struct ir_ubo_table) == 192,
                "uniform table descriptor ABI");
 _Static_assert(sizeof(struct ir_texture_level) == 32 &&

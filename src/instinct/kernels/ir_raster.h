@@ -1,14 +1,6 @@
 #ifndef IR_RASTER_H
 #define IR_RASTER_H
 
-/* Indexed by sample_count - 1 + sample; 4x/8x match llvmpipe exactly. */
-#define IR_SAMPLE_POSITIONS { { .5f, .5f }, \
-   { .25f, .25f }, { .75f, .75f }, \
-   { .375f, .125f }, { .875f, .375f }, { .125f, .625f }, { .625f, .875f }, \
-   { .5625f, .3125f }, { .4375f, .6875f }, { .8125f, .5625f }, { .3125f, .1875f }, \
-   { .1875f, .8125f }, { .0625f, .4375f }, { .6875f, .9375f }, { .9375f, .0625f } }
-
-
 #define IR_MAX_RENDER_TARGETS 8
 #define IR_MAX_VIEWPORTS 16
 
@@ -110,6 +102,8 @@ struct ir_raster_state {
    unsigned line_stipple_pattern, line_stipple_factor, line_stipple_reset;
    unsigned face_slot;
    unsigned sample_count, sample_mask, multisample, per_sample;
+   /* Indexed by sample_count - 1 + sample; frontend supplies sample ordering. */
+   float sample_locations[15][2];
    unsigned alpha_to_coverage, alpha_to_coverage_dither, alpha_to_one;
    unsigned centroid_inputs[2];
    unsigned needs_quads, writes_memory, early_fragment_tests;

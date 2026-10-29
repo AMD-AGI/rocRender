@@ -98,7 +98,7 @@ ir_clip_triangle(const float4 p[3], ir_clip_vertex polygon[17],
    ir_clip_vertex *in = polygon, *out = scratch;
    unsigned count = 3;
    bool guard_band = !state.depth_format && !state.stencil_bytes &&
-                     state.fill_front == 0 && state.fill_back == 0;
+                     state.fill_front == IR_POLYGON_MODE_FILL && state.fill_back == IR_POLYGON_MODE_FILL;
 
    for (unsigned i = 0; i < 3; i++) {
       if (!isfinite(p[i].x) || !isfinite(p[i].y) ||
@@ -134,7 +134,7 @@ ir_clip_triangle(const float4 p[3], ir_clip_vertex polygon[17],
 
    if (pipeline_clip)
       *pipeline_clip = clipmask != 0;
-   bool unfilled = state.fill_front != 0 || state.fill_back != 0;
+   bool unfilled = state.fill_front != IR_POLYGON_MODE_FILL || state.fill_back != IR_POLYGON_MODE_FILL;
    /* LLVM tests canonical XY, but Mesa's clip stage uses the two-w guard
     * band. Even a no-op clip emits a fan and resets its stipple counter.
     */
@@ -1088,7 +1088,7 @@ ir_setup_kernel(const ir_frame_plane *planes)
          unsigned samples = ms ? state.sample_count : 1, inside = 0;
          int sx = 0, sy = 0;
          for (unsigned s = 0; s < samples; s++) {
-            float2 pos = ms ? ir_sample_position(s, samples) : make_float2(.5f, .5f);
+            float2 pos = ms ? ir_sample_position(s, samples, state) : make_float2(.5f, .5f);
             int ox = (int)(pos.x * 256), oy = (int)(pos.y * 256);
             int x0 = floor256(minx + 255 - ox), x1 = floor256(maxx - ox);
             int y0 = floor256(miny + 255 - oy), y1 = floor256(maxy - oy);
@@ -1125,7 +1125,7 @@ ir_line_stipple_prefix(const ir_frame_plane *planes)
    const ir_epoch_work &job = plane.setup_work[blockIdx.x];
    const ir_epoch_command &cmd = plane.commands[job.command];
    if (job.first || cmd.clear ||
-       (cmd.state.primitive_kind != IR_PRIMITIVE_LINE && cmd.state.fill_front != 1 && cmd.state.fill_back != 1) ||
+       (cmd.state.primitive_kind != IR_PRIMITIVE_LINE && cmd.state.fill_front != IR_POLYGON_MODE_LINE && cmd.state.fill_back != IR_POLYGON_MODE_LINE) ||
        !cmd.state.line_stipple_factor)
       return;
    ir_primitive *p = const_cast<ir_primitive *>(plane.primitives) + cmd.first;
