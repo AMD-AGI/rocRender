@@ -341,7 +341,9 @@ struct ir_cmd {
 
 /** Public recording surface. Append reserves a command in place (no per-draw
  * copy); callers finish its state before another append and transfer one owned
- * core program/shader reference to each draw/dispatch. record() instead retains
+ * core program/shader reference to each draw/dispatch. append(DRAW) leaves
+ * raster state uninitialized for the producer to fill, avoiding duplicate
+ * initialization. record() instead retains
  * its own reference. Allocations/maps are
  * invalidated by subsequent arena growth. Offsets remain valid. Seal forbids
  * modification; reset requires completion of all using submissions.
@@ -364,7 +366,7 @@ uint32_t ir_command_stream_resource_count(const struct ir_command_stream *stream
 void ir_command_stream_clear(struct ir_command_stream *stream, const struct ir_hip_clear_cmd *clear);
 void ir_command_stream_finish_clears(struct ir_command_stream *stream);
 ir_offset ir_command_stream_resources(struct ir_command_stream *stream, unsigned stage,
-                                     const struct ir_shader_resources *resources,
+                                     struct ir_shader_resources *resources,
                                      const struct ir_generic_shader *generic);
 void ir_command_stream_profile(struct ir_command_stream *stream, bool enabled, const void *context);
 int64_t ir_command_stream_record_begin(struct ir_command_stream *stream);

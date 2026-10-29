@@ -2386,7 +2386,17 @@ struct ir_cmd *ir_command_stream_append(struct ir_command_stream *stream, enum i
    ir_command_stream_finish_clears(stream);
    struct ir_cmd *cmd = util_dynarray_grow(&stream->commands, struct ir_cmd, 1);
    if (cmd) {
-      *cmd = (struct ir_cmd){.type = type};
+      cmd->type = type;
+      if (type == IR_CMD_DRAW) {
+         /* The producer fills raster state in place; do not zero it twice. */
+         memset(&cmd->d, 0, offsetof(struct ir_cmd_draw, state));
+         size_t end = offsetof(struct ir_cmd_draw, state) + sizeof(cmd->d.state);
+         memset((char *)&cmd->d + end, 0, sizeof(cmd->d) - end);
+      } else if (type == IR_CMD_DISPATCH) {
+         memset(&cmd->cs, 0, sizeof(cmd->cs));
+      } else {
+         memset(&cmd->barrier, 0, sizeof(cmd->barrier));
+      }
       if (stream->profile.enabled) {
          stream->profile.draws += type == IR_CMD_DRAW;
          stream->profile.dispatches += type == IR_CMD_DISPATCH;
@@ -2453,23 +2463,22 @@ ir_command_stream_clear(struct ir_command_stream *stream, const struct ir_hip_cl
    if (stream->profile.enabled) stream->profile.clears++;
 }
 ir_offset ir_command_stream_resources(struct ir_command_stream *stream, unsigned stage,
-                                     const struct ir_shader_resources *resources,
+                                     struct ir_shader_resources *resources,
                                      const struct ir_generic_shader *generic)
 {
-   struct ir_shader_resources table = *resources;
+   if (!generic)
+      return ir_stream_alloc_shared(stream, &stream->last_resources[stage], resources, sizeof(*resources));
    unsigned code = 0;
-   if (generic) {
-      if (stream->last_generic[stage] != generic) {
-         stream->last_generic[stage] = generic;
-         stream->last_generic_code[stage] = ir_command_stream_alloc(stream, generic,
-            sizeof(*generic) + generic->instructions * sizeof(generic->code[0]));
-      }
-      code = stream->last_generic_code[stage];
-      table.generic_shader = code;
+   if (stream->last_generic[stage] != generic) {
+      stream->last_generic[stage] = generic;
+      stream->last_generic_code[stage] = ir_command_stream_alloc(stream, generic,
+         sizeof(*generic) + generic->instructions * sizeof(generic->code[0]));
    }
+   code = stream->last_generic_code[stage];
+   resources->generic_shader = code;
    unsigned last = stream->last_resources[stage];
-   unsigned offset = ir_stream_alloc_shared(stream, &stream->last_resources[stage], &table, sizeof(table));
-   if (generic && offset != last)
+   unsigned offset = ir_stream_alloc_shared(stream, &stream->last_resources[stage], resources, sizeof(*resources));
+   if (offset != last)
       ir_command_stream_relocate(stream, offset + offsetof(struct ir_shader_resources, generic_shader), code);
    return offset;
 }
