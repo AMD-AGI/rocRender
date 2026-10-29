@@ -1273,7 +1273,7 @@ ir_nir_emit_texture_ms(struct ir_nir_emitter *e, nir_tex_instr *tex)
           tex->src[i].src.ssa->num_components == 1)
          continue;
       /* TGSI TXQ supplies a constant zero LOD even for multisample size. */
-      if (size && tex->src[i].src_type == nir_tex_src_lod &&
+      if ((fetch || size) && tex->src[i].src_type == nir_tex_src_lod &&
           tex->src[i].src.ssa->bit_size == 32 &&
           tex->src[i].src.ssa->num_components == 1 &&
           nir_src_is_const(tex->src[i].src) && nir_src_as_uint(tex->src[i].src) == 0)

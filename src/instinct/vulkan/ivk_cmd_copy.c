@@ -295,7 +295,7 @@ ivk_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *p
       struct ir_cmd resolve = {.type = IR_CMD_RESOLVE, .resolve = {
          .region = {.src = ivk_transfer_view(src, r->srcSubresource.mipLevel),
                     .dst = ivk_transfer_view(dst, r->dstSubresource.mipLevel),
-                    .extent = {r->extent.width, r->extent.height, r->srcSubresource.layerCount}},
+                    .extent = {r->extent.width, r->extent.height, vk_image_subresource_layer_count(&src->vk, &r->srcSubresource)}},
          .aspects = IR_ASPECT_COLOR_BIT,
          .mode = IR_TEXTURE_IS_INTEGER(ivk_format_to_ir(src->vk.format)) ? IR_RESOLVE_SAMPLE_ZERO : IR_RESOLVE_AVERAGE,
          .srgb = vk_format_is_srgb(src->vk.format),
