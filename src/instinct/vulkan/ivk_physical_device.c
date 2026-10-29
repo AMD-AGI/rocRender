@@ -477,6 +477,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.bufferDeviceAddress = true;
       pdev->vk.supported_extensions.KHR_sampler_ycbcr_conversion = true;
       pdev->vk.supported_features.samplerYcbcrConversion = true;
+      pdev->vk.supported_extensions.EXT_ycbcr_image_arrays = true;
+      pdev->vk.supported_features.ycbcrImageArrays = true;
       pdev->vk.supported_extensions.KHR_shader_integer_dot_product = true;
       pdev->vk.supported_features.shaderIntegerDotProduct = true;
       pdev->vk.supported_features.shaderInt64 = true;
