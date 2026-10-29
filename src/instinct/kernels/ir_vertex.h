@@ -15,6 +15,20 @@ struct ir_indirect {
    unsigned stipple_phase;
 };
 
+struct ir_device_draw {
+   unsigned count, instances, first, first_instance;
+   int base_vertex;
+   unsigned primitives, prototype, draw_id;
+   unsigned long long vertices, primitive_total, vertex_prefix, primitive_prefix;
+   unsigned long long vertex_groups, setup_groups, vertex_group_prefix, setup_group_prefix;
+   unsigned long long input_primitives, geometry_groups, geometry_group_prefix;
+};
+
+struct ir_device_draw_status {
+   unsigned overflow, invalid;
+   unsigned long long vertices, primitives, vertex_groups, setup_groups, geometry_groups;
+};
+
 enum ir_vertex_channel_type {
    IR_VERTEX_VOID,
    IR_VERTEX_UINT,

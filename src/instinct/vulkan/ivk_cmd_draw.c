@@ -283,9 +283,9 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
 static void
 ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
                  unsigned instances, unsigned first, int base_vertex, unsigned base_instance,
-                 unsigned draw_id)
+                 unsigned draw_id, const struct ir_draw_arguments *indirect)
 {
-   if (!count || !instances)
+   if (!indirect && (!count || !instances))
       return;
    struct ir_shader *stages[IR_NUM_STAGES] = {0};
    static const mesa_shader_stage mesa_stages[IR_NUM_STAGES] = {
@@ -302,7 +302,7 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
    }
    enum mesa_prim mode = ivk_topology(cmd->vk.dynamic_graphics_state.ia.primitive_topology);
    unsigned primitives = u_decomposed_prims_for_vertices(mode, count);
-   if (!primitives) {
+   if (!primitives && !indirect) {
       ir_program_release(program);
       return;
    }
@@ -315,6 +315,11 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
                     .instance_count = instances, .first = first, .first_instance = base_instance,
                     .base_vertex = base_vertex},
    }};
+   if (indirect) {
+      draw.d.arguments = *indirect;
+      draw.d.device_indirect = true;
+      draw.d.draw_id_offset = sizeof(struct ir_descriptor_root);
+   }
    draw.d.vertex_state = ivk_draw_vertex_state(cmd, indexed, count, first, base_vertex, base_instance);
    ivk_draw_raster_state(cmd, &draw.d);
    draw.d.state.vertex_count = count;
@@ -336,7 +341,7 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
       draw.d.state.primitive_kind = program->gs->nir->info.gs.output_primitive == MESA_PRIM_POINTS ? IR_PRIMITIVE_POINT :
                                     program->gs->nir->info.gs.output_primitive == MESA_PRIM_LINE_STRIP ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
    bool implicit = mode == MESA_PRIM_POINTS || mode == MESA_PRIM_LINES || mode == MESA_PRIM_TRIANGLES;
-   if (!implicit && !program->gs && !program->tes) {
+   if (!implicit && !program->gs && !program->tes && !indirect) {
       draw.d.indices = ir_command_stream_alloc(cmd->stream, NULL, primitives * 3 * sizeof(uint32_t));
       uint32_t *indices = ir_command_stream_map(cmd->stream, draw.d.indices);
       for (unsigned p = 0; p < primitives; p++)
@@ -352,8 +357,9 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
    }
    struct {
       struct ir_descriptor_root descriptors;
-      uint32_t draw_id;
-   } root = {.descriptors = cmd->descriptors[0].root, .draw_id = draw_id};
+      uint32_t draw_id, first_vertex;
+   } root = {.descriptors = cmd->descriptors[0].root, .draw_id = draw_id,
+             .first_vertex = indexed ? base_vertex : first};
    ir_offset root_offset = ir_command_stream_alloc(cmd->stream, &root, sizeof(root));
    struct ir_ubo_table ubos = {0};
    ubos.sizes[0] = sizeof(root);
@@ -376,7 +382,7 @@ ivk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instan
             uint32_t firstVertex, uint32_t firstInstance)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
-   ivk_record_draw(cmd, false, vertexCount, instanceCount, firstVertex, 0, firstInstance, 0);
+   ivk_record_draw(cmd, false, vertexCount, instanceCount, firstVertex, 0, firstInstance, 0, NULL);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -384,7 +390,7 @@ ivk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t 
                    uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
-   ivk_record_draw(cmd, true, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance, 0);
+   ivk_record_draw(cmd, true, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance, 0, NULL);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -395,7 +401,7 @@ ivk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    for (unsigned i = 0; i < drawCount; i++) {
       const VkMultiDrawInfoEXT *draw = (const void *)((const uint8_t *)pVertexInfo + (size_t)i * stride);
-      ivk_record_draw(cmd, false, draw->vertexCount, instanceCount, draw->firstVertex, 0, firstInstance, i);
+      ivk_record_draw(cmd, false, draw->vertexCount, instanceCount, draw->firstVertex, 0, firstInstance, i, NULL);
    }
 }
 
@@ -408,6 +414,25 @@ ivk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    for (unsigned i = 0; i < drawCount; i++) {
       const VkMultiDrawIndexedInfoEXT *draw = (const void *)((const uint8_t *)pIndexInfo + (size_t)i * stride);
       ivk_record_draw(cmd, true, draw->indexCount, instanceCount, draw->firstIndex,
-                       pVertexOffset ? *pVertexOffset : draw->vertexOffset, firstInstance, i);
+                       pVertexOffset ? *pVertexOffset : draw->vertexOffset, firstInstance, i, NULL);
    }
+}
+
+void
+ivk_record_indirect(struct ivk_cmd_buffer *cmd, VkBuffer buffer, VkDeviceSize offset,
+                     VkBuffer count_buffer, VkDeviceSize count_offset,
+                     uint32_t count, uint32_t stride, bool indexed)
+{
+   if (!count)
+      return;
+   VK_FROM_HANDLE(ivk_buffer, arguments, buffer);
+   VK_FROM_HANDLE(ivk_buffer, counter, count_buffer);
+   struct ir_draw_arguments draw = {
+      .type = counter ? IR_DRAW_INDIRECT_COUNT : IR_DRAW_INDIRECT,
+      .indexed = indexed, .argument_address = arguments->vk.device_address + offset,
+      .argument_size = vk_buffer_range(&arguments->vk, offset, VK_WHOLE_SIZE),
+      .count_address = counter ? counter->vk.device_address + count_offset : 0,
+      .stride = stride ? stride : indexed ? 20 : 16, .max_draw_count = count,
+   };
+   ivk_record_draw(cmd, indexed, 0, 1, 0, 0, 0, 0, &draw);
 }

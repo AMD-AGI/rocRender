@@ -134,7 +134,7 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxFragmentDualSrcAttachments = 1,
       .maxFragmentCombinedOutputResources = 128,
       .maxDrawIndexedIndexValue = UINT32_MAX,
-      .maxDrawIndirectCount = 1,
+      .maxDrawIndirectCount = 2048,
       .minTexelOffset = -8, .maxTexelOffset = 7,
       .discreteQueuePriorities = 1,
       .maxSamplerLodBias = 16,
@@ -247,6 +247,10 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.KHR_shader_draw_parameters = true;
       pdev->vk.supported_extensions.EXT_multi_draw = true;
       pdev->vk.supported_features.multiDraw = true;
+      pdev->vk.supported_features.multiDrawIndirect = true;
+      pdev->vk.supported_features.drawIndirectFirstInstance = true;
+      pdev->vk.supported_extensions.KHR_draw_indirect_count = true;
+      pdev->vk.supported_features.drawIndirectCount = true;
       pdev->vk.supported_extensions.EXT_vertex_attribute_divisor = true;
       pdev->vk.supported_extensions.KHR_vertex_attribute_divisor = true;
       pdev->vk.supported_features.vertexAttributeInstanceRateDivisor = true;

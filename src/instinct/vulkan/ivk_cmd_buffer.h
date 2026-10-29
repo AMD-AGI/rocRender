@@ -36,6 +36,9 @@ struct ivk_cmd_buffer {
 VK_DEFINE_HANDLE_CASTS(ivk_cmd_buffer, vk.base, VkCommandBuffer,
                       VK_OBJECT_TYPE_COMMAND_BUFFER)
 extern const struct vk_command_buffer_ops ivk_cmd_buffer_ops;
+void ivk_record_indirect(struct ivk_cmd_buffer *cmd, VkBuffer buffer, VkDeviceSize offset,
+                         VkBuffer count_buffer, VkDeviceSize count_offset,
+                         uint32_t count, uint32_t stride, bool indexed);
 void ivk_pack_clear(VkFormat format, VkImageAspectFlags aspects,
                     const VkClearValue *clear, uint32_t value[4], uint32_t mask[4]);
 #endif

@@ -37,6 +37,7 @@ struct ir_frame_plane {
    const struct ir_epoch_work *setup_work;
    unsigned setup_groups;
    unsigned raster_ranges;
+   const unsigned *active_tiles, *active_tile_count;
 };
 
 #endif

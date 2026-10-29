@@ -66,6 +66,8 @@ ir_geometry_kernel(const unsigned char *arena, unsigned char *scratch,
                    unsigned *error)
 {
    const ir_epoch_work &job = work[blockIdx.x];
+   if (job.command == ~0u)
+      return;
    const ir_epoch_command &cmd = commands[job.command];
    unsigned invocation = job.first + threadIdx.x;
    unsigned primitive_base = 0;
@@ -97,6 +99,12 @@ ir_geometry_kernel(const unsigned char *arena, unsigned char *scratch,
       return;
 
    unsigned segment = 0, local = primitive, count = cmd.gs_primitives;
+   if (cmd.device_draw) {
+      unsigned instance = primitive / cmd.instance_primitives;
+      local %= cmd.instance_primitives;
+      count = cmd.instance_primitives;
+      segment = instance * cmd.instance_vertices;
+   }
    if (cmd.restart && !cmd.indirect) {
       const unsigned *map = (const unsigned *)(scratch + cmd.restart);
       if (primitive >= map[0])
@@ -107,7 +115,7 @@ ir_geometry_kernel(const unsigned char *arena, unsigned char *scratch,
    }
    unsigned input_indices[6];
    const float4 *input;
-   unsigned primitive_id = primitive;
+   unsigned primitive_id = cmd.device_draw ? local : primitive;
    if (cmd.tess_patches) {
       unsigned width = cmd.tess_points ? 1 : cmd.tess_domain == 2 ? 2 : 3;
       unsigned per_patch = 24576 / width;
@@ -138,13 +146,14 @@ ir_geometry_kernel(const unsigned char *arena, unsigned char *scratch,
       }
       input = (const float4 *)(scratch + cmd.tess_evaluation);
    } else {
-      const ir_vertex_state *state =
-          (const ir_vertex_state *)(arena + cmd.vertex_state);
+      const ir_vertex_state *state = cmd.device_vertex_state ?
+          (const ir_vertex_state *)cmd.device_vertex_state : (const ir_vertex_state *)(arena + cmd.vertex_state);
       for (unsigned i = 0; i < cmd.gs_inputs; i++) {
          input_indices[i] = cmd.indirect ? primitive * cmd.gs_inputs + i :
             segment + poly_vertex_id_for_topology((mesa_prim)state->mode,
                cmd.state.flatshade_first, local, i, count);
-         if (input_indices[i] >= (cmd.indirect ? cmd.gs_primitives * cmd.gs_inputs : state->count)) {
+         if (input_indices[i] >= (cmd.indirect ? cmd.gs_primitives * cmd.gs_inputs :
+                                  cmd.device_draw ? cmd.input_vertex_count : state->count)) {
             atomicOr(error, IR_RASTER_ERROR_INDEX);
             return;
          }
@@ -154,7 +163,8 @@ ir_geometry_kernel(const unsigned char *arena, unsigned char *scratch,
    unsigned *streams = (unsigned *)(scratch + cmd.gs_streams) + (size_t)invocation * cmd.gs_vertices;
    float4 *emitted = (float4 *)(scratch + cmd.output) +
                      (size_t)invocation * cmd.gs_vertices * IR_RASTER_SLOTS;
-   const unsigned char *const *ubos = (const unsigned char *const *)(arena + cmd.ubos[3]);
+   const unsigned char *const *ubos = cmd.device_ubos ?
+      (const unsigned char *const *)cmd.device_ubos : (const unsigned char *const *)(arena + cmd.ubos[3]);
    const ir_shader_resources *resources = cmd.resources[3] ?
       (const ir_shader_resources *)(arena + cmd.resources[3]) : nullptr;
    float4 output[IR_RASTER_SLOTS] = {};

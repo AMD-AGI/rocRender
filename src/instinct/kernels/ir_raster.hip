@@ -449,10 +449,10 @@ ir_quad_depth_reject(float source, float dest, bool covered, unsigned func)
 static __device__ bool
 ir_raster_candidate(const ir_bins &bins, const ir_primitive *primitives,
                     const ir_epoch_command *commands, unsigned t, unsigned layer,
-                    unsigned tx, unsigned ty, unsigned th)
+                    unsigned tx, unsigned ty, unsigned th, unsigned tile_x, unsigned tile_y)
 {
    const ir_bin_bounds &bounds = bins.bounds[t - bins.first];
-   if (bounds.layer != layer || !ir_bin_contains(bounds, blockIdx.x, blockIdx.y))
+   if (bounds.layer != layer || !ir_bin_contains(bounds, tile_x, tile_y))
       return false;
    const ir_primitive &primitive = primitives[t];
    const ir_epoch_command &cmd = commands[primitive.command];
@@ -603,7 +603,8 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                  const ir_epoch_command *commands, const ir_primitive *primitives,
                  ir_bins initial_bins, unsigned char *depth,
                  const ir_raster_state &initial_state, unsigned *error, unsigned layer,
-                 const ir_frame_plane *planes, unsigned range_count)
+                 const ir_frame_plane *planes, unsigned range_count,
+                 unsigned tile_x, unsigned tile_y)
 {
    /* Each frameplane owns distinct attachment slices. Bins remain spatial and
     * stable; their flat layer key selects the primitives consumed by this tile.
@@ -612,8 +613,8 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
    depth = depth && layer < initial_state.depth_layers ?
       depth + (size_t)layer * initial_state.depth_layer_stride : nullptr;
    const ir_raster_state &state = initial_state;
-   unsigned x = blockIdx.x * 16 + threadIdx.x % 16;
-   unsigned y = blockIdx.y * initial_bins.tile_height + threadIdx.x / 16;
+   unsigned x = tile_x * 16 + threadIdx.x % 16;
+   unsigned y = tile_y * initial_bins.tile_height + threadIdx.x / 16;
    bool live = x < state.width && y < state.height;
    unsigned lane = threadIdx.x & 63u;
    unsigned long long quad = 0x30003ull << (lane & ~17u);
@@ -628,7 +629,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
    bool empty = true;
    for (unsigned range = 0; range < range_count; range++) {
       const ir_bins &bins = planes[range].bins;
-      unsigned tile = blockIdx.y * bins.tiles_x + blockIdx.x;
+      unsigned tile = tile_y * bins.tiles_x + tile_x;
       unsigned regions = bins.regions_x * bins.regions_y;
       if (bins.tiles[tile] != bins.tiles[tile + 1] ||
           bins.offsets[regions * bins.chunks] != bins.offsets[(regions + 1) * bins.chunks]) {
@@ -691,7 +692,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
    unsigned remaining_ranges = range_count;
    ir_bins bins = initial_bins;
    do {
-   unsigned tile = blockIdx.y * bins.tiles_x + blockIdx.x;
+   unsigned tile = tile_y * bins.tiles_x + tile_x;
    unsigned long long at = bins.tiles[tile], end = bins.tiles[tile + 1];
    unsigned regions = bins.regions_x * bins.regions_y;
    unsigned long long large = bins.offsets[regions * bins.chunks];
@@ -724,9 +725,9 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             large++;
          }
          pending = __ballot(take && ir_raster_candidate(bins, primitives, commands, candidate, layer,
-                                                        blockIdx.x * 16,
-                                                        blockIdx.y * bins.tile_height + wave_row,
-                                                        wave_rows));
+                                                        tile_x * 16,
+                                                        tile_y * bins.tile_height + wave_row,
+                                                        wave_rows, tile_x, tile_y));
          if (pending & (1ull << lane))
             ir_fast_fill(fast[lane], primitives, commands, candidate,
                          depth && state.depth_format);
@@ -844,7 +845,8 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
       float line_size = kind != state.primitive_kind ?
          state.polygon_line_width : state.primitive_size;
       const float4 *vertices = (const float4 *)(scratch + cmd.output);
-      const unsigned char *const *ubos = (const unsigned char *const *)(arena + cmd.ubos[1]);
+      const unsigned char *const *ubos = cmd.device_ubos ?
+         (const unsigned char *const *)cmd.device_ubos : (const unsigned char *const *)(arena + cmd.ubos[1]);
       const ir_shader_resources *resources = cmd.resources[1] ?
          (const ir_shader_resources *)(arena + cmd.resources[1]) : nullptr;
       const ir_viewport_state &viewport = ((const ir_viewport_state *)(arena + cmd.viewports))[primitive.viewport];
@@ -1309,5 +1311,19 @@ ir_raster_kernel(const ir_frame_plane *planes)
       return;
    ir_raster_execute(p.arena, p.scratch, p.commands, p.primitives,
                      p.bins, p.depth, p.state, p.error, p.layer,
-                     planes + blockIdx.z, max(p.raster_ranges, 1u));
+                     planes + blockIdx.z, max(p.raster_ranges, 1u), blockIdx.x, blockIdx.y);
+}
+
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
+ir_raster_active_kernel(const ir_frame_plane *planes)
+{
+   const ir_frame_plane &p = planes[blockIdx.z];
+   unsigned count = *p.active_tile_count;
+   for (unsigned i = blockIdx.x; i < count; i += gridDim.x) {
+      unsigned tile = p.active_tiles[i];
+      ir_raster_execute(p.arena, p.scratch, p.commands, p.primitives, p.bins,
+         p.depth, p.state, p.error, p.layer, planes + blockIdx.z, 1,
+         tile % p.bins.tiles_x, tile / p.bins.tiles_x);
+      __syncthreads();
+   }
 }

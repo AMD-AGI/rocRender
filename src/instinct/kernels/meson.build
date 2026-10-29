@@ -14,6 +14,7 @@ foreach source : [
   ['ir_texture.hip', 'ir_texture_source.h', 'ir_texture_source'],
   ['ir_vertex.h', 'ir_vertex_header.h', 'ir_vertex_header'],
   ['ir_vertex.hip', 'ir_vertex_source.h', 'ir_vertex_source'],
+  ['ir_device_draw.hip', 'ir_device_draw_source.h', 'ir_device_draw_source'],
   ['ir_setup.hip', 'ir_setup_source.h', 'ir_setup_source'],
   ['ir_bin.h', 'ir_bin_header.h', 'ir_bin_header'],
   ['ir_bin.hip', 'ir_bin_source.h', 'ir_bin_source'],

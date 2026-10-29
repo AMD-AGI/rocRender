@@ -71,12 +71,16 @@ ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
                  unsigned *error)
 {
    const ir_epoch_work &job = work[blockIdx.x];
+   if (job.command == ~0u)
+      return;
    const ir_epoch_command &cmd = commands[job.command];
-   const ir_vertex_state *state = (const ir_vertex_state *)(arena + cmd.vertex_state);
+   const ir_vertex_state *state = cmd.device_vertex_state ?
+      (const ir_vertex_state *)cmd.device_vertex_state : (const ir_vertex_state *)(arena + cmd.vertex_state);
    float4 *outputs = (float4 *)(scratch + ((cmd.gs_vertices || cmd.tess_patches)
                                                ? cmd.vs_output
                                                : cmd.output));
-   const unsigned char *const *ubos = (const unsigned char *const *)(arena + cmd.ubos[0]);
+   const unsigned char *const *ubos = cmd.device_ubos ?
+      (const unsigned char *const *)cmd.device_ubos : (const unsigned char *const *)(arena + cmd.ubos[0]);
    const ir_shader_resources *resources = cmd.resources[0] ?
       (const ir_shader_resources *)(arena + cmd.resources[0]) : nullptr;
    unsigned instance = cmd.instance;
@@ -88,9 +92,14 @@ ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
                          cmd.tess_input
                : cmd.gs_vertices ? cmd.gs_primitives * cmd.gs_inputs
                                  : cmd.state.vertex_count)
-            : state->count))
+            : cmd.device_draw ? cmd.input_vertex_count : state->count))
       return;
 
+   unsigned output_vertex = v;
+   if (cmd.device_draw) {
+      instance = v / cmd.instance_vertices;
+      v %= cmd.instance_vertices;
+   }
    unsigned source = cmd.indirect ?
       ((const unsigned *)(scratch + cmd.fetch))[v] : v;
    unsigned long long source_vertex = (unsigned long long)state->start + source;
@@ -154,7 +163,7 @@ ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
 #pragma unroll
    for (unsigned slot = 0; slot < IR_RASTER_SLOTS; slot++)
       if (mask & (1ull << slot))
-         outputs[(size_t)v * stride + compact++] = output[slot];
+         outputs[(size_t)output_vertex * stride + compact++] = output[slot];
 }
 
 /* Segment the device index stream; topology templates remain Mesa-generated. */
@@ -333,6 +342,171 @@ ir_gs_input_primitives(unsigned mode, unsigned n)
    return mode == MESA_PRIM_QUADS || mode == MESA_PRIM_QUAD_STRIP ||
           mode == MESA_PRIM_POLYGON ? 0 :
           ir_indirect_primitives(mode, n);
+}
+
+extern "C" __global__ void
+ir_device_draw_decode(const unsigned char *arena, unsigned long long address,
+                       unsigned long long bytes, unsigned long long count_address,
+                       unsigned stride, unsigned maximum, unsigned vertex_state,
+                       unsigned gs_vertices, unsigned gs_invocations, unsigned prototype,
+                       ir_device_draw *draws, unsigned *error)
+{
+   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+   if (i >= maximum)
+      return;
+   unsigned count = count_address ? min(maximum, ir_vertex_load((const unsigned char *)count_address, 4)) : maximum;
+   ir_device_draw draw = {.prototype = prototype, .draw_id = i};
+   if (i < count) {
+      const ir_vertex_state &state = *(const ir_vertex_state *)(arena + vertex_state);
+      unsigned words = state.index_size ? 5 : 4;
+      unsigned long long offset = (unsigned long long)i * stride;
+      if (offset > bytes || words * 4 > bytes - offset) {
+         atomicOr(error, IR_RASTER_ERROR_INDEX);
+      } else {
+         unsigned params[5] = {};
+         for (unsigned w = 0; w < words; w++)
+            params[w] = ir_vertex_load((const unsigned char *)address + offset + w * 4, 4);
+         draw.count = params[0]; draw.instances = params[1]; draw.first = params[2];
+         draw.base_vertex = state.index_size ? (int)params[3] : 0;
+         draw.first_instance = params[words - 1];
+         draw.primitives = ir_indirect_primitives(state.mode, draw.count);
+         draw.vertices = (unsigned long long)draw.count * draw.instances;
+         draw.input_primitives = (unsigned long long)draw.primitives * draw.instances;
+         unsigned long long amplification = (unsigned long long)max(gs_vertices, 1u) * max(gs_invocations, 1u);
+         draw.primitive_total = draw.input_primitives > ~0ull / amplification ? ~0ull :
+                                draw.input_primitives * amplification;
+         draw.geometry_groups = (draw.input_primitives * gs_invocations + 255) / 256;
+         draw.vertex_groups = (draw.vertices + 255) / 256;
+         draw.setup_groups = draw.primitive_total / 256 + !!(draw.primitive_total % 256);
+      }
+   }
+   draws[i] = draw;
+}
+
+/* Independent bounded scans, followed by a small scan of block totals. */
+extern "C" __global__ void
+ir_device_draw_scan(ir_device_draw *draws, unsigned count, ir_device_draw_status *blocks)
+{
+   if (threadIdx.x)
+      return;
+   ir_device_draw_status sum = {};
+   unsigned end = min(count, (blockIdx.x + 1) * 256);
+   for (unsigned i = blockIdx.x * 256; i < end; i++) {
+      ir_device_draw &d = draws[i];
+      d.vertex_prefix = sum.vertices; d.primitive_prefix = sum.primitives;
+      d.vertex_group_prefix = sum.vertex_groups; d.setup_group_prefix = sum.setup_groups;
+      d.geometry_group_prefix = sum.geometry_groups;
+      if (d.vertices > ~0ull - sum.vertices || d.primitive_total > ~0ull - sum.primitives) {
+         sum.invalid = 2;
+         break;
+      }
+      sum.vertices += d.vertices; sum.primitives += d.primitive_total;
+      sum.vertex_groups += d.vertex_groups; sum.setup_groups += d.setup_groups;
+      sum.geometry_groups += d.geometry_groups;
+   }
+   blocks[blockIdx.x] = sum;
+}
+
+extern "C" __global__ void
+ir_device_draw_prefix(ir_device_draw_status *blocks, unsigned count,
+                       unsigned long long vertex_capacity, unsigned long long primitive_capacity,
+                       ir_device_draw_status *status)
+{
+   if (threadIdx.x || blockIdx.x)
+      return;
+   ir_device_draw_status sum = {};
+   for (unsigned i = 0; i < count; i++) {
+      ir_device_draw_status local = blocks[i];
+      blocks[i] = sum;
+      if (local.invalid || local.vertices > ~0ull - sum.vertices || local.primitives > ~0ull - sum.primitives) {
+         sum.invalid = 2;
+         break;
+      }
+      sum.vertices += local.vertices; sum.primitives += local.primitives;
+      sum.vertex_groups += local.vertex_groups; sum.setup_groups += local.setup_groups;
+      sum.geometry_groups += local.geometry_groups;
+   }
+   sum.overflow = sum.invalid ? 2 : (sum.vertices > vertex_capacity ? 1u : 0u) |
+                                    (sum.primitives > primitive_capacity ? 4u : 0u);
+   *status = sum;
+}
+
+extern "C" __global__ void
+ir_device_draw_add_prefix(ir_device_draw *draws, unsigned count, const ir_device_draw_status *blocks)
+{
+   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+   if (i >= count)
+      return;
+   const ir_device_draw_status &sum = blocks[i / 256];
+   draws[i].vertex_prefix += sum.vertices; draws[i].primitive_prefix += sum.primitives;
+   draws[i].vertex_group_prefix += sum.vertex_groups; draws[i].setup_group_prefix += sum.setup_groups;
+   draws[i].geometry_group_prefix += sum.geometry_groups;
+}
+
+extern "C" __global__ void
+ir_device_draw_initialize(ir_epoch_work *vertex_work, unsigned vertices,
+                           ir_epoch_work *setup_work, unsigned setup,
+                           ir_epoch_work *geometry_work, unsigned geometry,
+                           ir_primitive *primitives, unsigned count)
+{
+   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+   if (i < vertices) vertex_work[i] = {~0u, 0};
+   if (i < setup) setup_work[i] = {~0u, 0};
+   if (i < geometry) geometry_work[i] = {~0u, 0};
+   if (i < count) primitives[i] = {};
+}
+
+extern "C" __global__ void
+ir_device_draw_expand(unsigned char *arena, const ir_device_draw *draws, unsigned count,
+                       const ir_epoch_command *prototype, ir_epoch_command *commands,
+                       ir_vertex_state *pulls, unsigned char *roots, unsigned root_bytes,
+                       unsigned draw_id_offset, ir_ubo_table *uniforms, unsigned long long output_offset,
+                       unsigned long long triangle_offset, unsigned long long vs_output_offset,
+                       unsigned long long gs_indices_offset, unsigned long long gs_streams_offset,
+                       ir_epoch_work *vertex_work, ir_epoch_work *setup_work, ir_epoch_work *geometry_work,
+                       unsigned vertex_groups, unsigned setup_groups)
+{
+   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+   if (i >= count)
+      return;
+   const ir_device_draw &draw = draws[i];
+   prototype += draw.prototype;
+   ir_epoch_command cmd = *prototype;
+   cmd.device_draw = 1;
+   ir_vertex_state *pull = pulls + i;
+   cmd.device_vertex_state = (unsigned long long)pull;
+   *pull = *(const ir_vertex_state *)(arena + prototype->vertex_state);
+   pull->count = draw.count; pull->start = draw.first;
+   pull->base_vertex = draw.base_vertex; pull->base_instance = draw.first_instance;
+   cmd.instance_vertices = draw.count; cmd.instance_primitives = draw.primitives;
+   cmd.input_vertex_count = (unsigned)draw.vertices;
+   cmd.state.vertex_count = (unsigned)(cmd.gs_vertices ? draw.primitive_total : draw.vertices);
+   cmd.gs_primitives = (unsigned)draw.input_primitives;
+   cmd.state.triangle_count = cmd.count = (unsigned)draw.primitive_total;
+   cmd.first = (unsigned)draw.primitive_prefix;
+   cmd.output = output_offset + (cmd.gs_vertices ? draw.primitive_prefix : draw.vertex_prefix) * cmd.state.output_stride * 16;
+   cmd.vs_output = vs_output_offset + draw.vertex_prefix * IR_RASTER_SLOTS * 16;
+   cmd.gs_indices = gs_indices_offset + draw.primitive_prefix * 3 * 4;
+   cmd.gs_streams = gs_streams_offset + draw.primitive_prefix * 4;
+   cmd.triangle_offset = triangle_offset + draw.primitive_prefix * cmd.triangle_capacity * sizeof(ir_setup_triangle);
+   const ir_ubo_table *original = (const ir_ubo_table *)(arena + prototype->ubos[0]);
+   unsigned char *dst = roots + (size_t)i * root_bytes;
+   for (unsigned b = 0; b < root_bytes; b++)
+      dst[b] = original->buffers[0][b];
+   if (draw_id_offset && draw_id_offset + 8 <= root_bytes) {
+      *(unsigned *)(dst + draw_id_offset) = draw.draw_id;
+      *(unsigned *)(dst + draw_id_offset + 4) = pull->index_size ? draw.base_vertex : draw.first;
+   }
+   ir_ubo_table *ubos = uniforms + i;
+   *ubos = *original; ubos->buffers[0] = dst;
+   cmd.device_ubos = (unsigned long long)ubos;
+   commands[i] = cmd;
+   for (unsigned long long g = 0; g < draw.vertex_groups; g++)
+      vertex_work[draw.vertex_group_prefix + g] = {(unsigned)i, (unsigned)(g * 256)};
+   for (unsigned long long g = 0; g < draw.setup_groups; g++)
+      setup_work[draw.setup_group_prefix + g] = {(unsigned)i, (unsigned)(g * 256)};
+   for (unsigned long long g = 0; g < draw.geometry_groups; g++)
+      geometry_work[draw.geometry_group_prefix + g] = {(unsigned)i, (unsigned)(g * 256)};
 }
 
 static __device__ void ir_indirect_patch_batch(unsigned char *scratch,

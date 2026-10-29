@@ -702,6 +702,8 @@ ir_setup_kernel(const ir_frame_plane *planes)
    ir_primitive *primitives = const_cast<ir_primitive *>(plane.primitives);
    unsigned *error = plane.error;
    const ir_epoch_work &job = plane.setup_work[blockIdx.x];
+   if (job.command == ~0u)
+      return;
    const ir_epoch_command &cmd = commands[job.command];
    unsigned tess_patch =
        cmd.tess_patch_group
@@ -769,7 +771,13 @@ ir_setup_kernel(const ir_frame_plane *planes)
       atomicOr(error, IR_RASTER_ERROR_STATE);
       return;
    }
-   const ir_vertex_state &vertex_state = *(const ir_vertex_state *)(arena + cmd.vertex_state);
+   unsigned instance_vertex_base = 0;
+   if (cmd.device_draw && !cmd.gs_vertices) {
+      instance_vertex_base = (t / cmd.instance_primitives) * cmd.instance_vertices;
+      t %= cmd.instance_primitives;
+   }
+   const ir_vertex_state &vertex_state = cmd.device_vertex_state ?
+      *(const ir_vertex_state *)cmd.device_vertex_state : *(const ir_vertex_state *)(arena + cmd.vertex_state);
    primitive.primitive_id = vertex_state.mode == 7 || vertex_state.mode == 8 ? t / 2 :
                             vertex_state.mode == 9 ? 0 : t;
    if (cmd.tess_patches && !cmd.gs_vertices) {
@@ -816,6 +824,11 @@ ir_setup_kernel(const ir_frame_plane *planes)
               min(j, state.primitive_kind == IR_PRIMITIVE_POINT ? 0u :
                      state.primitive_kind == IR_PRIMITIVE_LINE ? 1u : 2u)
                          : start + indices[first + j];
+      if (cmd.device_draw && !cmd.gs_vertices) {
+         unsigned ids[3];
+         ir_indirect_triangle(vertex_state.mode, vertex_state.count, t, state.flatshade_first, ids);
+         id = ids[j];
+      }
       if (cmd.gs_vertices) {
          if (id == ~0u)
             return;
@@ -826,6 +839,7 @@ ir_setup_kernel(const ir_frame_plane *planes)
              (const unsigned *)(scratch + cmd.tess_vertex_offsets);
          id = cmd.tess_patch_group ? id % 8192 : offsets[id / 8192] + id % 8192;
       }
+      id += instance_vertex_base;
       if (id >= state.vertex_count) {
          atomicOr(error, IR_RASTER_ERROR_INDEX);
          return;

@@ -149,13 +149,16 @@ ivk_lower_implicit_texture(nir_builder *b, nir_tex_instr *tex, void *data)
 static bool
 ivk_lower_draw_id(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
-   if (in->intrinsic != nir_intrinsic_load_draw_id)
-      return false;
+   unsigned offset;
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_draw_id: offset = sizeof(struct ir_descriptor_root); break;
+   case nir_intrinsic_load_first_vertex: offset = sizeof(struct ir_descriptor_root) + 4; break;
+   default: return false;
+   }
    b->cursor = nir_before_instr(&in->instr);
    nir_def *value = nir_load_ubo(b, 1, 32, nir_imm_int(b, 0),
-                                nir_imm_int(b, sizeof(struct ir_descriptor_root)),
-                                .align_mul = 4, .range_base = sizeof(struct ir_descriptor_root),
-                                .range = 4);
+                                nir_imm_int(b, offset),
+                                .align_mul = 4, .range_base = offset, .range = 4);
    nir_def_rewrite_uses(&in->def, value);
    nir_instr_remove(&in->instr);
    return true;

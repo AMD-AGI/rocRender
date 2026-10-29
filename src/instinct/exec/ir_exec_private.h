@@ -74,11 +74,17 @@ struct ir_command_stream {
    void *resident_host, *resident_device;
    struct ir_hip_graph *resident_graph;
 };
+struct ir_indirect_allocation {
+   void *pointer;
+   size_t size;
+};
 struct ir_frame {
    struct ir_command_stream stream;
    const struct ir_command_stream *recorded;
    void *host, *device, *scratch;
    size_t capacity, scratch_capacity, scratch_bytes;
+   struct util_dynarray indirect_allocations, indirect_metadata;
+   unsigned indirect_allocation_cursor;
    struct ir_fence *fence;
    struct ir_hip_module *module;
    unsigned char module_key[BLAKE3_OUT_LEN];
@@ -101,7 +107,7 @@ struct ir_exec_context {
    struct ir_submission submission;
    struct ir_frame frames[3];
    unsigned current_frame;
-   bool robust, profile_enabled, graph_enabled;
+   bool robust, profile_enabled, graph_enabled, submit_failed;
    unsigned active_occlusion, active_primitive_queries;
    uint64_t next_profile_id;
    struct ir_exec_context *next;

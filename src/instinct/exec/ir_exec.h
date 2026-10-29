@@ -200,6 +200,9 @@ struct ir_cmd_draw {
    bool exact;
    /** Secondary draws inherit attachment views/render area at composition. */
    bool inherit_rendering;
+   /** Opt-in device argument expansion; legacy GL continuation stays separate. */
+   bool device_indirect;
+   uint32_t draw_id_offset;
    unsigned tess_input;
    float tess_outer[4], tess_inner[2];
    unsigned read_start, read_end;

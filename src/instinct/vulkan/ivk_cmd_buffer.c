@@ -138,7 +138,7 @@ ivk_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
                     VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
-   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   ivk_record_indirect(cmd, buffer, offset, VK_NULL_HANDLE, 0, drawCount, stride, false);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -146,7 +146,7 @@ ivk_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
                            VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
-   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   ivk_record_indirect(cmd, buffer, offset, VK_NULL_HANDLE, 0, drawCount, stride, true);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -155,7 +155,7 @@ ivk_CmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDevic
                          uint32_t maxDrawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
-   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   ivk_record_indirect(cmd, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride, false);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -164,7 +164,7 @@ ivk_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer, 
                                 uint32_t maxDrawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
-   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   ivk_record_indirect(cmd, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride, true);
 }
 
 VKAPI_ATTR void VKAPI_CALL

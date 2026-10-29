@@ -50,6 +50,9 @@ struct ir_epoch_command {
    unsigned long long continuation;
    unsigned continuation_chunks, continuation_first, tess_patch_group;
    unsigned indirect;
+   /* Derived GPU-driven draws retain all instances in one command. */
+   unsigned device_draw, instance_vertices, instance_primitives, input_vertex_count;
+   unsigned long long device_vertex_state, device_ubos;
    unsigned long long triangle_offset;
    unsigned triangle_capacity;
    unsigned sample_locations;
