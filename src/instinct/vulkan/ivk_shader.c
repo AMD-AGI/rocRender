@@ -258,6 +258,10 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
       nir_lower_fp16_casts(nir, nir_lower_fp16_rtz);
       if (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_GEOMETRY) {
          nir_lower_io_vars_to_temporaries(nir, nir_shader_get_entrypoint(nir), nir_var_shader_out);
+         /* IO temporaries introduce whole-array/struct copies. The shared
+          * emitter expects copy_deref to have scalar/vector leaves. */
+         nir_split_var_copies(nir);
+         nir_lower_var_copies(nir);
          nir_lower_vars_to_ssa(nir);
       }
       const nir_lower_subgroups_options subgroups = {
