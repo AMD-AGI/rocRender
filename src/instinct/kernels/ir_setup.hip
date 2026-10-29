@@ -889,7 +889,11 @@ ir_setup_kernel(const ir_frame_plane *planes)
     * Out-of-range layered destinations produce no fragments; queries above
     * still count the emitted primitive exactly once.
     */
-   if (state.layered && state.layer_slot) {
+   if (state.multiview) {
+      primitive.layer = state.view_index;
+      if (primitive.layer >= state.layers)
+         return;
+   } else if (state.layered && state.layer_slot) {
       primitive.layer = __float_as_uint(ir_output_slot(vertices, primitive.provoking, state.layer_slot - 1, state).x);
       if (primitive.layer >= state.layers)
          return;

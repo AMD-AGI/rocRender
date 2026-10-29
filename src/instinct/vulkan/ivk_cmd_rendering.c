@@ -75,7 +75,7 @@ ivk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *info
    cmd->rendering = (struct ir_rendering){
       .x = info->renderArea.offset.x, .y = info->renderArea.offset.y,
       .width = info->renderArea.extent.width, .height = info->renderArea.extent.height,
-      .layers = info->layerCount, .view_mask = info->viewMask,
+      .layers = info->viewMask ? util_last_bit(info->viewMask) : info->layerCount, .view_mask = info->viewMask,
       .color_count = info->colorAttachmentCount,
    };
    cmd->rendering_active = true;
@@ -166,4 +166,5 @@ ivk_CmdEndRendering(VkCommandBuffer commandBuffer)
       ivk_resolve_attachment(cmd, &cmd->attachments[IR_MAX_RENDER_TARGETS + 1], IR_ASPECT_STENCIL_BIT);
    }
    cmd->rendering_active = false;
+   cmd->rendering.view_mask = 0;
 }

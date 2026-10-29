@@ -80,7 +80,7 @@ ivk_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t ind
    struct ir_cmd begin = {.type = IR_CMD_QUERY, .query = {
       .op = IR_QUERY_BEGIN,
       .type = flags & VK_QUERY_CONTROL_PRECISE_BIT ? IR_QUERY_OCCLUSION_PRECISE : IR_QUERY_OCCLUSION_BOOLEAN,
-      .counter = cmd->occlusion_counter, .count = 1,
+      .counter = cmd->occlusion_counter, .count = MAX2(util_bitcount(cmd->rendering.view_mask), 1),
    }};
    if (!ir_command_stream_record(cmd->stream, &begin))
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -95,8 +95,12 @@ ivk_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t index
       .op = IR_QUERY_END, .type = IR_QUERY_OCCLUSION_PRECISE,
       .counter = pool->address + index * 16ull,
    }};
-   if (!ir_command_stream_record(cmd->stream, &end))
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   unsigned count = MAX2(util_bitcount(cmd->rendering.view_mask), 1);
+   for (unsigned i = 0; i < count; i++) {
+      end.query.counter = pool->address + (index + i) * 16ull;
+      if (!ir_command_stream_record(cmd->stream, &end))
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
    cmd->occlusion_counter = 0;
 }
 
@@ -107,8 +111,22 @@ ivk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stag
    VK_FROM_HANDLE(ivk_query_pool, pool, _pool);
    struct ir_cmd timestamp = {.type = IR_CMD_TIMESTAMP,
                              .query = {.type = IR_QUERY_TIMESTAMP, .counter = pool->address + index * 16ull}};
-   if (!ir_command_stream_record(cmd->stream, &timestamp))
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   unsigned count = MAX2(util_bitcount(cmd->rendering.view_mask), 1);
+   for (unsigned i = 0; i < count; i++) {
+      timestamp.query.counter = pool->address + (index + i) * 16ull;
+      if (i) {
+         struct ir_cmd zero = {.type = IR_CMD_QUERY, .query = {
+            .op = IR_QUERY_BEGIN, .counter = timestamp.query.counter, .count = 1,
+         }};
+         struct ir_cmd available = {.type = IR_CMD_QUERY, .query = {
+            .op = IR_QUERY_END, .counter = timestamp.query.counter,
+         }};
+         if (!ir_command_stream_record(cmd->stream, &zero) ||
+             !ir_command_stream_record(cmd->stream, &available))
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      } else if (!ir_command_stream_record(cmd->stream, &timestamp))
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 }
 
 static unsigned

@@ -62,6 +62,8 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxUniformBufferRange = 65536,
       .maxStorageBufferRange = UINT32_MAX,
       .maxPushConstantsSize = IVK_MAX_PUSH_SIZE,
+      .maxMultiviewViewCount = 32,
+      .maxMultiviewInstanceIndex = (1u << 27) - 1,
       .maxGeometryCount = (1u << 24) - 1,
       .maxInstanceCount = (1u << 24) - 1,
       .maxPrimitiveCount = (1u << 29) - 1,
@@ -284,6 +286,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.alphaToOne = true;
       pdev->vk.supported_extensions.KHR_depth_stencil_resolve = true;
       pdev->vk.supported_features.samplerAnisotropy = true;
+      pdev->vk.supported_features.multiview = true;
+      pdev->vk.supported_extensions.KHR_multiview = true;
       pdev->vk.supported_features.geometryShader = true;
       pdev->vk.supported_features.imageCubeArray = true;
       pdev->vk.supported_features.fragmentStoresAndAtomics = true;

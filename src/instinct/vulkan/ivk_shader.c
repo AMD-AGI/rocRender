@@ -236,7 +236,7 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
          if (state && state->ms && state->ms->sample_shading_enable &&
              state->ms->min_sample_shading > 0)
             nir->info.fs.uses_sample_shading = true;
-         const nir_input_attachment_options options = {0};
+         const nir_input_attachment_options options = {.use_view_id_for_layer = state && state->mv && state->mv->view_mask};
          nir_lower_input_attachments(nir, &options);
          nir_foreach_function_impl(impl, nir) {
             nir_foreach_block(block, impl) {

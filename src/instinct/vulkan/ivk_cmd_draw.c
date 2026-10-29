@@ -382,8 +382,17 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
    for (unsigned i = 0; i < IR_NUM_STAGES; i++)
       if (stages[i])
          draw.d.ubos[i] = uniform_offset;
-   if (!ir_command_stream_record(cmd->stream, &draw))
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   uint32_t views = cmd->rendering.view_mask;
+   do {
+      unsigned view = views ? u_bit_scan(&views) : 0;
+      draw.d.state.view_index = view;
+      draw.d.state.multiview = cmd->rendering.view_mask != 0;
+      struct ir_vertex_state vertex = *(const struct ir_vertex_state *)ir_command_stream_map(cmd->stream, draw.d.vertex_state);
+      vertex.view_index = view;
+      draw.d.vertex_state = ir_command_stream_alloc(cmd->stream, &vertex, sizeof(vertex));
+      if (!ir_command_stream_record(cmd->stream, &draw))
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   } while (views);
    ir_program_release(program);
 }
 

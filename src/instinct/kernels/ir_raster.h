@@ -62,7 +62,7 @@ struct ir_viewport_state {
  * depth_output is zero without a depth export, otherwise its semantic slot + 1.
  */
 struct ir_raster_state {
-   unsigned view_index;
+   unsigned view_index, multiview;
    unsigned rasterizer_discard;
    unsigned long long occlusion, generated_primitives;
    unsigned width, height, depth_stride, nr_cbufs;

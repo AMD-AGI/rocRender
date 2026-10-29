@@ -125,6 +125,8 @@ ivk_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegin
    const VkCommandBufferInheritanceRenderingInfo *inheritance =
       vk_get_command_buffer_inheritance_rendering_info(cmd->vk.level, pInfo);
    if (inheritance) {
+      cmd->rendering.view_mask = inheritance->viewMask;
+      cmd->rendering.layers = inheritance->viewMask ? util_last_bit(inheritance->viewMask) : 1;
       if (inheritance->colorAttachmentCount)
          memcpy(cmd->inherited_formats, inheritance->pColorAttachmentFormats,
                 inheritance->colorAttachmentCount * sizeof(VkFormat));

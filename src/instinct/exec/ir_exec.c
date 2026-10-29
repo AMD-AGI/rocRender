@@ -2965,8 +2965,15 @@ ir_command_stream_record(struct ir_command_stream *stream, const struct ir_cmd *
             memcpy(clear.clear.region.mask, attachment.clear_mask, sizeof(attachment.clear_mask));
          else
             memset(clear.clear.region.mask, 0xff, sizeof(clear.clear.region.mask));
-         if (!ir_command_stream_record(stream, &clear))
-            return false;
+         uint32_t views = r->view_mask;
+         do {
+            if (r->view_mask) {
+               clear.clear.region.offset[2] = u_bit_scan(&views);
+               clear.clear.region.extent[2] = 1;
+            }
+            if (!ir_command_stream_record(stream, &clear))
+               return false;
+         } while (views);
       }
       return true;
    }

@@ -286,8 +286,15 @@ ivk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
          clear.clear.region.extent[2] = rect->layerCount;
          ivk_pack_clear(format, attachment->aspectMask, &attachment->clearValue,
                          clear.clear.region.value, clear.clear.region.mask);
-         if (!ir_command_stream_record(cmd->stream, &clear))
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         uint32_t views = cmd->rendering.view_mask;
+         do {
+            if (cmd->rendering.view_mask) {
+               clear.clear.region.offset[2] = u_bit_scan(&views);
+               clear.clear.region.extent[2] = 1;
+            }
+            if (!ir_command_stream_record(cmd->stream, &clear))
+               vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         } while (views);
       }
    }
 }
