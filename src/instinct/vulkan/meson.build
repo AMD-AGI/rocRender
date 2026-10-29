@@ -48,7 +48,7 @@ foreach installed : [true, false]
     installed ? 'instinct_icd' : 'instinct_devenv_icd',
     input : [vk_icd_gen, vk_api_xml],
     output : (installed ? 'instinct_icd.' : 'instinct_devenv_icd.') + vulkan_manifest_suffix,
-    command : [prog_python, '@INPUT0@', '--api-version', '1.3', '--xml', '@INPUT1@',
+    command : [prog_python, '@INPUT0@', '--api-version', '1.4', '--xml', '@INPUT1@',
                '--icd-lib-path', installed ? vulkan_icd_lib_path : meson.current_build_dir(),
                '--icd-filename', libname_prefix + 'vulkan_instinct.' + libname_suffix,
                '--out', '@OUTPUT@'],
