@@ -77,12 +77,17 @@ ir_sample_position(unsigned sample, unsigned samples, const ir_raster_state &sta
 
 /* Keep constant components exact without subtracting potentially huge values. */
 static __device__ __forceinline__ float
-ir_fragment_component(float a, float b, float c, float w0, float w1, float w2)
+ir_fragment_component(float a, float b, float c, float w0, float w1, float w2,
+                      bool precise)
 {
 #pragma clang fp contract(off)
    if (__float_as_uint(a) == __float_as_uint(b) &&
        __float_as_uint(a) == __float_as_uint(c))
       return a;
+   /* Difference form avoids magnifying barycentric roundoff by a large
+    * common attribute offset. Frontends opt in without changing GL results. */
+   if (precise)
+      return a + (b - a) * w1 + (c - a) * w2;
    return a * w0 + b * w1 + c * w2;
 }
 
@@ -119,10 +124,11 @@ ir_fragment_input_slot(unsigned slot,const float4 *vertices, const ir_primitive 
       w1 *= primitive.original_w[1];
       w2 *= primitive.original_w[2];
    }
-   return make_float4(ir_fragment_component(a.x, b.x, c.x, w0, w1, w2),
-                      ir_fragment_component(a.y, b.y, c.y, w0, w1, w2),
-                      ir_fragment_component(a.z, b.z, c.z, w0, w1, w2),
-                      ir_fragment_component(a.w, b.w, c.w, w0, w1, w2));
+   bool precise = state.precise_interpolation;
+   return make_float4(ir_fragment_component(a.x, b.x, c.x, w0, w1, w2, precise),
+                      ir_fragment_component(a.y, b.y, c.y, w0, w1, w2, precise),
+                      ir_fragment_component(a.z, b.z, c.z, w0, w1, w2, precise),
+                      ir_fragment_component(a.w, b.w, c.w, w0, w1, w2, precise));
 }
 
 template <unsigned slot>

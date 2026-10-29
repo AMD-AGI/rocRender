@@ -96,6 +96,7 @@ struct ir_raster_state {
    unsigned point_line_tri_clip;
    unsigned point_quad, point_size_slot, point_smooth;
    unsigned sprite_upper_left, point_bottom_edge;
+   unsigned precise_interpolation;
    unsigned sprite_inputs[2];
    float primitive_size;
    /* Zero preserves the GL point-size limit; frontends may provide a bound. */
