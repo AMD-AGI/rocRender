@@ -226,6 +226,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       }
       pdev->info = info;
       pdev->vk.supported_extensions.EXT_memory_budget = true;
+      pdev->vk.supported_extensions.KHR_external_semaphore = true;
+      pdev->vk.supported_extensions.KHR_external_semaphore_fd = true;
       pdev->vk.supported_extensions.KHR_swapchain = true;
       pdev->vk.supported_extensions.KHR_driver_properties = true;
       /* Dedicated allocations use the ordinary memory backing; neither images

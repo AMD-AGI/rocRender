@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "ivk_sync.h"
 #include "util/os_time.h"
+#include "util/libsync.h"
 
 static struct ivk_sync *
 ivk_sync_from_vk(struct vk_sync *sync)
@@ -156,6 +157,27 @@ done:
    return result;
 }
 
+static VkResult
+ivk_sync_import_sync_file(struct vk_device *device, struct vk_sync *sync, int fd)
+{
+   /* HIP cannot wait on sync_file directly. Import may block until its payload
+    * signals; the resulting temporary binary payload is already signaled. */
+   if (!sync_valid_fd(fd) || sync_wait(fd, -1) < 0)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   return ivk_sync_signal(device, sync, 1);
+}
+
+static VkResult
+ivk_sync_export_sync_file(struct vk_device *device, struct vk_sync *sync, int *fd)
+{
+   /* Like lavapipe, wait before export and return the spec's signaled -1 fd.
+    * OPAQUE_FD is not supported: it requires permanent payload aliasing. */
+   VkResult result = ivk_sync_wait(device, sync, 0, 0, UINT64_MAX);
+   if (result == VK_SUCCESS)
+      *fd = -1;
+   return result;
+}
+
 const struct vk_sync_type ivk_sync_type = {
    .size = sizeof(struct ivk_sync),
    .features = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_GPU_WAIT |
@@ -168,4 +190,6 @@ const struct vk_sync_type ivk_sync_type = {
    .reset = ivk_sync_reset,
    .move = ivk_sync_move,
    .wait = ivk_sync_wait,
+   .import_sync_file = ivk_sync_import_sync_file,
+   .export_sync_file = ivk_sync_export_sync_file,
 };
