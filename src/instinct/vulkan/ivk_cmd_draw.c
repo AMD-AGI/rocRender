@@ -182,7 +182,7 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
       .cull_distance_count = producer->nir->info.cull_distance_array_size,
       .writes_memory = fs->resources.writes_memory || draw->program->vs->resources.writes_memory,
       .early_fragment_tests = fs->nir->info.fs.early_fragment_tests,
-      .point_quad = true, .sprite_upper_left = true, .point_bottom_edge = true,
+      .point_quad = true, .sprite_upper_left = true, .point_bottom_edge = false,
       .primitive_size = dyn->rs.line.width, .point_size_max = 256,
       .polygon_line_width = dyn->rs.line.width, .polygon_point_size = 1,
       .fill_front = dyn->rs.polygon_mode, .fill_back = dyn->rs.polygon_mode,
