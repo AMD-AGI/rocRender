@@ -216,7 +216,7 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
       state->depth_layers = attachment->view.layers;
       VK_FROM_HANDLE(ivk_image_view, view,
          cmd->attachments[cmd->rendering.depth_attachment ? IR_MAX_RENDER_TARGETS : IR_MAX_RENDER_TARGETS + 1].imageView);
-      switch (view->vk.view_format) {
+      switch (view->vk.format) {
       case VK_FORMAT_D16_UNORM: state->depth_format = IR_RASTER_DEPTH_Z16; break;
       case VK_FORMAT_X8_D24_UNORM_PACK32:
       case VK_FORMAT_D24_UNORM_S8_UINT: state->depth_format = IR_RASTER_DEPTH_Z24S8; break;

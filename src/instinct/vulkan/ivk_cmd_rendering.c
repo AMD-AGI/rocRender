@@ -63,7 +63,7 @@ ivk_rendering_attachment(struct ivk_cmd_buffer *cmd,
                  info->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? IR_LOAD_OP_CLEAR : IR_LOAD_OP_DONT_CARE,
       .store_op = info->storeOp == VK_ATTACHMENT_STORE_OP_STORE ? IR_STORE_OP_STORE : IR_STORE_OP_DONT_CARE,
    };
-   ivk_pack_clear(view->vk.view_format, view->vk.aspects, &info->clearValue,
+   ivk_pack_clear(view->vk.format, view->vk.aspects, &info->clearValue,
                   attachment.clear_value, attachment.clear_mask);
    return ir_command_stream_alloc(cmd->stream, &attachment, sizeof(attachment));
 }
