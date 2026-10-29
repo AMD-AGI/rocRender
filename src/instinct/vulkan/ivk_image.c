@@ -117,7 +117,8 @@ ivk_image_sample_counts(VkFormat format, VkImageType type, VkImageTiling tiling,
 {
    /* RGB9E5 is sampled/transfer-only; its optional multisample transfer
     * paths have not been validated. Required format support is single-sample. */
-   if (format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
+   if (vk_format_get_plane_count(format) > 1 ||
+       format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
        type != VK_IMAGE_TYPE_2D || tiling != VK_IMAGE_TILING_OPTIMAL ||
        (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ||
        (usage & VK_IMAGE_USAGE_STORAGE_BIT))
@@ -265,7 +266,8 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
          texture->srgb = false;
          /* The established packed16 codec uses A-high ARGB storage; this
           * plane-compatible format instead has R-high RGBA storage. */
-         if (plane_format == VK_FORMAT_R4G4B4A4_UNORM_PACK16) {
+         if (plane_format == VK_FORMAT_R4G4B4A4_UNORM_PACK16 &&
+             texture->format == IR_TEXTURE_B4G4R4A4) {
             static const uint8_t channels[6] = {3, 0, 1, 2, 4, 5};
             for (unsigned c = 0; c < 4; c++)
                texture->swizzle[c] = channels[texture->swizzle[c]];
