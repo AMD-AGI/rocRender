@@ -83,11 +83,24 @@ ivk_format_features(VkFormat format)
            VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT : 0);
 }
 
+VkSampleCountFlags
+ivk_image_sample_counts(VkFormat format, VkImageType type, VkImageTiling tiling,
+                        VkImageUsageFlags usage, VkImageCreateFlags flags)
+{
+   if (type != VK_IMAGE_TYPE_2D || tiling != VK_IMAGE_TILING_OPTIMAL ||
+       (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ||
+       (usage & VK_IMAGE_USAGE_STORAGE_BIT))
+      return VK_SAMPLE_COUNT_1_BIT;
+   return IVK_SAMPLE_COUNTS;
+}
+
 static bool
 ivk_image_layout(struct ivk_image *image)
 {
    if (!ivk_format_features(image->vk.format) || image->vk.mip_levels > IR_MAX_TEXTURE_LEVELS ||
-       image->vk.samples != VK_SAMPLE_COUNT_1_BIT)
+       !(image->vk.samples & ivk_image_sample_counts(image->vk.format, image->vk.image_type,
+          image->vk.tiling, image->vk.usage, image->vk.create_flags)) ||
+       (image->vk.samples > 1 && image->vk.mip_levels != 1))
       return false;
    uint64_t size = 0;
    unsigned bytes = vk_format_get_blocksize(image->vk.format);
@@ -95,7 +108,7 @@ ivk_image_layout(struct ivk_image *image)
       VkExtent3D extent = vk_image_mip_level_extent(&image->vk, level);
       struct ivk_image_level *l = &image->levels[level];
       l->offset = align64(size, 64);
-      l->row_stride = align64((uint64_t)extent.width * bytes, 64);
+      l->row_stride = align64((uint64_t)extent.width * bytes * image->vk.samples, 64);
       l->layer_stride = l->row_stride * extent.height;
       size = l->offset + l->layer_stride * extent.depth * image->vk.array_layers;
    }
@@ -176,7 +189,7 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
       .cube = view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
               view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
       .srgb = vk_format_is_srgb(view->vk.view_format),
-      .sample_count = 1, .format = format,
+      .sample_count = image->vk.samples, .format = format,
       .bytes = vk_format_get_blocksize(image->vk.format),
       .swizzle = {ivk_swizzle(view->vk.swizzle.r), ivk_swizzle(view->vk.swizzle.g),
                   ivk_swizzle(view->vk.swizzle.b), ivk_swizzle(view->vk.swizzle.a)},
@@ -296,5 +309,5 @@ ivk_image_address(const struct ivk_image *image, unsigned level, unsigned layer,
 {
    const struct ivk_image_level *l = &image->levels[level];
    return image->address + l->offset + l->layer_stride * (layer + offset->z) +
-          l->row_stride * offset->y + (uint64_t)offset->x * vk_format_get_blocksize(image->vk.format);
+          l->row_stride * offset->y + (uint64_t)offset->x * image->vk.samples * vk_format_get_blocksize(image->vk.format);
 }

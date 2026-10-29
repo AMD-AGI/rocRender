@@ -135,6 +135,8 @@ struct ir_copy;
 bool ir_hip_copy_elements(struct ir_hip *hip, const struct ir_copy *copy);
 bool ir_hip_fill_buffer(struct ir_hip *hip, uint64_t dst, uint32_t value, uint64_t bytes);
 bool ir_hip_wait_value(struct ir_hip *hip, uint64_t address, uint64_t value, uint32_t bits);
+struct ir_cmd_resolve;
+bool ir_hip_resolve_image(struct ir_hip *hip, const struct ir_cmd_resolve *resolve);
 struct ir_cmd_blit;
 bool ir_hip_blit_image(struct ir_hip *hip, const struct ir_cmd_blit *blit);
 bool ir_hip_timestamp_write(struct ir_hip *hip, uint64_t address);

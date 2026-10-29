@@ -110,7 +110,7 @@ struct ir_hip {
    int (*primary_release)(int);
    void *clear_batch, *stencil_blit, *timestamp;
    void *transfer_module, *copy_buffer, *copy_elements, *fill_buffer, *wait_value, *query_timestamp, *query_copy;
-   void *blit_module, *blit_kernel;
+   void *blit_module, *blit_kernel, *resolve_kernel;
    int timestamp_fd;
    uint32_t timestamp_gpu;
    uint64_t timestamp_frequency;
@@ -1557,8 +1557,8 @@ ir_blit_texture(const struct ir_image_view *view, bool srgb, bool is_3d)
    };
 }
 
-bool
-ir_hip_blit_image(struct ir_hip *hip, const struct ir_cmd_blit *blit)
+static bool
+ir_hip_prepare_blit(struct ir_hip *hip)
 {
    if (!ir_hip_select_device(hip))
       return false;
@@ -1581,7 +1581,8 @@ ir_hip_blit_image(struct ir_hip *hip, const struct ir_cmd_blit *blit)
          free(error);
          return false;
       }
-      if (!ir_hip_ok(hip, hip->module_function(&hip->blit_kernel, module->module, "ir_blit_image"), "hipModuleGetFunction(blit)")) {
+      if (!ir_hip_ok(hip, hip->module_function(&hip->blit_kernel, module->module, "ir_blit_image"), "hipModuleGetFunction(blit)") ||
+          !ir_hip_ok(hip, hip->module_function(&hip->resolve_kernel, module->module, "ir_resolve_image"), "hipModuleGetFunction(resolve)")) {
          ir_hip_module_destroy_complete(module);
          return false;
       }
@@ -1589,6 +1590,14 @@ ir_hip_blit_image(struct ir_hip *hip, const struct ir_cmd_blit *blit)
       free(module);
       atomic_fetch_sub(&hip->refs, 1);
    }
+   return true;
+}
+
+bool
+ir_hip_blit_image(struct ir_hip *hip, const struct ir_cmd_blit *blit)
+{
+   if (!ir_hip_prepare_blit(hip))
+      return false;
    struct ir_blit_params params = {
       .src = ir_blit_texture(&blit->src, blit->src_srgb, blit->src_3d),
       .dst = ir_blit_texture(&blit->dst, false, blit->dst_3d),
@@ -1609,6 +1618,29 @@ ir_hip_blit_image(struct ir_hip *hip, const struct ir_cmd_blit *blit)
    unsigned blocks = MIN2(DIV_ROUND_UP(pixels, 256), 65535);
    return ir_hip_ok(hip, hip->launch(hip->blit_kernel, blocks, 1, 1, 256, 1, 1, 0,
                                     hip->stream, args, NULL), "hipModuleLaunchKernel(blit)");
+}
+
+bool
+ir_hip_resolve_image(struct ir_hip *hip, const struct ir_cmd_resolve *resolve)
+{
+   if (!ir_hip_prepare_blit(hip))
+      return false;
+   const struct ir_image_copy *r = &resolve->region;
+   struct ir_resolve_params params = {
+      .src = ir_blit_texture(&r->src, resolve->srgb, false),
+      .dst = ir_blit_texture(&r->dst, false, false),
+      .mode = resolve->mode, .aspects = resolve->aspects, .srgb = resolve->srgb,
+   };
+   memcpy(params.src_offset, r->src_offset, sizeof(params.src_offset));
+   memcpy(params.dst_offset, r->dst_offset, sizeof(params.dst_offset));
+   memcpy(params.extent, r->extent, sizeof(params.extent));
+   uint64_t pixels = (uint64_t)r->extent[0] * r->extent[1] * r->extent[2];
+   if (!pixels)
+      return true;
+   void *args[] = {&params};
+   unsigned blocks = MIN2(DIV_ROUND_UP(pixels, 256), 65535);
+   return ir_hip_ok(hip, hip->launch(hip->resolve_kernel, blocks, 1, 1, 256, 1, 1, 0,
+                                    hip->stream, args, NULL), "hipModuleLaunchKernel(resolve)");
 }
 
 bool

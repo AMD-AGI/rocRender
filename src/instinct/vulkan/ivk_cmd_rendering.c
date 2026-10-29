@@ -105,6 +105,52 @@ ivk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *info
    }
 }
 
+static void
+ivk_resolve_attachment(struct ivk_cmd_buffer *cmd, const VkRenderingAttachmentInfo *info,
+                        unsigned aspects)
+{
+   if (!info->imageView || !info->resolveImageView || info->resolveMode == VK_RESOLVE_MODE_NONE)
+      return;
+   VK_FROM_HANDLE(ivk_image_view, src, info->imageView);
+   VK_FROM_HANDLE(ivk_image_view, dst, info->resolveImageView);
+   struct ir_cmd resolve = {.type = IR_CMD_RESOLVE, .resolve = {
+      .aspects = aspects, .srgb = src->texture.srgb,
+      .mode = info->resolveMode == VK_RESOLVE_MODE_AVERAGE_BIT ? IR_RESOLVE_AVERAGE :
+              info->resolveMode == VK_RESOLVE_MODE_MIN_BIT ? IR_RESOLVE_MIN :
+              info->resolveMode == VK_RESOLVE_MODE_MAX_BIT ? IR_RESOLVE_MAX : IR_RESOLVE_SAMPLE_ZERO,
+      .region = {.src_offset = {cmd->rendering.x, cmd->rendering.y, 0},
+                 .dst_offset = {cmd->rendering.x, cmd->rendering.y, 0},
+                 .extent = {cmd->rendering.width, cmd->rendering.height, cmd->rendering.layers}},
+   }};
+   const struct ivk_image_view *views[] = {src, dst};
+   struct ir_image_view *targets[] = {&resolve.resolve.region.src, &resolve.resolve.region.dst};
+   for (unsigned i = 0; i < 2; i++) {
+      const struct ir_texture *t = &views[i]->texture;
+      *targets[i] = (struct ir_image_view){
+         .address = t->levels[0].address, .row_stride = t->levels[0].stride,
+         .layer_stride = t->levels[0].layer_stride, .width = t->levels[0].width,
+         .height = t->levels[0].height, .layers = t->layers, .samples = t->sample_count,
+         .format = t->format, .element_bytes = t->bytes,
+      };
+      if (aspects == IR_ASPECT_STENCIL_BIT) {
+         VkFormat format = views[i]->vk.format;
+         targets[i]->format = IR_TEXTURE_STENCIL |
+            (format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 :
+             format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 4 : 0);
+      }
+   }
+   unsigned mask = cmd->rendering.view_mask;
+   do {
+      if (cmd->rendering.view_mask) {
+         unsigned view = u_bit_scan(&mask);
+         resolve.resolve.region.src_offset[2] = resolve.resolve.region.dst_offset[2] = view;
+         resolve.resolve.region.extent[2] = 1;
+      }
+      if (!ir_command_stream_record(cmd->stream, &resolve))
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   } while (mask);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 ivk_CmdEndRendering(VkCommandBuffer commandBuffer)
 {
@@ -113,5 +159,11 @@ ivk_CmdEndRendering(VkCommandBuffer commandBuffer)
    if (!(cmd->rendering_flags & VK_RENDERING_SUSPENDING_BIT) &&
        !ir_command_stream_record(cmd->stream, &end))
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (!(cmd->rendering_flags & VK_RENDERING_SUSPENDING_BIT)) {
+      for (unsigned i = 0; i < cmd->rendering.color_count; i++)
+         ivk_resolve_attachment(cmd, &cmd->attachments[i], IR_ASPECT_COLOR_BIT);
+      ivk_resolve_attachment(cmd, &cmd->attachments[IR_MAX_RENDER_TARGETS], IR_ASPECT_DEPTH_BIT);
+      ivk_resolve_attachment(cmd, &cmd->attachments[IR_MAX_RENDER_TARGETS + 1], IR_ASPECT_STENCIL_BIT);
+   }
    cmd->rendering_active = false;
 }

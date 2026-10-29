@@ -108,14 +108,14 @@ ivk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
             ir_address destination = d + z * dl->layer_stride + y * dl->row_stride;
             if (packed) {
                struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
-                  .src = source, .dst = destination, .size = r->extent.width,
+                  .src = source, .dst = destination, .size = (uint64_t)r->extent.width * src->vk.samples,
                   .element_bytes = bytes, .src_stride = src_bytes, .dst_stride = dst_bytes,
                   .byte_mask = BITFIELD_MASK(bytes),
                }};
                if (!ir_command_stream_record(cmd->stream, &copy))
                   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
             } else {
-               ivk_copy_region(cmd, destination, source, (uint64_t)r->extent.width * src_bytes);
+               ivk_copy_region(cmd, destination, source, (uint64_t)r->extent.width * src_bytes * src->vk.samples);
             }
          }
       }
@@ -143,7 +143,7 @@ ivk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image, VkImageLay
             .address = image->address + l->offset + r->baseArrayLayer * l->layer_stride,
             .width = extent.width, .height = extent.height, .layers = MAX2(layers, extent.depth),
             .row_stride = l->row_stride, .layer_stride = l->layer_stride,
-            .samples = 1, .element_bytes = vk_format_get_blocksize(image->vk.format),
+            .samples = image->vk.samples, .element_bytes = vk_format_get_blocksize(image->vk.format),
          };
          clear.clear.region.extent[0] = extent.width;
          clear.clear.region.extent[1] = extent.height;
@@ -288,5 +288,23 @@ VKAPI_ATTR void VKAPI_CALL
 ivk_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *pInfo)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
-   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   VK_FROM_HANDLE(ivk_image, src, pInfo->srcImage);
+   VK_FROM_HANDLE(ivk_image, dst, pInfo->dstImage);
+   for (unsigned i = 0; i < pInfo->regionCount; i++) {
+      const VkImageResolve2 *r = &pInfo->pRegions[i];
+      struct ir_cmd resolve = {.type = IR_CMD_RESOLVE, .resolve = {
+         .region = {.src = ivk_transfer_view(src, r->srcSubresource.mipLevel),
+                    .dst = ivk_transfer_view(dst, r->dstSubresource.mipLevel),
+                    .extent = {r->extent.width, r->extent.height, r->srcSubresource.layerCount}},
+         .aspects = IR_ASPECT_COLOR_BIT,
+         .mode = IR_TEXTURE_IS_INTEGER(ivk_format_to_ir(src->vk.format)) ? IR_RESOLVE_SAMPLE_ZERO : IR_RESOLVE_AVERAGE,
+         .srgb = vk_format_is_srgb(src->vk.format),
+      }};
+      memcpy(resolve.resolve.region.src_offset, &r->srcOffset, sizeof(r->srcOffset));
+      memcpy(resolve.resolve.region.dst_offset, &r->dstOffset, sizeof(r->dstOffset));
+      resolve.resolve.region.src_offset[2] = r->srcSubresource.baseArrayLayer;
+      resolve.resolve.region.dst_offset[2] = r->dstSubresource.baseArrayLayer;
+      if (!ir_command_stream_record(cmd->stream, &resolve))
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 }

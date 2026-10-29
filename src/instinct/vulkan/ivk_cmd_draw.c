@@ -147,7 +147,10 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
       .flatshade_first = dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
       .scissor_enable = true, .rasterizer_discard = dyn->rs.rasterizer_discard_enable,
       .sample_count = MAX2(dyn->ms.rasterization_samples, 1), .sample_mask = dyn->ms.sample_mask,
-      .multisample = true, .per_sample = fs->resources.per_sample,
+      .multisample = true,
+      .per_sample = fs->resources.per_sample || fs->nir->info.fs.uses_sample_shading ||
+                    (dyn->ms.sample_shading_enable &&
+                     ceilf(dyn->ms.min_sample_shading * MAX2(dyn->ms.rasterization_samples, 1)) > 1),
       .alpha_to_coverage = dyn->ms.alpha_to_coverage_enable, .alpha_to_one = dyn->ms.alpha_to_one_enable,
       .color_outputs = (fs->nir->info.outputs_written >> FRAG_RESULT_DATA0) & 0xff,
       .needs_quads = fs->resources.needs_quads,

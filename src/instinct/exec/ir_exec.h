@@ -290,6 +290,7 @@ struct ir_cmd_resolve {
    struct ir_image_copy region;
    uint32_t aspects;
    enum ir_resolve_mode mode;
+   bool srgb;
 };
 
 enum ir_query_type {

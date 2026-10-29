@@ -167,17 +167,22 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxFramebufferWidth = 16384,
       .maxFramebufferHeight = 16384,
       .maxFramebufferLayers = 2048,
-      .framebufferColorSampleCounts = VK_SAMPLE_COUNT_1_BIT,
-      .framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT,
-      .framebufferStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT,
-      .framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT,
-      .sampledImageColorSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .framebufferColorSampleCounts = IVK_SAMPLE_COUNTS,
+      .framebufferDepthSampleCounts = IVK_SAMPLE_COUNTS,
+      .framebufferStencilSampleCounts = IVK_SAMPLE_COUNTS,
+      .framebufferNoAttachmentsSampleCounts = IVK_SAMPLE_COUNTS,
+      .sampledImageColorSampleCounts = IVK_SAMPLE_COUNTS,
       .sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT,
-      .sampledImageDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT,
-      .sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .sampledImageDepthSampleCounts = IVK_SAMPLE_COUNTS,
+      .sampledImageStencilSampleCounts = IVK_SAMPLE_COUNTS,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxColorAttachments = 8,
       .maxSampleMaskWords = 1,
+      .standardSampleLocations = true,
+      .supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_AVERAGE_BIT |
+                                   VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT,
+      .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT,
+      .independentResolveNone = true, .independentResolve = true,
       .timestampPeriod = 1000000.0f / pdev->info.timestamp_khz,
       .timestampComputeAndGraphics = true,
       .pointSizeRange = {1, 1},
@@ -264,6 +269,9 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.EXT_host_query_reset = true;
       pdev->vk.supported_features.hostQueryReset = true;
       pdev->vk.supported_features.occlusionQueryPrecise = true;
+      pdev->vk.supported_features.sampleRateShading = true;
+      pdev->vk.supported_features.alphaToOne = true;
+      pdev->vk.supported_extensions.KHR_depth_stencil_resolve = true;
       pdev->vk.supported_features.samplerAnisotropy = true;
       pdev->vk.supported_features.geometryShader = true;
       pdev->vk.supported_features.fragmentStoresAndAtomics = true;
@@ -574,7 +582,7 @@ ivk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
                     pInfo->type == VK_IMAGE_TYPE_3D ? dimension : 1},
       .maxMipLevels = pInfo->type == VK_IMAGE_TYPE_3D ? 12 : 15,
       .maxArrayLayers = pInfo->type == VK_IMAGE_TYPE_3D ? 1 : 2048,
-      .sampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .sampleCounts = ivk_image_sample_counts(pInfo->format, pInfo->type, pInfo->tiling, pInfo->usage, pInfo->flags),
       .maxResourceSize = UINT32_MAX,
    };
    return VK_SUCCESS;

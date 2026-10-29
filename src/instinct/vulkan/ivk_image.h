@@ -21,6 +21,12 @@ struct ivk_image_view {
 VK_DEFINE_NONDISP_HANDLE_CASTS(ivk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
 VK_DEFINE_NONDISP_HANDLE_CASTS(ivk_image_view, vk.base, VkImageView, VK_OBJECT_TYPE_IMAGE_VIEW)
 
+/* Pixel-interleaved samples, shared by raster, fetch, clear and transfer. */
+#define IVK_SAMPLE_COUNTS (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | \
+                           VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT)
+VkSampleCountFlags ivk_image_sample_counts(VkFormat format, VkImageType type,
+                                           VkImageTiling tiling, VkImageUsageFlags usage,
+                                           VkImageCreateFlags flags);
 uint32_t ivk_format_to_ir(VkFormat format);
 VkFormatFeatureFlags2 ivk_format_features(VkFormat format);
 ir_address ivk_image_address(const struct ivk_image *image, unsigned level,
