@@ -2801,15 +2801,9 @@ struct ir_command_stream *ir_command_stream_create(void)
 void
 ir_command_stream_reset(struct ir_command_stream *stream)
 {
-   if (stream->resident_hip) {
-      ir_hip_graph_destroy_complete(stream->resident_graph);
-      stream->resident_graph = NULL;
-      ir_hip_free(stream->resident_hip, stream->resident_device);
-      ir_hip_free_pinned_complete(stream->resident_hip, stream->resident_host);
-      ir_hip_release(stream->resident_hip);
-      stream->resident_hip = NULL;
-      stream->resident_host = stream->resident_device = NULL;
-   }
+   ir_hip_graph_destroy_complete(stream->resident_graph);
+   stream->resident_graph = NULL;
+   stream->resident_valid = false;
    util_dynarray_foreach(&stream->commands, struct ir_cmd, cmd) {
       if ((cmd->type == IR_CMD_DRAW))
          ir_program_release(cmd->d.program);
@@ -2831,6 +2825,11 @@ ir_command_stream_destroy(struct ir_command_stream *stream)
 {
    if (!stream) return;
    ir_command_stream_reset(stream);
+   if (stream->resident_hip) {
+      ir_hip_free(stream->resident_hip, stream->resident_device);
+      ir_hip_free_pinned_complete(stream->resident_hip, stream->resident_host);
+      ir_hip_release(stream->resident_hip);
+   }
    util_dynarray_fini(&stream->commands);
    util_dynarray_fini(&stream->clears);
    util_dynarray_fini(&stream->resources);
@@ -3466,15 +3465,29 @@ ir_stream_native(const struct ir_command_stream *stream)
 static bool
 ir_stream_make_resident(struct ir_command_stream *stream, struct ir_hip *hip)
 {
-   if (stream->resident_hip)
-      return stream->resident_hip == hip;
-   void *host = ir_hip_alloc_pinned(hip, stream->upload.size);
-   void *device = ir_hip_alloc(hip, stream->upload.size);
-   if (!host || !device) {
-      ir_hip_free_pinned_complete(hip, host);
-      ir_hip_free(hip, device);
+   if (stream->resident_hip && stream->resident_hip != hip)
       return false;
+   if (stream->resident_valid)
+      return true;
+   if (stream->resident_capacity < stream->upload.size) {
+      void *host = ir_hip_alloc_pinned(hip, stream->upload.size);
+      void *device = ir_hip_alloc(hip, stream->upload.size);
+      if (!host || !device) {
+         ir_hip_free_pinned_complete(hip, host);
+         ir_hip_free(hip, device);
+         return false;
+      }
+      ir_hip_free(hip, stream->resident_device);
+      ir_hip_free_pinned_complete(hip, stream->resident_host);
+      stream->resident_host = host;
+      stream->resident_device = device;
+      stream->resident_capacity = stream->upload.size;
    }
+   if (!stream->resident_hip) {
+      stream->resident_hip = hip;
+      ir_hip_reference(hip);
+   }
+   void *host = stream->resident_host, *device = stream->resident_device;
    memcpy(host, stream->upload.data, stream->upload.size);
    util_dynarray_foreach(&stream->relocations, struct ir_relocation, rel) {
       void *pointer = (uint8_t *)device + rel->target;
@@ -3482,14 +3495,9 @@ ir_stream_make_resident(struct ir_command_stream *stream, struct ir_hip *hip)
    }
    if (!ir_hip_copy_h2d_async(hip, device, host, stream->upload.size)) {
       ir_hip_synchronize(hip);
-      ir_hip_free_pinned_complete(hip, host);
-      ir_hip_free(hip, device);
       return false;
    }
-   stream->resident_host = host;
-   stream->resident_device = device;
-   stream->resident_hip = hip;
-   ir_hip_reference(hip);
+   stream->resident_valid = true;
    return true;
 }
 

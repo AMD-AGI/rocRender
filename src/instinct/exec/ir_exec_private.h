@@ -72,6 +72,8 @@ struct ir_command_stream {
     */
    struct ir_hip *resident_hip;
    void *resident_host, *resident_device;
+   size_t resident_capacity;
+   bool resident_valid;
    struct ir_hip_graph *resident_graph;
 };
 struct ir_indirect_allocation {
