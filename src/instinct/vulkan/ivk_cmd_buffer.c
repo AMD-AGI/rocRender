@@ -127,6 +127,14 @@ ivk_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegin
    if (inheritance) {
       cmd->rendering.view_mask = inheritance->viewMask;
       cmd->rendering.layers = inheritance->viewMask ? util_last_bit(inheritance->viewMask) : 1;
+      vk_cmd_set_cb_attachment_count(&cmd->vk, inheritance->colorAttachmentCount);
+      const VkRenderingAttachmentLocationInfo *locations =
+         vk_find_struct_const(inheritance->pNext, RENDERING_ATTACHMENT_LOCATION_INFO);
+      VkRenderingAttachmentLocationInfo identity = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO,
+         .colorAttachmentCount = inheritance->colorAttachmentCount,
+      };
+      vk_cmd_set_rendering_attachment_locations(&cmd->vk, locations ? locations : &identity);
       if (inheritance->colorAttachmentCount)
          memcpy(cmd->inherited_formats, inheritance->pColorAttachmentFormats,
                 inheritance->colorAttachmentCount * sizeof(VkFormat));

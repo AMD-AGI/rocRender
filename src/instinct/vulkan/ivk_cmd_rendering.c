@@ -98,6 +98,13 @@ ivk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *info
    cmd->rendering.depth_attachment = ivk_rendering_attachment(cmd, info->pDepthAttachment, VK_IMAGE_ASPECT_DEPTH_BIT);
    cmd->rendering.stencil_attachment = ivk_rendering_attachment(cmd, info->pStencilAttachment, VK_IMAGE_ASPECT_STENCIL_BIT);
    vk_cmd_set_cb_attachment_count(&cmd->vk, info->colorAttachmentCount);
+   const VkRenderingAttachmentLocationInfo *locations =
+      vk_find_struct_const(info->pNext, RENDERING_ATTACHMENT_LOCATION_INFO);
+   VkRenderingAttachmentLocationInfo identity = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO,
+      .colorAttachmentCount = info->colorAttachmentCount,
+   };
+   vk_cmd_set_rendering_attachment_locations(&cmd->vk, locations ? locations : &identity);
    if (!(info->flags & VK_RENDERING_RESUMING_BIT)) {
       struct ir_cmd begin = {.type = IR_CMD_EPOCH_BEGIN, .rendering = cmd->rendering};
       if (!ir_command_stream_record(cmd->stream, &begin))

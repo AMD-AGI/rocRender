@@ -200,6 +200,9 @@ struct ir_cmd_draw {
    bool exact;
    /** Secondary draws inherit attachment views/render area at composition. */
    bool inherit_rendering;
+   /** One-based physical color attachment per output location; zero is unused. */
+   uint8_t color_attachment_map[IR_MAX_RENDER_TARGETS];
+   bool remap_color_attachments;
    /** Opt-in device argument expansion; legacy GL continuation stays separate. */
    bool device_indirect;
    uint32_t draw_id_offset;

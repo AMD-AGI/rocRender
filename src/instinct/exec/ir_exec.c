@@ -3163,15 +3163,21 @@ ir_command_stream_execute_rendering(struct ir_command_stream *dst,
       draw->state.height = rendering->y + rendering->height;
       draw->state.layers = MAX2(rendering->layers, 1);
       draw->state.layered = rendering->layers > 1;
-      draw->state.nr_cbufs = rendering->color_count;
-      for (unsigned rt = 0; rt < rendering->color_count; rt++) {
+      draw->state.nr_cbufs = draw->remap_color_attachments ? IR_MAX_RENDER_TARGETS : rendering->color_count;
+      for (unsigned rt = 0; rt < draw->state.nr_cbufs; rt++) {
          struct ir_color_state *color = &draw->state.cbufs[rt];
-         color->address = colors[rt].view.address;
-         color->stride = colors[rt].view.row_stride;
-         color->layer_stride = colors[rt].view.layer_stride;
-         color->layers = colors[rt].view.layers;
-         color->format = colors[rt].view.format;
-         color->bytes = colors[rt].view.element_bytes;
+         unsigned physical = draw->remap_color_attachments ? draw->color_attachment_map[rt] : rt + 1;
+         if (!physical || physical > rendering->color_count) {
+            color->address = 0;
+            continue;
+         }
+         const struct ir_image_view *view = &colors[physical - 1].view;
+         color->address = view->address;
+         color->stride = view->row_stride;
+         color->layer_stride = view->layer_stride;
+         color->layers = view->layers;
+         color->format = view->format;
+         color->bytes = view->element_bytes;
       }
       ir_offset ds = rendering->depth_attachment ? rendering->depth_attachment : rendering->stencil_attachment;
       if (ds) {

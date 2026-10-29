@@ -186,6 +186,8 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxColorAttachments = 8,
       .maxSampleMaskWords = 1,
       .standardSampleLocations = true,
+      .dynamicRenderingLocalReadDepthStencilAttachments = true,
+      .dynamicRenderingLocalReadMultisampledAttachments = true,
       .earlyFragmentMultisampleCoverageAfterSampleCounting = true,
       .earlyFragmentSampleMaskTestBeforeSampleCounting = true,
       .depthStencilSwizzleOneSupport = true,
@@ -322,6 +324,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.indexTypeUint8 = true;
       pdev->vk.supported_extensions.KHR_dynamic_rendering = true;
       pdev->vk.supported_features.dynamicRendering = true;
+      pdev->vk.supported_extensions.KHR_dynamic_rendering_local_read = true;
+      pdev->vk.supported_features.dynamicRenderingLocalRead = true;
       pdev->vk.supported_extensions.KHR_imageless_framebuffer = true;
       pdev->vk.supported_features.imagelessFramebuffer = true;
       pdev->vk.supported_extensions.EXT_shader_object = true;

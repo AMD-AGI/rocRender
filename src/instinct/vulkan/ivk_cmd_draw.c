@@ -211,6 +211,23 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
          .blend_dst = {ivk_blend_factor(blend->dst_color_blend_factor), ivk_blend_factor(blend->dst_alpha_blend_factor)},
       };
    }
+   /* Output locations are separate from physical attachment/blend indices.
+    * Input descriptors already name their views, so input-index remapping
+    * does not change resource storage or require descriptor replay. */
+   struct ir_color_state physical[IR_MAX_RENDER_TARGETS];
+   memcpy(physical, state->cbufs, sizeof(physical));
+   memset(state->cbufs, 0, sizeof(state->cbufs));
+   unsigned physical_count = state->nr_cbufs;
+   state->nr_cbufs = 0;
+   draw->remap_color_attachments = true;
+   for (unsigned rt = 0; rt < physical_count; rt++) {
+      unsigned location = dyn->cal.color_map[rt];
+      if (location >= IR_MAX_RENDER_TARGETS)
+         continue;
+      state->cbufs[location] = physical[rt];
+      draw->color_attachment_map[location] = rt + 1;
+      state->nr_cbufs = MAX2(state->nr_cbufs, location + 1);
+   }
    ir_offset depth_offset = cmd->rendering.depth_attachment ? cmd->rendering.depth_attachment :
                            cmd->rendering.stencil_attachment;
    if (depth_offset) {
