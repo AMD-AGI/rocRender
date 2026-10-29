@@ -251,6 +251,9 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.geometryShader = true;
       pdev->vk.supported_features.depthClamp = true;
       pdev->vk.supported_features.multiViewport = true;
+      pdev->vk.supported_features.shaderOutputLayer = true;
+      pdev->vk.supported_features.shaderOutputViewportIndex = true;
+      pdev->vk.supported_extensions.EXT_shader_viewport_index_layer = true;
       pdev->vk.supported_features.fillModeNonSolid = true;
       pdev->vk.supported_features.shaderDrawParameters = true;
       pdev->vk.supported_extensions.KHR_shader_draw_parameters = true;
