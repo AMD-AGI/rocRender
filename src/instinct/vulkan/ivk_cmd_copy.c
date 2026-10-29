@@ -186,6 +186,14 @@ ivk_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pInfo)
          .src_srgb = vk_format_is_srgb(src->vk.format), .dst_srgb = vk_format_is_srgb(dst->vk.format),
          .src_3d = src->vk.image_type == VK_IMAGE_TYPE_3D, .dst_3d = dst->vk.image_type == VK_IMAGE_TYPE_3D,
       }};
+      /* Nearest depth blits use the existing one-channel plain codecs. These
+       * preserve D32 bits and round-trip D16, without touching color hot paths.
+       * Combined depth/stencil blits remain unadvertised. */
+      if (src->vk.format == VK_FORMAT_D16_UNORM || src->vk.format == VK_FORMAT_D32_SFLOAT) {
+         blit.blit.src.format = IR_TEXTURE_BUFFER | 0x10u |
+            (src->vk.format == VK_FORMAT_D16_UNORM ? 2u : IR_TEXTURE_BUFFER_FLOAT | 4u);
+         blit.blit.dst.format = blit.blit.src.format;
+      }
       const struct util_format_description *src_format = vk_format_description(src->vk.format);
       const struct util_format_description *dst_format = vk_format_description(dst->vk.format);
       for (unsigned c = 0; c < 4; c++) {

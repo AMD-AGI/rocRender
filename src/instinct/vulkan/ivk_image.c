@@ -82,7 +82,10 @@ ivk_format_features(VkFormat format)
    if (vk_format_is_depth_or_stencil(format))
       return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
              VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT |
-             (vk_format_has_depth(format) ? VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
+             (vk_format_has_depth(format) ? VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT : 0) |
+             (format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D32_SFLOAT ?
+                VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT : 0);
    bool filterable = !IR_TEXTURE_IS_INTEGER(ir_format);
    return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
           VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
