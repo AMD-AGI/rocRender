@@ -88,8 +88,8 @@ ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
    }
    if (texture.format & IR_TEXTURE_BUFFER)
       return ir_plain_decode(p, texture.format);
-   if (texture.format >= IR_FORMAT_R11G11B10F && texture.format <= IR_FORMAT_RGB10A2UI)
-      return ir_packed_decode(*(const unsigned *)p, texture.format);
+   if (texture.format >= IR_FORMAT_R11G11B10F && texture.format <= IR_FORMAT_BGRA5551)
+      return ir_packed_decode(texture.bytes == 2 ? *(const unsigned short *)p : *(const unsigned *)p, texture.format);
    if (texture.format >= IR_TEXTURE_B5G6R5 &&
        texture.format <= IR_TEXTURE_B5G5R5A1) {
       unsigned value = p[0] | ((unsigned)p[1] << 8);
@@ -184,8 +184,15 @@ ir_image_store(const ir_texture &image, unsigned char *ptr, float4 value)
       return;
    }
    if (image.format == IR_FORMAT_R11G11B10F || image.format == IR_FORMAT_RGB10A2 ||
-       image.format == IR_FORMAT_RGB10A2UI) {
-      *(volatile unsigned *)ptr = ir_packed_encode(value, image.format);
+       image.format == IR_FORMAT_RGB10A2UI || IR_FORMAT_IS_PACKED16(image.format)) {
+      if (image.bytes == 2)
+         *(volatile unsigned short *)ptr = ir_packed_encode(value, image.format);
+      else
+         *(volatile unsigned *)ptr = ir_packed_encode(value, image.format);
+      return;
+   }
+   if (image.format >= IR_TEXTURE_B5G6R5 && image.format <= IR_TEXTURE_B5G5R5A1) {
+      *(volatile unsigned short *)ptr = ir_pack_color(value, image.format);
       return;
    }
    unsigned bytes = image.format & 7u;

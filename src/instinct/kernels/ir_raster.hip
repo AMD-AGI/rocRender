@@ -82,42 +82,6 @@ ir_store_depth(unsigned char *p, unsigned fmt, float z)
    }
 }
 
-__device__ unsigned
-ir_unorm8(float x)
-{
-   return __float2uint_rn(fminf(fmaxf(x, 0.f), 1.f) * 255.f);
-}
-
-__device__ unsigned
-ir_pack_color(float4 c, unsigned format)
-{
-   if (format == IR_COLOR_B4G4R4A4) {
-      unsigned r = __float2uint_rn(fminf(fmaxf(c.x, 0.f), 1.f) * 15.f);
-      unsigned g = __float2uint_rn(fminf(fmaxf(c.y, 0.f), 1.f) * 15.f);
-      unsigned b = __float2uint_rn(fminf(fmaxf(c.z, 0.f), 1.f) * 15.f);
-      unsigned a = __float2uint_rn(fminf(fmaxf(c.w, 0.f), 1.f) * 15.f);
-      return (a << 12) | (r << 8) | (g << 4) | b;
-   }
-   if (format == IR_COLOR_B5G6R5 || format == IR_COLOR_B5G5R5A1) {
-      unsigned r = __float2uint_rn(fminf(fmaxf(c.x, 0.f), 1.f) * 31.f);
-      unsigned g = __float2uint_rn(fminf(fmaxf(c.y, 0.f), 1.f) *
-                                    (format == IR_COLOR_B5G6R5 ? 63.f : 31.f));
-      unsigned b = __float2uint_rn(fminf(fmaxf(c.z, 0.f), 1.f) * 31.f);
-      if (format == IR_COLOR_B5G5R5A1)
-         return (__float2uint_rn(fminf(fmaxf(c.w, 0.f), 1.f)) << 15) |
-                (r << 10) | (g << 5) | b;
-      return (r << 11) | (g << 5) | b;
-   }
-
-   unsigned r = ir_unorm8(c.x);
-   unsigned g = ir_unorm8(c.y);
-   unsigned b = ir_unorm8(c.z);
-   unsigned a = ir_unorm8(c.w);
-   if (format & 1)
-      return b | (g << 8) | (r << 16) | (a << 24);
-   return r | (g << 8) | (b << 16) | (a << 24);
-}
-
 /* Raw storage keeps masked channels and half rounding exact between draws. */
 struct ir_color_value {
    unsigned words[4];
@@ -152,7 +116,7 @@ ir_color_store(unsigned char *p, unsigned bytes, ir_color_value value)
 static __device__ float4
 ir_color_decode(ir_color_value value, const ir_color_state &target)
 {
-   if (target.format >= IR_FORMAT_R11G11B10F && target.format <= IR_FORMAT_RGB10A2UI)
+   if (target.format >= IR_FORMAT_R11G11B10F && target.format <= IR_FORMAT_BGRA5551)
       return ir_packed_decode(value.words[0], target.format);
    if (target.format & IR_TEXTURE_BUFFER)
       return ir_plain_decode((const unsigned char *)value.words, target.format);
@@ -318,9 +282,9 @@ ir_color_write(float4 source, float4 secondary, ir_color_value dest, const ir_co
                                target.format == IR_FORMAT_R11G11B10F))
       source = ir_blend_color(source, secondary, ir_color_decode(dest, target), target,
                               state.blend_color);
-   if (target.format == IR_FORMAT_R11G11B10F || target.format == IR_FORMAT_RGB10A2) {
+   if (target.format == IR_FORMAT_R11G11B10F || target.format == IR_FORMAT_RGB10A2 || IR_FORMAT_IS_PACKED16(target.format)) {
       unsigned value = ir_packed_encode(source, target.format);
-      if (state.logicop_enable && target.format == IR_FORMAT_RGB10A2)
+      if (state.logicop_enable && (target.format == IR_FORMAT_RGB10A2 || IR_FORMAT_IS_PACKED16(target.format)))
          value = ir_logicop(value, dest.words[0], state.logicop_func);
       unsigned mask = ir_packed_mask(target.mask, target.format);
       dest.words[0] = (dest.words[0] & ~mask) | (value & mask);
@@ -367,7 +331,8 @@ ir_state_valid(const ir_raster_state &state)
           !IR_TEXTURE_IS_INTEGER(state.cbufs[rt].format) &&
           !(state.cbufs[rt].format & IR_TEXTURE_BUFFER) &&
           state.cbufs[rt].format != IR_FORMAT_R11G11B10F &&
-          state.cbufs[rt].format != IR_FORMAT_RGB10A2)
+          state.cbufs[rt].format != IR_FORMAT_RGB10A2 &&
+          !IR_FORMAT_IS_PACKED16(state.cbufs[rt].format))
          return false;
    }
    for (unsigned face = 0; face < 2; face++) {

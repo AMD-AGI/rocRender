@@ -80,9 +80,55 @@ ir_snorm_encode(float value, unsigned bits)
                                   ((1u << (bits - 1)) - 1u));
 }
 
+static __device__ __forceinline__ unsigned
+ir_unorm8(float x)
+{
+   return __float2uint_rn(fminf(fmaxf(x, 0.f), 1.f) * 255.f);
+}
+
+static __device__ __forceinline__ unsigned
+ir_pack_color(float4 c, unsigned format)
+{
+   if (format == IR_COLOR_B4G4R4A4) {
+      unsigned r = __float2uint_rn(fminf(fmaxf(c.x, 0.f), 1.f) * 15.f);
+      unsigned g = __float2uint_rn(fminf(fmaxf(c.y, 0.f), 1.f) * 15.f);
+      unsigned b = __float2uint_rn(fminf(fmaxf(c.z, 0.f), 1.f) * 15.f);
+      unsigned a = __float2uint_rn(fminf(fmaxf(c.w, 0.f), 1.f) * 15.f);
+      return (a << 12) | (r << 8) | (g << 4) | b;
+   }
+   if (format == IR_COLOR_B5G6R5 || format == IR_COLOR_B5G5R5A1) {
+      unsigned r = __float2uint_rn(fminf(fmaxf(c.x, 0.f), 1.f) * 31.f);
+      unsigned g = __float2uint_rn(fminf(fmaxf(c.y, 0.f), 1.f) *
+                                    (format == IR_COLOR_B5G6R5 ? 63.f : 31.f));
+      unsigned b = __float2uint_rn(fminf(fmaxf(c.z, 0.f), 1.f) * 31.f);
+      if (format == IR_COLOR_B5G5R5A1)
+         return (__float2uint_rn(fminf(fmaxf(c.w, 0.f), 1.f)) << 15) |
+                (r << 10) | (g << 5) | b;
+      return (r << 11) | (g << 5) | b;
+   }
+
+   unsigned r = ir_unorm8(c.x);
+   unsigned g = ir_unorm8(c.y);
+   unsigned b = ir_unorm8(c.z);
+   unsigned a = ir_unorm8(c.w);
+   if (format & 1)
+      return b | (g << 8) | (r << 16) | (a << 24);
+   return r | (g << 8) | (b << 16) | (a << 24);
+}
+
+static __device__ float4 ir_unpack_color(unsigned packed, unsigned format);
+
 static __device__ float4
 ir_packed_decode(unsigned value, unsigned format)
 {
+   if (IR_FORMAT_IS_PACKED16(format)) {
+      bool reverse = format == IR_FORMAT_BGR565 || format == IR_FORMAT_BGRA4444 || format == IR_FORMAT_BGRA5551;
+      unsigned shift = format == IR_FORMAT_BGR565 ? 0 : format <= IR_FORMAT_BGRA4444 ? 4 : 1;
+      unsigned raw = ((value >> shift) | (value << (16 - shift))) & 0xffffu;
+      float4 c = ir_unpack_color(raw, format == IR_FORMAT_BGR565 ? IR_TEXTURE_B5G6R5 :
+                                  format <= IR_FORMAT_BGRA4444 ? IR_TEXTURE_B4G4R4A4 : IR_TEXTURE_B5G5R5A1);
+      return reverse ? make_float4(c.z, c.y, c.x, c.w) : c;
+   }
    if (format == IR_FORMAT_R11G11B10F)
       return make_float4(ir_half_to_float((value & 0x7ffu) << 4),
                          ir_half_to_float(((value >> 11) & 0x7ffu) << 4),
@@ -105,6 +151,14 @@ static __device__ unsigned ir_integer_clamp(unsigned value, unsigned bits, bool 
 static __device__ unsigned
 ir_packed_encode(float4 value, unsigned format)
 {
+   if (IR_FORMAT_IS_PACKED16(format)) {
+      bool reverse = format == IR_FORMAT_BGR565 || format == IR_FORMAT_BGRA4444 || format == IR_FORMAT_BGRA5551;
+      if (reverse) value = make_float4(value.z, value.y, value.x, value.w);
+      unsigned shift = format == IR_FORMAT_BGR565 ? 0 : format <= IR_FORMAT_BGRA4444 ? 4 : 1;
+      unsigned raw = ir_pack_color(value, format == IR_FORMAT_BGR565 ? IR_TEXTURE_B5G6R5 :
+                                         format <= IR_FORMAT_BGRA4444 ? IR_TEXTURE_B4G4R4A4 : IR_TEXTURE_B5G5R5A1);
+      return ((raw << shift) | (raw >> (16 - shift))) & 0xffffu;
+   }
    if (format == IR_FORMAT_R11G11B10F)
       return ir_float_to_ufloat(value.x, 6) | (ir_float_to_ufloat(value.y, 6) << 11) |
              (ir_float_to_ufloat(value.z, 5) << 22);
@@ -122,6 +176,9 @@ ir_packed_encode(float4 value, unsigned format)
 static __device__ unsigned
 ir_packed_mask(unsigned mask, unsigned format)
 {
+   if (IR_FORMAT_IS_PACKED16(format))
+      return ir_packed_encode(make_float4((mask & 1) ? 1.f : 0.f, (mask & 2) ? 1.f : 0.f,
+                                         (mask & 4) ? 1.f : 0.f, (mask & 8) ? 1.f : 0.f), format);
    unsigned r = format == IR_FORMAT_R11G11B10F ? 11 : 10;
    unsigned g = r, b = 10;
    return ((mask & 1) ? (1u << r) - 1u : 0u) |

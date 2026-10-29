@@ -54,6 +54,13 @@ enum ir_texture_format {
 #define IR_FORMAT_RGB9E5 0x40001u
 #define IR_FORMAT_RGB10A2 0x40002u
 #define IR_FORMAT_RGB10A2UI 0x40003u
+/* Storage permutations of the established 565/4444/1555 codecs. */
+#define IR_FORMAT_BGR565 0x40004u
+#define IR_FORMAT_RGBA4444 0x40005u
+#define IR_FORMAT_BGRA4444 0x40006u
+#define IR_FORMAT_RGBA5551 0x40007u
+#define IR_FORMAT_BGRA5551 0x40008u
+#define IR_FORMAT_IS_PACKED16(f) ((f) >= IR_FORMAT_BGR565 && (f) <= IR_FORMAT_BGRA5551)
 
 /* Stencil views retain the packed resource stride and select one byte. */
 #define IR_TEXTURE_STENCIL 0x80000u

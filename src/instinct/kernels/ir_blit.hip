@@ -93,16 +93,7 @@ ir_resolve_image(ir_resolve_params p)
             *(float *)dst = value.x;
       } else {
          if (p.srgb) value = ir_srgb_encode(value);
-         if (p.dst.format >= IR_TEXTURE_B5G6R5 && p.dst.format <= IR_TEXTURE_B5G5R5A1) {
-            unsigned r = __float2uint_rn(fminf(1.f, fmaxf(0.f, value.x)) * (p.dst.format == IR_TEXTURE_B4G4R4A4 ? 15.f : 31.f));
-            unsigned g = __float2uint_rn(fminf(1.f, fmaxf(0.f, value.y)) * (p.dst.format == IR_TEXTURE_B5G6R5 ? 63.f : p.dst.format == IR_TEXTURE_B4G4R4A4 ? 15.f : 31.f));
-            unsigned b = __float2uint_rn(fminf(1.f, fmaxf(0.f, value.z)) * (p.dst.format == IR_TEXTURE_B4G4R4A4 ? 15.f : 31.f));
-            unsigned a = __float2uint_rn(fminf(1.f, fmaxf(0.f, value.w)) * (p.dst.format == IR_TEXTURE_B4G4R4A4 ? 15.f : 1.f));
-            *(unsigned short *)dst = p.dst.format == IR_TEXTURE_B5G6R5 ? (r << 11) | (g << 5) | b :
-               p.dst.format == IR_TEXTURE_B4G4R4A4 ? (a << 12) | (r << 8) | (g << 4) | b :
-               (a << 15) | (r << 10) | (g << 5) | b;
-         } else
-            ir_image_store(p.dst, dst, value);
+         ir_image_store(p.dst, dst, value);
       }
    }
 }
