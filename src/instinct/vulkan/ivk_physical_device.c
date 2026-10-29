@@ -290,6 +290,19 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.KHR_external_semaphore_fd = true;
       pdev->vk.supported_extensions.KHR_swapchain = true;
       pdev->vk.supported_extensions.KHR_bind_memory2 = true;
+      pdev->vk.supported_extensions.KHR_device_group = true;
+      pdev->vk.supported_extensions.KHR_maintenance1 = true;
+      pdev->vk.supported_extensions.KHR_maintenance2 = true;
+      pdev->vk.supported_extensions.KHR_maintenance3 = true;
+      pdev->vk.supported_extensions.KHR_descriptor_update_template = true;
+      pdev->vk.supported_extensions.KHR_create_renderpass2 = true;
+      pdev->vk.supported_extensions.KHR_relaxed_block_layout = true;
+      pdev->vk.supported_extensions.KHR_image_format_list = true;
+      pdev->vk.supported_extensions.KHR_shader_float_controls = true;
+      pdev->vk.supported_extensions.KHR_spirv_1_4 = true;
+      pdev->vk.supported_extensions.KHR_shader_non_semantic_info = true;
+      pdev->vk.supported_extensions.KHR_copy_commands2 = true;
+      pdev->vk.supported_extensions.KHR_format_feature_flags2 = true;
       pdev->vk.supported_extensions.KHR_driver_properties = true;
       /* Dedicated allocations use the ordinary memory backing; neither images
        * nor buffers require a special allocation class. */
