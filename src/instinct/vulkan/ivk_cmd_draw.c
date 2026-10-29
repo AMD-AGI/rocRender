@@ -164,6 +164,11 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
       .fill_front = dyn->rs.polygon_mode, .fill_back = dyn->rs.polygon_mode,
       .line_rectangular = dyn->rs.line.mode != VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR,
       .line_smooth = dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_KHR,
+      .line_stipple_pattern = dyn->rs.line.stipple.pattern,
+      .line_stipple_factor = dyn->rs.line.stipple.enable ? dyn->rs.line.stipple.factor : 0,
+      .line_stipple_reset = !draw->program->gs &&
+         (dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+          dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY),
       .depth_test = dyn->ds.depth.test_enable, .depth_write = dyn->ds.depth.write_enable,
       .depth_func = dyn->ds.depth.compare_op,
    };
@@ -363,7 +368,8 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
       draw.d.state.triangle_count = draw.d.state.vertex_count;
    }
    draw.d.state.primitive_kind = mode == MESA_PRIM_POINTS ? IR_PRIMITIVE_POINT :
-                                mode < MESA_PRIM_TRIANGLES ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
+                                mode < MESA_PRIM_TRIANGLES || mode == MESA_PRIM_LINES_ADJACENCY ||
+                                mode == MESA_PRIM_LINE_STRIP_ADJACENCY ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
    if (program->gs)
       draw.d.state.primitive_kind = program->gs->nir->info.gs.output_primitive == MESA_PRIM_POINTS ? IR_PRIMITIVE_POINT :
                                     program->gs->nir->info.gs.output_primitive == MESA_PRIM_LINE_STRIP ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
@@ -371,10 +377,14 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
    if (!implicit && !program->gs && !program->tes && !indirect) {
       draw.d.indices = ir_command_stream_alloc(cmd->stream, NULL, primitives * 3 * sizeof(uint32_t));
       uint32_t *indices = ir_command_stream_map(cmd->stream, draw.d.indices);
-      for (unsigned p = 0; p < primitives; p++)
-         for (unsigned v = 0; v < 3; v++)
-            indices[p * 3 + v] = poly_vertex_id_for_topology(mode, draw.d.state.flatshade_first, p,
-               mode == MESA_PRIM_LINE_STRIP ? MIN2(v, 1) : v, primitives);
+      for (unsigned p = 0; p < primitives; p++) {
+         for (unsigned v = 0; v < 3; v++) {
+            unsigned core = draw.d.state.primitive_kind == IR_PRIMITIVE_LINE ? MIN2(v, 1) : v;
+            if (mode >= MESA_PRIM_LINES_ADJACENCY)
+               core = draw.d.state.primitive_kind == IR_PRIMITIVE_LINE ? core + 1 : core * 2;
+            indices[p * 3 + v] = poly_vertex_id_for_topology(mode, draw.d.state.flatshade_first, p, core, primitives);
+         }
+      }
    }
    ir_offset push_offsets[IVK_MAX_SETS] = {0};
    for (unsigned i = 0; i < IVK_MAX_SETS; i++) {

@@ -876,7 +876,9 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             /* Single-triangle records were tested exactly by the fast path. */
             geometric = draw_live ? fast_coverage : 0u;
          } else if (draw_live) {
-            if (samples == 1 || !state.multisample) {
+            if (samples == 1 || !state.multisample ||
+                (state.sample_locations && kind == IR_PRIMITIVE_LINE &&
+                 !state.line_rectangular && !state.line_smooth)) {
                if (ir_sample_covered(tri, kind, x * 256 + 128, y * 256 + 128))
                   geometric = all_samples;
             } else {
