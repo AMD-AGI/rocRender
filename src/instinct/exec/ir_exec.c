@@ -1888,10 +1888,12 @@ ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
       frame->stream.profile.indirect_batches++;
       frame->stream.profile.indirect_wait_ns += os_time_get_nano() - start;
    }
-   if (totals.invalid || totals.vertices > UINT32_MAX || totals.primitives > UINT32_MAX ||
+   if (totals.invalid)
+      return false;
+   if (totals.vertices > UINT32_MAX || totals.primitives > UINT32_MAX ||
        totals.vertex_groups > UINT32_MAX || totals.setup_groups > UINT32_MAX ||
        totals.geometry_groups > UINT32_MAX) {
-      if (totals.invalid || count == 1) {
+      if (count == 1) {
          ctx->out_of_memory = true;
          return false;
       }
