@@ -988,13 +988,19 @@ ivk_rt_inline_stage(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *co
 {
    nir_shader *copy = nir_shader_clone(NULL, stage);
    compiler->pipeline->current_resume_base = resume_base;
-   nir_shader_instructions_pass(copy, ivk_lower_ray_tracing_instr, nir_metadata_none, compiler);
+   nir_function_impl *entry = nir_shader_get_entrypoint(copy);
+   nir_builder lower = nir_builder_create(entry);
+   nir_foreach_block(block, entry) {
+      nir_foreach_instr_safe(instr, block)
+         ivk_lower_ray_tracing_instr(&lower, instr, compiler);
+   }
+   nir_metadata_invalidate(copy);
+   nir_lower_continue_constructs(copy);
+   nir_lower_returns(copy);
    nir_inline_functions(copy);
    nir_remove_non_entrypoints(copy);
    /* Synchronous stage functions are owned by this temporary continuation. */
    _mesa_hash_table_clear(compiler->functions, NULL);
-   nir_lower_continue_constructs(copy);
-   nir_lower_returns(copy);
    nir_function_impl *impl = nir_function_impl_clone(b->shader, nir_shader_get_entrypoint(copy));
    struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
    nir_foreach_block(block, impl) {
