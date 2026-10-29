@@ -89,6 +89,24 @@ ivk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
    vk_free(&pool->alloc, cmd);
 }
 
+/* Labels are CPU diagnostics only; don't copy strings into native recordings. */
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdBeginDebugUtilsLabelEXT(VkCommandBuffer commandBuffer,
+                               const VkDebugUtilsLabelEXT *pLabelInfo)
+{
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdEndDebugUtilsLabelEXT(VkCommandBuffer commandBuffer)
+{
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdInsertDebugUtilsLabelEXT(VkCommandBuffer commandBuffer,
+                                const VkDebugUtilsLabelEXT *pLabelInfo)
+{
+}
+
 const struct vk_command_buffer_ops ivk_cmd_buffer_ops = {
    .create = ivk_cmd_buffer_create,
    .reset = ivk_cmd_buffer_reset,
