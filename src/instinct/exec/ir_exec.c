@@ -425,7 +425,8 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
          const struct ir_nir_resources *r = &(*shader)->resources;
          sampling |= r->images || r->textures;
          format |= strstr((*shader)->source, "ir_half_to_float") != NULL ||
-                   strstr((*shader)->source, "ir_float_to_half") != NULL;
+                   strstr((*shader)->source, "ir_float_to_half") != NULL ||
+                   strstr((*shader)->source, "ir_double_to_half") != NULL;
       }
       if (sampling || format) {
          ir_source_append(&source, ir_state_header);

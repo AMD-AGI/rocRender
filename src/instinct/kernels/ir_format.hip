@@ -37,6 +37,31 @@ ir_float_to_half(float value)
    return sign | ((magnitude + 0xfffu + ((magnitude >> 13) & 1)) >> 13);
 }
 
+/* Round binary64 directly: passing through binary32 can round a half-way
+ * value twice. Only FP64-to-FP16 shader conversions use this helper. */
+static __device__ unsigned
+ir_double_to_half(double value)
+{
+   unsigned long long bits = (unsigned long long)__double_as_longlong(value);
+   unsigned sign = (bits >> 48) & 0x8000u;
+   unsigned exponent = (bits >> 52) & 2047u;
+   unsigned long long mantissa = bits & 0xfffffffffffffull;
+   if (exponent == 2047)
+      return sign | (mantissa ? 0x7e00u : 0x7c00u);
+   if (exponent >= 1039)
+      return sign | 0x7c00u;
+   if (exponent < 998)
+      return sign;
+   if (exponent < 1009) {
+      mantissa |= 1ull << 52;
+      unsigned shift = 1051 - exponent;
+      return sign | ((mantissa + ((1ull << (shift - 1)) - 1) +
+                      ((mantissa >> shift) & 1)) >> shift);
+   }
+   unsigned long long magnitude = ((unsigned long long)(exponent - 1008) << 52) | mantissa;
+   return sign | ((magnitude + ((1ull << 41) - 1) + ((magnitude >> 42) & 1)) >> 42);
+}
+
 /* Unsigned 10/11-bit floats share binary16's exponent, but round directly
  * from binary32 to avoid double rounding through half precision. */
 static __device__ unsigned

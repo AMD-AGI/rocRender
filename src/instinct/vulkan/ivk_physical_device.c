@@ -207,6 +207,15 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .optimalBufferCopyOffsetAlignment = 16,
       .optimalBufferCopyRowPitchAlignment = 16,
       .nonCoherentAtomSize = 64,
+      .shaderSignedZeroInfNanPreserveFloat16 = true,
+      .shaderSignedZeroInfNanPreserveFloat32 = true,
+      .shaderSignedZeroInfNanPreserveFloat64 = true,
+      .shaderRoundingModeRTEFloat16 = true,
+      .shaderRoundingModeRTEFloat32 = true,
+      .shaderRoundingModeRTEFloat64 = true,
+      .shaderDenormPreserveFloat16 = true,
+      .shaderDenormPreserveFloat32 = true,
+      .shaderDenormPreserveFloat64 = true,
       .subgroupSize = 64,
       .subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
       .subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
@@ -387,6 +396,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.shaderTerminateInvocation = true;
       pdev->vk.supported_extensions.KHR_shader_expect_assume = true;
       pdev->vk.supported_features.shaderExpectAssume = true;
+      pdev->vk.supported_extensions.KHR_shader_float_controls2 = true;
+      pdev->vk.supported_features.shaderFloatControls2 = true;
       pdev->vk.supported_extensions.EXT_color_write_enable = true;
       pdev->vk.supported_features.colorWriteEnable = true;
       pdev->vk.supported_extensions.KHR_push_descriptor = true;

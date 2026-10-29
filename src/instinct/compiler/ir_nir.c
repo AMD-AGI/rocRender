@@ -347,6 +347,10 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
                   "((unsigned long long)%s * (unsigned long long)%s)", v[0], v[1]);
       } else if (a->op == nir_op_f2f64 || a->op == nir_op_i2f64 || a->op == nir_op_u2f64) {
          snprintf(expr, sizeof(expr), "((double)%s)", v[0]);
+      } else if ((a->op == nir_op_f2f16 || a->op == nir_op_f2f16_rtne) &&
+                 a->src[0].src.ssa->bit_size == 64) {
+         snprintf(expr, sizeof(expr), "ir_double_to_half(%s)", v[0]);
+         float_result = false;
       } else if (a->op == nir_op_f2f16_rtne) {
          snprintf(expr, sizeof(expr), "((float)%s)", v[0]);
       } else if (a->op == nir_op_i2f16 || a->op == nir_op_u2f16) {
