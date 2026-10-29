@@ -44,6 +44,7 @@ ivk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd, VkCommandBufferResetFlags
    ir_command_stream_reset(cmd->stream);
    memset(cmd->shaders, 0, sizeof(cmd->shaders));
    memset(cmd->descriptors, 0, sizeof(cmd->descriptors));
+   cmd->compute_root = cmd->compute_ubos = cmd->compute_resources = 0;
    vk_command_buffer_reset(vk_cmd);
 }
 

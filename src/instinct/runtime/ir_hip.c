@@ -178,6 +178,11 @@ struct ir_hip_module {
    void *module;
 };
 
+struct ir_hip_kernel {
+   struct ir_hip_module *module;
+   void *function;
+};
+
 struct ir_hip_runtime_path {
    char path[PATH_MAX];
    unsigned count;
@@ -1205,6 +1210,45 @@ ir_hip_kernel_admitted(struct ir_hip_module *module, const char *name,
                                               shared_bytes),
                     "hipModuleOccupancyMaxActiveBlocksPerMultiprocessor") &&
           blocks > 0;
+}
+
+struct ir_hip_kernel *
+ir_hip_kernel_create(struct ir_hip_module *module, const char *name)
+{
+   if (!module || !ir_hip_select_device(module->hip))
+      return NULL;
+   struct ir_hip_kernel *kernel = calloc(1, sizeof(*kernel));
+   if (!kernel)
+      return NULL;
+   if (!ir_hip_ok(module->hip, module->hip->module_function(&kernel->function, module->module, name),
+                  "hipModuleGetFunction(kernel)")) {
+      free(kernel);
+      return NULL;
+   }
+   kernel->module = module;
+   ir_hip_module_reference(module);
+   return kernel;
+}
+
+void
+ir_hip_kernel_destroy(struct ir_hip_kernel *kernel)
+{
+   if (!kernel)
+      return;
+   ir_hip_module_destroy_complete(kernel->module);
+   free(kernel);
+}
+
+bool
+ir_hip_kernel_launch(struct ir_hip_kernel *kernel, const uint32_t grid[3],
+                     const uint32_t block[3], uint32_t shared_bytes, void **args)
+{
+   if (!kernel || !ir_hip_select_device(kernel->module->hip))
+      return false;
+   struct ir_hip *hip = kernel->module->hip;
+   return ir_hip_ok(hip, hip->launch(kernel->function, grid[0], grid[1], grid[2],
+                                    block[0], block[1], block[2], shared_bytes,
+                                    hip->stream, args, NULL), "hipModuleLaunchKernel");
 }
 
 bool

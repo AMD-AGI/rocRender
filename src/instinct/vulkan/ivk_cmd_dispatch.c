@@ -57,20 +57,29 @@ ivk_record_dispatch(struct ivk_cmd_buffer *cmd, const uint32_t base[3],
                      const uint32_t grid[3], ir_address indirect)
 {
    struct ivk_shader *shader = container_of(cmd->shaders[MESA_SHADER_COMPUTE], struct ivk_shader, vk);
-   struct ir_ubo_table ubos = {0};
-   ir_offset root = ir_command_stream_alloc(cmd->stream, &cmd->descriptors[1].root,
-                                           sizeof(cmd->descriptors[1].root));
-   ubos.sizes[0] = sizeof(struct ir_descriptor_root);
-   ir_offset ubo_offset = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
-   ir_command_stream_relocate(cmd->stream, ubo_offset, root);
-   struct ir_shader_resources resources = {0};
+   if (!cmd->compute_root ||
+       memcmp(&cmd->compute_snapshot, &cmd->descriptors[1].root, sizeof(cmd->compute_snapshot))) {
+      cmd->compute_snapshot = cmd->descriptors[1].root;
+      cmd->compute_root = ir_command_stream_alloc(cmd->stream, &cmd->compute_snapshot,
+                                                 sizeof(cmd->compute_snapshot));
+      struct ir_ubo_table ubos = {0};
+      ubos.sizes[0] = sizeof(struct ir_descriptor_root);
+      cmd->compute_ubos = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
+      ir_command_stream_relocate(cmd->stream, cmd->compute_ubos, cmd->compute_root);
+   }
+   ir_offset root = cmd->compute_root, ubo_offset = cmd->compute_ubos;
+   struct ir_compute_resources resources = {0};
    memcpy(resources.grid_base, base, sizeof(resources.grid_base));
    resources.indirect_grid = (struct ir_shader_buffer){.address = indirect, .size = indirect ? 12 : 0};
-   ir_offset resource_offset = ir_command_stream_resources(cmd->stream, IR_STAGE_COMPUTE,
-                                                           &resources, shader->core->generic);
+   if (!cmd->compute_resources ||
+       memcmp(&resources, &cmd->resource_snapshot, sizeof(resources))) {
+      cmd->resource_snapshot = resources;
+      cmd->compute_resources = ir_command_stream_alloc(cmd->stream, &resources, sizeof(resources));
+   }
+   ir_offset resource_offset = cmd->compute_resources;
    struct ir_cmd dispatch = {
       .type = IR_CMD_DISPATCH,
-      .cs = {.shader = shader->core, .ubos = ubo_offset, .resources = resource_offset,
+      .cs = {.shader = shader->core, .ubos = ubo_offset, .resources = resource_offset, .native = true,
              .descriptor_table = {.arena_offset = root, .size = sizeof(struct ir_descriptor_root)}},
    };
    memcpy(dispatch.cs.block, shader->block, sizeof(shader->block));

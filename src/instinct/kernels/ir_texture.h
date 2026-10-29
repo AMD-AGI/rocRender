@@ -105,6 +105,15 @@ struct ir_shader_buffer {
  * remains exactly the baseline path. Shader descriptor-index loads address these
  * fixed arrays; future set-base/byte-offset lowering can point at the same ABI.
  */
+/* Shared prefix allows native compute to upload only the system values it
+ * needs. The complete GL descriptor table layout remains byte-identical.
+ */
+struct ir_compute_resources {
+   struct ir_shader_buffer buffers[IR_MAX_SHADER_BUFFERS];
+   unsigned grid_base[3];
+   struct ir_shader_buffer indirect_grid;
+};
+
 struct ir_shader_resources {
    struct ir_shader_buffer buffers[IR_MAX_SHADER_BUFFERS];
    unsigned grid_base[3];
@@ -118,12 +127,14 @@ struct ir_shader_resources {
 };
 
 #ifdef __cplusplus
+static_assert(sizeof(ir_compute_resources) == 288, "compute resource prefix ABI");
 static_assert(sizeof(ir_shader_buffer) == 16, "buffer descriptor ABI");
 static_assert(sizeof(void *) == 8 && sizeof(ir_ubo_table) == 192,
               "uniform table descriptor ABI");
 static_assert(sizeof(ir_texture_level) == 32 && sizeof(ir_texture) == 560 &&
               sizeof(ir_sampler) == 68, "texture descriptor ABI");
 #else
+_Static_assert(sizeof(struct ir_compute_resources) == 288, "compute resource prefix ABI");
 _Static_assert(sizeof(struct ir_shader_buffer) == 16, "buffer descriptor ABI");
 _Static_assert(sizeof(void *) == 8 && sizeof(struct ir_ubo_table) == 192,
                "uniform table descriptor ABI");

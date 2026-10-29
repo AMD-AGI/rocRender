@@ -210,6 +210,10 @@ struct ir_cmd_dispatch {
    unsigned block[3], grid[3];
    unsigned ubos, resources;
    struct ir_descriptor_table descriptor_table;
+   /* Native exact compute: prepared shader kernel, no graphics frame/status
+    * executor. ubos/resources are compact immutable ABI blocks in the arena.
+    */
+   bool native;
 };
 
 enum ir_image_aspect {
@@ -442,9 +446,11 @@ void ir_exec_device_check_completed(struct ir_exec_device *device);
  * the core never references/refcounts pipe_resource, VkImage or other frontend
  * objects. Frontends retain resources and shader objects through completion.
  *
- * A sealed stream is reusable and immutable. Each submission owns its upload,
- * scratch, status and graph state, so replay/overlapping submissions do not
- * patch the recording. Pool reset is legal only after every using submission
+ * A sealed stream is reusable and immutable. Graphics submissions own derived
+ * upload/scratch/status/graph state. Native exact-compute/transfer streams may
+ * cache an immutable device-resident arena, shared by ordered submissions on
+ * their owning HIP stream; reset frees it only after all uses complete. Neither
+ * path patches CPU recording bytes or device descriptor contents at replay. Pool reset is legal only after every using submission
  * completes. Secondary streams may be flattened by copying arena blocks and
  * adjusting offsets; no Gallium callback replay is required.
  *

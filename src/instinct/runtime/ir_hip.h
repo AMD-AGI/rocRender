@@ -10,6 +10,7 @@ struct ir_hip;
 struct ir_hip_event;
 struct ir_hip_module;
 struct ir_hip_graph;
+struct ir_hip_kernel;
 
 simple_mtx_t *
 ir_hip_submission_mutex(struct ir_hip *hip);
@@ -129,6 +130,14 @@ bool ir_hip_wait_value(struct ir_hip *hip, uint64_t address, uint64_t value, uin
 bool
 ir_hip_kernel_admitted(struct ir_hip_module *module, const char *name,
                        unsigned block_threads, unsigned shared_bytes);
+
+/* A resolved kernel retains its module; resolve at pipeline compilation, not
+ * at every launch. Destruction requires all using submissions complete.
+ */
+struct ir_hip_kernel *ir_hip_kernel_create(struct ir_hip_module *module, const char *name);
+void ir_hip_kernel_destroy(struct ir_hip_kernel *kernel);
+bool ir_hip_kernel_launch(struct ir_hip_kernel *kernel, const uint32_t grid[3],
+                          const uint32_t block[3], uint32_t shared_bytes, void **args);
 
 bool
 ir_hip_launch(struct ir_hip_module *module, const char *name,

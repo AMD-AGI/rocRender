@@ -55,6 +55,8 @@ struct ir_shader {
    struct nir_shader *nir;
    char *source;
    struct ir_generic_shader *generic;
+   /* Prepared exact compute entrypoint; protected by device compile_mutex. */
+   struct ir_hip_kernel *compute_kernel, *compute_indirect_kernel;
    char name[BLAKE3_HEX_LEN + 8];
    unsigned input_slot[IR_MAX_SLOTS];
    uint64_t inputs;

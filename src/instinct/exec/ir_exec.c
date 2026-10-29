@@ -169,6 +169,8 @@ ir_shader_release(struct ir_shader *shader)
    ralloc_free(shader->nir);
    free(shader->source);
    free(shader->generic);
+   ir_hip_kernel_destroy(shader->compute_kernel);
+   ir_hip_kernel_destroy(shader->compute_indirect_kernel);
    FREE(shader);
 }
 
@@ -420,7 +422,7 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
          format |= strstr((*shader)->source, "ir_half_to_float") != NULL ||
                    strstr((*shader)->source, "ir_float_to_half") != NULL;
       }
-      if (sampling) {
+      if (sampling || format) {
          ir_source_append(&source, ir_state_header);
          ir_source_append(&source, ir_raster_header);
       }
@@ -428,8 +430,27 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
          ir_source_append(&source, ir_format_source);
       if (sampling)
          ir_source_append(&source, ir_texture_source);
-      util_dynarray_foreach(variants, struct ir_shader *, shader)
-         ir_source_append(&source, (*shader)->source);
+      util_dynarray_foreach(variants, struct ir_shader *, shader) {
+         const char *body = (*shader)->source;
+         /* The compute-only direct wrapper should not pay a device call/stack
+          * for an evaluator that is compiled in the same module.
+          */
+         if (!strncmp(body, "__device__ bool ", 16)) {
+            ir_source_append(&source, "__device__ __attribute__((always_inline)) bool ");
+            ir_source_append(&source, body + 16);
+         } else {
+            ir_source_append(&source, body);
+         }
+         char wrapper[1024];
+         snprintf(wrapper, sizeof(wrapper),
+            "extern \"C\" __global__ void direct_%s(const unsigned char *arena, unsigned ubos, unsigned resources_offset) {"
+            " const ir_shader_resources *resources=(const ir_shader_resources *)(arena+resources_offset);"
+            " const unsigned char *const *constants=(const unsigned char *const *)(arena+ubos);"
+            " %s(nullptr,nullptr,constants,resources,ir_draw_id{},false,"
+            "make_uint3(blockIdx.x,blockIdx.y,blockIdx.z),make_uint3(gridDim.x,gridDim.y,gridDim.z)); }\n",
+            (*shader)->name, (*shader)->name);
+         ir_source_append(&source, wrapper);
+      }
       char *zero = util_dynarray_grow(&source, char, 1);
       if (!zero)
          ir_reject("compute source terminator");
@@ -2410,6 +2431,15 @@ struct ir_command_stream *ir_command_stream_create(void)
 void
 ir_command_stream_reset(struct ir_command_stream *stream)
 {
+   if (stream->resident_hip) {
+      ir_hip_graph_destroy_complete(stream->resident_graph);
+      stream->resident_graph = NULL;
+      ir_hip_free(stream->resident_hip, stream->resident_device);
+      ir_hip_free_pinned_complete(stream->resident_hip, stream->resident_host);
+      ir_hip_release(stream->resident_hip);
+      stream->resident_hip = NULL;
+      stream->resident_host = stream->resident_device = NULL;
+   }
    util_dynarray_foreach(&stream->commands, struct ir_cmd, cmd) {
       if ((cmd->type == IR_CMD_DRAW))
          ir_program_release(cmd->d.program);
@@ -2817,7 +2847,21 @@ ir_shader_prepare_compute(struct ir_exec_device *device, struct ir_shader *shade
    unsigned char key[BLAKE3_OUT_LEN];
    ir_variants_key(&variants, key, false);
    struct ir_hip_module *module = ir_module_get(device, &variants, key, true, false);
-   bool success = module != NULL;
+   mtx_lock(&device->compile_mutex);
+   if (module && !shader->compute_kernel && !shader->compute_indirect_kernel) {
+      char entry[sizeof(shader->name) + 8];
+      snprintf(entry, sizeof(entry), "direct_%s", shader->name);
+      shader->compute_kernel = ir_hip_kernel_create(module, entry);
+      snprintf(entry, sizeof(entry), "kernel_%s", shader->name);
+      shader->compute_indirect_kernel = ir_hip_kernel_create(module, entry);
+      if (!shader->compute_kernel || !shader->compute_indirect_kernel) {
+         ir_hip_kernel_destroy(shader->compute_kernel);
+         ir_hip_kernel_destroy(shader->compute_indirect_kernel);
+         shader->compute_kernel = shader->compute_indirect_kernel = NULL;
+      }
+   }
+   bool success = shader->compute_kernel && shader->compute_indirect_kernel;
+   mtx_unlock(&device->compile_mutex);
    ir_hip_module_destroy_complete(module);
    util_dynarray_fini(&variants);
    return success;
@@ -2860,6 +2904,131 @@ ir_submission_wait(struct ir_submission *submission, uint64_t timeout_ns)
    if (ir_hip_device_reset(submission->device->hip)) return false;
    return !submission->event || ir_hip_event_wait(submission->event, timeout_ns);
 }
+static bool
+ir_stream_native(const struct ir_command_stream *stream)
+{
+   if (!stream->sealed)
+      return false;
+   util_dynarray_foreach(&stream->commands, struct ir_cmd, cmd) {
+      if (cmd->type == IR_CMD_DISPATCH) {
+         if (!cmd->cs.native || !cmd->cs.shader->compute_kernel)
+            return false;
+      } else if (cmd->type != IR_CMD_BARRIER && cmd->type != IR_CMD_COPY &&
+                 cmd->type != IR_CMD_FILL && cmd->type != IR_CMD_WAIT_VALUE &&
+                 cmd->type != IR_CMD_CLEAR) {
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+ir_stream_make_resident(struct ir_command_stream *stream, struct ir_hip *hip)
+{
+   if (stream->resident_hip)
+      return stream->resident_hip == hip;
+   void *host = ir_hip_alloc_pinned(hip, stream->upload.size);
+   void *device = ir_hip_alloc(hip, stream->upload.size);
+   if (!host || !device) {
+      ir_hip_free_pinned_complete(hip, host);
+      ir_hip_free(hip, device);
+      return false;
+   }
+   memcpy(host, stream->upload.data, stream->upload.size);
+   util_dynarray_foreach(&stream->relocations, struct ir_relocation, rel) {
+      void *pointer = (uint8_t *)device + rel->target;
+      memcpy((uint8_t *)host + rel->offset, &pointer, sizeof(pointer));
+   }
+   if (!ir_hip_copy_h2d_async(hip, device, host, stream->upload.size)) {
+      ir_hip_synchronize(hip);
+      ir_hip_free_pinned_complete(hip, host);
+      ir_hip_free(hip, device);
+      return false;
+   }
+   stream->resident_host = host;
+   stream->resident_device = device;
+   stream->resident_hip = hip;
+   ir_hip_reference(hip);
+   return true;
+}
+
+static bool
+ir_submission_native(struct ir_submission *submission, struct ir_command_stream *const *streams,
+                      uint32_t count, struct ir_hip_event **signal)
+{
+   struct ir_hip *hip = submission->device->hip;
+   for (unsigned i = 0; i < count; i++) {
+      struct ir_command_stream *stream = streams[i];
+      if (!ir_stream_make_resident(stream, hip))
+         return false;
+      bool capture = debug_get_bool_option("INSTINCT_NATIVE_GRAPH", false) && ir_hip_graph_supported(hip);
+      util_dynarray_foreach(&stream->commands, struct ir_cmd, cmd)
+         capture &= cmd->type == IR_CMD_DISPATCH || cmd->type == IR_CMD_BARRIER;
+      if (capture && stream->resident_graph) {
+         if (!ir_hip_graph_launch(stream->resident_graph))
+            return false;
+         continue;
+      }
+      if (capture && !ir_hip_graph_begin(hip))
+         return false;
+      util_dynarray_foreach(&stream->commands, struct ir_cmd, cmd) {
+         switch (cmd->type) {
+         case IR_CMD_DISPATCH: {
+            struct ir_cmd_dispatch *cs = &cmd->cs;
+            void *args[] = {&stream->resident_device, &cs->ubos, &cs->resources};
+            struct ir_hip_kernel *kernel = cs->arguments.indirect_address ?
+               cs->shader->compute_indirect_kernel : cs->shader->compute_kernel;
+            if (!ir_hip_kernel_launch(kernel, cs->grid, cs->block,
+                                       cs->shader->resources.shared_size, args)) {
+               if (capture)
+                  ir_hip_graph_destroy_complete(ir_hip_graph_end(hip));
+               return false;
+            }
+            break;
+         }
+         case IR_CMD_COPY: {
+            ir_address src = cmd->copy.src_offset ?
+               (uintptr_t)stream->resident_device + cmd->copy.src_offset : cmd->copy.src;
+            if (!ir_hip_copy_buffer(hip, cmd->copy.dst, src, cmd->copy.size))
+               return false;
+            break;
+         }
+         case IR_CMD_FILL:
+            if (!ir_hip_fill_buffer(hip, cmd->fill.dst, cmd->fill.value, cmd->fill.size))
+               return false;
+            break;
+         case IR_CMD_CLEAR: {
+            void *records = (uint8_t *)stream->resident_device + cmd->clear.offset;
+            if (!ir_hip_clear_batch(hip, records, &cmd->clear.batch))
+               return false;
+            break;
+         }
+         case IR_CMD_WAIT_VALUE:
+            if (!ir_hip_wait_value(hip, cmd->value.address, cmd->value.value, cmd->value.bits))
+               return false;
+            break;
+         case IR_CMD_BARRIER:
+            break;
+         default:
+            UNREACHABLE("native stream command");
+         }
+      }
+      if (capture) {
+         stream->resident_graph = ir_hip_graph_end(hip);
+         if (!stream->resident_graph || !ir_hip_graph_launch(stream->resident_graph))
+            return false;
+      }
+   }
+   struct ir_hip_event *event = ir_hip_event_record(hip);
+   if (!event)
+      return false;
+   ir_hip_event_destroy(submission->event);
+   submission->event = event;
+   if (signal)
+      *signal = event;
+   return true;
+}
+
 bool
 ir_submission_submit(struct ir_submission *submission,
                           struct ir_command_stream *const *streams, uint32_t count,
@@ -2872,6 +3041,11 @@ ir_submission_submit(struct ir_submission *submission,
    if (ir_hip_device_reset(hip)) return false;
    for (unsigned i = 0; i < wait_count; i++)
       if (!ir_hip_event_queue_wait(hip, waits[i])) return false;
+   bool native = !consume && count > 0;
+   for (unsigned i = 0; native && i < count; i++)
+      native &= ir_stream_native(streams[i]);
+   if (native)
+      return ir_submission_native(submission, streams, count, signal);
    struct ir_fence *fence = NULL;
    for (unsigned i = 0; i < count; i++) {
       struct ir_frame *frame = &ctx->frames[ctx->current_frame];

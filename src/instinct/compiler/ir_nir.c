@@ -2365,7 +2365,8 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
    {
       nir_def *d = nir_instr_def(instr);
       if (d) {
-         if (d->bit_size != 64 && d->bit_size != 32 && d->bit_size != 1) {
+         if (d->bit_size != 64 && d->bit_size != 32 && d->bit_size != 16 &&
+             d->bit_size != 8 && d->bit_size != 1) {
             ir_nir_fail(&e, "unsupported %u-bit SSA value", d->bit_size);
             break;
          }

@@ -14,6 +14,9 @@ struct ivk_cmd_buffer {
       struct ivk_descriptor_set *sets[IVK_MAX_SETS];
       struct ir_descriptor_root root;
    } descriptors[2];
+   struct ir_descriptor_root compute_snapshot;
+   ir_offset compute_root, compute_ubos, compute_resources;
+   struct ir_compute_resources resource_snapshot;
 };
 VK_DEFINE_HANDLE_CASTS(ivk_cmd_buffer, vk.base, VkCommandBuffer,
                       VK_OBJECT_TYPE_COMMAND_BUFFER)

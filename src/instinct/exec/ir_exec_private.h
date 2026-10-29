@@ -67,6 +67,12 @@ struct ir_command_stream {
    unsigned last_resources[IR_NUM_STAGES], last_generic_code[IR_NUM_STAGES];
    const struct ir_generic_shader *last_generic[IR_NUM_STAGES];
    bool sealed;
+   /* Submission_mutex protects native resident arena publication. Sealed arena
+    * bytes are immutable, so overlapping submissions may share this upload.
+    */
+   struct ir_hip *resident_hip;
+   void *resident_host, *resident_device;
+   struct ir_hip_graph *resident_graph;
 };
 struct ir_frame {
    struct ir_command_stream stream;
