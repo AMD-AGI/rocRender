@@ -137,6 +137,7 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
       .layers = MAX2(cmd->rendering.layers, 1), .layered = cmd->rendering.layers > 1,
       .nr_cbufs = cmd->rendering_active ? cmd->rendering.color_count : dyn->cb.attachment_count,
       .position_slot = VARYING_SLOT_POS, .face_slot = VARYING_SLOT_FACE,
+      .occlusion = cmd->occlusion_counter,
       .clip_halfz = !dyn->vp.depth_clip_negative_one_to_one,
       .depth_clip_near = vk_rasterization_state_depth_clip_enable(&dyn->rs),
       .depth_clip_far = vk_rasterization_state_depth_clip_enable(&dyn->rs),

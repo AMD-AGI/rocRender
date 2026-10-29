@@ -25,6 +25,7 @@ struct ivk_cmd_buffer {
       ir_address address;
       uint64_t size;
    } vertex_buffers[IR_VERTEX_MAX_ELEMENTS];
+   ir_address occlusion_counter;
    ir_address index_address;
    uint64_t index_size;
    VkIndexType index_type;

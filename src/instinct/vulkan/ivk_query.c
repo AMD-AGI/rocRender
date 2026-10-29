@@ -19,7 +19,7 @@ ivk_CreateQueryPool(VkDevice _device, const VkQueryPoolCreateInfo *pInfo,
 {
    VK_FROM_HANDLE(ivk_device, device, _device);
    *pPool = VK_NULL_HANDLE;
-   if (pInfo->queryType != VK_QUERY_TYPE_TIMESTAMP)
+   if (pInfo->queryType != VK_QUERY_TYPE_TIMESTAMP && pInfo->queryType != VK_QUERY_TYPE_OCCLUSION)
       return VK_ERROR_FEATURE_NOT_PRESENT;
    struct ivk_query_pool *pool = vk_query_pool_create(&device->vk, pInfo, pAllocator, sizeof(*pool));
    if (!pool)
@@ -66,6 +66,36 @@ ivk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t
                          .fill = {.dst = pool->address + first * 16ull, .size = count * 16ull}};
    if (!ir_command_stream_record(cmd->stream, &reset))
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t index,
+                  VkQueryControlFlags flags)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(ivk_query_pool, pool, _pool);
+   cmd->occlusion_counter = pool->address + index * 16ull;
+   struct ir_cmd begin = {.type = IR_CMD_QUERY, .query = {
+      .op = IR_QUERY_BEGIN,
+      .type = flags & VK_QUERY_CONTROL_PRECISE_BIT ? IR_QUERY_OCCLUSION_PRECISE : IR_QUERY_OCCLUSION_BOOLEAN,
+      .counter = cmd->occlusion_counter, .count = 1,
+   }};
+   if (!ir_command_stream_record(cmd->stream, &begin))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t index)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(ivk_query_pool, pool, _pool);
+   struct ir_cmd end = {.type = IR_CMD_QUERY, .query = {
+      .op = IR_QUERY_END, .type = IR_QUERY_OCCLUSION_PRECISE,
+      .counter = pool->address + index * 16ull,
+   }};
+   if (!ir_command_stream_record(cmd->stream, &end))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   cmd->occlusion_counter = 0;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -116,7 +146,7 @@ ivk_GetQueryPoolResults(VkDevice _device, VkQueryPool _pool, uint32_t first, uin
       _Atomic uint64_t *query = &pool->host[(first + i) * 2];
       uint64_t available = atomic_load_explicit(query + 1, memory_order_acquire);
       while (!available && (flags & VK_QUERY_RESULT_WAIT_BIT)) {
-         if (!ir_hip_poll_reset(device->hip))
+         if (ir_hip_poll_reset(device->hip))
             return VK_ERROR_DEVICE_LOST;
          os_time_sleep(50);
          available = atomic_load_explicit(query + 1, memory_order_acquire);

@@ -1949,6 +1949,26 @@ struct ir_compile_plan {
    unsigned char key[BLAKE3_OUT_LEN];
 };
 
+static bool
+ir_submit_query(struct ir_hip *hip, const struct ir_query_command *query)
+{
+   switch (query->op) {
+   case IR_QUERY_RESET:
+   case IR_QUERY_BEGIN:
+      return ir_hip_fill_buffer(hip, query->counter, 0, MAX2(query->count, 1u) * 16ull);
+   case IR_QUERY_END: {
+      ir_address availability = query->availability ? query->availability : query->counter + 8;
+      return ir_hip_fill_buffer(hip, availability, 0, 8) &&
+             ir_hip_fill_buffer(hip, availability, 1, 4);
+   }
+   case IR_QUERY_COPY_RESULTS:
+      return ir_hip_query_copy(hip, query->counter, query->result, query->count,
+                               query->stride, query->result_flags);
+   default:
+      return false;
+   }
+}
+
 /* The screen submission mutex also protects its context recorder list. */
 static void
 ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
@@ -2115,9 +2135,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                } else if (cmd->type == IR_CMD_TIMESTAMP) {
                   success = ir_hip_timestamp_write(hip, cmd->query.counter);
                } else if (cmd->type == IR_CMD_QUERY) {
-                  success = cmd->query.op == IR_QUERY_COPY_RESULTS &&
-                            ir_hip_query_copy(hip, cmd->query.counter, cmd->query.result, cmd->query.count,
-                                              cmd->query.stride, cmd->query.result_flags);
+                  success = ir_submit_query(hip, &cmd->query);
                } else if (cmd->type == IR_CMD_BLIT) {
                   success = ir_hip_blit_image(hip, &cmd->blit);
                } else if (cmd->type == IR_CMD_FILL) {
@@ -3462,9 +3480,7 @@ ir_submission_native(struct ir_submission *submission, struct ir_command_stream 
                return false;
             break;
          case IR_CMD_QUERY:
-            if (cmd->query.op != IR_QUERY_COPY_RESULTS ||
-                !ir_hip_query_copy(hip, cmd->query.counter, cmd->query.result, cmd->query.count,
-                                  cmd->query.stride, cmd->query.result_flags))
+            if (!ir_submit_query(hip, &cmd->query))
                return false;
             break;
          case IR_CMD_BLIT:
