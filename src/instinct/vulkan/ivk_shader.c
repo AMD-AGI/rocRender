@@ -429,7 +429,19 @@ static void
 ivk_cmd_set_graphics_state(struct vk_command_buffer *cmd,
                            const struct vk_dynamic_graphics_state *state)
 {
+   VkBlendOp advanced[MESA_VK_MAX_COLOR_ATTACHMENTS];
+   for (unsigned a = 0; a < ARRAY_SIZE(advanced); a++)
+      advanced[a] = cmd->dynamic_graphics_state.cb.attachments[a].color_blend_op;
    vk_cmd_set_dynamic_graphics_state(cmd, state);
+   /* EDS3 advanced operations override the pipeline's basic blend equations.
+    * The common copier treats their shared op fields as basic equation state. */
+   if (!BITSET_TEST(state->set, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED) &&
+       BITSET_TEST(state->set, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS))
+      for (unsigned a = 0; a < state->cb.attachment_count; a++)
+         if (advanced[a] >= VK_BLEND_OP_ZERO_EXT) {
+            cmd->dynamic_graphics_state.cb.attachments[a].color_blend_op = advanced[a];
+            cmd->dynamic_graphics_state.cb.attachments[a].alpha_blend_op = advanced[a];
+         }
    /* Static pipelines do not request result clamping. The common state copier
     * omits clamp_results; reset it after any prior dynamic EDS3 setting. */
    if (BITSET_TEST(state->set, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED))
