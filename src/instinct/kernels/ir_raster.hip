@@ -1322,7 +1322,7 @@ ir_raster_active_kernel(const ir_frame_plane *planes)
    for (unsigned i = blockIdx.x; i < count; i += gridDim.x) {
       unsigned tile = p.active_tiles[i];
       ir_raster_execute(p.arena, p.scratch, p.commands, p.primitives, p.bins,
-         p.depth, p.state, p.error, p.layer, planes + blockIdx.z, 1,
+         p.depth, p.state, p.error, p.layer, planes + blockIdx.z, max(p.raster_ranges, 1u),
          tile % p.bins.tiles_x, tile / p.bins.tiles_x);
       __syncthreads();
    }

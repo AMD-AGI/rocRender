@@ -6,10 +6,14 @@ ir_bin_active_tiles(ir_frame_plane *planes)
    unsigned tile = blockIdx.x * blockDim.x + threadIdx.x;
    if (tile >= p.bins.tiles_x * p.bins.tiles_y)
       return;
-   unsigned regions = p.bins.regions_x * p.bins.regions_y;
-   if (p.bins.tiles[tile] != p.bins.tiles[tile + 1] ||
-       p.bins.offsets[regions * p.bins.chunks] != p.bins.offsets[(regions + 1) * p.bins.chunks]) {
-      unsigned index = atomicAdd((unsigned *)p.active_tile_count, 1u);
-      ((unsigned *)p.active_tiles)[index] = tile;
+   for (unsigned range = 0; range < max(p.raster_ranges, 1u); range++) {
+      const ir_bins &bins = planes[range].bins;
+      unsigned regions = bins.regions_x * bins.regions_y;
+      if (bins.tiles[tile] != bins.tiles[tile + 1] ||
+          bins.offsets[regions * bins.chunks] != bins.offsets[(regions + 1) * bins.chunks]) {
+         unsigned index = atomicAdd((unsigned *)p.active_tile_count, 1u);
+         ((unsigned *)p.active_tiles)[index] = tile;
+         break;
+      }
    }
 }

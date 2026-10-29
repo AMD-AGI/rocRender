@@ -1876,39 +1876,70 @@ ir_device_draw_submit(struct ir_exec_context *ctx, struct ir_frame *frame,
    bins->count = MIN2(pc, IR_BIN_BATCH); bins->chunks = DIV_ROUND_UP(bins->count, IR_BIN_CHUNK);
    size_t tiles = (size_t)bins->tiles_x * bins->tiles_y;
    size_t histogram = (bins->regions_x * bins->regions_y + 1) * bins->chunks;
-   bins->bounds = ir_device_draw_alloc(ctx, frame, bins->count * sizeof(*bins->bounds));
-   bins->counts = ir_device_draw_alloc(ctx, frame, histogram * 4);
-   bins->offsets = ir_device_draw_alloc(ctx, frame, (histogram + 1) * 8);
-   bins->tiles = ir_device_draw_alloc(ctx, frame, (tiles + 1) * 8);
-   bins->coarse = ir_device_draw_alloc(ctx, frame, (size_t)bins->count * (IR_BIN_MAX_REGIONS + 1) * 4);
-   bins->fine = ir_device_draw_alloc(ctx, frame, (size_t)bins->count * MIN2(tiles, IR_BIN_MAX_REGIONS * 64u) * 4);
-   bins->scan = ir_device_draw_alloc(ctx, frame, DIV_ROUND_UP(MAX2(tiles, histogram), IR_BIN_SCAN_BLOCK) * 8);
+   size_t sizes[] = {
+      bins->count * sizeof(*bins->bounds), histogram * 4, (histogram + 1) * 8,
+      (tiles + 1) * 8, (size_t)bins->count * (IR_BIN_MAX_REGIONS + 1) * 4,
+      (size_t)bins->count * MIN2(tiles, IR_BIN_MAX_REGIONS * 64u) * 4,
+      DIV_ROUND_UP(MAX2(tiles, histogram), IR_BIN_SCAN_BLOCK) * 8,
+   };
+   size_t range_bytes = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
+      sizes[i] = align64(sizes[i], 256);
+      range_bytes += sizes[i];
+   }
+   unsigned ranges = draw->state.layers == 1 ?
+      MIN2(DIV_ROUND_UP(pc, IR_BIN_BATCH), IR_BIN_MAX_RANGES) : 1;
+   ranges = MIN2(ranges, MAX2(((size_t)1 << 30) / range_bytes, 1));
+   void *storage[ARRAY_SIZE(sizes)];
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
+      storage[i] = ir_device_draw_alloc(ctx, frame, sizes[i] * ranges);
+      if (!storage[i])
+         return false;
+   }
    plane.active_tiles = ir_device_draw_alloc(ctx, frame, tiles * sizeof(unsigned));
    plane.active_tile_count = ir_device_draw_alloc(ctx, frame, sizeof(unsigned));
-   void *device_plane = ir_device_draw_alloc(ctx, frame, sizeof(plane));
-   if (!bins->bounds || !bins->counts || !bins->offsets || !bins->tiles || !bins->coarse || !bins->fine || !bins->scan || !device_plane)
+   void *device_plane = ir_device_draw_alloc(ctx, frame, ranges * sizeof(plane));
+   if (!plane.active_tiles || !plane.active_tile_count || !device_plane)
       return false;
    void *setup_args[] = {&device_plane};
    if (!ir_device_draw_upload(ctx, frame, device_plane, &plane, sizeof(plane)) ||
        !ir_profile_launch(frame, frame->module, "ir_setup_kernel", sg, 1, 1, 256, 1, 1, 0, setup_args))
       return false;
-   for (unsigned first = 0; first < pc; first += bins->count) {
-      bins->first = first; bins->count = MIN2(pc - first, IR_BIN_BATCH);
-      bins->chunks = DIV_ROUND_UP(bins->count, IR_BIN_CHUNK);
-      for (unsigned layer = 0; layer < draw->state.layers; layer++) {
-         plane.layer = layer;
-         if (!ir_device_draw_upload(ctx, frame, device_plane, &plane, sizeof(plane)) ||
-             !ir_bins_build(frame, device_plane, &plane, 1) ||
-             !ir_hip_fill_buffer(hip, (uintptr_t)plane.active_tile_count, 0, 4) ||
-             !ir_profile_launch(frame, frame->module, "ir_bin_active_tiles", DIV_ROUND_UP(tiles, 256), 1, 1,
-                                256, 1, 1, 0, setup_args) ||
-             !ir_profile_launch(frame, frame->module, "ir_raster_active_kernel", 1024, 1, 1,
-                                16 * bins->tile_height, 1, 1,
-                                ir_raster_tile_bytes(bins->tile_words, bins->tile_height), setup_args))
-            return false;
+   struct ir_frame_plane *planes = calloc(ranges, sizeof(*planes));
+   if (!planes)
+      return false;
+   bool success = true;
+   for (unsigned first = 0; first < pc && success; first += ranges * IR_BIN_BATCH) {
+      unsigned wave = MIN2(ranges, DIV_ROUND_UP(pc - first, IR_BIN_BATCH));
+      for (unsigned layer = 0; layer < draw->state.layers && success; layer++) {
+         for (unsigned i = 0; i < wave; i++) {
+            planes[i] = plane;
+            planes[i].layer = layer;
+            planes[i].raster_ranges = wave - i;
+            struct ir_bins *b = &planes[i].bins;
+            b->first = first + i * IR_BIN_BATCH;
+            b->count = MIN2(pc - b->first, IR_BIN_BATCH);
+            b->chunks = DIV_ROUND_UP(b->count, IR_BIN_CHUNK);
+            b->bounds = (void *)((uint8_t *)storage[0] + i * sizes[0]);
+            b->counts = (void *)((uint8_t *)storage[1] + i * sizes[1]);
+            b->offsets = (void *)((uint8_t *)storage[2] + i * sizes[2]);
+            b->tiles = (void *)((uint8_t *)storage[3] + i * sizes[3]);
+            b->coarse = (void *)((uint8_t *)storage[4] + i * sizes[4]);
+            b->fine = (void *)((uint8_t *)storage[5] + i * sizes[5]);
+            b->scan = (void *)((uint8_t *)storage[6] + i * sizes[6]);
+         }
+         success = ir_device_draw_upload(ctx, frame, device_plane, planes, wave * sizeof(*planes)) &&
+            ir_bins_build(frame, device_plane, planes, wave) &&
+            ir_hip_fill_buffer(hip, (uintptr_t)plane.active_tile_count, 0, 4) &&
+            ir_profile_launch(frame, frame->module, "ir_bin_active_tiles", DIV_ROUND_UP(tiles, 256), 1, 1,
+                              256, 1, 1, 0, setup_args) &&
+            ir_profile_launch(frame, frame->module, "ir_raster_active_kernel", 1024, 1, 1,
+                              16 * bins->tile_height, 1, 1,
+                              ir_raster_tile_bytes(bins->tile_words, bins->tile_height), setup_args);
       }
    }
-   return true;
+   free(planes);
+   return success;
 }
 
 /* A ready aggregate module and its immutable canonical variant ordering. */
