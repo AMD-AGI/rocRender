@@ -19,7 +19,9 @@ ivk_CreateQueryPool(VkDevice _device, const VkQueryPoolCreateInfo *pInfo,
 {
    VK_FROM_HANDLE(ivk_device, device, _device);
    *pPool = VK_NULL_HANDLE;
-   if (pInfo->queryType != VK_QUERY_TYPE_TIMESTAMP && pInfo->queryType != VK_QUERY_TYPE_OCCLUSION)
+   if (pInfo->queryType != VK_QUERY_TYPE_TIMESTAMP && pInfo->queryType != VK_QUERY_TYPE_OCCLUSION &&
+       pInfo->queryType != VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR &&
+       pInfo->queryType != VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR)
       return VK_ERROR_FEATURE_NOT_PRESENT;
    struct ivk_query_pool *pool = vk_query_pool_create(&device->vk, pInfo, pAllocator, sizeof(*pool));
    if (!pool)
@@ -164,4 +166,17 @@ ivk_GetQueryPoolResults(VkDevice _device, VkQueryPool _pool, uint32_t first, uin
          memcpy((uint8_t *)pData + offset + bytes, &available, bytes);
    }
    return ir_hip_device_reset(device->hip) ? VK_ERROR_DEVICE_LOST : result;
+}
+
+void
+ivk_write_as_query(struct ivk_cmd_buffer *cmd, VkQueryPool handle, uint32_t index,
+                   uint64_t source)
+{
+   VK_FROM_HANDLE(ivk_query_pool, pool, handle);
+   struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {.src = source, .dst = pool->address + index * 16ull, .size = 4}};
+   uint64_t one = 1;
+   struct ir_cmd available = {.type = IR_CMD_COPY, .copy = {.dst = pool->address + index * 16ull + 8, .size = 8,
+      .src_offset = ir_command_stream_alloc(cmd->stream, &one, sizeof(one))}};
+   if (!ir_command_stream_record(cmd->stream, &copy) || !ir_command_stream_record(cmd->stream, &available))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
 }

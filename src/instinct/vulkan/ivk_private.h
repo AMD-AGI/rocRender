@@ -4,6 +4,7 @@
 
 #include "ir_exec.h"
 #include "vk_alloc.h"
+#include "vk_acceleration_structure.h"
 #include "vk_device.h"
 #include "vk_instance.h"
 #include "vk_physical_device.h"
@@ -42,6 +43,10 @@ struct ivk_device {
    struct ir_exec_device *exec;
    struct ivk_queue queues[2];
    bool has_queue[2];
+   struct vk_meta_device as_meta;
+   struct vk_acceleration_structure_build_args as_args;
+   radix_sort_vk_t *radix_sort;
+   simple_mtx_t as_mutex;
 };
 
 VK_DEFINE_HANDLE_CASTS(ivk_instance, vk.base, VkInstance,

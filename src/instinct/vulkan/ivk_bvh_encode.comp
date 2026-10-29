@@ -1,0 +1,111 @@
+/* SPDX-License-Identifier: MIT
+ * Encode Mesa's intermediate BVH into lavapipe's software traversal layout.
+ */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#include "ivk_acceleration_structure.h"
+TYPE(ivk_bvh_header, 8);
+TYPE(ivk_bvh_box_node, 8);
+TYPE(ivk_bvh_triangle_node, 8);
+TYPE(ivk_bvh_aabb_node, 8);
+TYPE(ivk_bvh_instance_node, 8);
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform Args {
+   uint64_t src;
+   uint64_t dst;
+   uint64_t header;
+   uint leaf_count;
+   uint geometry_type;
+   uint size;
+} args;
+void main()
+{
+   uint id = gl_GlobalInvocationID.x;
+   vk_ir_header header = DEREF(REF(vk_ir_header)(args.header));
+   uint internal_count = header.ir_internal_node_count;
+   uint ir_leaf_size = args.geometry_type == 0 ? SIZEOF(vk_ir_triangle_node) :
+                       args.geometry_type == 1 ? SIZEOF(vk_ir_aabb_node) : SIZEOF(vk_ir_instance_node);
+   uint leaf_size = args.geometry_type == 0 ? SIZEOF(ivk_bvh_triangle_node) :
+                    args.geometry_type == 1 ? SIZEOF(ivk_bvh_aabb_node) : SIZEOF(ivk_bvh_instance_node);
+   uint root_offset = args.leaf_count * ir_leaf_size;
+   uint leaf_offset = SIZEOF(ivk_bvh_header) + internal_count * SIZEOF(ivk_bvh_box_node);
+   if (id == 0) {
+      ivk_bvh_header out_header;
+      out_header.bounds = DEREF(INDEX(vk_ir_box_node, args.src + root_offset, internal_count - 1)).base.aabb;
+      out_header.compacted_size = args.size;
+      out_header.instance_count = args.geometry_type == 2 ? args.leaf_count : 0;
+      out_header.serialization_size = 56 + 8 * out_header.instance_count + args.size;
+      out_header.leaf_nodes_offset = leaf_offset;
+      DEREF(REF(ivk_bvh_header)(args.dst)) = out_header;
+   }
+   if (id < args.leaf_count) {
+      uint64_t src = args.src + id * ir_leaf_size;
+      uint64_t dst = args.dst + leaf_offset + id * leaf_size;
+      if (args.geometry_type == 0) {
+         vk_ir_triangle_node leaf = DEREF(REF(vk_ir_triangle_node)(src));
+         ivk_bvh_triangle_node out_leaf;
+         out_leaf.coords = leaf.coords;
+         out_leaf.padding = 0;
+         out_leaf.primitive_id = leaf.triangle_id;
+         out_leaf.geometry_id_and_flags = leaf.geometry_id_and_flags;
+         DEREF(REF(ivk_bvh_triangle_node)(dst)) = out_leaf;
+      } else if (args.geometry_type == 1) {
+         vk_ir_aabb_node leaf = DEREF(REF(vk_ir_aabb_node)(src));
+         ivk_bvh_aabb_node out_leaf;
+         out_leaf.bounds = leaf.base.aabb;
+         out_leaf.primitive_id = leaf.primitive_id;
+         out_leaf.geometry_id_and_flags = leaf.geometry_id_and_flags;
+         DEREF(REF(ivk_bvh_aabb_node)(dst)) = out_leaf;
+      } else {
+         vk_ir_instance_node leaf = DEREF(REF(vk_ir_instance_node)(src));
+         ivk_bvh_instance_node out_leaf;
+         out_leaf.bvh_ptr = leaf.base_ptr;
+         out_leaf.custom_instance_and_mask = leaf.custom_instance_and_mask;
+         uint flags = leaf.sbt_offset_and_flags >> 24;
+         out_leaf.sbt_offset_and_flags = leaf.sbt_offset_and_flags & 0xffffff;
+         if ((flags & 4) != 0) out_leaf.sbt_offset_and_flags |= IVK_INSTANCE_FORCE_OPAQUE;
+         if ((flags & 8) == 0) out_leaf.sbt_offset_and_flags |= IVK_INSTANCE_NO_FORCE_NOT_OPAQUE;
+         if ((flags & 1) != 0) out_leaf.sbt_offset_and_flags |= IVK_INSTANCE_TRIANGLE_FACING_CULL_DISABLE;
+         if ((flags & 2) != 0) out_leaf.sbt_offset_and_flags |= IVK_INSTANCE_TRIANGLE_FLIP_FACING;
+         out_leaf.otw_matrix = leaf.otw_matrix;
+         mat4 transform = mat4(transpose(leaf.otw_matrix));
+         transform[3][3] = 1.0;
+         out_leaf.wto_matrix = transpose(mat4x3(inverse(transform)));
+         out_leaf.padding = 0;
+         out_leaf.instance_id = leaf.instance_id;
+         DEREF(REF(ivk_bvh_instance_node)(dst)) = out_leaf;
+      }
+   }
+   if (id < internal_count) {
+      vk_ir_box_node node = DEREF(INDEX(vk_ir_box_node, args.src + root_offset, internal_count - id - 1));
+      ivk_bvh_box_node out_node;
+      for (uint c = 0; c < 2; c++) {
+         uint offset = node.children[c] & ~3u;
+         if (node.children[c] == VK_BVH_INVALID_NODE) {
+            out_node.bounds[c].min = vec3(NAN);
+            out_node.bounds[c].max = vec3(NAN);
+            out_node.children[c] = IVK_BVH_INVALID_NODE;
+         } else {
+            vk_aabb bounds = DEREF(REF(vk_ir_node)(args.src + offset)).aabb;
+            out_node.bounds[c].min = bounds.min - max(abs(bounds.min), vec3(1)) * 1.1920928955078125e-7;
+            out_node.bounds[c].max = bounds.max + max(abs(bounds.max), vec3(1)) * 1.1920928955078125e-7;
+            if (offset < root_offset) {
+               uint type = args.geometry_type == 0 ? ivk_bvh_node_triangle :
+                           args.geometry_type == 1 ? ivk_bvh_node_aabb : ivk_bvh_node_instance;
+               out_node.children[c] = (leaf_offset + offset / ir_leaf_size * leaf_size) | type;
+            } else {
+               uint index = (offset - root_offset) / SIZEOF(vk_ir_box_node);
+               out_node.children[c] = (SIZEOF(ivk_bvh_header) + (internal_count - index - 1) * SIZEOF(ivk_bvh_box_node)) | ivk_bvh_node_internal;
+            }
+         }
+      }
+      DEREF(INDEX(ivk_bvh_box_node, args.dst + SIZEOF(ivk_bvh_header), id)) = out_node;
+   }
+}

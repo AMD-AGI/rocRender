@@ -211,6 +211,16 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
          ralloc_free(nir);
          continue;
       }
+      if (infos[i].flags & VK_SHADER_CREATE_UNALIGNED_DISPATCH_BIT_MESA) {
+         nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
+         nir_def *limit = nir_load_ubo(&b, 3, 32, nir_imm_int(&b, 0),
+            nir_imm_int(&b, sizeof(struct ir_descriptor_root)), .align_mul = 4, .range = 12);
+         nir_def *id = nir_load_global_invocation_id(&b, 32);
+         nir_push_if(&b, nir_bany(&b, nir_uge(&b, id, limit)));
+         nir_jump(&b, nir_jump_return);
+         nir_pop_if(&b, NULL);
+         nir_lower_returns(nir);
+      }
       nir_shader_intrinsics_pass(nir, ivk_memory_model_access, nir_metadata_all, NULL);
       ivk_nir_lower_descriptors(nir, &infos[i]);
       /* Materialize system-value derefs before subgroup lowering, so builtin
@@ -234,7 +244,7 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
       const nir_lower_subgroups_options subgroups = {
          .subgroup_size = 64, .ballot_bit_size = 32, .ballot_components = 4,
          .lower_to_scalar = true, .lower_subgroup_masks = true,
-         .lower_relative_shuffle = true, .lower_shuffle_to_32bit = true,
+         .lower_reduce = true, .lower_relative_shuffle = true, .lower_shuffle_to_32bit = true,
          .lower_vote_feq = true, .lower_vote_ieq = true, .lower_vote_bool_eq = true,
          .lower_first_invocation_to_ballot = true, .lower_inverse_ballot = true,
       };

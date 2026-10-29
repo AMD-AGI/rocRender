@@ -62,6 +62,14 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxUniformBufferRange = 65536,
       .maxStorageBufferRange = UINT32_MAX,
       .maxPushConstantsSize = IVK_MAX_PUSH_SIZE,
+      .maxGeometryCount = (1u << 24) - 1,
+      .maxInstanceCount = (1u << 24) - 1,
+      .maxPrimitiveCount = (1u << 24) - 1,
+      .maxPerStageDescriptorAccelerationStructures = 4096,
+      .maxPerStageDescriptorUpdateAfterBindAccelerationStructures = 4096,
+      .maxDescriptorSetAccelerationStructures = 32768,
+      .maxDescriptorSetUpdateAfterBindAccelerationStructures = 32768,
+      .minAccelerationStructureScratchOffsetAlignment = 8,
       .maxMemoryAllocationCount = 4096,
       .maxSamplerAllocationCount = 4000,
       .bufferImageGranularity = 64,
@@ -348,6 +356,10 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.shaderSharedFloat32AtomicAdd = true;
       pdev->vk.supported_features.robustBufferAccess = true;
       pdev->vk.supported_features.robustBufferAccess2 = true;
+      pdev->vk.supported_extensions.KHR_acceleration_structure = true;
+      pdev->vk.supported_extensions.KHR_deferred_host_operations = true;
+      pdev->vk.supported_features.accelerationStructure = true;
+      pdev->vk.supported_features.descriptorBindingAccelerationStructureUpdateAfterBind = true;
       pdev->vk.supported_features.vulkanMemoryModel = true;
       pdev->vk.supported_features.vulkanMemoryModelDeviceScope = true;
       pdev->vk.supported_extensions.KHR_vulkan_memory_model = true;
@@ -458,6 +470,8 @@ ivk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat
       buffer |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
    if (ivk_format_to_ir(format) != UINT32_MAX && !vk_format_is_depth_or_stencil(format))
       buffer |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
+   if (vk_acceleration_struct_vtx_format_supported(format))
+      buffer |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
    pProperties->formatProperties = (VkFormatProperties){
       .linearTilingFeatures = features, .optimalTilingFeatures = features, .bufferFeatures = buffer,
    };

@@ -9,6 +9,22 @@ ivk_entrypoints = custom_target(
   depend_files : vk_entrypoints_gen_depend_files,
 )
 
+ivk_bvh_encoder = custom_target(
+  'ivk_bvh_encode.spv.h', input : 'ivk_bvh_encode.comp',
+  output : 'ivk_bvh_encode.spv.h',
+  command : [prog_glslang, '-V', '--target-env', 'spirv1.5', '-x',
+             '-I' + dir_source_root + '/src', '-o', '@OUTPUT@', '@INPUT@'],
+  depend_files : files('ivk_acceleration_structure.h'),
+)
+
+ivk_bvh_copy = custom_target(
+  'ivk_bvh_copy.spv.h', input : 'ivk_bvh_copy.comp',
+  output : 'ivk_bvh_copy.spv.h',
+  command : [prog_glslang, '-V', '--target-env', 'spirv1.5', '-x',
+             '-I' + dir_source_root + '/src', '-o', '@OUTPUT@', '@INPUT@'],
+  depend_files : files('ivk_acceleration_structure.h'),
+)
+
 libvulkan_instinct = shared_library(
   'vulkan_instinct',
   files('ivk_instance.c', 'ivk_physical_device.c', 'ivk_device.c', 'ivk_sync.c',
@@ -16,8 +32,8 @@ libvulkan_instinct = shared_library(
         'ivk_shader.c', 'ivk_descriptor_set_layout.c', 'ivk_descriptor_set.c',
         'ivk_nir_lower_descriptors.c', 'ivk_cmd_dispatch.c', 'ivk_image.c', 'ivk_cmd_copy.c',
         'ivk_event.c', 'ivk_buffer_view.c', 'ivk_sampler.c', 'ivk_query.c',
-        'ivk_cmd_rendering.c', 'ivk_cmd_draw.c'),
-  ivk_entrypoints,
+        'ivk_cmd_rendering.c', 'ivk_cmd_draw.c', 'ivk_acceleration_structure.c'),
+  ivk_entrypoints, ivk_bvh_encoder, ivk_bvh_copy,
   include_directories : [inc_include, inc_src],
   dependencies : [idep_instinct_core, idep_vulkan_runtime, idep_vulkan_util,
                   idep_vulkan_wsi, idep_vulkan_wsi_headers],

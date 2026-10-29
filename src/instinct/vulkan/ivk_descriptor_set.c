@@ -189,6 +189,14 @@ ivk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
       for (unsigned j = 0; j < write->descriptorCount; j++, element++) {
          void *dst = ivk_descriptor_pointer(set, &binding, &element);
          switch (write->descriptorType) {
+         case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
+            const VkWriteDescriptorSetAccelerationStructureKHR *as =
+               vk_find_struct_const(write->pNext, WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
+            VK_FROM_HANDLE(vk_acceleration_structure, accel, as->pAccelerationStructures[j]);
+            uint64_t address = accel ? vk_acceleration_structure_get_va(accel) : 0;
+            memcpy(dst, &address, sizeof(address));
+            break;
+         }
          case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
          case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
          case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
@@ -297,6 +305,12 @@ ivk_UpdateDescriptorSetWithTemplate(VkDevice device, VkDescriptorSet descriptorS
             write.pTexelBufferView = data;
          else
             write.pImageInfo = data;
+         VkWriteDescriptorSetAccelerationStructureKHR as = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+            .accelerationStructureCount = 1, .pAccelerationStructures = data,
+         };
+         if (entry->type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+            write.pNext = &as;
          ivk_UpdateDescriptorSets(device, 1, &write, 0, NULL);
       }
    }

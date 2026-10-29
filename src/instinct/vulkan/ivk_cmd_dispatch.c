@@ -131,7 +131,7 @@ ivk_CmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer commandBuffer,
 
 static void
 ivk_record_dispatch(struct ivk_cmd_buffer *cmd, const uint32_t base[3],
-                     const uint32_t grid[3], ir_address indirect)
+                     const uint32_t grid[3], ir_address indirect, const uint32_t *limit)
 {
    struct ivk_shader *shader = container_of(cmd->shaders[MESA_SHADER_COMPUTE], struct ivk_shader, vk);
    ir_offset push_offsets[IVK_MAX_SETS] = {0};
@@ -158,6 +158,17 @@ ivk_record_dispatch(struct ivk_cmd_buffer *cmd, const uint32_t base[3],
                                       offsetof(struct ir_descriptor_root, sets) + i * 8, push_offsets[i]);
    }
    ir_offset root = cmd->compute_root, ubo_offset = cmd->compute_ubos;
+   if (limit) {
+      struct { struct ir_descriptor_root root; uint32_t limit[3]; } bounded = {
+         .root = cmd->descriptors[1].root,
+      };
+      memcpy(bounded.limit, limit, sizeof(bounded.limit));
+      root = ir_command_stream_alloc(cmd->stream, &bounded, sizeof(bounded));
+      struct ir_ubo_table ubos = {0};
+      ubos.sizes[0] = sizeof(bounded);
+      ubo_offset = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
+      ir_command_stream_relocate(cmd->stream, ubo_offset, root);
+   }
    struct ir_compute_resources resources = {0};
    memcpy(resources.grid_base, base, sizeof(resources.grid_base));
    resources.indirect_grid = (struct ir_shader_buffer){.address = indirect, .size = indirect ? 12 : 0};
@@ -190,7 +201,7 @@ ivk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX, uint32_t base
    if (!countX || !countY || !countZ)
       return;
    const uint32_t base[] = {baseX, baseY, baseZ}, grid[] = {countX, countY, countZ};
-   ivk_record_dispatch(cmd, base, grid, 0);
+   ivk_record_dispatch(cmd, base, grid, 0, NULL);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -199,5 +210,16 @@ ivk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDevice
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(ivk_buffer, indirect, buffer);
    const uint32_t base[] = {0, 0, 0}, grid[] = {4096, 1, 1};
-   ivk_record_dispatch(cmd, base, grid, indirect->vk.device_address + offset);
+   ivk_record_dispatch(cmd, base, grid, indirect->vk.device_address + offset, NULL);
+}
+
+void
+ivk_dispatch_unaligned(struct ivk_cmd_buffer *cmd, uint32_t x, uint32_t y, uint32_t z)
+{
+   if (!x || !y || !z)
+      return;
+   struct ivk_shader *shader = container_of(cmd->shaders[MESA_SHADER_COMPUTE], struct ivk_shader, vk);
+   const uint32_t base[3] = {0}, limit[3] = {x, y, z};
+   const uint32_t grid[3] = {DIV_ROUND_UP(x, shader->block[0]), DIV_ROUND_UP(y, shader->block[1]), DIV_ROUND_UP(z, shader->block[2])};
+   ivk_record_dispatch(cmd, base, grid, 0, limit);
 }

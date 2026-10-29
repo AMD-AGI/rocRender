@@ -1,0 +1,68 @@
+/* SPDX-License-Identifier: MIT */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#include "ivk_acceleration_structure.h"
+TYPE(ivk_bvh_header, 8);
+TYPE(ivk_bvh_instance_node, 8);
+layout(local_size_x=64) in;
+layout(push_constant, scalar) uniform Args {
+   uint64_t src;
+   uint64_t dst;
+   uint mode;
+   uint unused;
+   uvec4 driver_uuid;
+   uvec4 compat_uuid;
+} args;
+void main()
+{
+   uint64_t src=args.src, dst=args.dst;
+   uint size, instances;
+   if (args.mode == 1) {
+      ivk_bvh_header header = DEREF(REF(ivk_bvh_header)(src));
+      size=header.compacted_size;
+      instances=header.instance_count;
+      dst+=56+8*instances;
+      if (gl_GlobalInvocationID.x==0) {
+         DEREF(REF(uvec4)(args.dst))=args.driver_uuid;
+         DEREF(REF(uvec4)(args.dst+16))=args.compat_uuid;
+         DEREF(REF(uint64_t)(args.dst+32))=uint64_t(header.serialization_size);
+         DEREF(REF(uint64_t)(args.dst+40))=uint64_t(size);
+         DEREF(REF(uint64_t)(args.dst+48))=uint64_t(instances);
+      }
+   } else if (args.mode == 2) {
+      size=uint(DEREF(REF(uint64_t)(src+40)));
+      instances=uint(DEREF(REF(uint64_t)(src+48)));
+      src+=56+8*instances;
+   } else {
+      ivk_bvh_header header = DEREF(REF(ivk_bvh_header)(src));
+      size=header.compacted_size;
+      instances=0;
+   }
+   uint leaf_offset = DEREF(REF(ivk_bvh_header)(src)).leaf_nodes_offset;
+   for(uint offset=gl_GlobalInvocationID.x*4;offset<size;offset+=gl_NumWorkGroups.x*64*4) {
+      uint64_t address = src + offset;
+      if (args.mode == 2 && offset >= leaf_offset) {
+         uint index = (offset - leaf_offset) / SIZEOF(ivk_bvh_instance_node);
+         uint field = (offset - leaf_offset) % SIZEOF(ivk_bvh_instance_node);
+         if (index < instances && field < 8)
+            address = args.src + 56 + 8 * index + field;
+      }
+      DEREF(REF(uint32_t)(dst+offset))=DEREF(REF(uint32_t)(address));
+   }
+   if (args.mode == 1 || args.mode == 2) {
+      ivk_bvh_header header=DEREF(REF(ivk_bvh_header)(src));
+      for(uint i=gl_GlobalInvocationID.x;i<instances;i+=gl_NumWorkGroups.x*64) {
+         uint offset=header.leaf_nodes_offset+i*SIZEOF(ivk_bvh_instance_node);
+         if (args.mode == 1)
+            DEREF(REF(uint64_t)(args.dst+56+8*i))=DEREF(REF(uint64_t)(src+offset));
+
+      }
+   }
+}

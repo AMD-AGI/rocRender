@@ -4,6 +4,7 @@
 #include "ivk_sync.h"
 #include "ivk_cmd_buffer.h"
 #include "ivk_shader.h"
+#include "ivk_acceleration_structure.h"
 #include "vk_pipeline_cache.h"
 #include "vk_common_entrypoints.h"
 #include "vulkan/wsi/wsi_common_entrypoints.h"
@@ -127,6 +128,9 @@ ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCre
          goto fail_queue;
       }
    }
+   result = ivk_device_init_accel_struct_state(device);
+   if (result != VK_SUCCESS)
+      goto fail_queue;
    *pDevice = ivk_device_to_handle(device);
    return VK_SUCCESS;
 
@@ -171,6 +175,7 @@ ivk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
          ir_hip_destroy(queue->hip);
       }
    }
+   ivk_device_finish_accel_struct_state(device);
    vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
    ir_exec_device_destroy(device->exec);
    ir_hip_destroy(device->hip);

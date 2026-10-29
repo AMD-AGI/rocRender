@@ -14,6 +14,8 @@ ivk_descriptor_stride(VkDescriptorType type)
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
       return sizeof(struct ir_shader_buffer);
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+      return sizeof(uint64_t);
    case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
       return 1;
    case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
