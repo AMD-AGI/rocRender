@@ -1052,8 +1052,8 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       bool load = in->intrinsic == nir_intrinsic_load_scratch;
       unsigned count = load ? n : in->num_components;
       unsigned bits = load ? in->def.bit_size : in->src[0].ssa->bit_size;
-      if ((bits != 32 && bits != 64) || count > 4) {
-         ir_nir_fail(e, "only 32/64-bit local scratch accesses supported");
+      if ((bits != 8 && bits != 16 && bits != 32 && bits != 64) || count > 4) {
+         ir_nir_fail(e, "unsupported local scratch access size");
          return;
       }
       ir_nir_source(y, sizeof(y), in->src[load ? 0 : 1], 0, 'u');
@@ -1067,17 +1067,20 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
             ir_nir_fail(e, "scratch access exceeds local allocation");
             return;
          }
+         const char *type = bits == 64 ? "unsigned long long" : bits == 16 ? "unsigned short" :
+                            bits == 8 ? "unsigned char" : "unsigned";
+         unsigned alignment_mask = bits < 32 ? bytes - 1 : 3;
          if (load)
-            ir_nir_printf(e, "s%u[%u] = 0; if (!(offset & 3u) && offset <= %u) "
+            ir_nir_printf(e, "s%u[%u] = 0; if (!(offset & %uu) && offset <= %u) "
                              "s%u[%u] = ir_scratch_load<%s>(scratch, offset + %u);\n",
-                          id, c, e->nir->scratch_size - displacement - bytes,
-                          id, c, bits == 64 ? "unsigned long long" : "unsigned", displacement);
+                          id, c, alignment_mask, e->nir->scratch_size - displacement - bytes,
+                          id, c, type, displacement);
          else if (nir_intrinsic_write_mask(in) & (1u << c)) {
             ir_nir_source(x, sizeof(x), in->src[0], c, 'u');
-            ir_nir_printf(e, "if (!(offset & 3u) && offset <= %u) "
+            ir_nir_printf(e, "if (!(offset & %uu) && offset <= %u) "
                              "ir_scratch_store<%s>(scratch, offset + %u, %s);\n",
-                          e->nir->scratch_size - displacement - bytes,
-                          bits == 64 ? "unsigned long long" : "unsigned", displacement, x);
+                          alignment_mask, e->nir->scratch_size - displacement - bytes,
+                          type, displacement, x);
          }
       }
       ir_nir_printf(e, "}\n");
@@ -2267,8 +2270,15 @@ ir_nir_capture_uniform_descriptors(struct ir_nir_emitter *e)
 static void
 ir_nir_emit_compute_kernel(struct ir_nir_emitter *e, const char *kernel, const char *callee)
 {
+   unsigned threads = e->nir->info.workgroup_size[0] * e->nir->info.workgroup_size[1] *
+                      e->nir->info.workgroup_size[2];
+   /* The GL generic evaluator has no fixed workgroup size. Keep its wrapper
+    * unconstrained; shader-specific Vulkan/GL kernels use exact bounds. */
+   char bounds[64] = "";
+   if (threads)
+      snprintf(bounds, sizeof(bounds), "__launch_bounds__(%u) ", threads);
    ir_nir_printf(e,
-         "extern \"C\" __global__ void kernel_%s(const unsigned char *arena, "
+         "extern \"C\" __global__ %svoid kernel_%s(const unsigned char *arena, "
          "unsigned ubos, unsigned resources_offset) {\n"
          "const ir_shader_resources *resources = (const ir_shader_resources *)(arena + resources_offset);\n"
          "const unsigned char *const *constants = (const unsigned char *const *)(arena + ubos);\n"
@@ -2290,7 +2300,7 @@ ir_nir_emit_compute_kernel(struct ir_nir_emitter *e, const char *kernel, const c
          "uint3 id = make_uint3(group %% counts.x, (group / counts.x) %% counts.y, group / ((unsigned long long)counts.x * counts.y));\n"
          "%s(nullptr, nullptr, constants, resources, ir_draw_id{}, false, id, counts);\n"
          "__syncthreads(); } }\n",
-         kernel, callee, callee);
+         bounds, kernel, callee, callee);
 }
 
 char *
@@ -2408,6 +2418,12 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
       nir_lower_vars_to_explicit_types(e.nir, nir_var_mem_shared,
                                       glsl_get_natural_size_align_bytes);
       nir_lower_explicit_io(e.nir, nir_var_mem_shared, nir_address_format_32bit_offset);
+      if (e.nir->info.zero_initialize_shared_memory) {
+         e.nir->info.shared_size = align(e.nir->info.shared_size, 16);
+         nir_zero_initialize_shared_memory(e.nir, e.nir->info.shared_size, 16);
+         nir_lower_vars_to_ssa(e.nir);
+         nir_opt_dce(e.nir);
+      }
       e.resources.shared_size = e.nir->info.shared_size;
    }
    nir_lower_io(e.nir,

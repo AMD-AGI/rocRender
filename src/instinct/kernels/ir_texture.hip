@@ -146,7 +146,7 @@ ir_image_atomic_valid(const ir_texture &image, const unsigned char *ptr,
 static __device__ float4
 ir_image_load(const ir_texture &image, const unsigned char *ptr)
 {
-   if (!image.format)
+   if (!image.levels[0].address)
       return make_float4(0.f, 0.f, 0.f, 0.f);
    /* Invalid texels have zero stored components, then undergo the same format
     * completion as valid loads (including absent alpha and integer bit types).
@@ -174,6 +174,15 @@ ir_image_store(const ir_texture &image, unsigned char *ptr, float4 value)
 {
    if (!ptr)
       return;
+   if (image.format <= IR_TEXTURE_BGRX8) {
+      unsigned channels[4];
+      float values[4] = {value.x, value.y, value.z, value.w};
+      for (unsigned c = 0; c < 4; c++)
+         channels[c] = (unsigned)__float2int_rn(fminf(fmaxf(values[c], 0.f), 1.f) * 255.f);
+      if (image.format & 1) { unsigned r = channels[0]; channels[0] = channels[2]; channels[2] = r; }
+      *(volatile unsigned *)ptr = channels[0] | (channels[1] << 8) | (channels[2] << 16) | (channels[3] << 24);
+      return;
+   }
    if (image.format == IR_FORMAT_R11G11B10F || image.format == IR_FORMAT_RGB10A2 ||
        image.format == IR_FORMAT_RGB10A2UI) {
       *(volatile unsigned *)ptr = ir_packed_encode(value, image.format);

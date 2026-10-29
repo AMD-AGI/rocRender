@@ -442,13 +442,15 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
             ir_source_append(&source, body);
          }
          char wrapper[1024];
+         unsigned threads = (*shader)->nir->info.workgroup_size[0] * (*shader)->nir->info.workgroup_size[1] *
+                            (*shader)->nir->info.workgroup_size[2];
          snprintf(wrapper, sizeof(wrapper),
-            "extern \"C\" __global__ void direct_%s(const unsigned char *arena, unsigned ubos, unsigned resources_offset) {"
+            "extern \"C\" __global__ __launch_bounds__(%u) void direct_%s(const unsigned char *arena, unsigned ubos, unsigned resources_offset) {"
             " const ir_shader_resources *resources=(const ir_shader_resources *)(arena+resources_offset);"
             " const unsigned char *const *constants=(const unsigned char *const *)(arena+ubos);"
             " %s(nullptr,nullptr,constants,resources,ir_draw_id{},false,"
             "make_uint3(blockIdx.x,blockIdx.y,blockIdx.z),make_uint3(gridDim.x,gridDim.y,gridDim.z)); }\n",
-            (*shader)->name, (*shader)->name);
+            MAX2(threads, 1), (*shader)->name, (*shader)->name);
          ir_source_append(&source, wrapper);
       }
       char *zero = util_dynarray_grow(&source, char, 1);
@@ -665,7 +667,7 @@ ir_module_job_destroy(struct ir_module_job *job)
  * reference only after completion and graph destruction, even on eviction. */
 static struct ir_hip_module *
 ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
-              const unsigned char key[BLAKE3_OUT_LEN], bool wait, bool dynamic_samples)
+              const unsigned char key[BLAKE3_OUT_LEN], bool wait, bool dynamic_samples, bool fatal)
 {
    struct ir_hip_module *module = NULL;
    if (wait)
@@ -769,7 +771,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
          if (!module) {
             fprintf(stderr, "instinct frame module: %s\n",
                     job->error ? job->error : "unknown failure");
-            if (!ir_hip_device_reset(screen->hip))
+            if (fatal && !ir_hip_device_reset(screen->hip))
                ir_reject("frame module compilation");
          }
          if (module)
@@ -788,7 +790,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
       if (!module) {
          fprintf(stderr, "instinct frame module: %s\n", error ? error : "unknown failure");
          free(error);
-         if (!ir_hip_device_reset(screen->hip))
+         if (fatal && !ir_hip_device_reset(screen->hip))
             ir_reject("frame module compilation");
       }
    }
@@ -847,7 +849,7 @@ ir_prewarm_execute(void *data, void *gdata, int index)
    }
    unsigned char key[BLAKE3_OUT_LEN];
    ir_variants_key(&variants, key, false);
-   ir_hip_module_destroy_complete(ir_module_get(job->screen, &variants, key, false, false));
+   ir_hip_module_destroy_complete(ir_module_get(job->screen, &variants, key, false, false, true));
    util_dynarray_fini(&variants);
 }
 
@@ -979,7 +981,7 @@ ir_frame_module(struct ir_exec_context *ctx, struct ir_frame *frame,
          }
       }
    }
-   struct ir_hip_module *module = ir_module_get(screen, variants, key, !admitted, ir_frame_dynamic_samples(frame));
+   struct ir_hip_module *module = ir_module_get(screen, variants, key, !admitted, ir_frame_dynamic_samples(frame), true);
    if (!module && admitted) {
       module = screen->generic_module;
       ir_hip_module_reference(module);
@@ -2229,7 +2231,7 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
       bool dynamic_samples = false;
       for (unsigned i = 0; i < count; i++) dynamic_samples |= ir_frame_dynamic_samples(frames[i]);
       ir_variants_key(&aggregate_variants, plan.key, dynamic_samples);
-      plan.module = ir_module_get(screen, &aggregate_variants, plan.key, false, dynamic_samples);
+      plan.module = ir_module_get(screen, &aggregate_variants, plan.key, false, dynamic_samples, true);
       if (ir_hip_device_reset(hip)) goto device_lost;
       if (!plan.module) {
          /* Never wait for union compilation. Cold frames retain the existing
@@ -2859,7 +2861,7 @@ ir_shader_prepare_compute(struct ir_exec_device *device, struct ir_shader *shade
    *(struct ir_shader **)variants.data = shader;
    unsigned char key[BLAKE3_OUT_LEN];
    ir_variants_key(&variants, key, false);
-   struct ir_hip_module *module = ir_module_get(device, &variants, key, true, false);
+   struct ir_hip_module *module = ir_module_get(device, &variants, key, true, false, false);
    mtx_lock(&device->compile_mutex);
    if (module && !shader->compute_kernel && !shader->compute_indirect_kernel) {
       char entry[sizeof(shader->name) + 8];

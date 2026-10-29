@@ -105,6 +105,7 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
                                      VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
       .minSubgroupSize = 64,
       .maxSubgroupSize = 64,
+      .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
       .maxComputeWorkgroupSubgroups = pdev->info.max_threads / 64,
       .maxMemoryAllocationSize = pdev->info.memory_size,
       .maxBufferSize = pdev->info.memory_size,
@@ -155,6 +156,18 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.timelineSemaphore = true;
       pdev->vk.supported_extensions.EXT_inline_uniform_block = true;
       pdev->vk.supported_features.inlineUniformBlock = true;
+      pdev->vk.supported_extensions.KHR_uniform_buffer_standard_layout = true;
+      pdev->vk.supported_features.uniformBufferStandardLayout = true;
+      pdev->vk.supported_extensions.EXT_scalar_block_layout = true;
+      pdev->vk.supported_features.scalarBlockLayout = true;
+      pdev->vk.supported_extensions.KHR_shader_subgroup_extended_types = true;
+      pdev->vk.supported_features.shaderSubgroupExtendedTypes = true;
+      pdev->vk.supported_features.subgroupBroadcastDynamicId = true;
+      pdev->vk.supported_extensions.EXT_subgroup_size_control = true;
+      pdev->vk.supported_features.subgroupSizeControl = true;
+      pdev->vk.supported_features.computeFullSubgroups = true;
+      pdev->vk.supported_extensions.KHR_maintenance4 = true;
+      pdev->vk.supported_features.maintenance4 = true;
       pdev->vk.supported_extensions.KHR_synchronization2 = true;
       pdev->vk.supported_features.synchronization2 = true;
       pdev->vk.supported_extensions.EXT_host_query_reset = true;
