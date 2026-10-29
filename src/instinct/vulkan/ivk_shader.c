@@ -129,6 +129,24 @@ ivk_compile_core(struct ivk_device *device, nir_shader *nir,
 }
 
 static bool
+ivk_lower_implicit_texture(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (tex->op != nir_texop_tex)
+      return false;
+   int index = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (index < 0)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *coord = tex->src[index].src.ssa;
+   if (tex->is_array)
+      coord = nir_trim_vector(b, coord, coord->num_components - 1);
+   nir_tex_instr_add_src(tex, nir_tex_src_ddx, nir_ddx_coarse(b, coord));
+   nir_tex_instr_add_src(tex, nir_tex_src_ddy, nir_ddy_coarse(b, coord));
+   tex->op = nir_texop_txd;
+   return true;
+}
+
+static bool
 ivk_lower_fragment_sysval(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
    unsigned location;
@@ -166,9 +184,12 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
       /* Materialize system-value derefs before subgroup lowering, so builtin
        * mask variables take the same path as SPIR-V subgroup instructions. */
       nir_lower_system_values(nir);
-      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      if (nir->info.stage == MESA_SHADER_FRAGMENT) {
          nir_shader_intrinsics_pass(nir, ivk_lower_fragment_sysval,
                                     nir_metadata_control_flow, NULL);
+         nir_shader_tex_pass(nir, ivk_lower_implicit_texture,
+                             nir_metadata_control_flow, NULL);
+      }
       nir_lower_flrp(nir, 16, true);
       /* The core's native half conversion is RTE. Reuse Mesa's bit-exact RTZ
        * lowering instead of silently rounding an explicitly truncated cast. */
