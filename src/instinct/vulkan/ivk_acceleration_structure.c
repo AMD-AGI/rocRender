@@ -158,6 +158,28 @@ ivk_device_finish_accel_struct_state(struct ivk_device *device)
    vk_meta_device_finish(&device->vk, &device->as_meta);
 }
 
+/* Mesa's common scratch layout uses 32-bit byte offsets. Calculate the
+ * corresponding LBVH requirement in 64 bits before entering that runtime. */
+static uint64_t
+ivk_as_scratch_size(struct ivk_device *device,
+                    const VkAccelerationStructureBuildGeometryInfoKHR *info, uint64_t leaves)
+{
+   if (leaves > (1u << 29) - 1)
+      return UINT64_MAX;
+   uint32_t leaf_size;
+   switch (vk_get_as_geometry_type(info)) {
+   case VK_GEOMETRY_TYPE_TRIANGLES_KHR: leaf_size = sizeof(struct vk_ir_triangle_node); break;
+   case VK_GEOMETRY_TYPE_AABBS_KHR: leaf_size = sizeof(struct vk_ir_aabb_node); break;
+   default: leaf_size = sizeof(struct vk_ir_instance_node); break;
+   }
+   radix_sort_vk_memory_requirements_t requirements;
+   radix_sort_vk_get_memory_requirements(device->radix_sort, leaves, &requirements);
+   uint64_t internal = MAX2(leaves, 2) - 1;
+   return sizeof(struct vk_ir_header) + 2 * requirements.keyvals_size +
+      MAX2(requirements.internal_size, internal * sizeof(struct lbvh_node_info)) +
+      leaves * leaf_size + internal * sizeof(struct vk_ir_box_node);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 ivk_GetAccelerationStructureBuildSizesKHR(VkDevice handle, VkAccelerationStructureBuildTypeKHR type,
    const VkAccelerationStructureBuildGeometryInfoKHR *info, const uint32_t *counts,
@@ -166,6 +188,15 @@ ivk_GetAccelerationStructureBuildSizesKHR(VkDevice handle, VkAccelerationStructu
    VK_FROM_HANDLE(ivk_device, device, handle);
    if (ivk_init_radix_sort(device) != VK_SUCCESS) {
       sizes->accelerationStructureSize = sizes->buildScratchSize = sizes->updateScratchSize = 0;
+      return;
+   }
+   uint64_t leaves = 0;
+   for (uint32_t i = 0; i < info->geometryCount; i++) leaves += counts[i];
+   uint64_t scratch = ivk_as_scratch_size(device, info, leaves);
+   if (scratch > UINT32_MAX) {
+      struct vk_acceleration_structure_build_state state = {.build_info = info, .leaf_node_count = MIN2(leaves, UINT32_MAX)};
+      sizes->accelerationStructureSize = ivk_get_as_size(handle, &state);
+      sizes->buildScratchSize = sizes->updateScratchSize = scratch;
       return;
    }
    vk_get_as_build_sizes(handle, type, info, counts, sizes, &device->as_args);
@@ -182,6 +213,14 @@ ivk_CmdBuildAccelerationStructuresKHR(VkCommandBuffer buffer, uint32_t count,
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
+   }
+   for (uint32_t i = 0; i < count; i++) {
+      uint64_t leaves = 0;
+      for (uint32_t j = 0; j < infos[i].geometryCount; j++) leaves += ranges[i][j].primitiveCount;
+      if (ivk_as_scratch_size(device, infos + i, leaves) > UINT32_MAX) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
    }
    struct vk_shader *shader = cmd->shaders[MESA_SHADER_COMPUTE];
    struct ir_descriptor_root root = cmd->descriptors[1].root;
