@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "ivk_shader.h"
+#include "ivk_nir.h"
 #include "ivk_cmd_buffer.h"
 #include "ivk_descriptor_set.h"
 #include "nir.h"
@@ -223,6 +224,7 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
       }
       nir_shader_intrinsics_pass(nir, ivk_memory_model_access, nir_metadata_all, NULL);
       ivk_nir_lower_descriptors(nir, &infos[i]);
+      ivk_nir_lower_ray_queries(nir);
       /* Materialize system-value derefs before subgroup lowering, so builtin
        * mask variables take the same path as SPIR-V subgroup instructions. */
       nir_lower_system_values(nir);

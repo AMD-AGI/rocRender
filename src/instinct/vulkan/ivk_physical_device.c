@@ -357,9 +357,11 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.robustBufferAccess = true;
       pdev->vk.supported_features.robustBufferAccess2 = true;
       pdev->vk.supported_extensions.KHR_acceleration_structure = true;
+      pdev->vk.supported_extensions.KHR_ray_query = true;
       pdev->vk.supported_extensions.KHR_deferred_host_operations = true;
       pdev->vk.supported_features.accelerationStructure = true;
       pdev->vk.supported_features.descriptorBindingAccelerationStructureUpdateAfterBind = true;
+      pdev->vk.supported_features.rayQuery = true;
       pdev->vk.supported_features.vulkanMemoryModel = true;
       pdev->vk.supported_features.vulkanMemoryModelDeviceScope = true;
       pdev->vk.supported_extensions.KHR_vulkan_memory_model = true;
