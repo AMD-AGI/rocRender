@@ -2032,7 +2032,11 @@ ir_hip_event_reference(struct ir_hip_event *event)
 bool
 ir_hip_event_queue_wait(struct ir_hip *hip, struct ir_hip_event *event)
 {
-   if (!event || event->hip != hip || !ir_hip_select_device(hip)) return false;
+   /* Independent queues retain the same primary context, but own separate HIP
+    * wrappers/streams. Event ordering is a context contract, not owner identity. */
+   if (!event || !hip || hip->primary_context != event->hip->primary_context ||
+       ir_hip_device_reset(event->hip) || !ir_hip_select_device(hip))
+      return false;
    return ir_hip_ok(hip, hip->stream_wait_event(hip->stream, event->event, 0), "hipStreamWaitEvent");
 }
 void
