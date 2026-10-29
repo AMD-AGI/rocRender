@@ -37,11 +37,28 @@ ivk_cmd_buffer_reap(struct vk_command_buffer *vk_cmd)
 }
 
 static void
+ivk_cmd_buffer_free_push(struct ivk_cmd_buffer *cmd)
+{
+   struct vk_device *device = cmd->vk.base.device;
+   for (unsigned state = 0; state < 2; state++) {
+      for (unsigned i = 0; i < IVK_MAX_SETS; i++) {
+         struct ivk_descriptor_set *push = &cmd->descriptors[state].push[i];
+         if (push->layout) {
+            vk_descriptor_set_layout_unref(device, &push->layout->vk);
+            vk_object_base_finish(&push->base);
+         }
+         vk_free(&cmd->vk.pool->alloc, push->host);
+      }
+   }
+}
+
+static void
 ivk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd, VkCommandBufferResetFlags flags)
 {
    struct ivk_cmd_buffer *cmd = container_of(vk_cmd, struct ivk_cmd_buffer, vk);
    ivk_cmd_buffer_reap(vk_cmd);
    ir_command_stream_reset(cmd->stream);
+   ivk_cmd_buffer_free_push(cmd);
    memset(cmd->shaders, 0, sizeof(cmd->shaders));
    memset(cmd->descriptors, 0, sizeof(cmd->descriptors));
    cmd->compute_root = cmd->compute_ubos = cmd->compute_resources = 0;
@@ -55,6 +72,7 @@ ivk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
    struct vk_command_pool *pool = vk_cmd->pool;
    ivk_cmd_buffer_reap(vk_cmd);
    ir_command_stream_destroy(cmd->stream);
+   ivk_cmd_buffer_free_push(cmd);
    vk_command_buffer_finish(vk_cmd);
    vk_free(&pool->alloc, cmd);
 }

@@ -12,6 +12,7 @@ struct ivk_cmd_buffer {
    struct vk_shader *shaders[MESA_SHADER_STAGES];
    struct {
       struct ivk_descriptor_set *sets[IVK_MAX_SETS];
+      struct ivk_descriptor_set push[IVK_MAX_SETS];
       struct ir_descriptor_root root;
    } descriptors[2];
    struct ir_descriptor_root compute_snapshot;

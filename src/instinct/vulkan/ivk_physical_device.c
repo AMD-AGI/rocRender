@@ -43,6 +43,7 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxSamplerAllocationCount = 4000,
       .bufferImageGranularity = 64,
       .maxBoundDescriptorSets = IVK_MAX_SETS,
+      .maxPushDescriptors = 32,
       .maxInlineUniformBlockSize = 4096,
       .maxInlineUniformTotalSize = 65536,
       .maxPerStageDescriptorInlineUniformBlocks = 16,
@@ -164,6 +165,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.KHR_driver_properties = true;
       pdev->vk.supported_extensions.KHR_timeline_semaphore = true;
       pdev->vk.supported_features.timelineSemaphore = true;
+      pdev->vk.supported_extensions.KHR_push_descriptor = true;
       pdev->vk.supported_extensions.EXT_inline_uniform_block = true;
       pdev->vk.supported_features.inlineUniformBlock = true;
       pdev->vk.supported_extensions.KHR_uniform_buffer_standard_layout = true;

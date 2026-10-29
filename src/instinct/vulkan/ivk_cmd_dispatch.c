@@ -4,6 +4,8 @@
 #include "ivk_memory.h"
 #include "ivk_shader.h"
 #include "vk_pipeline_layout.h"
+#include "vk_descriptor_update_template.h"
+#include "vk_util.h"
 
 VKAPI_ATTR void VKAPI_CALL
 ivk_CmdBindDescriptorSets2(VkCommandBuffer commandBuffer, const VkBindDescriptorSetsInfo *pInfo)
@@ -52,12 +54,96 @@ ivk_CmdPushConstants2(VkCommandBuffer commandBuffer, const VkPushConstantsInfo *
       memcpy(cmd->descriptors[1].root.push + pInfo->offset, pInfo->pValues, pInfo->size);
 }
 
+static struct ivk_descriptor_set *
+ivk_push_set(struct ivk_cmd_buffer *cmd, unsigned state, struct vk_pipeline_layout *pipeline,
+              unsigned index)
+{
+   struct ivk_descriptor_set *push = &cmd->descriptors[state].push[index];
+   struct ivk_descriptor_set_layout *layout =
+      container_of(pipeline->set_layouts[index], struct ivk_descriptor_set_layout, vk);
+   if (push->layout != layout) {
+      void *host = vk_zalloc(&cmd->vk.pool->alloc, MAX2(layout->size, 16), 16, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!host) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return NULL;
+      }
+      if (push->layout)
+         vk_descriptor_set_layout_unref(cmd->vk.base.device, &push->layout->vk);
+      vk_free(&cmd->vk.pool->alloc, push->host);
+      if (!push->layout)
+         vk_object_base_init(cmd->vk.base.device, &push->base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+      push->host = host;
+      push->layout = layout;
+      push->size = layout->size;
+      vk_descriptor_set_layout_ref(&layout->vk);
+      for (unsigned i = 0; i < layout->binding_count; i++) {
+         const struct ivk_descriptor_binding *b = &layout->bindings[i];
+         if (b->immutable_offset)
+            for (unsigned j = 0; j < b->count; j++)
+               memcpy((uint8_t *)host + b->offset + j * b->stride +
+                      (b->type == VK_DESCRIPTOR_TYPE_SAMPLER ? 0 : sizeof(struct ir_texture)),
+                      (uint8_t *)layout + b->immutable_offset + j * sizeof(struct ir_sampler), sizeof(struct ir_sampler));
+      }
+   }
+   cmd->descriptors[state].sets[index] = push;
+   cmd->descriptors[state].root.sets[index] = 0;
+   return push;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer, const VkPushDescriptorSetInfo *pInfo)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(vk_pipeline_layout, layout, pInfo->layout);
+   for (unsigned state = 0; state < 2; state++) {
+      if (!(pInfo->stageFlags & (state ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_ALL_GRAPHICS)))
+         continue;
+      struct ivk_descriptor_set *push = ivk_push_set(cmd, state, layout, pInfo->set);
+      if (!push)
+         return;
+      for (unsigned i = 0; i < pInfo->descriptorWriteCount; i++) {
+         VkWriteDescriptorSet write = pInfo->pDescriptorWrites[i];
+         write.dstSet = ivk_descriptor_set_to_handle(push);
+         ivk_UpdateDescriptorSets(ivk_device_to_handle(container_of(cmd->vk.base.device, struct ivk_device, vk)),
+                                  1, &write, 0, NULL);
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer commandBuffer,
+                                        const VkPushDescriptorSetWithTemplateInfo *pInfo)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(vk_pipeline_layout, layout, pInfo->layout);
+   VK_FROM_HANDLE(vk_descriptor_update_template, template, pInfo->descriptorUpdateTemplate);
+   VkShaderStageFlags stages = vk_shader_stages_from_bind_point(template->bind_point);
+   for (unsigned state = 0; state < 2; state++) {
+      if (!(stages & (state ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_ALL_GRAPHICS)))
+         continue;
+      struct ivk_descriptor_set *push = ivk_push_set(cmd, state, layout, pInfo->set);
+      if (!push)
+         return;
+      ivk_UpdateDescriptorSetWithTemplate(ivk_device_to_handle(container_of(cmd->vk.base.device, struct ivk_device, vk)),
+                                          ivk_descriptor_set_to_handle(push), pInfo->descriptorUpdateTemplate, pInfo->pData);
+   }
+}
+
 static void
 ivk_record_dispatch(struct ivk_cmd_buffer *cmd, const uint32_t base[3],
                      const uint32_t grid[3], ir_address indirect)
 {
    struct ivk_shader *shader = container_of(cmd->shaders[MESA_SHADER_COMPUTE], struct ivk_shader, vk);
-   if (!cmd->compute_root ||
+   ir_offset push_offsets[IVK_MAX_SETS] = {0};
+   bool has_push = false;
+   for (unsigned i = 0; i < IVK_MAX_SETS; i++) {
+      struct ivk_descriptor_set *push = &cmd->descriptors[1].push[i];
+      if (push->host && cmd->descriptors[1].sets[i] == push) {
+         push_offsets[i] = ir_command_stream_alloc(cmd->stream, push->host, push->size);
+         has_push = true;
+      }
+   }
+   if (has_push || !cmd->compute_root ||
        memcmp(&cmd->compute_snapshot, &cmd->descriptors[1].root, sizeof(cmd->compute_snapshot))) {
       cmd->compute_snapshot = cmd->descriptors[1].root;
       cmd->compute_root = ir_command_stream_alloc(cmd->stream, &cmd->compute_snapshot,
@@ -66,6 +152,10 @@ ivk_record_dispatch(struct ivk_cmd_buffer *cmd, const uint32_t base[3],
       ubos.sizes[0] = sizeof(struct ir_descriptor_root);
       cmd->compute_ubos = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
       ir_command_stream_relocate(cmd->stream, cmd->compute_ubos, cmd->compute_root);
+      for (unsigned i = 0; i < IVK_MAX_SETS; i++)
+         if (push_offsets[i])
+            ir_command_stream_relocate(cmd->stream, cmd->compute_root +
+                                      offsetof(struct ir_descriptor_root, sets) + i * 8, push_offsets[i]);
    }
    ir_offset root = cmd->compute_root, ubo_offset = cmd->compute_ubos;
    struct ir_compute_resources resources = {0};
