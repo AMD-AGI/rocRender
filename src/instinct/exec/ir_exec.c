@@ -1160,7 +1160,8 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
          first++;
          continue;
       }
-      if (head->type == IR_CMD_COPY || head->type == IR_CMD_FILL || head->type == IR_CMD_WAIT_VALUE) {
+      if (head->type == IR_CMD_COPY || head->type == IR_CMD_FILL || head->type == IR_CMD_WAIT_VALUE ||
+          head->type == IR_CMD_TIMESTAMP || head->type == IR_CMD_QUERY) {
          epoch->transfer = head;
          first++;
          continue;
@@ -1189,7 +1190,8 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
             break;
          struct ir_cmd *cmd = util_dynarray_element(&frame->stream.commands, struct ir_cmd, end);
          if (cmd->type == IR_CMD_DISPATCH || cmd->type == IR_CMD_BARRIER ||
-             cmd->type == IR_CMD_COPY || cmd->type == IR_CMD_FILL || cmd->type == IR_CMD_WAIT_VALUE)
+             cmd->type == IR_CMD_COPY || cmd->type == IR_CMD_FILL || cmd->type == IR_CMD_WAIT_VALUE ||
+             cmd->type == IR_CMD_TIMESTAMP || cmd->type == IR_CMD_QUERY)
             break;
          if ((cmd->type == IR_CMD_DRAW)) {
             struct ir_cmd_draw *d = &cmd->d;
@@ -1778,6 +1780,12 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                   ir_address src = cmd->copy.src_offset ?
                      (uintptr_t)frame->device + cmd->copy.src_offset : cmd->copy.src;
                   success = ir_hip_copy_buffer(hip, cmd->copy.dst, src, cmd->copy.size);
+               } else if (cmd->type == IR_CMD_TIMESTAMP) {
+                  success = ir_hip_timestamp_write(hip, cmd->query.counter);
+               } else if (cmd->type == IR_CMD_QUERY) {
+                  success = cmd->query.op == IR_QUERY_COPY_RESULTS &&
+                            ir_hip_query_copy(hip, cmd->query.counter, cmd->query.result, cmd->query.count,
+                                              cmd->query.stride, cmd->query.result_flags);
                } else if (cmd->type == IR_CMD_FILL) {
                   success = ir_hip_fill_buffer(hip, cmd->fill.dst, cmd->fill.value, cmd->fill.size);
                } else {
@@ -2486,7 +2494,8 @@ struct ir_cmd *ir_command_stream_append(struct ir_command_stream *stream, enum i
 {
    assert(!stream->sealed);
    if (type != IR_CMD_DRAW && type != IR_CMD_DISPATCH && type != IR_CMD_BARRIER &&
-       type != IR_CMD_COPY && type != IR_CMD_FILL && type != IR_CMD_WAIT_VALUE)
+       type != IR_CMD_COPY && type != IR_CMD_FILL && type != IR_CMD_WAIT_VALUE &&
+       type != IR_CMD_TIMESTAMP && type != IR_CMD_QUERY)
       return NULL;
    if (!stream->upload.size) ir_command_stream_begin(stream);
    ir_command_stream_finish_clears(stream);
@@ -2504,6 +2513,8 @@ struct ir_cmd *ir_command_stream_append(struct ir_command_stream *stream, enum i
          memset(&cmd->copy, 0, sizeof(cmd->copy));
       } else if (type == IR_CMD_FILL) {
          memset(&cmd->fill, 0, sizeof(cmd->fill));
+      } else if (type == IR_CMD_TIMESTAMP || type == IR_CMD_QUERY) {
+         memset(&cmd->query, 0, sizeof(cmd->query));
       } else if (type == IR_CMD_WAIT_VALUE) {
          memset(&cmd->value, 0, sizeof(cmd->value));
       } else {
@@ -2603,6 +2614,8 @@ ir_rebase_command(struct ir_cmd *cmd, ir_offset base)
    case IR_CMD_FILL:
    case IR_CMD_WAIT_VALUE:
    case IR_CMD_BARRIER:
+   case IR_CMD_TIMESTAMP:
+   case IR_CMD_QUERY:
       break;
    default:
       UNREACHABLE("unsupported sealed command");
@@ -2915,7 +2928,8 @@ ir_stream_native(const struct ir_command_stream *stream)
             return false;
       } else if (cmd->type != IR_CMD_BARRIER && cmd->type != IR_CMD_COPY &&
                  cmd->type != IR_CMD_FILL && cmd->type != IR_CMD_WAIT_VALUE &&
-                 cmd->type != IR_CMD_CLEAR) {
+                 cmd->type != IR_CMD_CLEAR &&
+                 cmd->type != IR_CMD_TIMESTAMP && cmd->type != IR_CMD_QUERY) {
          return false;
       }
    }
@@ -2993,6 +3007,16 @@ ir_submission_native(struct ir_submission *submission, struct ir_command_stream 
                return false;
             break;
          }
+         case IR_CMD_TIMESTAMP:
+            if (!ir_hip_timestamp_write(hip, cmd->query.counter))
+               return false;
+            break;
+         case IR_CMD_QUERY:
+            if (cmd->query.op != IR_QUERY_COPY_RESULTS ||
+                !ir_hip_query_copy(hip, cmd->query.counter, cmd->query.result, cmd->query.count,
+                                  cmd->query.stride, cmd->query.result_flags))
+               return false;
+            break;
          case IR_CMD_FILL:
             if (!ir_hip_fill_buffer(hip, cmd->fill.dst, cmd->fill.value, cmd->fill.size))
                return false;

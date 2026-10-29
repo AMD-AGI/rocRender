@@ -1,6 +1,36 @@
 /* SPDX-License-Identifier: MIT */
 
 extern "C" __global__ void
+ir_query_timestamp(unsigned long long address)
+{
+   unsigned long long *query = (unsigned long long *)address;
+   query[0] = wall_clock64();
+   __threadfence_system();
+   *(volatile unsigned long long *)(query + 1) = 1;
+}
+
+extern "C" __global__ void
+ir_query_copy(unsigned long long src, unsigned long long dst, unsigned count,
+               unsigned stride, unsigned flags)
+{
+   for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+      const volatile unsigned long long *query = (const volatile unsigned long long *)(src + i * 16ull);
+      if (flags & 8u)
+         while (!query[1]) __builtin_amdgcn_s_sleep(1);
+      unsigned long long available = query[1];
+      if (flags & 1u) {
+         unsigned long long *output = (unsigned long long *)(dst + i * (unsigned long long)stride);
+         if (available || (flags & 2u)) output[0] = query[0];
+         if (flags & 4u) output[1] = available;
+      } else {
+         unsigned *output = (unsigned *)(dst + i * (unsigned long long)stride);
+         if (available || (flags & 2u)) output[0] = query[0];
+         if (flags & 4u) output[1] = available;
+      }
+   }
+}
+
+extern "C" __global__ void
 ir_copy_buffer(unsigned char *dst, const unsigned char *src, unsigned long long bytes)
 {
    unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;

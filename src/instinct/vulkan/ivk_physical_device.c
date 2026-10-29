@@ -89,7 +89,8 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxColorAttachments = 8,
       .maxSampleMaskWords = 1,
-      .timestampPeriod = 1,
+      .timestampPeriod = 1000000.0f / pdev->info.timestamp_khz,
+      .timestampComputeAndGraphics = true,
       .pointSizeRange = {1, 1},
       .lineWidthRange = {1, 1},
       .pointSizeGranularity = 1,
@@ -154,6 +155,10 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.timelineSemaphore = true;
       pdev->vk.supported_extensions.EXT_inline_uniform_block = true;
       pdev->vk.supported_features.inlineUniformBlock = true;
+      pdev->vk.supported_extensions.KHR_synchronization2 = true;
+      pdev->vk.supported_features.synchronization2 = true;
+      pdev->vk.supported_extensions.EXT_host_query_reset = true;
+      pdev->vk.supported_features.hostQueryReset = true;
       pdev->vk.supported_extensions.KHR_storage_buffer_storage_class = true;
       pdev->vk.supported_extensions.KHR_16bit_storage = true;
       pdev->vk.supported_extensions.KHR_8bit_storage = true;
@@ -205,7 +210,7 @@ ivk_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice,
    vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p) {
       p->queueFamilyProperties = (VkQueueFamilyProperties){
          .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
-         .queueCount = 1,
+         .queueCount = 1, .timestampValidBits = 64,
          .minImageTransferGranularity = {1, 1, 1},
       };
    }

@@ -1,0 +1,137 @@
+/* SPDX-License-Identifier: MIT */
+#include "ivk_cmd_buffer.h"
+#include "ivk_memory.h"
+#include "ivk_entrypoints.h"
+#include "vk_query_pool.h"
+#include "util/os_time.h"
+#include <stdatomic.h>
+
+struct ivk_query_pool {
+   struct vk_query_pool vk;
+   _Atomic uint64_t *host;
+   ir_address address;
+};
+VK_DEFINE_NONDISP_HANDLE_CASTS(ivk_query_pool, vk.base, VkQueryPool, VK_OBJECT_TYPE_QUERY_POOL)
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ivk_CreateQueryPool(VkDevice _device, const VkQueryPoolCreateInfo *pInfo,
+                    const VkAllocationCallbacks *pAllocator, VkQueryPool *pPool)
+{
+   VK_FROM_HANDLE(ivk_device, device, _device);
+   *pPool = VK_NULL_HANDLE;
+   if (pInfo->queryType != VK_QUERY_TYPE_TIMESTAMP)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   struct ivk_query_pool *pool = vk_query_pool_create(&device->vk, pInfo, pAllocator, sizeof(*pool));
+   if (!pool)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   void *address = NULL;
+   pool->host = ir_hip_alloc_coherent(device->hip, (uint64_t)pInfo->queryCount * 16, &address);
+   if (!pool->host) {
+      vk_query_pool_destroy(&device->vk, pAllocator, &pool->vk);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+   memset(pool->host, 0, (uint64_t)pInfo->queryCount * 16);
+   pool->address = (uintptr_t)address;
+   *pPool = ivk_query_pool_to_handle(pool);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_DestroyQueryPool(VkDevice _device, VkQueryPool _pool, const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(ivk_device, device, _device);
+   VK_FROM_HANDLE(ivk_query_pool, pool, _pool);
+   if (!pool)
+      return;
+   ir_hip_free_pinned_complete(device->hip, pool->host);
+   vk_query_pool_destroy(&device->vk, pAllocator, &pool->vk);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_ResetQueryPool(VkDevice device, VkQueryPool _pool, uint32_t first, uint32_t count)
+{
+   VK_FROM_HANDLE(ivk_query_pool, pool, _pool);
+   for (unsigned i = first; i < first + count; i++) {
+      atomic_store_explicit(&pool->host[i * 2], 0, memory_order_relaxed);
+      atomic_store_explicit(&pool->host[i * 2 + 1], 0, memory_order_release);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t first, uint32_t count)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(ivk_query_pool, pool, _pool);
+   struct ir_cmd reset = {.type = IR_CMD_FILL,
+                         .fill = {.dst = pool->address + first * 16ull, .size = count * 16ull}};
+   if (!ir_command_stream_record(cmd->stream, &reset))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkQueryPool _pool, uint32_t index)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(ivk_query_pool, pool, _pool);
+   struct ir_cmd timestamp = {.type = IR_CMD_TIMESTAMP,
+                             .query = {.type = IR_QUERY_TIMESTAMP, .counter = pool->address + index * 16ull}};
+   if (!ir_command_stream_record(cmd->stream, &timestamp))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+
+static unsigned
+ivk_query_flags(VkQueryResultFlags flags)
+{
+   return ((flags & VK_QUERY_RESULT_64_BIT) ? IR_QUERY_RESULT_64_BIT : 0) |
+          ((flags & VK_QUERY_RESULT_PARTIAL_BIT) ? IR_QUERY_RESULT_PARTIAL_BIT : 0) |
+          ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? IR_QUERY_RESULT_WITH_AVAILABILITY_BIT : 0) |
+          ((flags & VK_QUERY_RESULT_WAIT_BIT) ? IR_QUERY_RESULT_WAIT_BIT : 0);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t first, uint32_t count,
+                            VkBuffer _buffer, VkDeviceSize offset, VkDeviceSize stride, VkQueryResultFlags flags)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(ivk_query_pool, pool, _pool);
+   VK_FROM_HANDLE(ivk_buffer, buffer, _buffer);
+   struct ir_cmd copy = {.type = IR_CMD_QUERY, .query = {
+      .op = IR_QUERY_COPY_RESULTS, .type = IR_QUERY_TIMESTAMP, .counter = pool->address + first * 16ull,
+      .result = buffer->vk.device_address + offset, .count = count, .stride = stride,
+      .result_flags = ivk_query_flags(flags),
+   }};
+   if (!ir_command_stream_record(cmd->stream, &copy))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ivk_GetQueryPoolResults(VkDevice _device, VkQueryPool _pool, uint32_t first, uint32_t count,
+                        size_t dataSize, void *pData, VkDeviceSize stride, VkQueryResultFlags flags)
+{
+   VK_FROM_HANDLE(ivk_device, device, _device);
+   VK_FROM_HANDLE(ivk_query_pool, pool, _pool);
+   VkResult result = VK_SUCCESS;
+   unsigned bytes = flags & VK_QUERY_RESULT_64_BIT ? 8 : 4;
+   for (unsigned i = 0; i < count; i++) {
+      _Atomic uint64_t *query = &pool->host[(first + i) * 2];
+      uint64_t available = atomic_load_explicit(query + 1, memory_order_acquire);
+      while (!available && (flags & VK_QUERY_RESULT_WAIT_BIT)) {
+         if (!ir_hip_poll_reset(device->hip))
+            return VK_ERROR_DEVICE_LOST;
+         os_time_sleep(50);
+         available = atomic_load_explicit(query + 1, memory_order_acquire);
+      }
+      uint64_t offset = i * stride;
+      if (offset > dataSize || bytes > dataSize - offset)
+         break;
+      if (available || (flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
+         uint64_t value = atomic_load_explicit(query, memory_order_relaxed);
+         memcpy((uint8_t *)pData + offset, &value, bytes);
+      } else {
+         result = VK_NOT_READY;
+      }
+      if ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) && bytes * 2 <= dataSize - offset)
+         memcpy((uint8_t *)pData + offset + bytes, &available, bytes);
+   }
+   return ir_hip_device_reset(device->hip) ? VK_ERROR_DEVICE_LOST : result;
+}

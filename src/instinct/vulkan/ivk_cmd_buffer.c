@@ -101,6 +101,20 @@ ivk_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCoun
 }
 
 VKAPI_ATTR void VKAPI_CALL
+ivk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pInfo)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdEndRendering(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 ivk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *pInfo)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);

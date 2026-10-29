@@ -99,7 +99,7 @@ struct ir_hip {
    bool preserve_current;
    int (*primary_release)(int);
    void *clear_batch, *stencil_blit, *timestamp;
-   void *transfer_module, *copy_buffer, *fill_buffer, *wait_value;
+   void *transfer_module, *copy_buffer, *fill_buffer, *wait_value, *query_timestamp, *query_copy;
    int timestamp_fd;
    uint32_t timestamp_gpu;
    uint64_t timestamp_frequency;
@@ -743,11 +743,11 @@ ir_hip_get_device_info(int ordinal, struct ir_hip_device_info *info)
                   kfd.vendor_id == 0x1002 && kfd.gfx_target_version == 90500 &&
                   !get_name(info->name, sizeof(info->name), ordinal) &&
                   !get_uuid(info->uuid, ordinal) && !get_memory(&memory, ordinal);
-   const int attributes[] = {26, 27, 28, 29, 30, 31, 56, 74, 87};
+   const int attributes[] = {26, 27, 28, 29, 30, 31, 56, 74, 87, IR_HIP_WALL_CLOCK_RATE};
    uint32_t *outputs[] = {
       &info->block_size[0], &info->block_size[1], &info->block_size[2],
       &info->grid_size[0], &info->grid_size[1], &info->grid_size[2],
-      &info->max_threads, &info->shared_size, &info->subgroup_size,
+      &info->max_threads, &info->shared_size, &info->subgroup_size, &info->timestamp_khz,
    };
    for (unsigned i = 0; success && i < ARRAY_SIZE(attributes); i++) {
       int value = 0;
@@ -1444,7 +1444,9 @@ ir_hip_prepare_transfers(struct ir_hip *hip)
    void *copy = NULL, *fill = NULL, *wait = NULL;
    if (!ir_hip_ok(hip, hip->module_function(&copy, module->module, "ir_copy_buffer"), "hipModuleGetFunction(copy)") ||
        !ir_hip_ok(hip, hip->module_function(&fill, module->module, "ir_fill_buffer"), "hipModuleGetFunction(fill)") ||
-       !ir_hip_ok(hip, hip->module_function(&wait, module->module, "ir_wait_value"), "hipModuleGetFunction(wait)")) {
+       !ir_hip_ok(hip, hip->module_function(&wait, module->module, "ir_wait_value"), "hipModuleGetFunction(wait)") ||
+       !ir_hip_ok(hip, hip->module_function(&hip->query_timestamp, module->module, "ir_query_timestamp"), "hipModuleGetFunction(query_timestamp)") ||
+       !ir_hip_ok(hip, hip->module_function(&hip->query_copy, module->module, "ir_query_copy"), "hipModuleGetFunction(query_copy)")) {
       ir_hip_module_destroy_complete(module);
       return false;
    }
@@ -1455,6 +1457,29 @@ ir_hip_prepare_transfers(struct ir_hip *hip)
    free(module);
    atomic_fetch_sub(&hip->refs, 1);
    return true;
+}
+
+bool
+ir_hip_timestamp_write(struct ir_hip *hip, uint64_t address)
+{
+   if (!ir_hip_select_device(hip) || !ir_hip_prepare_transfers(hip))
+      return false;
+   void *args[] = {&address};
+   return ir_hip_ok(hip, hip->launch(hip->query_timestamp, 1, 1, 1, 1, 1, 1, 0,
+                                    hip->stream, args, NULL), "hipModuleLaunchKernel(query_timestamp)");
+}
+
+bool
+ir_hip_query_copy(struct ir_hip *hip, uint64_t src, uint64_t dst, uint32_t count,
+                   uint32_t stride, uint32_t flags)
+{
+   if (!count)
+      return true;
+   if (!ir_hip_select_device(hip) || !ir_hip_prepare_transfers(hip))
+      return false;
+   void *args[] = {&src, &dst, &count, &stride, &flags};
+   return ir_hip_ok(hip, hip->launch(hip->query_copy, MIN2(DIV_ROUND_UP(count, 256), 65535), 1, 1,
+                                    256, 1, 1, 0, hip->stream, args, NULL), "hipModuleLaunchKernel(query_copy)");
 }
 
 bool
