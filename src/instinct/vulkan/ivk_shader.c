@@ -154,6 +154,77 @@ ivk_lower_implicit_texture(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+/* Wave lanes are 16x4 pixels. Number each physical 2x2 quad consecutively. */
+static nir_def *
+ivk_fragment_lane(nir_builder *b, nir_def *lane, bool physical)
+{
+   return nir_ior(b, nir_iand_imm(b, lane, 33),
+      nir_ior(b, physical ? nir_ishl_imm(b, nir_iand_imm(b, lane, 2), 3) :
+                           nir_ushr_imm(b, nir_iand_imm(b, lane, 16), 3),
+                 physical ? nir_ushr_imm(b, nir_iand_imm(b, lane, 28), 1) :
+                           nir_ishl_imm(b, nir_iand_imm(b, lane, 14), 1)));
+}
+
+static nir_def *
+ivk_fragment_ballot(nir_builder *b, nir_def *ballot)
+{
+   nir_def *mask = nir_pack_64_2x32_split(b, nir_channel(b, ballot, 0),
+                                          nir_channel(b, ballot, 1));
+   static const unsigned shifts[] = {8, 4, 2};
+   static const uint64_t masks[] = {0x0000ff000000ff00ull,
+                                   0x00f000f000f000f0ull,
+                                   0x0c0c0c0c0c0c0c0cull};
+   for (unsigned i = 0; i < 3; i++) {
+      nir_def *swap = nir_iand_imm(b, nir_ixor(b, mask, nir_ushr_imm(b, mask, shifts[i])), masks[i]);
+      mask = nir_ixor(b, mask, nir_ixor(b, swap, nir_ishl_imm(b, swap, shifts[i])));
+   }
+   return nir_vec4(b, nir_unpack_64_2x32_split_x(b, mask),
+                      nir_unpack_64_2x32_split_y(b, mask), nir_imm_int(b, 0), nir_imm_int(b, 0));
+}
+
+static nir_def *
+ivk_fragment_first(nir_builder *b)
+{
+   nir_def *mask = ivk_fragment_ballot(b, nir_ballot(b, 4, 32, nir_imm_true(b)));
+   nir_def *low = nir_channel(b, mask, 0);
+   return nir_bcsel(b, nir_ine_imm(b, low, 0), nir_find_lsb(b, low),
+                      nir_iadd_imm(b, nir_find_lsb(b, nir_channel(b, mask, 1)), 32));
+}
+
+static bool
+ivk_lower_fragment_subgroups(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   nir_def *value;
+   b->cursor = nir_after_instr(&in->instr);
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_subgroup_invocation:
+      value = ivk_fragment_lane(b, &in->def, false);
+      break;
+   case nir_intrinsic_ballot:
+      value = ivk_fragment_ballot(b, &in->def);
+      break;
+   case nir_intrinsic_shuffle:
+   case nir_intrinsic_read_invocation:
+      b->cursor = nir_before_instr(&in->instr);
+      nir_src_rewrite(&in->src[1], ivk_fragment_lane(b, in->src[1].ssa, true));
+      return true;
+   case nir_intrinsic_first_invocation:
+      value = ivk_fragment_first(b);
+      break;
+   case nir_intrinsic_elect:
+      value = nir_ieq(b, ivk_fragment_lane(b, nir_load_subgroup_invocation(b), false),
+                        ivk_fragment_first(b));
+      break;
+   case nir_intrinsic_read_first_invocation:
+      value = nir_shuffle(b, in->src[0].ssa,
+                             ivk_fragment_lane(b, ivk_fragment_first(b), true));
+      break;
+   default: return false;
+   }
+   nir_def_rewrite_uses_after(&in->def, value);
+   return true;
+}
+
 static bool
 ivk_lower_draw_id(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
@@ -284,6 +355,7 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
       const nir_lower_subgroups_options subgroups = {
          .subgroup_size = 64, .ballot_bit_size = 32, .ballot_components = 4,
          .lower_to_scalar = true, .lower_subgroup_masks = true,
+         .lower_quad = true, .lower_quad_vote = true,
          .lower_rotate_to_shuffle = true, .lower_rotate_clustered_to_shuffle = true,
          .lower_reduce = true, .lower_relative_shuffle = true, .lower_shuffle_to_32bit = true,
          .lower_vote_feq = true, .lower_vote_ieq = true, .lower_vote_bool_eq = true,
@@ -293,8 +365,13 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
        * scalarize vectors and split64-bit values with the established path. */
       nir_lower_subgroups(nir, &subgroups);
       nir_lower_subgroups(nir, &subgroups);
+      bool fragment_subgroups = nir->info.stage == MESA_SHADER_FRAGMENT &&
+         nir_shader_intrinsics_pass(nir, ivk_lower_fragment_subgroups,
+                                    nir_metadata_none, NULL);
       nir_opt_dce(nir);
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      if (fragment_subgroups)
+         nir->info.fs.needs_full_quad_helper_invocations = true;
       result = ivk_compile_core(device, nir, alloc, &out[i]);
    }
    if (result != VK_SUCCESS) {

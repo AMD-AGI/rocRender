@@ -220,11 +220,13 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .shaderDenormPreserveFloat32 = true,
       .shaderDenormPreserveFloat64 = true,
       .subgroupSize = 64,
-      .subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
+      .subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
       .subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
                                      VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
                                      VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
-                                     VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
+                                     VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT |
+                                     VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
+                                     VK_SUBGROUP_FEATURE_ROTATE_BIT | VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT,
       .minSubgroupSize = 64,
       .maxSubgroupSize = 64,
       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,

@@ -847,7 +847,9 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       if ((e->nir->info.stage != MESA_SHADER_COMPUTE &&
            e->nir->info.stage != MESA_SHADER_FRAGMENT &&
            e->nir->info.stage != MESA_SHADER_VERTEX) ||
-          (e->nir->info.stage != MESA_SHADER_COMPUTE && nir_intrinsic_execution_scope(in) != SCOPE_NONE) ||
+          (e->nir->info.stage != MESA_SHADER_COMPUTE &&
+           nir_intrinsic_execution_scope(in) != SCOPE_NONE &&
+           nir_intrinsic_execution_scope(in) != SCOPE_SUBGROUP) ||
           (nir_intrinsic_execution_scope(in) != SCOPE_NONE &&
            nir_intrinsic_execution_scope(in) != SCOPE_SUBGROUP &&
            nir_intrinsic_execution_scope(in) != SCOPE_WORKGROUP)) {
@@ -2623,7 +2625,8 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
       }
    }
    e.derivatives = derivatives;
-   e.resources.needs_quads |= derivatives;
+   e.resources.needs_quads |= derivatives ||
+      (e.nir->info.stage == MESA_SHADER_FRAGMENT && e.nir->info.fs.needs_full_quad_helper_invocations);
    /* Immutable derivatives were hoisted to participating quads above.
     * A derivative remaining in non-uniform control flow has undefined
     * results, not an invalid shader: retain its native lane shuffle. */
