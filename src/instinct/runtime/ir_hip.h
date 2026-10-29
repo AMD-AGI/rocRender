@@ -50,6 +50,9 @@ bool ir_hip_get_memory_info(int ordinal, uint64_t *free_bytes, uint64_t *total_b
  * current-device, process-wide GL deduplication policy.
  */
 struct ir_hip *ir_hip_create_device(int ordinal);
+/* Two scheduling bands: priorities below .5 use HIP least priority, otherwise
+ * HIP greatest priority. Existing GL/default owners remain unchanged. */
+struct ir_hip *ir_hip_create_device_priority(int ordinal, float priority);
 
 /* Launch a prepared kernel on another ordered owner sharing its HIP primary
  * context. Kernel/module lifetime remains independent of the target queue. */

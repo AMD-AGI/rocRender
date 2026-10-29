@@ -72,7 +72,11 @@ ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCre
    device->vk.command_buffer_ops = &ivk_cmd_buffer_ops;
    device->vk.command_dispatch_table = &device->vk.dispatch_table;
    vk_device_enable_threaded_submit(&device->vk);
-   device->hip = ir_hip_create_device(pdev->info.ordinal);
+   float graphics_priority = 0.0f;
+   for (unsigned i = 0; i < pCreateInfo->queueCreateInfoCount; i++)
+      if (pCreateInfo->pQueueCreateInfos[i].queueFamilyIndex == 0)
+         graphics_priority = pCreateInfo->pQueueCreateInfos[i].pQueuePriorities[0];
+   device->hip = ir_hip_create_device_priority(pdev->info.ordinal, graphics_priority);
    if (!device->hip) {
       result = vk_errorf(device, VK_ERROR_INITIALIZATION_FAILED, "HIP device creation failed");
       goto fail_vk;
@@ -113,7 +117,7 @@ ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCre
       result = vk_queue_enable_submit_thread(&queue->vk);
       if (result != VK_SUCCESS)
          goto fail_queue;
-      queue->hip = info->queueFamilyIndex ? ir_hip_create_device(pdev->info.ordinal) : device->hip;
+      queue->hip = info->queueFamilyIndex ? ir_hip_create_device_priority(pdev->info.ordinal, info->pQueuePriorities[0]) : device->hip;
       if (!queue->hip) {
          result = VK_ERROR_INITIALIZATION_FAILED;
          goto fail_queue;

@@ -826,13 +826,15 @@ ir_hip_get_memory_info(int ordinal, uint64_t *free_bytes, uint64_t *total_bytes)
 }
 
 static struct ir_hip *
-ir_hip_create_internal(int ordinal)
+ir_hip_create_internal(int ordinal, float priority)
 {
    int (*get_device)(int *);
    int (*get_name)(char *, int, int);
    int (*primary_retain)(void **, int);
    int (*context_current)(void **);
    int (*stream_create)(void **, unsigned);
+   int (*stream_create_priority)(void **, unsigned, int);
+   int (*priority_range)(int *, int *);
    struct ir_hip_module *module;
    char device_name[256];
    char *error = NULL;
@@ -907,6 +909,8 @@ ir_hip_create_internal(int ordinal)
    IR_HIP_LOAD(hip->runtime, context_current, "hipCtxGetCurrent");
    IR_HIP_LOAD(hip->runtime, get_name, "hipDeviceGetName");
    IR_HIP_LOAD(hip->runtime, stream_create, "hipStreamCreateWithFlags");
+   IR_HIP_LOAD(hip->runtime, stream_create_priority, "hipStreamCreateWithPriority");
+   IR_HIP_LOAD(hip->runtime, priority_range, "hipDeviceGetStreamPriorityRange");
    IR_HIP_LOAD(hip->runtime, hip->module_load, "hipModuleLoadData");
    IR_HIP_LOAD(hip->runtime, hip->module_function, "hipModuleGetFunction");
    *(void **)(&hip->module_occupancy) =
@@ -977,10 +981,18 @@ ir_hip_create_internal(int ordinal)
                   "hipModuleGetFunction(clear batch)") ||
        !ir_hip_ok(hip, hip->module_function(&hip->stencil_blit, hip->module,
                                        "ir_blit_stencil"),
-                  "hipModuleGetFunction(stencil blit)") ||
-       !ir_hip_ok(hip, stream_create(&hip->stream, IR_HIP_STREAM_NON_BLOCKING),
-                  "hipStreamCreateWithFlags"))
+                  "hipModuleGetFunction(stencil blit)"))
       goto fail;
+   if (ordinal >= 0) {
+      int least, greatest;
+      if (!ir_hip_ok(hip, priority_range(&least, &greatest), "hipDeviceGetStreamPriorityRange") ||
+          !ir_hip_ok(hip, stream_create_priority(&hip->stream, IR_HIP_STREAM_NON_BLOCKING,
+                     priority >= 0.5f ? greatest : least), "hipStreamCreateWithPriority"))
+         goto fail;
+   } else if (!ir_hip_ok(hip, stream_create(&hip->stream, IR_HIP_STREAM_NON_BLOCKING),
+                         "hipStreamCreateWithFlags")) {
+      goto fail;
+   }
    struct ir_hip_properties properties = {
       .type = 1, .handles = 1, .location = {1, hip->device},
    };
@@ -1014,11 +1026,11 @@ fail:
 struct ir_hip *
 ir_hip_create(void)
 {
-   return ir_hip_create_internal(-1);
+   return ir_hip_create_internal(-1, 0.0f);
 }
 
 struct ir_hip *
-ir_hip_create_device(int ordinal)
+ir_hip_create_device_priority(int ordinal, float priority)
 {
    if (ordinal < 0)
       return NULL;
@@ -1030,7 +1042,7 @@ ir_hip_create_device(int ordinal)
    void *current = NULL;
    struct ir_hip *hip = NULL;
    if (get_current && set_current && !get_current(&current)) {
-      hip = ir_hip_create_internal(ordinal);
+      hip = ir_hip_create_internal(ordinal, priority);
       if (set_current(current)) {
          ir_hip_destroy(hip);
          hip = NULL;
@@ -1038,6 +1050,12 @@ ir_hip_create_device(int ordinal)
    }
    dlclose(runtime);
    return hip;
+}
+
+struct ir_hip *
+ir_hip_create_device(int ordinal)
+{
+   return ir_hip_create_device_priority(ordinal, 0.0f);
 }
 
 static simple_mtx_t ir_rtc_mutex = SIMPLE_MTX_INITIALIZER;
