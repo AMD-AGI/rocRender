@@ -68,6 +68,26 @@ ivk_UnmapMemory2KHR(VkDevice _device, const VkMemoryUnmapInfoKHR *pInfo)
    return VK_SUCCESS;
 }
 
+VKAPI_ATTR void VKAPI_CALL
+ivk_GetDeviceMemoryCommitment(VkDevice device, VkDeviceMemory memory, VkDeviceSize *pCommitted)
+{
+   /* No lazily allocated memory types are exposed. */
+   *pCommitted = 0;
+}
+
+VKAPI_ATTR uint64_t VKAPI_CALL
+ivk_GetDeviceMemoryOpaqueCaptureAddress(VkDevice device, const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
+{
+   /* Capture/replay is not advertised. */
+   return 0;
+}
+
+VKAPI_ATTR uint64_t VKAPI_CALL
+ivk_GetBufferOpaqueCaptureAddress(VkDevice device, const VkBufferDeviceAddressInfo *pInfo)
+{
+   return 0;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 ivk_FlushMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount,
                             const VkMappedMemoryRange *pMemoryRanges)

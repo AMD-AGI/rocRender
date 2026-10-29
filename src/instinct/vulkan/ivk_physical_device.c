@@ -66,6 +66,11 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxPushDescriptors = 32,
       .maxInlineUniformBlockSize = 4096,
       .maxInlineUniformTotalSize = 65536,
+      .maxPerSetDescriptors = 1024,
+      .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 16,
+      .maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 16,
+      .storageTexelBufferOffsetAlignmentBytes = 16,
+      .uniformTexelBufferOffsetAlignmentBytes = 16,
       .maxPerStageDescriptorInlineUniformBlocks = 16,
       .maxDescriptorSetInlineUniformBlocks = 16,
       .maxPerStageDescriptorSamplers = 16,
@@ -313,14 +318,19 @@ ivk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat
                                       VkFormatProperties2 *pProperties)
 {
    VkFormatFeatureFlags2 features = ivk_format_features(format);
+   VkFormatFeatureFlags2 buffer = features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT ?
+                                VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT |
+                                VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT : 0;
+   if (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT)
+      buffer |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
    pProperties->formatProperties = (VkFormatProperties){
-      .linearTilingFeatures = features, .optimalTilingFeatures = features,
+      .linearTilingFeatures = features, .optimalTilingFeatures = features, .bufferFeatures = buffer,
    };
    vk_foreach_struct(ext, pProperties->pNext) {
       if (ext->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3) {
          VkFormatProperties3 *p = (void *)ext;
          p->linearTilingFeatures = p->optimalTilingFeatures = features;
-         p->bufferFeatures = 0;
+         p->bufferFeatures = buffer;
       }
    }
 }

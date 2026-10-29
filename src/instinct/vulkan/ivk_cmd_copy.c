@@ -162,6 +162,25 @@ ivk_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pInfo)
 }
 
 VKAPI_ATTR void VKAPI_CALL
+ivk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage image, VkImageLayout layout,
+                              const VkClearDepthStencilValue *pClear, uint32_t rangeCount,
+                              const VkImageSubresourceRange *pRanges)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   /* Depth/stencil images are not admitted until their format path exists. */
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
+                        const VkClearAttachment *pAttachments, uint32_t rectCount,
+                        const VkClearRect *pRects)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 ivk_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *pInfo)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);

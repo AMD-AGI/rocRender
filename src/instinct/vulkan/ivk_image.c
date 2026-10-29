@@ -223,6 +223,20 @@ ivk_GetDeviceImageMemoryRequirements(VkDevice device, const VkDeviceImageMemoryR
    vk_image_finish(&image.vk);
 }
 
+VKAPI_ATTR void VKAPI_CALL
+ivk_GetImageSparseMemoryRequirements2(VkDevice device, const VkImageSparseMemoryRequirementsInfo2 *pInfo,
+                                      uint32_t *pCount, VkSparseImageMemoryRequirements2 *pRequirements)
+{
+   *pCount = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_GetDeviceImageSparseMemoryRequirements(VkDevice device, const VkDeviceImageMemoryRequirements *pInfo,
+                                           uint32_t *pCount, VkSparseImageMemoryRequirements2 *pRequirements)
+{
+   *pCount = 0;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 ivk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount, const VkBindImageMemoryInfo *pBindInfos)
 {

@@ -119,6 +119,22 @@ ivk_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCoun
 }
 
 VKAPI_ATTR void VKAPI_CALL
+ivk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount,
+             uint32_t firstVertex, uint32_t firstInstance)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount,
+                    uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 ivk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pInfo)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
