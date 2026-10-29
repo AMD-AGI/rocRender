@@ -45,6 +45,8 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
    VK_FROM_HANDLE(ivk_device, device, _device);
    uint32_t count = 0;
    uint64_t immutable_bytes = 0;
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo *binding_flags =
+      vk_find_struct_const(pInfo->pNext, DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO);
    for (unsigned i = 0; i < pInfo->bindingCount; i++) {
       const VkDescriptorSetLayoutBinding *b = &pInfo->pBindings[i];
       if (b->pImmutableSamplers && (b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
@@ -70,6 +72,7 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
       layout->bindings[b->binding] = (struct ivk_descriptor_binding){
          .type = b->descriptorType, .count = b->descriptorCount,
          .stride = ivk_descriptor_stride(b->descriptorType), .stages = b->stageFlags,
+         .flags = binding_flags && binding_flags->bindingCount ? binding_flags->pBindingFlags[i] : 0,
          .immutable_offset = b->pImmutableSamplers &&
                              (b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
                               b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
@@ -142,6 +145,17 @@ ivk_GetDescriptorSetLayoutSupport(VkDevice device, const VkDescriptorSetLayoutCr
          dynamic += b->descriptorCount;
    }
    pSupport->supported = size <= UINT32_MAX && dynamic <= IVK_MAX_DYNAMIC_BUFFERS;
+   VkDescriptorSetVariableDescriptorCountLayoutSupport *variable =
+      vk_find_struct(pSupport->pNext, DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT);
+   if (variable) {
+      variable->maxVariableDescriptorCount = 0;
+      const VkDescriptorSetLayoutBinding *last = NULL;
+      for (unsigned i = 0; i < pInfo->bindingCount; i++)
+         if (!last || pInfo->pBindings[i].binding > last->binding)
+            last = &pInfo->pBindings[i];
+      if (last && pSupport->supported)
+         variable->maxVariableDescriptorCount = last->descriptorCount;
+   }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

@@ -86,6 +86,8 @@ ivk_AllocateDescriptorSets(VkDevice _device, const VkDescriptorSetAllocateInfo *
    memset(pSets, 0, pInfo->descriptorSetCount * sizeof(*pSets));
    VkResult result = VK_ERROR_OUT_OF_POOL_MEMORY;
    unsigned allocated = 0;
+   const VkDescriptorSetVariableDescriptorCountAllocateInfo *variable =
+      vk_find_struct_const(pInfo->pNext, DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO);
    for (; allocated < pInfo->descriptorSetCount; allocated++) {
       VK_FROM_HANDLE(ivk_descriptor_set_layout, layout, pInfo->pSetLayouts[allocated]);
       if (pool->set_count == pool->max_sets)
@@ -97,6 +99,15 @@ ivk_AllocateDescriptorSets(VkDevice _device, const VkDescriptorSetAllocateInfo *
          goto fail;
       }
       set->size = layout->size;
+      if (layout->binding_count) {
+         const struct ivk_descriptor_binding *last = &layout->bindings[layout->binding_count - 1];
+         if (last->flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) {
+            uint32_t count = variable && variable->descriptorSetCount ?
+                             variable->pDescriptorCounts[allocated] : 0;
+            set->variable_count = count;
+            set->size = align(last->offset + count * last->stride, 16);
+         }
+      }
       set->address = set->size ? util_vma_heap_alloc(&pool->heap, set->size, 16) : pool->address;
       if (!set->address) {
          vk_object_free(&device->vk, NULL, set);
@@ -113,7 +124,9 @@ ivk_AllocateDescriptorSets(VkDevice _device, const VkDescriptorSetAllocateInfo *
             continue;
          unsigned sampler_offset = binding->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ?
                                    sizeof(struct ir_texture) : 0;
-         for (unsigned j = 0; j < binding->count; j++)
+         uint32_t count = binding->flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT ?
+                          set->variable_count : binding->count;
+         for (unsigned j = 0; j < count; j++)
             memcpy((uint8_t *)set->host + binding->offset + j * binding->stride + sampler_offset,
                    (uint8_t *)layout + binding->immutable_offset + j * sizeof(struct ir_sampler),
                    sizeof(struct ir_sampler));

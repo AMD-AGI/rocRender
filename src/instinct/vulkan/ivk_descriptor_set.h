@@ -11,6 +11,7 @@ struct ivk_descriptor_binding {
    VkDescriptorType type;
    uint32_t offset, stride, count, dynamic_index, immutable_offset;
    VkShaderStageFlags stages;
+   VkDescriptorBindingFlags flags;
 };
 struct ivk_descriptor_set_layout {
    struct vk_descriptor_set_layout vk;
@@ -32,7 +33,7 @@ struct ivk_descriptor_set {
    struct ivk_descriptor_set_layout *layout;
    ir_address address;
    void *host;
-   uint32_t size;
+   uint32_t size, variable_count;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(ivk_descriptor_set_layout, vk.base,
                               VkDescriptorSetLayout, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT)
