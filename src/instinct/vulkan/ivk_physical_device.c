@@ -659,6 +659,8 @@ ivk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
        ((pInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
         !(ivk_format_features(pInfo->format) & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) ||
        (pInfo->usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) ||
+       (vk_format_get_plane_count(pInfo->format) > 1 &&
+        (pInfo->type != VK_IMAGE_TYPE_2D || (pInfo->flags & VK_IMAGE_CREATE_DISJOINT_BIT))) ||
        pInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
        (pInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -667,6 +669,10 @@ ivk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
    if (external && external->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    vk_foreach_struct(ext, pProperties->pNext) {
+      if (ext->sType == VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES) {
+         VkSamplerYcbcrConversionImageFormatProperties *properties = (void *)ext;
+         properties->combinedImageSamplerDescriptorCount = vk_format_get_plane_count(pInfo->format);
+      }
       if (ext->sType == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) {
          VkExternalImageFormatProperties *properties = (void *)ext;
          properties->externalMemoryProperties = (VkExternalMemoryProperties){0};

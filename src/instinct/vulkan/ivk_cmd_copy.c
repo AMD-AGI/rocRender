@@ -20,8 +20,10 @@ ivk_copy_buffer_image(struct ivk_cmd_buffer *cmd, const struct ivk_image *image,
 {
    struct vk_image_buffer_layout layout = vk_image_buffer_copy_layout(&image->vk, region);
    const VkImageSubresourceLayers *s = &region->imageSubresource;
-   const struct ivk_image_level *l = &image->levels[s->mipLevel];
-   ir_address image_base = ivk_image_address(image, s->mipLevel, s->baseArrayLayer, &region->imageOffset);
+   unsigned plane = ivk_image_aspect_plane(image, s->aspectMask);
+   const struct ivk_image_level *l = ivk_image_plane_level_const(image, plane, s->mipLevel);
+   ir_address image_base = ivk_image_plane_address(image, plane, s->mipLevel,
+                                                   s->baseArrayLayer, &region->imageOffset);
    unsigned depth = MAX2(region->imageExtent.depth, vk_image_subresource_layer_count(&image->vk, s));
    for (unsigned z = 0; z < depth; z++) {
       for (unsigned y = 0; y < region->imageExtent.height; y++) {
@@ -80,15 +82,17 @@ ivk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
    VK_FROM_HANDLE(ivk_image, dst, pInfo->dstImage);
    for (unsigned i = 0; i < pInfo->regionCount; i++) {
       const VkImageCopy2 *r = &pInfo->pRegions[i];
-      ir_address s = ivk_image_address(src, r->srcSubresource.mipLevel,
-                                       r->srcSubresource.baseArrayLayer, &r->srcOffset);
-      ir_address d = ivk_image_address(dst, r->dstSubresource.mipLevel,
-                                       r->dstSubresource.baseArrayLayer, &r->dstOffset);
-      const struct ivk_image_level *sl = &src->levels[r->srcSubresource.mipLevel];
-      const struct ivk_image_level *dl = &dst->levels[r->dstSubresource.mipLevel];
+      unsigned sp = ivk_image_aspect_plane(src, r->srcSubresource.aspectMask);
+      unsigned dp = ivk_image_aspect_plane(dst, r->dstSubresource.aspectMask);
+      ir_address s = ivk_image_plane_address(src, sp, r->srcSubresource.mipLevel,
+                                             r->srcSubresource.baseArrayLayer, &r->srcOffset);
+      ir_address d = ivk_image_plane_address(dst, dp, r->dstSubresource.mipLevel,
+                                             r->dstSubresource.baseArrayLayer, &r->dstOffset);
+      const struct ivk_image_level *sl = ivk_image_plane_level_const(src, sp, r->srcSubresource.mipLevel);
+      const struct ivk_image_level *dl = ivk_image_plane_level_const(dst, dp, r->dstSubresource.mipLevel);
       unsigned depth = MAX2(r->extent.depth, vk_image_subresource_layer_count(&src->vk, &r->srcSubresource));
-      unsigned src_bytes = vk_format_get_blocksize(src->vk.format);
-      unsigned dst_bytes = vk_format_get_blocksize(dst->vk.format);
+      unsigned src_bytes = vk_format_get_blocksize(vk_format_get_plane_format(src->vk.format, sp));
+      unsigned dst_bytes = vk_format_get_blocksize(vk_format_get_plane_format(dst->vk.format, dp));
       VkImageAspectFlags aspects = r->srcSubresource.aspectMask;
       bool stencil = aspects == VK_IMAGE_ASPECT_STENCIL_BIT;
       bool packed = stencil ? src_bytes > 1 || dst_bytes > 1 :

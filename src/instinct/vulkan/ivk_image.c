@@ -72,6 +72,14 @@ ivk_format_to_ir(VkFormat format)
 VkFormatFeatureFlags2
 ivk_format_features(VkFormat format)
 {
+   if (format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
+       format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM)
+      return VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+             VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT |
+             VK_FORMAT_FEATURE_2_MIDPOINT_CHROMA_SAMPLES_BIT |
+             VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+             VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT |
+             VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT;
    if (ivk_format_to_ir(format) == UINT32_MAX)
       return 0;
    /* Attachment and transfer paths share the same storage codecs. */
@@ -125,15 +133,23 @@ ivk_image_layout(struct ivk_image *image)
           image->vk.tiling, image->vk.usage, image->vk.create_flags)) ||
        (image->vk.samples > 1 && image->vk.mip_levels != 1))
       return false;
+   unsigned planes = vk_format_get_plane_count(image->vk.format);
+   if (planes > 1 && (image->vk.image_type != VK_IMAGE_TYPE_2D ||
+                      (image->vk.create_flags & VK_IMAGE_CREATE_DISJOINT_BIT)))
+      return false;
    uint64_t size = 0;
-   unsigned bytes = vk_format_get_blocksize(image->vk.format);
-   for (unsigned level = 0; level < image->vk.mip_levels; level++) {
-      VkExtent3D extent = vk_image_mip_level_extent(&image->vk, level);
-      struct ivk_image_level *l = &image->levels[level];
-      l->offset = align64(size, 64);
-      l->row_stride = align64((uint64_t)extent.width * bytes * image->vk.samples, 64);
-      l->layer_stride = l->row_stride * extent.height;
-      size = l->offset + l->layer_stride * extent.depth * image->vk.array_layers;
+   for (unsigned plane = 0; plane < planes; plane++) {
+      unsigned bytes = vk_format_get_blocksize(vk_format_get_plane_format(image->vk.format, plane));
+      for (unsigned level = 0; level < image->vk.mip_levels; level++) {
+         VkExtent3D extent = vk_image_mip_level_extent(&image->vk, level);
+         struct ivk_image_level *l = ivk_image_plane_level(image, plane, level);
+         unsigned width = MAX2(vk_format_get_plane_width(image->vk.format, plane, extent.width), 1);
+         unsigned height = MAX2(vk_format_get_plane_height(image->vk.format, plane, extent.height), 1);
+         l->offset = align64(size, 64);
+         l->row_stride = align64((uint64_t)width * bytes * image->vk.samples, 64);
+         l->layer_stride = l->row_stride * height;
+         size = l->offset + l->layer_stride * extent.depth * image->vk.array_layers;
+      }
    }
    image->size = align64(size, 64);
    return true;
@@ -195,9 +211,16 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
    if (!view)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    struct ivk_image *image = container_of(view->vk.image, struct ivk_image, vk);
-   uint32_t format = ivk_format_to_ir(view->vk.view_format);
-   if (format == UINT32_MAX ||
-       vk_format_get_blocksize(view->vk.format) != vk_format_get_blocksize(image->vk.format)) {
+   unsigned image_planes = vk_format_get_plane_count(image->vk.format);
+   unsigned base_plane = image_planes > 1 ?
+      __builtin_ctz((unsigned)view->vk.aspects) - __builtin_ctz(VK_IMAGE_ASPECT_PLANE_0_BIT) : 0;
+   unsigned planes = vk_format_get_plane_count(view->vk.view_format);
+   VkFormat first_format = planes > 1 ? vk_format_get_plane_format(view->vk.view_format, 0) :
+                                       view->vk.view_format;
+   uint32_t format = ivk_format_to_ir(first_format);
+   if (format == UINT32_MAX || base_plane + planes > image_planes ||
+       (image_planes == 1 && vk_format_get_blocksize(view->vk.format) !=
+                             vk_format_get_blocksize(image->vk.format))) {
       vk_image_view_destroy(&device->vk, pAllocator, &view->vk);
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
@@ -226,16 +249,30 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
       for (unsigned c = 0; c < 4; c++)
          if (view->texture.swizzle[c] == 3)
             view->texture.swizzle[c] = 5;
-   for (unsigned i = 0; i < view->vk.level_count; i++) {
-      unsigned level = view->vk.base_mip_level + i;
-      VkExtent3D extent = vk_image_mip_level_extent(&image->vk, level);
-      const struct ivk_image_level *l = &image->levels[level];
-      view->texture.levels[i] = (struct ir_texture_level){
-         .address = image->address + l->offset + view->vk.base_array_layer * l->layer_stride,
-         .width = extent.width, .height = extent.height,
-         .depth = dimension == 3 ? extent.depth : 1,
-         .stride = l->row_stride, .layer_stride = l->layer_stride,
-      };
+   view->plane_count = planes;
+   for (unsigned p = 0; p < planes; p++) {
+      struct ir_texture *texture = p ? &view->chroma[p - 1] : &view->texture;
+      if (p)
+         *texture = view->texture;
+      unsigned plane = base_plane + p;
+      if (image_planes > 1) {
+         VkFormat plane_format = vk_format_get_plane_format(image->vk.format, plane);
+         texture->format = ivk_format_to_ir(plane_format);
+         texture->bytes = vk_format_get_blocksize(plane_format);
+         texture->srgb = false;
+      }
+      for (unsigned i = 0; i < view->vk.level_count; i++) {
+         unsigned level = view->vk.base_mip_level + i;
+         VkExtent3D extent = vk_image_mip_level_extent(&image->vk, level);
+         const struct ivk_image_level *l = ivk_image_plane_level_const(image, plane, level);
+         texture->levels[i] = (struct ir_texture_level){
+            .address = image->address + l->offset + view->vk.base_array_layer * l->layer_stride,
+            .width = MAX2(vk_format_get_plane_width(image->vk.format, plane, extent.width), 1),
+            .height = MAX2(vk_format_get_plane_height(image->vk.format, plane, extent.height), 1),
+            .depth = dimension == 3 ? extent.depth : 1,
+            .stride = l->row_stride, .layer_stride = l->layer_stride,
+         };
+      }
    }
    *pView = ivk_image_view_to_handle(view);
    return VK_SUCCESS;
@@ -331,7 +368,8 @@ ivk_GetImageSubresourceLayout(VkDevice device, VkImage _image,
                               const VkImageSubresource *pSubresource, VkSubresourceLayout *pLayout)
 {
    VK_FROM_HANDLE(ivk_image, image, _image);
-   const struct ivk_image_level *l = &image->levels[pSubresource->mipLevel];
+   unsigned plane = ivk_image_aspect_plane(image, pSubresource->aspectMask);
+   const struct ivk_image_level *l = ivk_image_plane_level_const(image, plane, pSubresource->mipLevel);
    VkExtent3D extent = vk_image_mip_level_extent(&image->vk, pSubresource->mipLevel);
    *pLayout = (VkSubresourceLayout){.offset = l->offset + l->layer_stride * pSubresource->arrayLayer,
                                    .size = l->layer_stride * extent.depth,
@@ -371,10 +409,28 @@ ivk_GetRenderingAreaGranularity(VkDevice device, const VkRenderingAreaInfo *info
    *granularity = (VkExtent2D){1, 1};
 }
 
+unsigned
+ivk_image_aspect_plane(const struct ivk_image *image, VkImageAspectFlags aspect)
+{
+   if (vk_format_get_plane_count(image->vk.format) == 1)
+      return 0;
+   assert(aspect == VK_IMAGE_ASPECT_PLANE_0_BIT || aspect == VK_IMAGE_ASPECT_PLANE_1_BIT ||
+          aspect == VK_IMAGE_ASPECT_PLANE_2_BIT);
+   return __builtin_ctz((unsigned)aspect) - __builtin_ctz(VK_IMAGE_ASPECT_PLANE_0_BIT);
+}
+
+ir_address
+ivk_image_plane_address(const struct ivk_image *image, unsigned plane, unsigned level,
+                         unsigned layer, const VkOffset3D *offset)
+{
+   const struct ivk_image_level *l = ivk_image_plane_level_const(image, plane, level);
+   unsigned bytes = vk_format_get_blocksize(vk_format_get_plane_format(image->vk.format, plane));
+   return image->address + l->offset + l->layer_stride * (layer + offset->z) +
+          l->row_stride * offset->y + (uint64_t)offset->x * image->vk.samples * bytes;
+}
+
 ir_address
 ivk_image_address(const struct ivk_image *image, unsigned level, unsigned layer, const VkOffset3D *offset)
 {
-   const struct ivk_image_level *l = &image->levels[level];
-   return image->address + l->offset + l->layer_stride * (layer + offset->z) +
-          l->row_stride * offset->y + (uint64_t)offset->x * image->vk.samples * vk_format_get_blocksize(image->vk.format);
+   return ivk_image_plane_address(image, 0, level, layer, offset);
 }
