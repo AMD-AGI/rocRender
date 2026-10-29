@@ -368,6 +368,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.KHR_acceleration_structure = true;
       pdev->vk.supported_extensions.KHR_ray_query = true;
       pdev->vk.supported_extensions.KHR_ray_tracing_pipeline = true;
+      pdev->vk.supported_extensions.KHR_pipeline_library = true;
       pdev->vk.supported_extensions.KHR_deferred_host_operations = true;
       pdev->vk.supported_features.accelerationStructure = true;
       pdev->vk.supported_features.descriptorBindingAccelerationStructureUpdateAfterBind = true;

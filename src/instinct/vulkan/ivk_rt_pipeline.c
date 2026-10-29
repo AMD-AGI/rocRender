@@ -1152,20 +1152,23 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
    VkResult result = VK_SUCCESS;
    for (uint32_t n = 0; n < count; n++) {
       const VkRayTracingPipelineCreateInfoKHR *info = infos + n;
-      if (info->pLibraryInfo && info->pLibraryInfo->libraryCount) {
-         result = VK_ERROR_FEATURE_NOT_PRESENT;
-         continue;
-      }
       struct ivk_rt_pipeline *pipeline = vk_pipeline_zalloc(&device->vk, &ivk_rt_ops,
          VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, vk_rt_pipeline_create_flags(info), alloc, sizeof(*pipeline));
       if (!pipeline) { result = VK_ERROR_OUT_OF_HOST_MEMORY; break; }
       pipeline->stage_count = info->stageCount;
       pipeline->group_count = info->groupCount;
       pipeline->recursion_depth = info->maxPipelineRayRecursionDepth;
+      if (info->pLibraryInfo) {
+         for (uint32_t i = 0; i < info->pLibraryInfo->libraryCount; i++) {
+            struct ivk_rt_pipeline *library = container_of(vk_pipeline_from_handle(info->pLibraryInfo->pLibraries[i]), struct ivk_rt_pipeline, vk);
+            pipeline->stage_count += library->stage_count;
+            pipeline->group_count += library->group_count;
+         }
+      }
       pipeline->layout = vk_pipeline_layout_from_handle(info->layout);
       vk_pipeline_layout_ref(pipeline->layout);
-      pipeline->stages = calloc(info->stageCount, sizeof(*pipeline->stages));
-      pipeline->groups = calloc(info->groupCount, sizeof(*pipeline->groups));
+      pipeline->stages = calloc(MAX2(pipeline->stage_count, 1), sizeof(*pipeline->stages));
+      pipeline->groups = calloc(MAX2(pipeline->group_count, 1), sizeof(*pipeline->groups));
       VkResult error = pipeline->stages && pipeline->groups ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
       for (uint32_t i = 0; error == VK_SUCCESS && i < info->stageCount; i++)
          error = ivk_rt_compile_stage(device, pipeline, info->pStages + i, pipeline->stages + i);
@@ -1177,7 +1180,37 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
             .ahit_index = group->anyHitShader, .isec_index = group->intersectionShader,
          };
       }
-      if (error == VK_SUCCESS)
+      uint32_t stage_base = info->stageCount, group_base = info->groupCount;
+      if (info->pLibraryInfo) {
+         for (uint32_t i = 0; error == VK_SUCCESS && i < info->pLibraryInfo->libraryCount; i++) {
+            struct ivk_rt_pipeline *library = container_of(vk_pipeline_from_handle(info->pLibraryInfo->pLibraries[i]), struct ivk_rt_pipeline, vk);
+            for (uint32_t j = 0; error == VK_SUCCESS && j < library->stage_count; j++) {
+               const struct ivk_rt_stage *src = library->stages + j;
+               struct ivk_rt_stage *dst = pipeline->stages + stage_base + j;
+               dst->nir = nir_shader_clone(NULL, src->nir);
+               dst->stack_size = src->stack_size;
+               dst->resume_count = src->resume_count;
+               if (!dst->nir) { error = VK_ERROR_OUT_OF_HOST_MEMORY; break; }
+               dst->resumes = ralloc_array(dst->nir, nir_shader *, src->resume_count);
+               if (src->resume_count && !dst->resumes) { error = VK_ERROR_OUT_OF_HOST_MEMORY; break; }
+               for (uint32_t k = 0; k < src->resume_count; k++) {
+                  dst->resumes[k] = nir_shader_clone(dst->nir, src->resumes[k]);
+                  if (!dst->resumes[k]) { error = VK_ERROR_OUT_OF_HOST_MEMORY; break; }
+               }
+            }
+            for (uint32_t j = 0; j < library->group_count; j++) {
+               struct ivk_ray_tracing_group *dst = pipeline->groups + group_base + j;
+               *dst = library->groups[j];
+               dst->handle.index = group_base + j + 1;
+               if (dst->recursive_index != VK_SHADER_UNUSED_KHR) dst->recursive_index += stage_base;
+               if (dst->ahit_index != VK_SHADER_UNUSED_KHR) dst->ahit_index += stage_base;
+               if (dst->isec_index != VK_SHADER_UNUSED_KHR) dst->isec_index += stage_base;
+            }
+            stage_base += library->stage_count;
+            group_base += library->group_count;
+         }
+      }
+      if (error == VK_SUCCESS && !(pipeline->vk.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR))
          error = ivk_rt_compile(device, pipeline, alloc);
       if (error == VK_SUCCESS)
          pipelines[n] = vk_pipeline_to_handle(&pipeline->vk);
