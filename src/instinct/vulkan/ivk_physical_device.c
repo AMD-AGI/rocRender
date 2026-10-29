@@ -134,7 +134,7 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .minTexelOffset = -8, .maxTexelOffset = 7,
       .discreteQueuePriorities = 1,
       .maxSamplerLodBias = 16,
-      .maxSamplerAnisotropy = 1,
+      .maxSamplerAnisotropy = 16,
       .maxViewports = 1,
       .maxViewportDimensions = {16384, 16384},
       .viewportBoundsRange = {-32768, 32768},
@@ -236,6 +236,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.EXT_host_query_reset = true;
       pdev->vk.supported_features.hostQueryReset = true;
       pdev->vk.supported_features.geometryShader = true;
+      pdev->vk.supported_features.samplerAnisotropy = true;
       pdev->vk.supported_extensions.EXT_index_type_uint8 = true;
       pdev->vk.supported_extensions.KHR_index_type_uint8 = true;
       pdev->vk.supported_features.indexTypeUint8 = true;

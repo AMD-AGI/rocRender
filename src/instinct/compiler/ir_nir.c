@@ -1797,7 +1797,31 @@ ir_nir_emit_bindless_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
          ir_nir_printf(e, "float4 texel = ir_texel_fetch_2d(texture, (%s)+(%s), (%s)+(%s), (%s)+(%s), %s);\n",
                        position[0], offsets[0], position[1], offsets[1], layer,
                        dimension == 3 ? offsets[2] : "0", level);
-      else
+      else if (tex->op == nir_texop_txd && dimension == 2 && !cube) {
+         char gradient[4][160];
+         ir_nir_source(gradient[0], sizeof(gradient[0]), tex->src[dx].src, 0, 'f');
+         ir_nir_source(gradient[1], sizeof(gradient[1]), tex->src[dx].src, 1, 'f');
+         ir_nir_source(gradient[2], sizeof(gradient[2]), tex->src[dy].src, 0, 'f');
+         ir_nir_source(gradient[3], sizeof(gradient[3]), tex->src[dy].src, 1, 'f');
+         if (e->nir->info.stage == MESA_SHADER_FRAGMENT) {
+            ir_nir_printf(e, "unsigned lane = threadIdx.x & 63u; float sample_s = %s, sample_t = %s;\n"
+                             "float sx = __shfl_xor(sample_s, 1, 64), sy = __shfl_xor(sample_s, 16, 64);\n"
+                             "float tx = __shfl_xor(sample_t, 1, 64), ty = __shfl_xor(sample_t, 16, 64);\n"
+                             "float tap_dx_s = (lane & 1) ? sample_s - sx : sx - sample_s;\n"
+                             "float tap_dx_t = (lane & 1) ? sample_t - tx : tx - sample_t;\n"
+                             "float tap_dy_s = (lane & 16) ? sample_s - sy : sy - sample_s;\n"
+                             "float tap_dy_t = (lane & 16) ? sample_t - ty : ty - sample_t;\n",
+                          position[0], position[1]);
+         }
+         else
+            ir_nir_printf(e, "float tap_dx_s = %s, tap_dx_t = %s, tap_dy_s = %s, tap_dy_t = %s;\n",
+                          gradient[0], gradient[1], gradient[2], gradient[3]);
+         ir_nir_printf(e, "float4 texel = ir_sample_2d_grad(texture, sampler, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s%s);\n",
+                       position[0], position[1], layer, gradient[0], gradient[1], gradient[2], gradient[3],
+                       tex->is_shadow ? "true" : "false", tex->is_shadow && tex->is_new_style_shadow ? "true" : "false",
+                       reference, offsets[0], offsets[1],
+                       ", tap_dx_s, tap_dx_t, tap_dy_s, tap_dy_t");
+      } else
          ir_nir_printf(e, "float4 texel = ir_sample_2d(texture, sampler, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);\n",
                        position[0], dimension == 1 ? "0.5f" : position[1], layer, level,
                        tex->is_shadow ? "true" : "false", tex->is_shadow && tex->is_new_style_shadow ? "true" : "false",

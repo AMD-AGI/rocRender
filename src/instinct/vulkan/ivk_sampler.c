@@ -43,6 +43,7 @@ ivk_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pInfo,
       .compare = pInfo->compareEnable, .compare_func = pInfo->compareOp,
       .seamless_cube = true, .lod_bias = pInfo->mipLodBias,
       .min_lod = pInfo->minLod, .max_lod = pInfo->maxLod,
+      .max_anisotropy = pInfo->anisotropyEnable ? pInfo->maxAnisotropy : 1.0f,
    };
    memcpy(sampler->descriptor.border, sampler->vk.border_color_value.float32,
           sizeof(sampler->descriptor.border));

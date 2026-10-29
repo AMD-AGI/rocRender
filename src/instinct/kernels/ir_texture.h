@@ -89,6 +89,8 @@ struct ir_sampler {
    unsigned unnormalized, compare, compare_func, seamless_cube;
    float lod_bias, min_lod, max_lod;
    float border[4];
+   /* Zero/one retains isotropic sampling; optional runtime gradient path. */
+   float max_anisotropy;
 };
 
 #define IR_MAX_IMAGES 16
@@ -132,14 +134,14 @@ static_assert(sizeof(ir_shader_buffer) == 16, "buffer descriptor ABI");
 static_assert(sizeof(void *) == 8 && sizeof(ir_ubo_table) == 192,
               "uniform table descriptor ABI");
 static_assert(sizeof(ir_texture_level) == 32 && sizeof(ir_texture) == 560 &&
-              sizeof(ir_sampler) == 68, "texture descriptor ABI");
+              sizeof(ir_sampler) == 72, "texture descriptor ABI");
 #else
 _Static_assert(sizeof(struct ir_compute_resources) == 288, "compute resource prefix ABI");
 _Static_assert(sizeof(struct ir_shader_buffer) == 16, "buffer descriptor ABI");
 _Static_assert(sizeof(void *) == 8 && sizeof(struct ir_ubo_table) == 192,
                "uniform table descriptor ABI");
 _Static_assert(sizeof(struct ir_texture_level) == 32 &&
-               sizeof(struct ir_texture) == 560 && sizeof(struct ir_sampler) == 68,
+               sizeof(struct ir_texture) == 560 && sizeof(struct ir_sampler) == 72,
                "texture descriptor ABI");
 #endif
 

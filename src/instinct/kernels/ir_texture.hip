@@ -413,7 +413,7 @@ ir_texture_uses_unorm8_filter(const ir_texture &texture,
    bool simple_s = sampler.wrap_s == IR_WRAP_REPEAT || sampler.wrap_s == IR_WRAP_EDGE;
    bool simple_t = sampler.wrap_t == IR_WRAP_REPEAT || sampler.wrap_t == IR_WRAP_EDGE;
    bool simple_r = sampler.wrap_r == IR_WRAP_REPEAT || sampler.wrap_r == IR_WRAP_EDGE;
-   return simple_s && (texture.dimension == 1 || simple_t) &&
+   return sampler.max_anisotropy <= 1.0f && simple_s && (texture.dimension == 1 || simple_t) &&
       (texture.dimension != 3 || simple_r) &&
       !(texture.cube && sampler.seamless_cube) && !shadow && !texture.srgb &&
       (texture.format == IR_TEXTURE_RGBA8 || texture.format == IR_TEXTURE_BGRA8 ||
@@ -613,6 +613,73 @@ ir_sample_2d(const ir_shader_resources *resources, unsigned texture_index,
    return ir_sample_2d(resources->textures[texture_index], resources->samplers[sampler_index],
                        s, t, layer_coord, lod, shadow, shadow_scalar, reference,
                        offset_s, offset_t, offset_r, shader_bias);
+}
+
+/* Match llvmpipe's lp_apply_ellipse_transform/lp_build_rho_aniso and
+ * lp_build_sample_aniso: ellipse-adjusted LOD/rate, equal-weight line taps.
+ * Not EWA texel integration. Invalid ellipses retain original squared lengths. */
+static __device__ float4
+ir_sample_2d_grad(const ir_texture &texture, const ir_sampler &sampler,
+                  float s, float t, float layer, float dsdx, float dtdx,
+                  float dsdy, float dtdy, bool shadow, bool shadow_scalar,
+                  float reference, int offset_s = 0, int offset_t = 0,
+                  float tap_dsdx = 0, float tap_dtdx = 0,
+                  float tap_dsdy = 0, float tap_dtdy = 0)
+{
+#pragma clang fp contract(off)
+   if (sampler.max_anisotropy <= 1.0f || texture.dimension != 2 ||
+       IR_TEXTURE_IS_INTEGER(texture.format))
+      return ir_sample_2d(texture, sampler, s, t, layer,
+                           ir_texture_lod(texture, sampler, dsdx, dtdx, dsdy, dtdy),
+                           shadow, shadow_scalar, reference, offset_s, offset_t);
+   float u = dsdx * texture.levels[0].width;
+   float v = dtdx * texture.levels[0].height;
+   float a = dsdy * texture.levels[0].width;
+   float b = dtdy * texture.levels[0].height;
+   float u2 = u * u, v2 = v * v, a2 = a * a, b2 = b * b;
+   float rho_x2 = u2 + v2, rho_y2 = a2 + b2;
+   float determinant = u * b - a * v;
+   float F = determinant * determinant;
+   float dot = u * a + v * b;
+   if (rho_x2 >= 1e-12f && rho_y2 >= 1e-12f && F >= 1e-12f && fabsf(dot) >= 1e-6f) {
+      float A = v2 + b2, C = u2 + a2;
+      float B = -2.0f * (u * v + a * b);
+      float p = A - C, q = A + C;
+      float root = sqrtf(p * p + B * B);
+      float Fp = F * (root + p), Fm = F * (root - p);
+      float tp = root * (q + root), tm = root * (q - root);
+      float x_u2 = Fp / tp, y_u2 = Fm / tm;
+      float x_v2 = Fm / tp, y_v2 = Fp / tm;
+      if (isfinite(x_u2) && isfinite(y_u2) && isfinite(x_v2) && isfinite(y_v2)) {
+         rho_x2 = x_u2 + x_v2;
+         rho_y2 = y_u2 + y_v2;
+      }
+   }
+   float maximum = fmaxf(rho_x2, rho_y2), minimum = fminf(rho_x2, rho_y2);
+   float eta2 = fminf(fmaxf(maximum / minimum, 1.0f), sampler.max_anisotropy * sampler.max_anisotropy);
+   unsigned count = (unsigned)ceilf(sqrtf(eta2));
+   float lod = 0.5f * ir_texture_fast_log2(maximum / eta2);
+   bool along_x = rho_x2 > rho_y2;
+   float du = along_x ? tap_dsdx : tap_dsdy, dv = along_x ? tap_dtdx : tap_dtdy;
+   float reciprocal = 1.0f / (float)count;
+   float reciprocal_plus_one = 1.0f / ((float)count + 1.0f);
+   float base = -0.5f * (float)count + 0.5f;
+   ir_sampler linear = sampler;
+   linear.min_linear = linear.mag_linear = true;
+   float4 sum = {};
+   for (unsigned k = 0; k < count; k++) {
+      float offset = ((float)k + base) * reciprocal_plus_one;
+      float us = s + offset * du, vs = t + offset * dv;
+      if (texture.cube) {
+         us = fminf(fmaxf(us, 0.0f), 1.0f);
+         vs = fminf(fmaxf(vs, 0.0f), 1.0f);
+      }
+      float4 value = ir_sample_2d(texture, linear, us, vs, layer, lod,
+                                  shadow, shadow_scalar, reference, offset_s, offset_t);
+      sum.x += value.x; sum.y += value.y; sum.z += value.z; sum.w += value.w;
+   }
+   return make_float4(sum.x * reciprocal, sum.y * reciprocal,
+                      sum.z * reciprocal, sum.w * reciprocal);
 }
 
 /* Differentiate the quotient on this fragment's face, never face IDs or
