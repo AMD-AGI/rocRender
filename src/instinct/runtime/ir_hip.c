@@ -1072,15 +1072,17 @@ extern char **environ;
 #error "Meson must define the installed compiler helper path"
 #endif
 static bool
-ir_compile_io(int fd, void *data, size_t size, bool writing, int64_t deadline)
+ir_compile_io(int fd, void *data, size_t size, bool writing, int64_t deadline, const atomic_bool *cancel)
 {
    char *p = data;
    while (size) {
+      if (cancel && atomic_load(cancel)) return false;
       int64_t left = deadline - os_time_get_nano() / 1000000;
       if (left <= 0) return false;
       struct pollfd pollfd = {.fd = fd, .events = writing ? POLLOUT : POLLIN};
-      int ready = poll(&pollfd, 1, (int)left);
+      int ready = poll(&pollfd, 1, cancel ? MIN2(left, 10) : (int)left);
       if (ready < 0 && errno == EINTR) continue;
+      if (!ready && cancel) continue;
       if (ready <= 0) return false;
       ssize_t n = writing ? send(fd, p, size, MSG_NOSIGNAL | MSG_DONTWAIT) : recv(fd, p, size, MSG_DONTWAIT);
       if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
@@ -1090,7 +1092,7 @@ ir_compile_io(int fd, void *data, size_t size, bool writing, int64_t deadline)
    return true;
 }
 static bool
-ir_compile_child(struct ir_hip *hip, const char *source, char **code, size_t *bytes, char **log)
+ir_compile_child(struct ir_hip *hip, const char *source, char **code, size_t *bytes, char **log, bool low_priority, const atomic_bool *cancel)
 {
    int input[2] = {-1,-1}, output[2] = {-1,-1};
    posix_spawn_file_actions_t actions;
@@ -1118,7 +1120,7 @@ ir_compile_child(struct ir_hip *hip, const char *source, char **code, size_t *by
    }
    char parent[32];
    snprintf(parent, sizeof(parent), "%ld", (long)getpid());
-   char *argv[] = {hip->compiler_path, hip->rtc_path, hip->device_lib_option, hip->comgr_path, parent, NULL};
+   char *argv[] = {hip->compiler_path, hip->rtc_path, hip->device_lib_option, hip->comgr_path, parent, low_priority ? "idle" : "normal", NULL};
    /* A compiler child must not inherit application interposers or render DSOs. */
    unsigned env_count = 0;
    while (environ[env_count]) env_count++;
@@ -1136,14 +1138,14 @@ ir_compile_child(struct ir_hip *hip, const char *source, char **code, size_t *by
    if (spawned) { pid = -1; goto out; }
    close(input[1]); input[1] = -1; close(output[1]); output[1] = -1;
 
-   if (!ir_compile_io(input[0], &size, sizeof(size), true, deadline) ||
-       !ir_compile_io(input[0], (void *)source, size, true, deadline)) goto wait;
+   if (!ir_compile_io(input[0], &size, sizeof(size), true, deadline, cancel) ||
+       !ir_compile_io(input[0], (void *)source, size, true, deadline, cancel)) goto wait;
    shutdown(input[0], SHUT_WR);
    struct ir_compile_response response;
-   if (!ir_compile_io(output[0], &response, sizeof(response), false, deadline) ||
+   if (!ir_compile_io(output[0], &response, sizeof(response), false, deadline, cancel) ||
        response.code_size > 256u * 1024u * 1024u || response.log_size > 16u * 1024u * 1024u) goto wait;
-   if (response.code_size) { *code = malloc(response.code_size); if (!*code || !ir_compile_io(output[0], *code, response.code_size, false, deadline)) goto wait; }
-   if (response.log_size) { *log = calloc(response.log_size + 1, 1); if (!*log || !ir_compile_io(output[0], *log, response.log_size, false, deadline)) goto wait; }
+   if (response.code_size) { *code = malloc(response.code_size); if (!*code || !ir_compile_io(output[0], *code, response.code_size, false, deadline, cancel)) goto wait; }
+   if (response.log_size) { *log = calloc(response.log_size + 1, 1); if (!*log || !ir_compile_io(output[0], *log, response.log_size, false, deadline, cancel)) goto wait; }
    *bytes = response.code_size; ok = !response.status && *bytes;
 wait:
    close(input[0]); input[0] = -1; close(output[0]); output[0] = -1;
@@ -1151,7 +1153,7 @@ wait:
       pid_t done = waitpid(pid, &status, WNOHANG);
       if (done == pid) break;
       if (done < 0 && errno != EINTR) { ok = false; break; }
-      if (!ok || os_time_get_nano() / 1000000 >= deadline) {
+      if (!ok || (cancel && atomic_load(cancel)) || os_time_get_nano() / 1000000 >= deadline) {
          ok = false;
          kill(pid, SIGKILL);
          while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
@@ -1167,7 +1169,7 @@ out:
 }
 
 static struct ir_hip_module *
-ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error)
+ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error, bool low_priority, const atomic_bool *cancel)
 {
    const char *options[] = {"--gpu-architecture=gfx950", "-O3", "-nogpuinc",
                             hip ? hip->device_lib_option : NULL};
@@ -1179,7 +1181,7 @@ ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error)
 
    if (error)
       *error = NULL;
-   if (!source || !ir_hip_select_device(hip))
+   if (!source || (cancel && atomic_load(cancel)) || !ir_hip_select_device(hip))
       return NULL;
 
    module = calloc(1, sizeof(*module));
@@ -1207,9 +1209,9 @@ ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error)
 
    /* Children are isolated processes; only runtime loading is serialized. */
    simple_mtx_unlock(&ir_rtc_mutex);
-   bool compiled = ir_compile_child(hip, source, &code, &bytes, &log);
+   bool compiled = ir_compile_child(hip, source, &code, &bytes, &log, low_priority, cancel);
    simple_mtx_lock(&ir_rtc_mutex);
-   if (!compiled ||
+   if (!compiled || (cancel && atomic_load(cancel)) ||
        !ir_hip_ok(hip, hip->module_load(&module->module, code), "hipModuleLoadData"))
       goto fail;
    if (hip->cache) disk_cache_put(hip->cache, key, code, bytes, NULL);
@@ -1226,8 +1228,8 @@ fail:
    free(module);
    if (!log)
       log = strdup("HIP module compilation or loading failed");
-   fprintf(stderr, "instinct: %s\n",
-           log ? log : "out of memory compiling module");
+   if (!cancel || !atomic_load(cancel))
+      fprintf(stderr, "instinct: %s\n", log ? log : "out of memory compiling module");
    if (error)
       *error = log;
    else
@@ -1238,12 +1240,18 @@ fail:
 /* Keep helper launches and cache loading serialized, independently of the
  * render submission lock; asynchronous shader queues remain enabled. */
 struct ir_hip_module *
-ir_hip_compile(struct ir_hip *hip, const char *source, char **error)
+ir_hip_compile_priority(struct ir_hip *hip, const char *source, char **error, bool low_priority, const atomic_bool *cancel)
 {
    simple_mtx_lock(&ir_rtc_mutex);
-   struct ir_hip_module *module = ir_hip_compile_serialized(hip, source, error);
+   struct ir_hip_module *module = ir_hip_compile_serialized(hip, source, error, low_priority, cancel);
    simple_mtx_unlock(&ir_rtc_mutex);
    return module;
+}
+
+struct ir_hip_module *
+ir_hip_compile(struct ir_hip *hip, const char *source, char **error)
+{
+   return ir_hip_compile_priority(hip, source, error, false, NULL);
 }
 
 void

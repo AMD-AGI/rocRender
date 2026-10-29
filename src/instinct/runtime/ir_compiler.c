@@ -12,6 +12,8 @@
 #include <signal.h>
 #include <sys/prctl.h>
 #include <time.h>
+#include <sched.h>
+#include <sys/resource.h>
 
 #define SOURCE_LIMIT (64u * 1024u * 1024u)
 #define CODE_LIMIT (256u * 1024u * 1024u)
@@ -31,9 +33,14 @@ static int io(int fd, void *data, size_t size, int writing)
 int main(int argc, char **argv)
 {
    /* Close the spawn-to-exec race with the parent's PID passed explicitly. */
-   if (argc != 5 || prctl(PR_SET_PDEATHSIG, SIGKILL) ||
+   if (argc != 6 || prctl(PR_SET_PDEATHSIG, SIGKILL) ||
        getppid() != (pid_t)strtol(argv[4], NULL, 10))
       _exit(1);
+   if (!strcmp(argv[5], "idle")) {
+      setpriority(PRIO_PROCESS, 0, 19);
+      struct sched_param param = {0};
+      sched_setscheduler(0, SCHED_IDLE, &param);
+   }
    struct response reply = {1, 0, 0};
    uint64_t size;
    char *source = NULL, *code = NULL, *log = NULL;

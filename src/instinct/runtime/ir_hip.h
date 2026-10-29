@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include "util/simple_mtx.h"
 
 struct ir_hip;
@@ -128,6 +129,8 @@ void ir_hip_module_reference(struct ir_hip_module *module);
 /* The caller frees *error on compile failure. It may be NULL on OOM. */
 struct ir_hip_module *
 ir_hip_compile(struct ir_hip *hip, const char *source, char **error);
+struct ir_hip_module *
+ir_hip_compile_priority(struct ir_hip *hip, const char *source, char **error, bool low_priority, const atomic_bool *cancel);
 
 /* Prewarm only when the frontend records transfer commands. The caller holds
  * submission_mutex; unchanged GL never compiles this module.

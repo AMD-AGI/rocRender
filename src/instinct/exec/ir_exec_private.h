@@ -25,6 +25,7 @@ struct ir_module_job {
    struct util_queue_fence fence;
    atomic_bool done;
    struct ir_hip *hip;
+   struct ir_exec_device *screen;
    char *source, *error;
    size_t bytes;
    struct ir_hip_module *module;
@@ -35,7 +36,7 @@ struct ir_module_job {
 struct ir_exec_device {
    struct ir_hip *hip;
    simple_mtx_t *submit_mutex;
-   struct util_queue shader_queue, compile_queue;
+   struct util_queue shader_queue, compile_queue, generic_queue;
    atomic_uint shader_jobs;
    /* Lock order: compile_mutex before ready_mutex; ready readers never compile. */
    mtx_t compile_mutex, ready_mutex;
@@ -43,6 +44,11 @@ struct ir_exec_device {
    uint64_t compile_age;
    size_t compile_bytes;
    struct ir_hip_module *generic_module;
+   atomic_bool generic_done, generic_started, generic_used, generic_cancel;
+   bool generic_debug, generic_low_priority, generic_draw_trigger;
+   mtx_t completion_mutex;
+   struct u_cnd_monotonic completion;
+   uint64_t completion_serial, generic_frames, exact_frames, generic_draws, generic_full_draws;
    char *blend_source;
    bool enable_bc;
 };

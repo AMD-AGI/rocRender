@@ -683,12 +683,62 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
 }
 
 static void
+ir_compile_completed(struct ir_exec_device *screen)
+{
+   mtx_lock(&screen->completion_mutex);
+   screen->completion_serial++;
+   u_cnd_monotonic_broadcast(&screen->completion);
+   mtx_unlock(&screen->completion_mutex);
+}
+
+static struct ir_hip_module *
+ir_generic_ready(struct ir_exec_device *screen)
+{
+   return atomic_load_explicit(&screen->generic_done, memory_order_acquire) ? screen->generic_module : NULL;
+}
+
+static void
+ir_generic_execute(void *data, void *gdata, int index)
+{
+   struct ir_exec_device *screen = data;
+   char *error = NULL, *generic = ir_nir_generic_source(&error);
+   if (generic) {
+      struct util_dynarray empty = UTIL_DYNARRAY_INIT;
+      size_t bytes;
+      char *source = ir_module_source(screen, &empty, &bytes, generic, true, true);
+      screen->generic_module = ir_hip_compile_priority(screen->hip, source, &error, screen->generic_low_priority, &screen->generic_cancel);
+      free(source);
+      free(generic);
+   }
+   if (!screen->generic_module && !atomic_load(&screen->generic_cancel))
+      fprintf(stderr, "instinct generic executor unavailable: %s\n", error ? error : "out of memory");
+   free(error);
+   atomic_store_explicit(&screen->generic_done, true, memory_order_release);
+   ir_compile_completed(screen);
+}
+
+/* Graphics prewarm is only requested by GL. Vulkan exact draws and compute-only
+ * processes do not start this optional interpreter. The first draw is a backup
+ * trigger if no shader bind prewarm was requested. */
+static void
+ir_generic_start(struct ir_exec_device *screen)
+{
+   mtx_lock(&screen->completion_mutex);
+   if (!atomic_load(&screen->generic_started) && util_queue_is_initialized(&screen->generic_queue)) {
+      atomic_store(&screen->generic_started, true);
+      util_queue_add_job(&screen->generic_queue, screen, NULL, ir_generic_execute, NULL, 0);
+   }
+   mtx_unlock(&screen->completion_mutex);
+}
+
+static void
 ir_module_job_execute(void *data, void *gdata, int index)
 {
    struct ir_module_job *job = data;
    /* ir_hip_compile selects the HIP device on this worker thread. */
    job->module = ir_hip_compile(job->hip, job->source, &job->error);
    atomic_store_explicit(&job->done, true, memory_order_release);
+   ir_compile_completed(job->screen);
 }
 
 static void
@@ -801,6 +851,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
             job->source = source;
             job->bytes = bytes;
             job->hip = screen->hip;
+            job->screen = screen;
             ir_hip_reference(job->hip);
             memcpy(job->key, key, BLAKE3_OUT_LEN);
             mtx_lock(&screen->ready_mutex);
@@ -932,6 +983,8 @@ ir_exec_prewarm(struct ir_exec_device *screen, struct ir_shader *const shaders[3
    if (!shaders[0] ||
        (shaders[0]->nir->info.stage != MESA_SHADER_COMPUTE && !shaders[1]))
       return;
+   if (shaders[0]->nir->info.stage != MESA_SHADER_COMPUTE && !screen->generic_draw_trigger)
+      ir_generic_start(screen);
    unsigned pending = atomic_load(&screen->shader_jobs);
    while (pending < IR_COMPILE_JOBS && util_queue_is_initialized(&screen->shader_queue)) {
       if (atomic_compare_exchange_weak(&screen->shader_jobs, &pending, pending + 1)) {
@@ -956,6 +1009,8 @@ ir_exec_prewarm(struct ir_exec_device *screen, struct ir_shader *const shaders[3
 static void
 ir_compile_destroy(struct ir_exec_device *screen)
 {
+   if (!atomic_load(&screen->generic_used))
+      atomic_store(&screen->generic_cancel, true);
    if (util_queue_is_initialized(&screen->shader_queue)) {
       util_queue_finish(&screen->shader_queue);
       util_queue_destroy(&screen->shader_queue);
@@ -967,7 +1022,13 @@ ir_compile_destroy(struct ir_exec_device *screen)
    for (unsigned i = 0; i < IR_MODULE_CACHE_ENTRIES; i++)
       if (screen->modules[i])
          ir_module_job_destroy(screen->modules[i]);
+   if (util_queue_is_initialized(&screen->generic_queue)) {
+      util_queue_finish(&screen->generic_queue);
+      util_queue_destroy(&screen->generic_queue);
+   }
    ir_hip_module_destroy_complete(screen->generic_module);
+   u_cnd_monotonic_destroy(&screen->completion);
+   mtx_destroy(&screen->completion_mutex);
    mtx_destroy(&screen->ready_mutex);
    mtx_destroy(&screen->compile_mutex);
 }
@@ -1031,39 +1092,66 @@ ir_frame_module(struct ir_exec_context *ctx, struct ir_frame *frame,
    ir_frame_variants(frame, variants, key);
    if (!variants->size)
       return;
-   if (frame->module && frame->module != ctx->screen->generic_module &&
+   struct ir_exec_device *screen = ctx->screen;
+   struct ir_hip_module *generic = ir_generic_ready(screen);
+   if (frame->module && frame->module != generic &&
        !memcmp(key, frame->module_key, sizeof(key)))
       return;
 
-   struct ir_exec_device *screen = ctx->screen;
-   bool admitted = screen->generic_module != NULL;
-   util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, command)
-      if (command->type == IR_CMD_DRAW && command->d.exact)
-         admitted = false;
-   util_dynarray_foreach(variants, struct ir_shader *, v)
-      admitted &= (*v)->generic != NULL;
-   if (admitted) {
-      util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, cmd) {
-         if (!(cmd->type == IR_CMD_DISPATCH))
-            continue;
-         const struct ir_cmd_dispatch *cs = &cmd->cs;
-         unsigned threads = cs->block[0] * cs->block[1] * cs->block[2];
-         if (!ir_hip_kernel_admitted(screen->generic_module, "kernel_ir_generic_cs",
-                                     threads, cs->shader->resources.shared_size)) {
-            /* Keep the workgroup dimensions intact and demand the existing
-             * shader-specific HIP/NIR module when the evaluator cannot fit.
-             */
-            admitted = false;
-            break;
-         }
+   bool admitted = true, graphics = false;
+   util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, command) {
+      if (command->type == IR_CMD_DRAW) {
+         graphics = true;
+         admitted &= !command->d.exact;
       }
    }
-   struct ir_hip_module *module = ir_module_get(screen, variants, key, !admitted, ir_frame_dynamic_samples(frame), ir_frame_advanced_blend(frame), true);
-   if (!module && admitted) {
-      module = screen->generic_module;
-      ir_hip_module_reference(module);
-      if (debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false))
-         fprintf(stderr, "instinct compile: generic cold-demand execution\n");
+   util_dynarray_foreach(variants, struct ir_shader *, v)
+      admitted &= (*v)->generic != NULL;
+   if (graphics && admitted)
+      ir_generic_start(screen);
+   /* Compute-only apps never start generic; an already-ready interpreter still
+    * uses the existing kernel resource admission in mixed GL submissions. */
+   admitted &= graphics || generic != NULL;
+   struct ir_hip_module *module = NULL;
+   for (;;) {
+      mtx_lock(&screen->completion_mutex);
+      uint64_t serial = screen->completion_serial;
+      mtx_unlock(&screen->completion_mutex);
+      generic = ir_generic_ready(screen);
+      bool usable = generic != NULL;
+      if (admitted && usable) {
+         util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, cmd) {
+            if (cmd->type != IR_CMD_DISPATCH) continue;
+            const struct ir_cmd_dispatch *cs = &cmd->cs;
+            unsigned threads = cs->block[0] * cs->block[1] * cs->block[2];
+            usable &= ir_hip_kernel_admitted(generic, "kernel_ir_generic_cs",
+                                              threads, cs->shader->resources.shared_size);
+         }
+      }
+      if (generic && !usable) admitted = false;
+      bool pending_generic = admitted && atomic_load(&screen->generic_started) &&
+         !atomic_load_explicit(&screen->generic_done, memory_order_acquire);
+      module = ir_module_get(screen, variants, key, !admitted || (!usable && !pending_generic),
+                             ir_frame_dynamic_samples(frame), ir_frame_advanced_blend(frame), true);
+      if (module) break;
+      if (admitted && usable) {
+         module = generic;
+         atomic_store(&screen->generic_used, true);
+         ir_hip_module_reference(module);
+         if (debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false))
+            fprintf(stderr, "instinct compile: generic cold-demand execution\n");
+         break;
+      }
+      if (!pending_generic) {
+         admitted = false;
+         continue;
+      }
+      /* Both compilers signal the same condition. Do not wait serially for the
+       * generic job, nor spin while an exact shader module is becoming ready. */
+      mtx_lock(&screen->completion_mutex);
+      while (serial == screen->completion_serial)
+         u_cnd_monotonic_wait(&screen->completion, &screen->completion_mutex);
+      mtx_unlock(&screen->completion_mutex);
    }
    ir_frame_graph_discard(frame);
    ir_hip_module_destroy_complete(frame->module);
@@ -2037,6 +2125,27 @@ ir_submit_query(struct ir_hip *hip, const struct ir_query_command *query)
    }
 }
 
+static void
+ir_generic_count(struct ir_exec_device *screen, const struct ir_frame *frame)
+{
+   bool generic_used = frame->module && frame->module == ir_generic_ready(screen);
+   if (generic_used) screen->generic_frames++;
+   else screen->exact_frames++;
+   if (generic_used)
+      util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, cmd)
+         if (cmd->type == IR_CMD_DRAW) {
+            screen->generic_draws++;
+            bool full = cmd->d.program->gs || cmd->d.program->tes || cmd->d.program->tcs;
+            for (unsigned rt = 0; rt < IR_MAX_RENDER_TARGETS; rt++)
+               full |= cmd->d.state.cbufs[rt].advanced_blend != 0;
+            screen->generic_full_draws += full;
+         }
+   fprintf(stderr, "instinct generic selection: generic=%u generic_frames=%" PRIu64
+           " exact_frames=%" PRIu64 " generic_draws=%" PRIu64 " full_draws=%" PRIu64 "\n",
+           generic_used, screen->generic_frames, screen->exact_frames,
+           screen->generic_draws, screen->generic_full_draws);
+}
+
 /* The screen submission mutex also protects its context recorder list. */
 static void
 ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
@@ -2079,6 +2188,8 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
       } else {
          ir_frame_module(ctx, frame, &variants);
       }
+      if (ctx->screen->generic_debug)
+         ir_generic_count(ctx->screen, frame);
       if (ir_hip_device_reset(ctx->screen->hip)) goto device_lost;
       ir_prepare_epochs(frame, &epochs, &variants);
       if (plane && (util_dynarray_num_elements(&epochs, struct ir_epoch) != 1 ||
@@ -2222,7 +2333,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
             if (epoch->compute) {
                struct ir_cmd_dispatch *cs = &epoch->compute->cs;
                char entry[sizeof(cs->shader->name) + 8];
-               snprintf(entry, sizeof(entry), "kernel_%s", frame->module == ctx->screen->generic_module ? "ir_generic_cs" : cs->shader->name);
+               snprintf(entry, sizeof(entry), "kernel_%s", frame->module == ir_generic_ready(ctx->screen) ? "ir_generic_cs" : cs->shader->name);
                void *args[] = {&frame->device, &cs->ubos, &cs->resources};
                if (!ir_profile_launch(frame, frame->module, entry,
                                       cs->grid[0], cs->grid[1], cs->grid[2],
@@ -2750,6 +2861,8 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
       IR_BATCH_FAIL("batch completion event");
    if (ir_hip_device_reset(hip)) goto device_lost;
    for (unsigned i = 0; i < count; i++) {
+      if (screen->generic_debug)
+         ir_generic_count(screen, frames[i]);
       ir_fence_reference(&frames[i]->fence, f);
       contexts[i]->current_frame = (contexts[i]->current_frame + 1) % ARRAY_SIZE(contexts[i]->frames);
       if (frames[i]->stream.profile.enabled)
@@ -2789,29 +2902,35 @@ ir_exec_device_init(struct ir_exec_device *screen, struct ir_hip *hip)
                    UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY, NULL);
    util_queue_init(&screen->compile_queue, "ir_compile", IR_COMPILE_JOBS, 1,
                    UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY, NULL);
-   /* The fixed generic executor is compiled at screen startup, not on first
-    * shader demand. Disk-cache hits still use normal compiler identity keys. */
-   char *generic_error = NULL;
-   screen->blend_source = ir_nir_blend_source(&generic_error);
+   mtx_init(&screen->completion_mutex, mtx_plain);
+   u_cnd_monotonic_init(&screen->completion);
+   atomic_init(&screen->generic_done, false);
+   atomic_init(&screen->generic_started, false);
+   atomic_init(&screen->generic_used, false);
+   atomic_init(&screen->generic_cancel, false);
+   screen->generic_low_priority = debug_get_bool_option("INSTINCT_GENERIC_LOW_PRIORITY", true);
+   screen->generic_draw_trigger = debug_get_bool_option("INSTINCT_GENERIC_DRAW_TRIGGER", false);
+   screen->generic_debug = debug_get_bool_option("INSTINCT_GENERIC_DEBUG", false);
+   util_queue_init(&screen->generic_queue, "ir_generic", 1, 1,
+                   screen->generic_low_priority ? UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY : 0, NULL);
+   char *error = NULL;
+   screen->blend_source = ir_nir_blend_source(&error);
    if (!screen->blend_source)
-      ir_reject(generic_error ? generic_error : "advanced blend source allocation");
-   char *generic = ir_nir_generic_source(&generic_error);
-   if (generic) {
-      struct util_dynarray empty = UTIL_DYNARRAY_INIT;
-      size_t bytes;
-      char *source = ir_module_source(screen, &empty, &bytes, generic, true, true);
-      screen->generic_module = ir_hip_compile(screen->hip, source, &generic_error);
-      free(source);
-      free(generic);
-   }
-   if (!screen->generic_module)
-      fprintf(stderr, "instinct generic executor unavailable: %s\n", generic_error ? generic_error : "out of memory");
-   free(generic_error);
+      ir_reject(error ? error : "advanced blend source allocation");
+   free(error);
+   /* Diagnostic trigger comparison only; production waits for GL graphics. */
+   if (debug_get_bool_option("INSTINCT_GENERIC_DEVICE_TRIGGER", false))
+      ir_generic_start(screen);
 }
 void
 ir_exec_device_finish(struct ir_exec_device *screen)
 {
    ir_compile_destroy(screen);
+   if (screen->generic_debug)
+      fprintf(stderr, "instinct generic usage: started=%u generic_frames=%" PRIu64
+              " exact_frames=%" PRIu64 " generic_draws=%" PRIu64 " full_draws=%" PRIu64 "\n",
+              atomic_load(&screen->generic_started), screen->generic_frames, screen->exact_frames,
+              screen->generic_draws, screen->generic_full_draws);
    free(screen->blend_source);
 }
 void
