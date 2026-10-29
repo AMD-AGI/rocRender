@@ -15,7 +15,7 @@ struct ivk_cmd_buffer {
       struct ivk_descriptor_set *sets[IVK_MAX_SETS];
       struct ivk_descriptor_set push[IVK_MAX_SETS];
       struct ir_descriptor_root root;
-   } descriptors[2];
+   } descriptors[3]; /* graphics, compute, ray tracing bind points */
    struct ir_descriptor_root compute_snapshot;
    ir_offset compute_root, compute_ubos, compute_resources;
    struct ir_compute_resources resource_snapshot;

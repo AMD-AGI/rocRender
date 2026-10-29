@@ -48,7 +48,7 @@ static void
 ivk_cmd_buffer_free_push(struct ivk_cmd_buffer *cmd)
 {
    struct vk_device *device = cmd->vk.base.device;
-   for (unsigned state = 0; state < 2; state++) {
+   for (unsigned state = 0; state < ARRAY_SIZE(cmd->descriptors); state++) {
       for (unsigned i = 0; i < IVK_MAX_SETS; i++) {
          struct ivk_descriptor_set *push = &cmd->descriptors[state].push[i];
          if (push->layout) {

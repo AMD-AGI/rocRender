@@ -13,8 +13,8 @@ ivk_CmdBindDescriptorSets2(VkCommandBuffer commandBuffer, const VkBindDescriptor
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(vk_pipeline_layout, layout, pInfo->layout);
-   for (unsigned state = 0; state < 2; state++) {
-      VkShaderStageFlags mask = state ? (VK_SHADER_STAGE_COMPUTE_BIT | IVK_RT_STAGES) : VK_SHADER_STAGE_ALL_GRAPHICS;
+   for (unsigned state = 0; state < ARRAY_SIZE(cmd->descriptors); state++) {
+      VkShaderStageFlags mask = state == 2 ? IVK_RT_STAGES : state == 1 ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_ALL_GRAPHICS;
       if (!(pInfo->stageFlags & mask))
          continue;
       unsigned dynamic = 0;
@@ -51,8 +51,10 @@ ivk_CmdPushConstants2(VkCommandBuffer commandBuffer, const VkPushConstantsInfo *
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    if (pInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
       memcpy(cmd->descriptors[0].root.push + pInfo->offset, pInfo->pValues, pInfo->size);
-   if (pInfo->stageFlags & (VK_SHADER_STAGE_COMPUTE_BIT | IVK_RT_STAGES))
+   if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
       memcpy(cmd->descriptors[1].root.push + pInfo->offset, pInfo->pValues, pInfo->size);
+   if (pInfo->stageFlags & IVK_RT_STAGES)
+      memcpy(cmd->descriptors[2].root.push + pInfo->offset, pInfo->pValues, pInfo->size);
 }
 
 static struct ivk_descriptor_set *
@@ -96,8 +98,8 @@ ivk_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer, const VkPushDescript
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(vk_pipeline_layout, layout, pInfo->layout);
-   for (unsigned state = 0; state < 2; state++) {
-      if (!(pInfo->stageFlags & (state ? (VK_SHADER_STAGE_COMPUTE_BIT | IVK_RT_STAGES) : VK_SHADER_STAGE_ALL_GRAPHICS)))
+   for (unsigned state = 0; state < ARRAY_SIZE(cmd->descriptors); state++) {
+      if (!(pInfo->stageFlags & (state == 2 ? IVK_RT_STAGES : state == 1 ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_ALL_GRAPHICS)))
          continue;
       struct ivk_descriptor_set *push = ivk_push_set(cmd, state, layout, pInfo->set);
       if (!push)
@@ -119,8 +121,8 @@ ivk_CmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(vk_pipeline_layout, layout, pInfo->layout);
    VK_FROM_HANDLE(vk_descriptor_update_template, template, pInfo->descriptorUpdateTemplate);
    VkShaderStageFlags stages = vk_shader_stages_from_bind_point(template->bind_point);
-   for (unsigned state = 0; state < 2; state++) {
-      if (!(stages & (state ? (VK_SHADER_STAGE_COMPUTE_BIT | IVK_RT_STAGES) : VK_SHADER_STAGE_ALL_GRAPHICS)))
+   for (unsigned state = 0; state < ARRAY_SIZE(cmd->descriptors); state++) {
+      if (!(stages & (state == 2 ? IVK_RT_STAGES : state == 1 ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_ALL_GRAPHICS)))
          continue;
       struct ivk_descriptor_set *push = ivk_push_set(cmd, state, layout, pInfo->set);
       if (!push)
@@ -230,12 +232,12 @@ ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
                        const VkTraceRaysIndirectCommand2KHR *trace, uint64_t indirect)
 {
    struct { struct ir_descriptor_root root; VkTraceRaysIndirectCommand2KHR trace; uint64_t indirect; } data = {
-      .root = cmd->descriptors[1].root, .trace = *trace, .indirect = indirect,
+      .root = cmd->descriptors[2].root, .trace = *trace, .indirect = indirect,
    };
    ir_offset root = ir_command_stream_alloc(cmd->stream, &data, sizeof(data));
    for (unsigned i = 0; i < IVK_MAX_SETS; i++) {
-      struct ivk_descriptor_set *push = &cmd->descriptors[1].push[i];
-      if (push->host && cmd->descriptors[1].sets[i] == push) {
+      struct ivk_descriptor_set *push = &cmd->descriptors[2].push[i];
+      if (push->host && cmd->descriptors[2].sets[i] == push) {
          ir_offset offset = ir_command_stream_alloc(cmd->stream, push->host, push->size);
          ir_command_stream_relocate(cmd->stream, root +
             offsetof(struct ir_descriptor_root, sets) + i * 8, offset);
