@@ -2855,7 +2855,7 @@ struct ir_cmd *ir_command_stream_append(struct ir_command_stream *stream, enum i
    assert(!stream->sealed);
    if (type != IR_CMD_DRAW && type != IR_CMD_DISPATCH && type != IR_CMD_BARRIER &&
        type != IR_CMD_COPY && type != IR_CMD_FILL && type != IR_CMD_WAIT_VALUE && type != IR_CMD_BLIT &&
-       type != IR_CMD_TIMESTAMP && type != IR_CMD_QUERY)
+       type != IR_CMD_TIMESTAMP && type != IR_CMD_QUERY && type != IR_CMD_CLEAR)
       return NULL;
    if (!stream->upload.size) ir_command_stream_begin(stream);
    ir_command_stream_finish_clears(stream);
@@ -2869,6 +2869,8 @@ struct ir_cmd *ir_command_stream_append(struct ir_command_stream *stream, enum i
          memset((char *)&cmd->d + end, 0, sizeof(cmd->d) - end);
       } else if (type == IR_CMD_DISPATCH) {
          memset(&cmd->cs, 0, sizeof(cmd->cs));
+      } else if (type == IR_CMD_CLEAR) {
+         memset(&cmd->clear, 0, sizeof(cmd->clear));
       } else if (type == IR_CMD_COPY) {
          memset(&cmd->copy, 0, sizeof(cmd->copy));
       } else if (type == IR_CMD_FILL) {
@@ -2966,7 +2968,13 @@ ir_command_stream_record(struct ir_command_stream *stream, const struct ir_cmd *
    }
    if (command->type == IR_CMD_CLEAR) {
       const struct ir_cmd_clear *c = &command->clear.region;
-      if (c->attachment || !c->view.address || !c->view.element_bytes ||
+      if (c->attachment) {
+         struct ir_cmd *clear = ir_command_stream_append(stream, IR_CMD_CLEAR);
+         if (clear)
+            *clear = *command;
+         return clear != NULL;
+      }
+      if (!c->view.address || !c->view.element_bytes ||
           c->view.element_bytes > 16 || !c->view.samples)
          return false;
       struct ir_hip_clear_cmd clear = {
@@ -3109,6 +3117,33 @@ ir_command_stream_execute_rendering(struct ir_command_stream *dst,
       return false;
    for (unsigned i = first; i < util_dynarray_num_elements(&dst->commands, struct ir_cmd); i++) {
       struct ir_cmd *cmd = util_dynarray_element(&dst->commands, struct ir_cmd, i);
+      if (cmd->type == IR_CMD_CLEAR && cmd->clear.region.attachment) {
+         struct ir_cmd_clear *clear = &cmd->clear.region;
+         unsigned index = clear->attachment_index;
+         ir_offset attachment = index < rendering->color_count ?
+            rendering->color_attachments + index * sizeof(struct ir_attachment) :
+            index == IR_MAX_RENDER_TARGETS ? rendering->depth_attachment :
+            index == IR_MAX_RENDER_TARGETS + 1 ? rendering->stencil_attachment : 0;
+         if (!attachment)
+            return false;
+         clear->view = ((const struct ir_attachment *)ir_command_stream_map(dst, attachment))->view;
+         clear->attachment = false;
+         struct ir_hip_clear_cmd packed = {
+            .dst = (void *)(uintptr_t)clear->view.address,
+            .row_stride = clear->view.row_stride, .layer_stride = clear->view.layer_stride,
+            .x = clear->offset[0], .y = clear->offset[1], .z = clear->offset[2],
+            .width = clear->extent[0], .height = clear->extent[1], .depth = clear->extent[2],
+            .element_bytes = clear->view.element_bytes, .sample_count = clear->view.samples,
+         };
+         memcpy(packed.value, clear->value, sizeof(packed.value));
+         memcpy(packed.mask, clear->mask, sizeof(packed.mask));
+         struct ir_hip_clear_record records[2];
+         if (!ir_hip_pack_clears(&packed, 1, records, &cmd->clear.batch))
+            return false;
+         cmd->clear.offset = ir_command_stream_alloc(dst, records, sizeof(records));
+         if (!cmd->clear.offset)
+            return false;
+      }
       if (cmd->type != IR_CMD_DRAW || !cmd->d.inherit_rendering)
          continue;
       struct ir_cmd_draw *draw = &cmd->d;

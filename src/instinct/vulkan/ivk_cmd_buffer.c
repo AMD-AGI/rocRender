@@ -2,6 +2,7 @@
 #include "ivk_cmd_buffer.h"
 #include "ivk_entrypoints.h"
 #include "ivk_memory.h"
+#include "vk_render_pass.h"
 
 static VkResult
 ivk_cmd_buffer_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
@@ -120,6 +121,16 @@ ivk_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegin
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    vk_command_buffer_begin(&cmd->vk, pInfo);
+   memset(cmd->inherited_formats, 0, sizeof(cmd->inherited_formats));
+   const VkCommandBufferInheritanceRenderingInfo *inheritance =
+      vk_get_command_buffer_inheritance_rendering_info(cmd->vk.level, pInfo);
+   if (inheritance) {
+      if (inheritance->colorAttachmentCount)
+         memcpy(cmd->inherited_formats, inheritance->pColorAttachmentFormats,
+                inheritance->colorAttachmentCount * sizeof(VkFormat));
+      cmd->inherited_formats[IR_MAX_RENDER_TARGETS] = inheritance->depthAttachmentFormat;
+      cmd->inherited_formats[IR_MAX_RENDER_TARGETS + 1] = inheritance->stencilAttachmentFormat;
+   }
    if (!ir_command_stream_begin(cmd->stream))
       return vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    return VK_SUCCESS;

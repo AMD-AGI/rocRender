@@ -250,26 +250,33 @@ ivk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
       const VkClearAttachment *attachment = &pAttachments[i];
       unsigned index = attachment->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT ? attachment->colorAttachment :
                        attachment->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT ? IR_MAX_RENDER_TARGETS : IR_MAX_RENDER_TARGETS + 1;
-      VK_FROM_HANDLE(ivk_image_view, view, cmd->attachments[index].imageView);
-      if (!view)
+      VK_FROM_HANDLE(ivk_image_view, view,
+         cmd->rendering_active ? cmd->attachments[index].imageView : VK_NULL_HANDLE);
+      VkFormat format = view ? view->vk.view_format : cmd->inherited_formats[index];
+      if (format == VK_FORMAT_UNDEFINED)
          continue;
-      const struct ir_texture_level *level = &view->texture.levels[0];
       for (unsigned r = 0; r < rectCount; r++) {
          const VkClearRect *rect = &pRects[r];
          struct ir_cmd clear = {.type = IR_CMD_CLEAR};
-         clear.clear.region.view = (struct ir_image_view){
-            .address = level->address, .row_stride = level->stride,
-            .layer_stride = level->layer_stride, .width = level->width, .height = level->height,
-            .layers = view->texture.layers, .samples = view->texture.sample_count,
-            .element_bytes = view->texture.bytes,
-         };
+         if (view) {
+            const struct ir_texture_level *level = &view->texture.levels[0];
+            clear.clear.region.view = (struct ir_image_view){
+               .address = level->address, .row_stride = level->stride,
+               .layer_stride = level->layer_stride, .width = level->width, .height = level->height,
+               .layers = view->texture.layers, .samples = view->texture.sample_count,
+               .element_bytes = view->texture.bytes,
+            };
+         } else {
+            clear.clear.region.attachment = true;
+            clear.clear.region.attachment_index = index;
+         }
          clear.clear.region.offset[0] = rect->rect.offset.x;
          clear.clear.region.offset[1] = rect->rect.offset.y;
          clear.clear.region.offset[2] = rect->baseArrayLayer;
          clear.clear.region.extent[0] = rect->rect.extent.width;
          clear.clear.region.extent[1] = rect->rect.extent.height;
          clear.clear.region.extent[2] = rect->layerCount;
-         ivk_pack_clear(view->vk.view_format, attachment->aspectMask, &attachment->clearValue,
+         ivk_pack_clear(format, attachment->aspectMask, &attachment->clearValue,
                          clear.clear.region.value, clear.clear.region.mask);
          if (!ir_command_stream_record(cmd->stream, &clear))
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);

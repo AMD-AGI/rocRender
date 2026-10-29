@@ -32,6 +32,7 @@ struct ivk_cmd_buffer {
    VkIndexType index_type;
    struct ir_rendering rendering;
    VkRenderingAttachmentInfo attachments[IR_MAX_RENDER_TARGETS + 2];
+   VkFormat inherited_formats[IR_MAX_RENDER_TARGETS + 2];
    bool rendering_active;
    VkRenderingFlags rendering_flags;
 };
