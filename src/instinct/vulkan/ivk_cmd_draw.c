@@ -31,6 +31,29 @@ ivk_blend_factor(VkBlendFactor factor)
    return factors[factor];
 }
 
+static unsigned
+ivk_advanced_blend(VkBlendOp op)
+{
+   switch (op) {
+   case VK_BLEND_OP_MULTIPLY_EXT: return IR_ADVANCED_BLEND_MULTIPLY;
+   case VK_BLEND_OP_SCREEN_EXT: return IR_ADVANCED_BLEND_SCREEN;
+   case VK_BLEND_OP_OVERLAY_EXT: return IR_ADVANCED_BLEND_OVERLAY;
+   case VK_BLEND_OP_DARKEN_EXT: return IR_ADVANCED_BLEND_DARKEN;
+   case VK_BLEND_OP_LIGHTEN_EXT: return IR_ADVANCED_BLEND_LIGHTEN;
+   case VK_BLEND_OP_COLORDODGE_EXT: return IR_ADVANCED_BLEND_COLORDODGE;
+   case VK_BLEND_OP_COLORBURN_EXT: return IR_ADVANCED_BLEND_COLORBURN;
+   case VK_BLEND_OP_HARDLIGHT_EXT: return IR_ADVANCED_BLEND_HARDLIGHT;
+   case VK_BLEND_OP_SOFTLIGHT_EXT: return IR_ADVANCED_BLEND_SOFTLIGHT;
+   case VK_BLEND_OP_DIFFERENCE_EXT: return IR_ADVANCED_BLEND_DIFFERENCE;
+   case VK_BLEND_OP_EXCLUSION_EXT: return IR_ADVANCED_BLEND_EXCLUSION;
+   case VK_BLEND_OP_HSL_HUE_EXT: return IR_ADVANCED_BLEND_HSL_HUE;
+   case VK_BLEND_OP_HSL_SATURATION_EXT: return IR_ADVANCED_BLEND_HSL_SATURATION;
+   case VK_BLEND_OP_HSL_COLOR_EXT: return IR_ADVANCED_BLEND_HSL_COLOR;
+   case VK_BLEND_OP_HSL_LUMINOSITY_EXT: return IR_ADVANCED_BLEND_HSL_LUMINOSITY;
+   default: return IR_ADVANCED_BLEND_NONE;
+   }
+}
+
 static enum mesa_prim
 ivk_topology(VkPrimitiveTopology topology)
 {
@@ -212,6 +235,7 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
          .srgb = vk_format_is_srgb(view ? view->vk.view_format : cmd->inherited_formats[rt]),
          .mask = dyn->cb.color_write_enables & (1u << rt) ? blend->write_mask : 0,
          .blend_enable = blend->blend_enable && !IR_TEXTURE_IS_INTEGER(attachment->view.format),
+         .advanced_blend = blend->blend_enable ? ivk_advanced_blend(blend->color_blend_op) : 0,
          .blend_func = {blend->color_blend_op, blend->alpha_blend_op},
          .blend_src = {ivk_blend_factor(blend->src_color_blend_factor), ivk_blend_factor(blend->src_alpha_blend_factor)},
          .blend_dst = {ivk_blend_factor(blend->dst_color_blend_factor), ivk_blend_factor(blend->dst_alpha_blend_factor)},

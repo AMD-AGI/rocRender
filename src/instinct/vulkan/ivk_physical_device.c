@@ -186,6 +186,13 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .sampledImageStencilSampleCounts = IVK_SAMPLE_COUNTS,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxColorAttachments = 8,
+      /* Core NIR equations use premultiplied colors and uncorrelated overlap. */
+      .advancedBlendMaxColorAttachments = 1,
+      .advancedBlendIndependentBlend = false,
+      .advancedBlendNonPremultipliedSrcColor = false,
+      .advancedBlendNonPremultipliedDstColor = false,
+      .advancedBlendCorrelatedOverlap = false,
+      .advancedBlendAllOperations = false,
       .maxSampleMaskWords = 1,
       .standardSampleLocations = true,
       .dynamicRenderingLocalReadDepthStencilAttachments = true,
@@ -374,6 +381,10 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.extendedDynamicState3SampleMask = true;
       pdev->vk.supported_features.extendedDynamicState3AlphaToCoverageEnable = true;
       pdev->vk.supported_features.extendedDynamicState3AlphaToOneEnable = true;
+      pdev->vk.supported_extensions.EXT_blend_operation_advanced = true;
+      /* Tile execution orders primitives and retains each destination update. */
+      pdev->vk.supported_features.advancedBlendCoherentOperations = true;
+      pdev->vk.supported_features.extendedDynamicState3ColorBlendAdvanced = true;
       pdev->vk.supported_extensions.EXT_vertex_input_dynamic_state = true;
       pdev->vk.supported_features.vertexInputDynamicState = true;
       pdev->vk.supported_extensions.EXT_mutable_descriptor_type = true;
