@@ -202,6 +202,11 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.synchronization2 = true;
       pdev->vk.supported_extensions.EXT_host_query_reset = true;
       pdev->vk.supported_features.hostQueryReset = true;
+      pdev->vk.supported_extensions.KHR_workgroup_memory_explicit_layout = true;
+      pdev->vk.supported_features.workgroupMemoryExplicitLayout = true;
+      pdev->vk.supported_features.workgroupMemoryExplicitLayoutScalarBlockLayout = true;
+      pdev->vk.supported_features.workgroupMemoryExplicitLayout8BitAccess = true;
+      pdev->vk.supported_features.workgroupMemoryExplicitLayout16BitAccess = true;
       pdev->vk.supported_extensions.KHR_uniform_buffer_standard_layout = true;
       pdev->vk.supported_features.uniformBufferStandardLayout = true;
       pdev->vk.supported_extensions.EXT_scalar_block_layout = true;
@@ -300,8 +305,11 @@ ivk_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
       .memoryHeaps[1] = {.size = host_size},
       .memoryTypeCount = 2,
       .memoryTypes[0] = {.propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, .heapIndex = 0},
+      /* hipHostMalloc without WriteCombined supplies cacheable host pages;
+       * Mapped|Coherent additionally gives fine-grained device visibility. */
       .memoryTypes[1] = {.propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, .heapIndex = 1},
+                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                        VK_MEMORY_PROPERTY_HOST_CACHED_BIT, .heapIndex = 1},
    };
    VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget =
       vk_find_struct(pProperties->pNext, PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT);
