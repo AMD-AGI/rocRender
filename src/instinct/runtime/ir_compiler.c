@@ -8,6 +8,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <signal.h>
+#include <sys/prctl.h>
 
 #define SOURCE_LIMIT (64u * 1024u * 1024u)
 #define CODE_LIMIT (256u * 1024u * 1024u)
@@ -26,6 +28,10 @@ static int io(int fd, void *data, size_t size, int writing)
 }
 int main(int argc, char **argv)
 {
+   /* Close the spawn-to-exec race with the parent's PID passed explicitly. */
+   if (argc != 5 || prctl(PR_SET_PDEATHSIG, SIGKILL) ||
+       getppid() != (pid_t)strtol(argv[4], NULL, 10))
+      _exit(1);
    struct response reply = {1, 0, 0};
    uint64_t size;
    char *source = NULL, *code = NULL, *log = NULL;
@@ -34,7 +40,7 @@ int main(int argc, char **argv)
    int (*compile)(void *, int, const char **), (*destroy)(void **);
    int (*code_size)(void *, size_t *), (*get_code)(void *, char *);
    int (*log_size)(void *, size_t *), (*get_log)(void *, char *);
-   if (argc != 4 || !io(3, &size, sizeof(size), 0) || !size || size > SOURCE_LIMIT) goto done;
+   if (!io(3, &size, sizeof(size), 0) || !size || size > SOURCE_LIMIT) goto done;
    source = calloc((size_t)size + 1, 1);
    if (!source || !io(3, source, size, 0)) goto done;
    void *comgr = dlopen(argv[3], RTLD_NOW | RTLD_GLOBAL);

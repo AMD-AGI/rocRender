@@ -1094,7 +1094,9 @@ ir_compile_child(struct ir_hip *hip, const char *source, char **code, size_t *by
       posix_spawn_file_actions_destroy(&actions); close(read_fd); close(write_fd);
       goto out;
    }
-   char *argv[] = {hip->compiler_path, hip->rtc_path, hip->device_lib_option, hip->comgr_path, NULL};
+   char parent[32];
+   snprintf(parent, sizeof(parent), "%ld", (long)getpid());
+   char *argv[] = {hip->compiler_path, hip->rtc_path, hip->device_lib_option, hip->comgr_path, parent, NULL};
    /* A compiler child must not inherit application interposers or render DSOs. */
    unsigned env_count = 0;
    while (environ[env_count]) env_count++;
