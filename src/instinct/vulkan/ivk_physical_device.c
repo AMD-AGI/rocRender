@@ -5,7 +5,6 @@
 #include "vk_util.h"
 #include "util/os_misc.h"
 #include "util/u_math.h"
-
 static void
 ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instance)
 {
@@ -36,6 +35,10 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxSamplerAllocationCount = 4000,
       .bufferImageGranularity = 64,
       .maxBoundDescriptorSets = IVK_MAX_SETS,
+      .maxInlineUniformBlockSize = 4096,
+      .maxInlineUniformTotalSize = 65536,
+      .maxPerStageDescriptorInlineUniformBlocks = 16,
+      .maxDescriptorSetInlineUniformBlocks = 16,
       .maxPerStageDescriptorSamplers = 16,
       .maxPerStageDescriptorUniformBuffers = 16,
       .maxPerStageDescriptorStorageBuffers = 16,
@@ -95,12 +98,18 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .optimalBufferCopyRowPitchAlignment = 16,
       .nonCoherentAtomSize = 64,
       .subgroupSize = 64,
+      .subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
+      .subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+                                     VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+                                     VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
       .minSubgroupSize = 64,
       .maxSubgroupSize = 64,
       .maxComputeWorkgroupSubgroups = pdev->info.max_threads / 64,
       .maxMemoryAllocationSize = pdev->info.memory_size,
       .maxBufferSize = pdev->info.memory_size,
       .maxTimelineSemaphoreValueDifference = UINT64_MAX,
+      .robustStorageBufferAccessSizeAlignment = 1,
+      .robustUniformBufferAccessSizeAlignment = 1,
    };
    /* ROCm may expose the generic "AMD Radeon Graphics" marketing string for
     * CDNA. The verified MI355 PCI ID is more useful than that fallback.
@@ -143,6 +152,32 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.KHR_driver_properties = true;
       pdev->vk.supported_extensions.KHR_timeline_semaphore = true;
       pdev->vk.supported_features.timelineSemaphore = true;
+      pdev->vk.supported_extensions.EXT_inline_uniform_block = true;
+      pdev->vk.supported_features.inlineUniformBlock = true;
+      pdev->vk.supported_extensions.KHR_storage_buffer_storage_class = true;
+      pdev->vk.supported_extensions.KHR_16bit_storage = true;
+      pdev->vk.supported_extensions.KHR_8bit_storage = true;
+      pdev->vk.supported_extensions.KHR_shader_float16_int8 = true;
+      pdev->vk.supported_extensions.KHR_buffer_device_address = true;
+      pdev->vk.supported_extensions.EXT_robustness2 = true;
+      pdev->vk.supported_extensions.EXT_shader_atomic_float = true;
+      pdev->vk.supported_features.shaderBufferFloat32Atomics = true;
+      pdev->vk.supported_features.shaderBufferFloat32AtomicAdd = true;
+      pdev->vk.supported_features.shaderSharedFloat32Atomics = true;
+      pdev->vk.supported_features.shaderSharedFloat32AtomicAdd = true;
+      pdev->vk.supported_features.robustBufferAccess = true;
+      pdev->vk.supported_features.robustBufferAccess2 = true;
+      pdev->vk.supported_features.bufferDeviceAddress = true;
+      pdev->vk.supported_features.shaderInt64 = true;
+      pdev->vk.supported_features.shaderInt16 = true;
+      pdev->vk.supported_features.shaderInt8 = true;
+      pdev->vk.supported_features.shaderFloat16 = true;
+      pdev->vk.supported_features.storageBuffer16BitAccess = true;
+      pdev->vk.supported_features.uniformAndStorageBuffer16BitAccess = true;
+      pdev->vk.supported_features.storagePushConstant16 = true;
+      pdev->vk.supported_features.storageBuffer8BitAccess = true;
+      pdev->vk.supported_features.uniformAndStorageBuffer8BitAccess = true;
+      pdev->vk.supported_features.storagePushConstant8 = true;
       ivk_get_properties(pdev, instance);
       pdev->timeline_type = vk_sync_timeline_get_type(&ivk_sync_type);
       pdev->sync_types[0] = &ivk_sync_type;
@@ -224,7 +259,9 @@ ivk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
 {
    pProperties->imageFormatProperties = (VkImageFormatProperties){0};
    if (!ivk_format_features(pInfo->format) ||
-       (pInfo->usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) ||
+       ((pInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+        !(ivk_format_features(pInfo->format) & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) ||
+       (pInfo->usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) ||
        pInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
        (pInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;

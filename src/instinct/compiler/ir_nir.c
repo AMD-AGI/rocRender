@@ -109,7 +109,11 @@ ir_nir_source(char *dst, size_t size, nir_src src, unsigned component,
               char type)
 {
    unsigned id = src.ssa->index;
-   if (src.ssa->bit_size == 64 && type == 'f')
+   if (src.ssa->bit_size == 16 && type == 'f')
+      snprintf(dst, size, "ir_half_to_float(s%u[%u])", id, component);
+   else if ((src.ssa->bit_size == 8 || src.ssa->bit_size == 16) && type == 'i')
+      snprintf(dst, size, "((int)(%s)s%u[%u])", src.ssa->bit_size == 8 ? "signed char" : "short", id, component);
+   else if (src.ssa->bit_size == 64 && type == 'f')
       snprintf(dst, size, "__longlong_as_double((long long)s%u[%u])", id, component);
    else if (src.ssa->bit_size == 64 && type == 'i')
       snprintf(dst, size, "((long long)s%u[%u])", id, component);
@@ -269,16 +273,16 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
    const char *op = info->name;
    unsigned size = a->def.bit_size;
 
-   if (size != 64 && ir_nir_emit_integer(e, a))
+   if (size == 32 && ir_nir_emit_integer(e, a))
       return;
 
-   if (size != 64 && size != 32 && size != 1) {
+   if (size != 64 && size != 32 && size != 16 && size != 8 && size != 1) {
       ir_nir_fail(e, "ALU %s: unsupported %u-bit result", op, size);
       return;
    }
    for (unsigned j = 0; j < info->num_inputs; j++) {
       unsigned bits = a->src[j].src.ssa->bit_size;
-      if (bits != 64 && bits != 32 && bits != 1) {
+      if (bits != 64 && bits != 32 && bits != 16 && bits != 8 && bits != 1) {
          ir_nir_fail(e, "ALU %s: unsupported %u-bit source", op, bits);
          return;
       }
@@ -310,8 +314,16 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
                        v[0], a->def.index, c,
                        a->op == nir_op_frexp_exp ? "(unsigned)exponent" :
                        wide_float ? "(unsigned long long)__double_as_longlong(value)" :
-                                    "__float_as_uint(value)");
+                       size == 16 ? "ir_float_to_half(value)" : "__float_as_uint(value)");
          continue;
+      } else if (a->op == nir_op_pack_32_2x16_split) {
+         snprintf(expr, sizeof(expr), "(%s | (%s << 16))", v[0], v[1]);
+         float_result = false;
+      } else if (a->op == nir_op_unpack_32_2x16_split_x ||
+                 a->op == nir_op_unpack_32_2x16_split_y) {
+         snprintf(expr, sizeof(expr), "((%s >> %u) & 0xffffu)", v[0],
+                  a->op == nir_op_unpack_32_2x16_split_y ? 16 : 0);
+         float_result = false;
       } else if (a->op == nir_op_pack_64_2x32_split) {
          snprintf(expr, sizeof(expr), "((unsigned long long)%s | ((unsigned long long)%s << 32))", v[0], v[1]);
          float_result = false;
@@ -320,29 +332,45 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
          snprintf(expr, sizeof(expr), "(%s >> %u)", v[0],
                   a->op == nir_op_unpack_64_2x32_split_y ? 32 : 0);
          float_result = false;
+      } else if ((a->op == nir_op_imul_high || a->op == nir_op_umul_high) &&
+                 (size == 8 || size == 16)) {
+         snprintf(expr, sizeof(expr), "((unsigned)((%s)%s * (%s)%s) >> %u)",
+                  a->op == nir_op_imul_high ? "int" : "unsigned", v[0],
+                  a->op == nir_op_imul_high ? "int" : "unsigned", v[1], size);
       } else if (a->op == nir_op_imul_2x32_64 || a->op == nir_op_umul_2x32_64) {
          snprintf(expr, sizeof(expr), a->op == nir_op_imul_2x32_64 ?
                   "((long long)%s * (long long)%s)" :
                   "((unsigned long long)%s * (unsigned long long)%s)", v[0], v[1]);
       } else if (a->op == nir_op_f2f64 || a->op == nir_op_i2f64 || a->op == nir_op_u2f64) {
          snprintf(expr, sizeof(expr), "((double)%s)", v[0]);
-      } else if (a->op == nir_op_f2f32) {
+      } else if (a->op == nir_op_f2f16_rtne) {
          snprintf(expr, sizeof(expr), "((float)%s)", v[0]);
+      } else if (a->op == nir_op_i2f16 || a->op == nir_op_u2f16) {
+         snprintf(expr, sizeof(expr), "((float)%s)", v[0]);
+      } else if (a->op == nir_op_f2f32 || a->op == nir_op_f2f16) {
+         snprintf(expr, sizeof(expr), "((float)%s)", v[0]);
+      } else if (a->op == nir_op_f2i16 || a->op == nir_op_f2i8) {
+         snprintf(expr, sizeof(expr), "((int)%s)", v[0]);
+      } else if (a->op == nir_op_f2u16 || a->op == nir_op_f2u8) {
+         snprintf(expr, sizeof(expr), "((unsigned)%s)", v[0]);
       } else if (a->op == nir_op_f2i64) {
          snprintf(expr, sizeof(expr), "((long long)%s)", v[0]);
       } else if (a->op == nir_op_f2u64) {
          snprintf(expr, sizeof(expr), "((unsigned long long)%s)", v[0]);
       } else if (a->op == nir_op_i2i64 || a->op == nir_op_u2u64 ||
-                 a->op == nir_op_i2i32 || a->op == nir_op_u2u32) {
+                 a->op == nir_op_i2i32 || a->op == nir_op_u2u32 ||
+                 a->op == nir_op_i2i16 || a->op == nir_op_u2u16 ||
+                 a->op == nir_op_i2i8 || a->op == nir_op_u2u8) {
          snprintf(expr, sizeof(expr), "%s", v[0]);
-      } else if (a->op == nir_op_b2f64 || a->op == nir_op_b2i64) {
+      } else if (a->op == nir_op_b2f64 || a->op == nir_op_b2i64 ||
+                 a->op == nir_op_b2f16 || a->op == nir_op_b2i16 || a->op == nir_op_b2i8) {
          snprintf(expr, sizeof(expr), "(%s ? 1 : 0)", v[0]);
       } else if (a->op == nir_op_usub_sat && size == 64) {
          ir_nir_source(v[0], sizeof(v[0]), a->src[0].src, a->src[0].swizzle[c], 'u');
          ir_nir_source(v[1], sizeof(v[1]), a->src[1].src, a->src[1].swizzle[c], 'u');
          snprintf(expr, sizeof(expr), "(%s < %s ? 0ull : %s - %s)", v[0], v[1], v[0], v[1]);
-      } else if (a->op == nir_op_ishr && size == 64) {
-         snprintf(expr, sizeof(expr), "(%s >> (%s & 63u))", v[0], v[1]);
+      } else if (a->op == nir_op_ishr) {
+         snprintf(expr, sizeof(expr), "(%s >> (%s & %uu))", v[0], v[1], size - 1);
       } else if (ir_nir_op_is(op, "mov")) {
          ir_nir_source(expr, sizeof(expr), a->src[0].src,
                        a->src[0].swizzle[c], 'u');
@@ -363,11 +391,10 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
                               : ir_nir_op_is(op, "imul") ? "*"
                               : ir_nir_op_is(op, "ishl") ? "<<"
                                                          : ">>";
-         snprintf(expr, sizeof(expr),
-                  ir_nir_op_is(op, "ishl") || ir_nir_op_is(op, "ushr")
-                      ? (size == 64 ? "(%s %s (%s & 63u))" : "(%s %s (%s & 31u))")
-                      : "(%s %s %s)",
-                  v[0], symbol, v[1]);
+         if (a->op == nir_op_ishl || a->op == nir_op_ushr)
+            snprintf(expr, sizeof(expr), "(%s %s (%s & %uu))", v[0], symbol, v[1], size - 1);
+         else
+            snprintf(expr, sizeof(expr), "(%s %s %s)", v[0], symbol, v[1]);
       } else if (a->op == nir_op_extract_u8 || a->op == nir_op_extract_i8 ||
                  a->op == nir_op_extract_u16 || a->op == nir_op_extract_i16) {
          unsigned width = a->op == nir_op_extract_u8 || a->op == nir_op_extract_i8 ? 8 : 16;
@@ -426,10 +453,12 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
             ir_nir_printf(e, "#pragma clang fp reassociate(off)\n");
       }
       ir_nir_printf(e, "s%u[%u] = %s(%s));\n", a->def.index, c,
-                    float_result ? (size == 64 ? "(unsigned long long)__double_as_longlong(" : "__float_as_uint(") :
+                    float_result ? (size == 64 ? "(unsigned long long)__double_as_longlong(" :
+                                    size == 16 ? "ir_float_to_half(" : "__float_as_uint(") :
                                    (size == 64 ? "(unsigned long long)(" : "(unsigned)("), expr);
-      if (size == 1)
-         ir_nir_printf(e, "s%u[%u] &= 1u;\n", a->def.index, c);
+      if (size == 1 || size == 8 || size == 16)
+         ir_nir_printf(e, "s%u[%u] &= %uu;\n", a->def.index, c,
+                       size == 1 ? 1 : (1u << size) - 1);
       if (no_contract || no_reassoc)
          ir_nir_printf(e, "}\n");
    }
@@ -440,7 +469,8 @@ ir_nir_atomic_function(struct ir_nir_emitter *e, nir_atomic_op op, bool *sign, b
 {
    *sign = *swap = false;
    switch (op) {
-   case nir_atomic_op_iadd: return "atomicAdd";
+   case nir_atomic_op_iadd:
+   case nir_atomic_op_fadd: return "atomicAdd";
    case nir_atomic_op_imin: *sign = true; return "atomicMin";
    case nir_atomic_op_imax: *sign = true; return "atomicMax";
    case nir_atomic_op_umin: return "atomicMin";
@@ -459,12 +489,18 @@ ir_nir_emit_image(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
 {
    bool store = false, atomic = false, size = false, samples = false;
    switch (in->intrinsic) {
-   case nir_intrinsic_image_load: break;
-   case nir_intrinsic_image_store: store = true; break;
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_bindless_image_load: break;
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store: store = true; break;
    case nir_intrinsic_image_atomic:
-   case nir_intrinsic_image_atomic_swap: atomic = true; break;
-   case nir_intrinsic_image_size: size = true; break;
-   case nir_intrinsic_image_samples: samples = true; break;
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap: atomic = true; break;
+   case nir_intrinsic_image_size:
+   case nir_intrinsic_bindless_image_size: size = true; break;
+   case nir_intrinsic_image_samples:
+   case nir_intrinsic_bindless_image_samples: samples = true; break;
    default: return false;
    }
    /* Read-only images can be added to graphics separately. Never make image
@@ -485,7 +521,12 @@ ir_nir_emit_image(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
    char v[4][128], index[128];
    ir_nir_source(index, sizeof(index), in->src[0], 0, 'u');
    e->resources.images = UINT32_MAX;
-   ir_nir_printf(e, "{ unsigned long long index = (unsigned long long)%s + %s; const ir_texture image = index < IR_MAX_IMAGES ? resources->images[index] : ir_texture{};\n", index, e->generic ? "ins.imm[0]" : ir_generic_number(nir_intrinsic_range_base(in)));
+   bool bindless = in->src[0].ssa->bit_size == 64;
+   if (bindless) {
+      ir_nir_printf(e, "{ unsigned long long descriptor = %s; const ir_texture image = descriptor ? *(const ir_texture*)descriptor : ir_texture{};\n", index);
+   } else {
+      ir_nir_printf(e, "{ unsigned long long index = (unsigned long long)%s + %s; const ir_texture image = index < IR_MAX_IMAGES ? resources->images[index] : ir_texture{};\n", index, e->generic ? "ins.imm[0]" : ir_generic_number(nir_intrinsic_range_base(in)));
+   }
    if (!size && !samples && !atomic && !nir_src_is_const(in->src[store ? 4 : 3])) {
       ir_nir_fail(e, "dynamic image LOD is unsupported");
       return true;
@@ -584,7 +625,7 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
           (buffer_op && e->nir->info.stage != MESA_SHADER_COMPUTE &&
            e->nir->info.stage != MESA_SHADER_FRAGMENT &&
            e->nir->info.stage != MESA_SHADER_VERTEX) ||
-          (bits != 32 && !((load || store) && bits == 64)) ||
+          (bits != 32 && !((load || store) && (bits == 8 || bits == 16 || bits == 64))) ||
           (!load && !store && n != 1) ||
           (buffer_op && nir_intrinsic_offset_shift(in)) ||
           (global_atomic && (in->src[0].ssa->bit_size != 64 || in->src[0].ssa->num_components != 1))) {
@@ -608,29 +649,33 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       }
       if (load) {
          for (unsigned c = 0; c < n; c++)
-            ir_nir_printf(e, "s%u[%u] = ir_buffer_load%s(buffer, offset + %u);\n", id, c, bits == 64 ? "64" : "", (bits / 8) * c);
+            ir_nir_printf(e, "s%u[%u] = ir_buffer_load%s(buffer, offset + %u);\n", id, c,
+                          bits == 64 ? "64" : bits == 16 ? "16" : bits == 8 ? "8" : "", (bits / 8) * c);
       } else if (store) {
          for (unsigned c = 0; c < in->num_components; c++) {
             if (!(nir_intrinsic_write_mask(in) & (1u << c)))
                continue;
             ir_nir_source(y, sizeof(y), in->src[0], c, 'u');
-            ir_nir_printf(e, "if (!(helper || demoted)) ir_buffer_store%s(buffer, offset + %u, %s);\n", bits == 64 ? "64" : "", (bits / 8) * c, y);
+            ir_nir_printf(e, "if (!(helper || demoted)) ir_buffer_store%s(buffer, offset + %u, %s);\n",
+                          bits == 64 ? "64" : bits == 16 ? "16" : bits == 8 ? "8" : "", (bits / 8) * c, y);
          }
       } else {
          bool signed_op, swap;
          const char *fn = ir_nir_atomic_function(e, nir_intrinsic_atomic_op(in), &signed_op, &swap);
          if (!fn) return;
          unsigned value = shared_op || global_atomic ? 1 : 2;
-         ir_nir_source(y, sizeof(y), in->src[value], 0, signed_op ? 'i' : 'u');
+         bool float_atomic = nir_intrinsic_atomic_op(in) == nir_atomic_op_fadd;
+         ir_nir_source(y, sizeof(y), in->src[value], 0, float_atomic ? 'f' : signed_op ? 'i' : 'u');
          if (!global_atomic)
             ir_nir_printf(e, "unsigned *ptr = ir_buffer_atomic_pointer(buffer, offset); ");
-         ir_nir_printf(e, "s%u[0] = !(helper || demoted) && ptr ? %s((%s *)ptr, %s", id, fn,
-                       signed_op ? "int" : "unsigned", y);
+         ir_nir_printf(e, "s%u[0] = !(helper || demoted) && ptr ? %s%s((%s *)ptr, %s", id,
+                       float_atomic ? "__float_as_uint(" : "", fn,
+                       float_atomic ? "float" : signed_op ? "int" : "unsigned", y);
          if (swap) {
             ir_nir_source(y, sizeof(y), in->src[value + 1], 0, 'u');
             ir_nir_printf(e, ", %s", y);
          }
-         ir_nir_printf(e, ") : 0u;\n");
+         ir_nir_printf(e, float_atomic ? ")) : 0u;\n" : ") : 0u;\n");
       }
       ir_nir_printf(e, "}\n");
       return;
@@ -641,8 +686,7 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
    if (global_load || global_store) {
       unsigned address = global_store ? 1 : 0;
       unsigned bits = global_store ? in->src[0].ssa->bit_size : in->def.bit_size;
-      if ((nir_intrinsic_access(in) & ACCESS_VOLATILE) ||
-          (bits != 32 && bits != 64) || in->src[address].ssa->bit_size != 64 ||
+      if ((bits != 8 && bits != 16 && bits != 32 && bits != 64) || in->src[address].ssa->bit_size != 64 ||
           in->src[address].ssa->num_components != 1) {
          ir_nir_fail(e, "global memory requires scalar64 address and32/64 data");
          return;
@@ -651,17 +695,75 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       for (unsigned c = 0; c < (global_store ? in->num_components : n); c++) {
          if (global_store && !(nir_intrinsic_write_mask(in) & (1u << c)))
             continue;
-         if (global_store) {
+         if (nir_intrinsic_access(in) & ACCESS_VOLATILE) {
+            const char *type = bits == 64 ? "unsigned long long" : bits == 32 ? "unsigned" :
+                               bits == 16 ? "unsigned short" : "unsigned char";
+            if (global_store) {
+               ir_nir_source(y, sizeof(y), in->src[0], c, 'u');
+               ir_nir_printf(e, "*(volatile %s*)((unsigned char*)%s + %u) = %s;\n",
+                             type, x, c * (bits / 8), y);
+            } else {
+               ir_nir_printf(e, "s%u[%u] = *(const volatile %s*)((const unsigned char*)%s + %u);\n",
+                             id, c, type, x, c * (bits / 8));
+            }
+         } else if (global_store) {
             ir_nir_source(y, sizeof(y), in->src[0], c, 'u');
             ir_nir_printf(e, "{ %s value = %s; __builtin_memcpy((unsigned char*)%s + %s, &value, %u); }\n",
                           bits == 64 ? "unsigned long long" : "unsigned", y, x, e->generic ? "ins.imm[1]" : ir_generic_number(c * (bits / 8)), bits / 8);
-         } else
+         } else {
+            if (bits < 32)
+               ir_nir_printf(e, "s%u[%u] = 0;\n", id, c);
             ir_nir_printf(e, "__builtin_memcpy(&s%u[%u], (const unsigned char*)%s + %s, %u);\n",
                           id, c, x, e->generic ? "ins.imm[1]" : ir_generic_number(c * (bits / 8)), bits / 8);
+         }
       }
       return;
    }
    switch (in->intrinsic) {
+   case nir_intrinsic_load_subgroup_size:
+      ir_nir_printf(e, "s%u[0] = 64u;\n", id);
+      return;
+   case nir_intrinsic_load_subgroup_invocation:
+      ir_nir_printf(e, "s%u[0] = __lane_id();\n", id);
+      return;
+   case nir_intrinsic_load_subgroup_id:
+      ir_nir_printf(e, "s%u[0] = (threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)) / 64u;\n", id);
+      return;
+   case nir_intrinsic_load_num_subgroups:
+      ir_nir_printf(e, "s%u[0] = (blockDim.x * blockDim.y * blockDim.z + 63u) / 64u;\n", id);
+      return;
+   case nir_intrinsic_elect:
+      ir_nir_printf(e, "s%u[0] = __lane_id() == (unsigned)(__ffsll(__ballot(true)) - 1);\n", id);
+      return;
+   case nir_intrinsic_first_invocation:
+      ir_nir_printf(e, "s%u[0] = __ffsll(__ballot(true)) - 1;\n", id);
+      return;
+   case nir_intrinsic_vote_any:
+   case nir_intrinsic_vote_all:
+      ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
+      ir_nir_printf(e, "s%u[0] = __ballot(%s != 0) %s;\n", id, x,
+                    in->intrinsic == nir_intrinsic_vote_any ? "!= 0" : "== __ballot(true)");
+      return;
+   case nir_intrinsic_ballot:
+      ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
+      ir_nir_printf(e, "{ unsigned long long mask = __ballot(%s != 0);\n", x);
+      for (unsigned c = 0; c < n; c++)
+         ir_nir_printf(e, "s%u[%u] = %s;\n", id, c,
+                       c == 0 ? "(unsigned)mask" : c == 1 ? "(unsigned)(mask >> 32)" : "0u");
+      ir_nir_printf(e, "}\n");
+      return;
+   case nir_intrinsic_shuffle:
+   case nir_intrinsic_read_invocation:
+   case nir_intrinsic_read_first_invocation:
+      if (in->intrinsic != nir_intrinsic_read_first_invocation)
+         ir_nir_source(y, sizeof(y), in->src[1], 0, 'u');
+      else
+         snprintf(y, sizeof(y), "(__ffsll(__ballot(true)) - 1)");
+      for (unsigned c = 0; c < n; c++) {
+         ir_nir_source(x, sizeof(x), in->src[0], c, 'u');
+         ir_nir_printf(e, "s%u[%u] = __shfl(%s, %s, 64);\n", id, c, x, y);
+      }
+      return;
    case nir_intrinsic_load_tess_param_buffer_poly:
       ir_nir_printf(e, "s%u[0] = (unsigned long long)tess_params;\n", id);
       return;
@@ -740,6 +842,7 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
            e->nir->info.stage != MESA_SHADER_VERTEX) ||
           (e->nir->info.stage != MESA_SHADER_COMPUTE && nir_intrinsic_execution_scope(in) != SCOPE_NONE) ||
           (nir_intrinsic_execution_scope(in) != SCOPE_NONE &&
+           nir_intrinsic_execution_scope(in) != SCOPE_SUBGROUP &&
            nir_intrinsic_execution_scope(in) != SCOPE_WORKGROUP)) {
          ir_nir_fail(e, "unsupported barrier scope");
          return;
@@ -748,7 +851,9 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          ir_nir_printf(e, "__threadfence();\n");
       else if (nir_intrinsic_memory_scope(in) != SCOPE_NONE)
          ir_nir_printf(e, "__threadfence_block();\n");
-      if (nir_intrinsic_execution_scope(in) != SCOPE_NONE)
+      if (nir_intrinsic_execution_scope(in) == SCOPE_SUBGROUP)
+         ir_nir_printf(e, "__builtin_amdgcn_wave_barrier();\n");
+      else if (nir_intrinsic_execution_scope(in) != SCOPE_NONE)
          ir_nir_printf(e, "__syncthreads();\n");
       return;
    default:
@@ -982,8 +1087,9 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
    case nir_intrinsic_load_ubo_vec4:
       ir_nir_source(x, sizeof(x), in->src[0], 0, 'u');
       ir_nir_source(y, sizeof(y), in->src[1], 0, 'u');
-      if (in->def.bit_size != 32 && in->def.bit_size != 64) {
-         ir_nir_fail(e, "only 32/64-bit UBO loads supported");
+      if (in->def.bit_size != 8 && in->def.bit_size != 16 &&
+          in->def.bit_size != 32 && in->def.bit_size != 64) {
+         ir_nir_fail(e, "unsupported UBO load size");
          return;
       }
       /* Optimizations can speculate a UBO load from the untaken side of a
@@ -1007,9 +1113,12 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                           "__builtin_memcpy(fallback + %u, ubos[binding] + offset + %u, %u);\n",
                        (c + 1) * bytes, c * bytes, c * bytes, bytes);
       ir_nir_printf(e, "ptr = fallback; }\n");
-      for (unsigned c = 0; c < n; c++)
+      for (unsigned c = 0; c < n; c++) {
+         if (bytes < 4)
+            ir_nir_printf(e, "s%u[%u] = 0;\n", id, c);
          ir_nir_printf(e, "__builtin_memcpy(&s%u[%u], ptr + %u, %u);\n",
                        id, c, c * bytes, bytes);
+      }
       ir_nir_printf(e, "}\n");
       return;
    case nir_intrinsic_load_vertex_id:
@@ -1570,9 +1679,138 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
    ir_nir_printf(e, "}\n");
 }
 
+/* Runtime descriptors use the same codecs/filtering as indexed GL resources,
+ * without copying the full GL table into each compute invocation. */
+static void
+ir_nir_emit_bindless_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
+{
+   bool fetch = tex->op == nir_texop_txf;
+   bool size = tex->op == nir_texop_txs;
+   bool levels = tex->op == nir_texop_query_levels;
+   bool sample = nir_tex_instr_need_sampler(tex);
+   unsigned dimension = tex->sampler_dim == GLSL_SAMPLER_DIM_1D ||
+                        tex->sampler_dim == GLSL_SAMPLER_DIM_BUF ? 1 :
+                        tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? 3 : 2;
+   bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+   int texture = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   int sampler = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+   int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   int lod = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   int comparator = nir_tex_instr_src_index(tex, nir_tex_src_comparator);
+   int offset = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   int dx = nir_tex_instr_src_index(tex, nir_tex_src_ddx);
+   int dy = nir_tex_instr_src_index(tex, nir_tex_src_ddy);
+   if (texture < 0 || (sample && sampler < 0) || tex->def.bit_size != 32 ||
+       tex->is_sparse || tex->embedded_sampler ||
+       (!fetch && !size && !levels && tex->op != nir_texop_txl && tex->op != nir_texop_txd && tex->op != nir_texop_tex) ||
+       (tex->op == nir_texop_txd && (dx < 0 || dy < 0)) ||
+       (tex->sampler_dim != GLSL_SAMPLER_DIM_1D && tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+        tex->sampler_dim != GLSL_SAMPLER_DIM_3D && tex->sampler_dim != GLSL_SAMPLER_DIM_BUF && !cube) ||
+       (fetch && cube) || (sample && tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) ||
+       (tex->op == nir_texop_tex && e->nir->info.stage == MESA_SHADER_FRAGMENT) ||
+       ((!size && !levels) && coord < 0) || (tex->is_shadow && comparator < 0)) {
+      ir_nir_fail(e, "unsupported bindless texture operation %u", tex->op);
+      return;
+   }
+   for (unsigned i = 0; i < tex->num_srcs; i++) {
+      nir_tex_src *src = &tex->src[i];
+      bool handle = src->src_type == nir_tex_src_texture_handle || src->src_type == nir_tex_src_sampler_handle;
+      if ((!handle && src->src_type != nir_tex_src_coord && src->src_type != nir_tex_src_lod &&
+           src->src_type != nir_tex_src_comparator && src->src_type != nir_tex_src_offset &&
+           src->src_type != nir_tex_src_ddx && src->src_type != nir_tex_src_ddy) ||
+          src->src.ssa->bit_size != (handle ? 64 : 32)) {
+         ir_nir_fail(e, "unsupported bindless texture source %u", src->src_type);
+         return;
+      }
+   }
+   unsigned coordinates = (cube ? 3 : dimension) + tex->is_array;
+   if (tex->def.num_components != (size ? dimension + tex->is_array : levels ? 1 :
+                                   tex->is_shadow && tex->is_new_style_shadow ? 1 : 4) ||
+       ((!size && !levels) && (tex->coord_components != coordinates || coordinates > 4)) ||
+       (tex->is_array && dimension == 3) ||
+       (((fetch && tex->sampler_dim != GLSL_SAMPLER_DIM_BUF) || tex->op == nir_texop_txl) && lod < 0)) {
+      ir_nir_fail(e, "invalid bindless texture shape");
+      return;
+   }
+   char address[160];
+   ir_nir_source(address, sizeof(address), tex->src[texture].src, 0, 'u');
+   ir_nir_printf(e, "{ const ir_texture &texture = *(const ir_texture *)(%s);\n", address);
+   if (sample) {
+      ir_nir_source(address, sizeof(address), tex->src[sampler].src, 0, 'u');
+      ir_nir_printf(e, "const ir_sampler &sampler = *(const ir_sampler *)(%s);\n", address);
+   }
+   e->resources.textures = UINT32_MAX;
+   if (levels) {
+      ir_nir_printf(e, "s%u[0] = texture.last_level + 1u;\n", tex->def.index);
+   } else if (size) {
+      char level[160] = "0";
+      if (lod >= 0)
+         ir_nir_source(level, sizeof(level), tex->src[lod].src, 0, 'i');
+      ir_nir_printf(e, "int lod = %s;\n", level);
+      for (unsigned c = 0; c < dimension; c++)
+         ir_nir_printf(e, "s%u[%u] = lod >= 0 && (unsigned)lod <= texture.last_level ? texture.levels[lod].%s : 0u;\n",
+                       tex->def.index, c, c == 0 ? "width" : c == 1 ? "height" : "depth");
+      if (tex->is_array)
+         ir_nir_printf(e, "s%u[%u] = texture.layers%s;\n", tex->def.index, dimension, cube ? " / 6" : "");
+   } else {
+      char position[4][160] = {"0", "0", "0", "0"};
+      char offsets[3][160] = {"0", "0", "0"};
+      char level[160] = "0", reference[160] = "0";
+      for (unsigned c = 0; c < tex->coord_components; c++)
+         ir_nir_source(position[c], sizeof(position[c]), tex->src[coord].src, c, fetch ? 'i' : 'f');
+      if (offset >= 0)
+         for (unsigned c = 0; c < dimension; c++)
+            ir_nir_source(offsets[c], sizeof(offsets[c]), tex->src[offset].src, c, 'i');
+      if (lod >= 0)
+         ir_nir_source(level, sizeof(level), tex->src[lod].src, 0, fetch ? 'i' : 'f');
+      if (comparator >= 0)
+         ir_nir_source(reference, sizeof(reference), tex->src[comparator].src, 0, 'f');
+      const char *layer = tex->is_array ? position[dimension] : dimension == 3 ? position[2] : "0";
+      if (cube) {
+         ir_nir_printf(e, "float3 direction = make_float3(%s, %s, %s); unsigned face = ir_cube_face(direction); "
+                          "float2 uv = ir_cube_project(direction, face);\n", position[0], position[1], position[2]);
+         if (tex->is_array)
+            ir_nir_printf(e, "face += 6 * (unsigned)fminf(fmaxf(floorf(%s + .5f), 0.f), (float)(texture.layers / 6 - 1));\n", position[3]);
+         snprintf(position[0], sizeof(position[0]), "uv.x");
+         snprintf(position[1], sizeof(position[1]), "uv.y");
+         layer = "(float)face";
+      }
+      if (tex->op == nir_texop_txd) {
+         char gradient[6][160] = {"0", "0", "0", "0", "0", "0"};
+         for (unsigned c = 0; c < (cube ? 3 : dimension); c++) {
+            ir_nir_source(gradient[c], sizeof(gradient[c]), tex->src[dx].src, c, 'f');
+            ir_nir_source(gradient[c + 3], sizeof(gradient[c + 3]), tex->src[dy].src, c, 'f');
+         }
+         if (cube)
+            ir_nir_printf(e, "float lod = ir_cube_lod(texture, sampler, direction, make_float3(%s,%s,%s), make_float3(%s,%s,%s), ir_cube_face(direction));\n",
+                          gradient[0], gradient[1], gradient[2], gradient[3], gradient[4], gradient[5]);
+         else
+            ir_nir_printf(e, "float lod = ir_texture_lod(texture, sampler, %s,%s,%s,%s,%s,%s);\n",
+                          gradient[0], gradient[1], gradient[3], gradient[4], gradient[2], gradient[5]);
+         snprintf(level, sizeof(level), "lod");
+      }
+      if (fetch)
+         ir_nir_printf(e, "float4 texel = ir_texel_fetch_2d(texture, (%s)+(%s), (%s)+(%s), (%s)+(%s), %s);\n",
+                       position[0], offsets[0], position[1], offsets[1], layer,
+                       dimension == 3 ? offsets[2] : "0", level);
+      else
+         ir_nir_printf(e, "float4 texel = ir_sample_2d(texture, sampler, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);\n",
+                       position[0], dimension == 1 ? "0.5f" : position[1], layer, level,
+                       tex->is_shadow ? "true" : "false", tex->is_shadow && tex->is_new_style_shadow ? "true" : "false",
+                       reference, offsets[0], offsets[1], offsets[2]);
+      for (unsigned c = 0; c < tex->def.num_components; c++)
+         ir_nir_printf(e, "s%u[%u] = __float_as_uint(texel.%c);\n", tex->def.index, c, "xyzw"[c]);
+   }
+   ir_nir_printf(e, "}\n");
+}
+
 static void
 ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
 {
+   if (nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0) {
+      ir_nir_emit_bindless_texture(e, tex);
+      return;
+   }
    char texture_offset[160] = "0u", sampler_offset[160] = "0u";
    unsigned texture_upper = 0, sampler_upper = 0;
    bool texture_dynamic = false, sampler_dynamic = false;

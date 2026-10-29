@@ -9,7 +9,8 @@
 
 struct ivk_descriptor_binding {
    VkDescriptorType type;
-   uint32_t offset, stride, count, dynamic_index;
+   uint32_t offset, stride, count, dynamic_index, immutable_offset;
+   VkShaderStageFlags stages;
 };
 struct ivk_descriptor_set_layout {
    struct vk_descriptor_set_layout vk;

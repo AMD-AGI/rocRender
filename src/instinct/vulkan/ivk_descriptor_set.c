@@ -2,6 +2,9 @@
 #include "ivk_descriptor_set.h"
 #include "ivk_entrypoints.h"
 #include "ivk_memory.h"
+#include "ivk_image.h"
+#include "ivk_buffer_view.h"
+#include "ivk_sampler.h"
 #include "vk_pipeline_layout.h"
 #include "vk_descriptor_update_template.h"
 #include "util/u_math.h"
@@ -104,6 +107,17 @@ ivk_AllocateDescriptorSets(VkDevice _device, const VkDescriptorSetAllocateInfo *
       vk_descriptor_set_layout_ref(&layout->vk);
       set->host = (uint8_t *)pool->host + (set->address - pool->address);
       memset(set->host, 0, set->size);
+      for (unsigned b = 0; b < layout->binding_count; b++) {
+         const struct ivk_descriptor_binding *binding = &layout->bindings[b];
+         if (!binding->immutable_offset)
+            continue;
+         unsigned sampler_offset = binding->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ?
+                                   sizeof(struct ir_texture) : 0;
+         for (unsigned j = 0; j < binding->count; j++)
+            memcpy((uint8_t *)set->host + binding->offset + j * binding->stride + sampler_offset,
+                   (uint8_t *)layout + binding->immutable_offset + j * sizeof(struct ir_sampler),
+                   sizeof(struct ir_sampler));
+      }
       list_addtail(&set->link, &pool->sets);
       pool->set_count++;
       pSets[allocated] = ivk_descriptor_set_to_handle(set);
@@ -176,8 +190,36 @@ ivk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
             memcpy(dst, &desc, sizeof(desc));
             break;
          }
+         case VK_DESCRIPTOR_TYPE_SAMPLER:
+         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
+            if (!set->layout->bindings[binding].immutable_offset) {
+               VK_FROM_HANDLE(ivk_sampler, sampler, write->pImageInfo[j].sampler);
+               struct ir_sampler descriptor = sampler ? sampler->descriptor : (struct ir_sampler){0};
+               unsigned offset = write->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ?
+                                 sizeof(struct ir_texture) : 0;
+               memcpy((uint8_t *)dst + offset, &descriptor, sizeof(descriptor));
+            }
+            if (write->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER)
+               break;
+         }
+         /* fall through */
+         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
+            VK_FROM_HANDLE(ivk_image_view, view, write->pImageInfo[j].imageView);
+            struct ir_texture texture = view ? view->texture : (struct ir_texture){0};
+            memcpy(dst, &texture, sizeof(texture));
+            break;
+         }
+         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: {
+            VK_FROM_HANDLE(ivk_buffer_view, view, write->pTexelBufferView[j]);
+            struct ir_texture texture = view ? view->texture : (struct ir_texture){0};
+            memcpy(dst, &texture, sizeof(texture));
+            break;
+         }
          default:
-            UNREACHABLE("image descriptor writes not implemented");
+            UNREACHABLE("unsupported descriptor type");
          }
       }
    }
@@ -190,7 +232,11 @@ ivk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
       for (unsigned j = 0; j < copy->descriptorCount; j++, se++, de++) {
          void *s = ivk_descriptor_pointer(src, &sb, &se);
          void *d = ivk_descriptor_pointer(dst, &db, &de);
-         memcpy(d, s, src->layout->bindings[sb].stride);
+         const struct ivk_descriptor_binding *binding = &dst->layout->bindings[db];
+         unsigned bytes = src->layout->bindings[sb].stride;
+         if (binding->immutable_offset)
+            bytes = binding->type == VK_DESCRIPTOR_TYPE_SAMPLER ? 0 : sizeof(struct ir_texture);
+         memcpy(d, s, bytes);
       }
    }
 }

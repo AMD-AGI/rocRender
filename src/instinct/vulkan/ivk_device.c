@@ -150,19 +150,3 @@ ivk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);
 }
-
-VKAPI_ATTR VkResult VKAPI_CALL
-ivk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pInfo,
-                   const VkAllocationCallbacks *pAllocator, VkSampler *pSampler)
-{
-   *pSampler = VK_NULL_HANDLE;
-   return VK_ERROR_FEATURE_NOT_PRESENT;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-ivk_CreateBufferView(VkDevice device, const VkBufferViewCreateInfo *pInfo,
-                      const VkAllocationCallbacks *pAllocator, VkBufferView *pView)
-{
-   *pView = VK_NULL_HANDLE;
-   return VK_ERROR_FORMAT_NOT_SUPPORTED;
-}

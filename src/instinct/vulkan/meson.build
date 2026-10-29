@@ -15,7 +15,7 @@ libvulkan_instinct = shared_library(
         'ivk_device_memory.c', 'ivk_buffer.c', 'ivk_cmd_buffer.c',
         'ivk_shader.c', 'ivk_descriptor_set_layout.c', 'ivk_descriptor_set.c',
         'ivk_nir_lower_descriptors.c', 'ivk_cmd_dispatch.c', 'ivk_image.c', 'ivk_cmd_copy.c',
-        'ivk_event.c'),
+        'ivk_event.c', 'ivk_buffer_view.c', 'ivk_sampler.c'),
   ivk_entrypoints,
   include_directories : [inc_include, inc_src],
   dependencies : [idep_instinct_core, idep_vulkan_runtime, idep_vulkan_util,

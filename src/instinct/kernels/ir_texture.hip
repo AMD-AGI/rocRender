@@ -532,14 +532,12 @@ ir_texture_lod_bias(const ir_sampler &sampler, float shader_bias)
 }
 
 static __device__ float4
-ir_sample_2d(const ir_shader_resources *resources, unsigned texture_index,
-             unsigned sampler_index, float s, float t, float layer_coord, float lod,
+ir_sample_2d(const ir_texture &texture, const ir_sampler &sampler,
+             float s, float t, float layer_coord, float lod,
              bool shadow, bool shadow_scalar, float reference,
              int offset_s = 0, int offset_t = 0, int offset_r = 0,
              float shader_bias = 0.0f)
 {
-   const ir_texture &texture = resources->textures[texture_index];
-   const ir_sampler &sampler = resources->samplers[sampler_index];
    if (shadow && texture.format != IR_TEXTURE_Z32F)
       reference = fminf(fmaxf(reference, 0.f), 1.f);
    bool linear = sampler.min_linear;
@@ -581,6 +579,18 @@ ir_sample_2d(const ir_shader_resources *resources, unsigned texture_index,
    return shadow_scalar ? value : ir_texture_swizzle(texture, value);
 }
 
+static __device__ float4
+ir_sample_2d(const ir_shader_resources *resources, unsigned texture_index,
+             unsigned sampler_index, float s, float t, float layer_coord, float lod,
+             bool shadow, bool shadow_scalar, float reference,
+             int offset_s = 0, int offset_t = 0, int offset_r = 0,
+             float shader_bias = 0.0f)
+{
+   return ir_sample_2d(resources->textures[texture_index], resources->samplers[sampler_index],
+                       s, t, layer_coord, lod, shadow, shadow_scalar, reference,
+                       offset_s, offset_t, offset_r, shader_bias);
+}
+
 /* Differentiate the quotient on this fragment's face, never face IDs or
  * already projected neighboring coordinates (which jump at cube edges).
  */
@@ -616,13 +626,11 @@ ir_gather_texel(float s, unsigned wrap, unsigned size, bool unnormalized, int of
  * separate single-offset gathers before either backend emits this primitive.
  */
 static __device__ float4
-ir_texture_gather(const ir_shader_resources *resources, unsigned texture_index,
-                  unsigned sampler_index, float s, float t, float layer_coord,
+ir_texture_gather(const ir_texture &texture, const ir_sampler &sampler,
+                  float s, float t, float layer_coord,
                   bool shadow, float reference, unsigned component,
                   int2 offset)
 {
-   const ir_texture &texture = resources->textures[texture_index];
-   const ir_sampler &sampler = resources->samplers[sampler_index];
    const ir_texture_level &level = texture.levels[0];
    unsigned wrap_s = texture.cube && sampler.seamless_cube ? IR_WRAP_EDGE : sampler.wrap_s;
    unsigned wrap_t = texture.cube && sampler.seamless_cube ? IR_WRAP_EDGE : sampler.wrap_t;
@@ -643,6 +651,15 @@ ir_texture_gather(const ir_shader_resources *resources, unsigned texture_index,
       result[i] = channels[shadow ? 0 : component];
    }
    return make_float4(result[0], result[1], result[2], result[3]);
+}
+
+static __device__ float4
+ir_texture_gather(const ir_shader_resources *resources, unsigned texture_index,
+                  unsigned sampler_index, float s, float t, float layer_coord,
+                  bool shadow, float reference, unsigned component, int2 offset)
+{
+   return ir_texture_gather(resources->textures[texture_index], resources->samplers[sampler_index],
+                            s, t, layer_coord, shadow, reference, component, offset);
 }
 
 static __device__ float2

@@ -10,6 +10,55 @@ ivk_load_root(nir_builder *b, unsigned components, unsigned bits, nir_def *offse
                        .align_mul = 4, .range = sizeof(struct ir_descriptor_root));
 }
 
+static nir_def *
+ivk_descriptor_address(nir_builder *b, nir_deref_instr *deref,
+                        const struct vk_shader_compile_info *info, bool sampler)
+{
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   assert(var->data.descriptor_set < info->set_layout_count);
+   const struct ivk_descriptor_set_layout *layout =
+      container_of(info->set_layouts[var->data.descriptor_set], struct ivk_descriptor_set_layout, vk);
+   assert(var->data.binding < layout->binding_count);
+   const struct ivk_descriptor_binding *desc = &layout->bindings[var->data.binding];
+   nir_def *element = nir_imm_int(b, 0);
+   for (nir_deref_instr *d = deref; d->deref_type != nir_deref_type_var; d = nir_deref_instr_parent(d)) {
+      assert(d->deref_type == nir_deref_type_array);
+      element = nir_iadd(b, element,
+                         nir_imul_imm(b, d->arr.index.ssa, MAX2(glsl_get_aoa_size(d->type), 1)));
+   }
+   nir_def *base = ivk_load_root(b, 1, 64,
+                               nir_imm_int(b, offsetof(struct ir_descriptor_root, sets) + var->data.descriptor_set * 8));
+   unsigned offset = desc->offset;
+   if (sampler && desc->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+      offset += sizeof(struct ir_texture);
+   return nir_iadd(b, base, nir_u2u64(b, nir_iadd_imm(b, nir_imul_imm(b, element, desc->stride), offset)));
+}
+
+static bool
+ivk_lower_texture(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   bool progress = false;
+   b->cursor = nir_before_instr(instr);
+   for (unsigned i = tex->num_srcs; i-- > 0;) {
+      nir_tex_src *src = &tex->src[i];
+      bool sampler = src->src_type == nir_tex_src_sampler_deref;
+      if (!sampler && src->src_type != nir_tex_src_texture_deref)
+         continue;
+      if (sampler && !nir_tex_instr_need_sampler(tex)) {
+         nir_tex_instr_remove_src(tex, i);
+      } else {
+         nir_def *address = ivk_descriptor_address(b, nir_src_as_deref(src->src), data, sampler);
+         nir_src_rewrite(&src->src, address);
+         src->src_type = sampler ? nir_tex_src_sampler_handle : nir_tex_src_texture_handle;
+      }
+      progress = true;
+   }
+   return progress;
+}
+
 static bool
 ivk_lower_descriptor(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
@@ -21,6 +70,27 @@ ivk_lower_descriptor(nir_builder *b, nir_intrinsic_instr *in, void *data)
       nir_def *value = ivk_load_root(b, in->def.num_components, in->def.bit_size, offset);
       nir_def_rewrite_uses(&in->def, value);
       nir_instr_remove(&in->instr);
+      return true;
+   }
+   if (in->intrinsic == nir_intrinsic_image_deref_load ||
+       in->intrinsic == nir_intrinsic_image_deref_store ||
+       in->intrinsic == nir_intrinsic_image_deref_atomic ||
+       in->intrinsic == nir_intrinsic_image_deref_atomic_swap ||
+       in->intrinsic == nir_intrinsic_image_deref_size ||
+       in->intrinsic == nir_intrinsic_image_deref_samples) {
+      nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
+      b->cursor = nir_before_instr(&in->instr);
+      nir_def *address = ivk_descriptor_address(b, deref, info, false);
+      switch (in->intrinsic) {
+      case nir_intrinsic_image_deref_load: in->intrinsic = nir_intrinsic_bindless_image_load; break;
+      case nir_intrinsic_image_deref_store: in->intrinsic = nir_intrinsic_bindless_image_store; break;
+      case nir_intrinsic_image_deref_atomic: in->intrinsic = nir_intrinsic_bindless_image_atomic; break;
+      case nir_intrinsic_image_deref_atomic_swap: in->intrinsic = nir_intrinsic_bindless_image_atomic_swap; break;
+      case nir_intrinsic_image_deref_size: in->intrinsic = nir_intrinsic_bindless_image_size; break;
+      case nir_intrinsic_image_deref_samples: in->intrinsic = nir_intrinsic_bindless_image_samples; break;
+      default: UNREACHABLE("image intrinsic");
+      }
+      nir_src_rewrite(&in->src[0], address);
       return true;
    }
    if (in->intrinsic != nir_intrinsic_load_vulkan_descriptor)
@@ -111,6 +181,8 @@ ivk_nir_lower_descriptors(nir_shader *nir, const struct vk_shader_compile_info *
                          nir_address_format_64bit_bounded_global);
    bool progress = nir_shader_intrinsics_pass(nir, ivk_lower_descriptor,
                                               nir_metadata_control_flow, (void *)info);
+   progress |= nir_shader_instructions_pass(nir, ivk_lower_texture,
+                                            nir_metadata_control_flow, (void *)info);
    nir_opt_dce(nir);
    /* Root is already the core ABI's default UBO; do not shift it when the
     * shared emitter lowers GL-style ordinary uniforms.

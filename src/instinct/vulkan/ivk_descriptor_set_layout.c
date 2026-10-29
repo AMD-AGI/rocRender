@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "ivk_descriptor_set.h"
 #include "ivk_entrypoints.h"
+#include "ivk_sampler.h"
 #include "vk_common_entrypoints.h"
 #include "util/u_math.h"
 
@@ -43,13 +44,21 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
 {
    VK_FROM_HANDLE(ivk_device, device, _device);
    uint32_t count = 0;
+   uint64_t immutable_bytes = 0;
    for (unsigned i = 0; i < pInfo->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *b = &pInfo->pBindings[i];
+      if (b->pImmutableSamplers && (b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                                    b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER))
+         immutable_bytes += (uint64_t)b->descriptorCount * sizeof(struct ir_sampler);
       if (pInfo->pBindings[i].binding == UINT32_MAX)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       count = MAX2(count, pInfo->pBindings[i].binding + 1);
    }
-   size_t bytes = sizeof(struct ivk_descriptor_set_layout) +
-                  (size_t)count * sizeof(struct ivk_descriptor_binding);
+   uint64_t header_bytes = sizeof(struct ivk_descriptor_set_layout) +
+                           (uint64_t)count * sizeof(struct ivk_descriptor_binding);
+   if (header_bytes + immutable_bytes > UINT32_MAX)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   size_t bytes = header_bytes + immutable_bytes;
    struct ivk_descriptor_set_layout *layout = vk_descriptor_set_layout_zalloc(&device->vk,
                                                                              bytes, pInfo);
    if (!layout)
@@ -60,12 +69,12 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
       const VkDescriptorSetLayoutBinding *b = &pInfo->pBindings[i];
       layout->bindings[b->binding] = (struct ivk_descriptor_binding){
          .type = b->descriptorType, .count = b->descriptorCount,
-         .stride = ivk_descriptor_stride(b->descriptorType),
+         .stride = ivk_descriptor_stride(b->descriptorType), .stages = b->stageFlags,
+         .immutable_offset = b->pImmutableSamplers &&
+                             (b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                              b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
       };
-      /* Immutable sampler support is enabled with sampler/image descriptors. */
-      if (!layout->bindings[b->binding].stride ||
-          (b->pImmutableSamplers && (b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
-                                    b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER))) {
+      if (!layout->bindings[b->binding].stride) {
          vk_descriptor_set_layout_unref(&device->vk, &layout->vk);
          return VK_ERROR_FEATURE_NOT_PRESENT;
       }
@@ -75,6 +84,10 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
       struct ivk_descriptor_binding *b = &layout->bindings[i];
       size = align64(size, 16);
       b->offset = size;
+      if (b->immutable_offset) {
+         b->immutable_offset = header_bytes;
+         header_bytes += (uint64_t)b->count * sizeof(struct ir_sampler);
+      }
       size += (uint64_t)b->count * b->stride;
       if (size > UINT32_MAX - 15) {
          vk_descriptor_set_layout_unref(&device->vk, &layout->vk);
@@ -91,10 +104,21 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
       }
    }
    layout->size = align64(size, 16);
+   for (unsigned i = 0; i < pInfo->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *b = &pInfo->pBindings[i];
+      uint32_t offset = layout->bindings[b->binding].immutable_offset;
+      if (!offset)
+         continue;
+      for (unsigned j = 0; j < b->descriptorCount; j++) {
+         VK_FROM_HANDLE(ivk_sampler, sampler, b->pImmutableSamplers[j]);
+         memcpy((uint8_t *)layout + offset + j * sizeof(struct ir_sampler),
+                &sampler->descriptor, sizeof(sampler->descriptor));
+      }
+   }
    struct mesa_blake3 hash;
    _mesa_blake3_init(&hash);
    _mesa_blake3_update(&hash, &layout->vk.flags, sizeof(layout->vk.flags));
-   _mesa_blake3_update(&hash, layout->bindings, count * sizeof(layout->bindings[0]));
+   _mesa_blake3_update(&hash, layout->bindings, bytes - sizeof(*layout));
    _mesa_blake3_final(&hash, layout->vk.blake3);
    *pLayout = ivk_descriptor_set_layout_to_handle(layout);
    return VK_SUCCESS;
@@ -108,9 +132,7 @@ ivk_GetDescriptorSetLayoutSupport(VkDevice device, const VkDescriptorSetLayoutCr
    for (unsigned i = 0; i < pInfo->bindingCount; i++) {
       const VkDescriptorSetLayoutBinding *b = &pInfo->pBindings[i];
       uint32_t stride = ivk_descriptor_stride(b->descriptorType);
-      if (!stride ||
-          (b->pImmutableSamplers && (b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
-                                    b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER))) {
+      if (!stride) {
          pSupport->supported = false;
          return;
       }

@@ -59,7 +59,12 @@ ivk_format_features(VkFormat format)
    /* No attachment or blit feature until V3; linear image memory/copies exist.
     * Storage/sampling become enabled with the descriptor lowering path.
     */
-   return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
+   unsigned ir_format = ivk_format_to_ir(format);
+   bool filterable = !IR_TEXTURE_IS_INTEGER(ir_format);
+   return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+          VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+          (filterable ? VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0) |
+          (vk_format_is_srgb(format) ? 0 : VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT);
 }
 
 static bool
@@ -91,7 +96,9 @@ ivk_CreateImage(VkDevice _device, const VkImageCreateInfo *pInfo,
    if (!image)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    if (!ivk_image_layout(image) ||
-       (image->vk.usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))) {
+       ((image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+        !(ivk_format_features(image->vk.format) & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) ||
+       (image->vk.usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))) {
       vk_image_destroy(&device->vk, pAllocator, &image->vk);
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
@@ -108,6 +115,20 @@ ivk_DestroyImage(VkDevice _device, VkImage _image, const VkAllocationCallbacks *
       vk_image_destroy(&device->vk, pAllocator, &image->vk);
 }
 
+static unsigned
+ivk_swizzle(VkComponentSwizzle swizzle)
+{
+   switch (swizzle) {
+   case VK_COMPONENT_SWIZZLE_R: return 0;
+   case VK_COMPONENT_SWIZZLE_G: return 1;
+   case VK_COMPONENT_SWIZZLE_B: return 2;
+   case VK_COMPONENT_SWIZZLE_A: return 3;
+   case VK_COMPONENT_SWIZZLE_ZERO: return 4;
+   case VK_COMPONENT_SWIZZLE_ONE: return 5;
+   default: UNREACHABLE("normalized component swizzle");
+   }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
                     const VkAllocationCallbacks *pAllocator, VkImageView *pView)
@@ -116,7 +137,38 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
    struct ivk_image_view *view = vk_image_view_create(&device->vk, pInfo, pAllocator, sizeof(*view));
    if (!view)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   /* Descriptor encoding is populated when storage/sampling is enabled. */
+   struct ivk_image *image = container_of(view->vk.image, struct ivk_image, vk);
+   uint32_t format = ivk_format_to_ir(view->vk.view_format);
+   if (format == UINT32_MAX || view->vk.aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
+       vk_format_get_blocksize(view->vk.view_format) != vk_format_get_blocksize(image->vk.format)) {
+      vk_image_view_destroy(&device->vk, pAllocator, &view->vk);
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
+   unsigned dimension = view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D ||
+                        view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? 1 :
+                        view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D ? 3 : 2;
+   view->texture = (struct ir_texture){
+      .last_level = view->vk.level_count - 1, .layers = view->vk.layer_count,
+      .dimension = dimension,
+      .cube = view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+              view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
+      .srgb = vk_format_is_srgb(view->vk.view_format),
+      .sample_count = 1, .format = format,
+      .bytes = vk_format_get_blocksize(view->vk.view_format),
+      .swizzle = {ivk_swizzle(view->vk.swizzle.r), ivk_swizzle(view->vk.swizzle.g),
+                  ivk_swizzle(view->vk.swizzle.b), ivk_swizzle(view->vk.swizzle.a)},
+   };
+   for (unsigned i = 0; i < view->vk.level_count; i++) {
+      unsigned level = view->vk.base_mip_level + i;
+      VkExtent3D extent = vk_image_mip_level_extent(&image->vk, level);
+      const struct ivk_image_level *l = &image->levels[level];
+      view->texture.levels[i] = (struct ir_texture_level){
+         .address = image->address + l->offset + view->vk.base_array_layer * l->layer_stride,
+         .width = extent.width, .height = extent.height,
+         .depth = dimension == 3 ? extent.depth : 1,
+         .stride = l->row_stride, .layer_stride = l->layer_stride,
+      };
+   }
    *pView = ivk_image_view_to_handle(view);
    return VK_SUCCESS;
 }

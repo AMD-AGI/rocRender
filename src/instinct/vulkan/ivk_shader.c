@@ -145,6 +145,14 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
          continue;
       }
       ivk_nir_lower_descriptors(nir, &infos[i]);
+      const nir_lower_subgroups_options subgroups = {
+         .subgroup_size = 64, .ballot_bit_size = 32, .ballot_components = 4,
+         .lower_to_scalar = true, .lower_subgroup_masks = true,
+         .lower_relative_shuffle = true, .lower_shuffle_to_32bit = true,
+         .lower_vote_feq = true, .lower_vote_ieq = true, .lower_vote_bool_eq = true,
+         .lower_first_invocation_to_ballot = true, .lower_inverse_ballot = true,
+      };
+      nir_lower_subgroups(nir, &subgroups);
       nir_opt_dce(nir);
       result = ivk_compile_core(device, nir, alloc, &out[i]);
    }
