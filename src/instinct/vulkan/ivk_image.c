@@ -102,9 +102,12 @@ ivk_format_features(VkFormat format)
       ((ir_format & IR_TEXTURE_BUFFER) ? desc->swizzle[0] == PIPE_SWIZZLE_X :
        ir_format <= IR_TEXTURE_BGRX8 || ir_format == IR_FORMAT_R11G11B10F ||
        ir_format == IR_FORMAT_RGB10A2 || ir_format == IR_FORMAT_RGB10A2UI);
+   /* Plain raster codecs use memory-order channels and have no attachment
+    * swizzle. Reordered formats remain supported for sampling and transfers. */
+   bool attachment = !(ir_format & IR_TEXTURE_BUFFER) || desc->swizzle[0] == PIPE_SWIZZLE_X;
    return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
-          VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
-          (filterable ? VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT : 0) |
+          (attachment ? VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT : 0) |
+          (attachment && filterable ? VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT : 0) |
           VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
           ((ir_format & IR_TEXTURE_BUFFER) || ir_format <= IR_TEXTURE_B5G5R5A1 ||
            ir_format >= IR_FORMAT_R11G11B10F ?
