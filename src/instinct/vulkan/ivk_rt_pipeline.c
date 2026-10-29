@@ -1287,3 +1287,14 @@ ivk_CmdTraceRaysKHR(VkCommandBuffer buffer, const VkStridedDeviceAddressRegionKH
    };
    ivk_record_rt_dispatch(cmd, cmd->rt_pipeline->shader, &trace, 0);
 }
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdTraceRaysIndirectKHR(VkCommandBuffer buffer, const VkStridedDeviceAddressRegionKHR *raygen,
+   const VkStridedDeviceAddressRegionKHR *miss, const VkStridedDeviceAddressRegionKHR *hit,
+   const VkStridedDeviceAddressRegionKHR *callable, VkDeviceAddress indirect)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, buffer);
+   /* The extension requires an entry point even though the optional
+    * rayTracingPipelineTraceRaysIndirect feature is not supported. */
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+}
