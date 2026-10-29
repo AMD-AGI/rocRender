@@ -144,7 +144,8 @@ ivk_lower_descriptor(nir_builder *b, nir_intrinsic_instr *in, void *data)
                            nir_imm_int(b, desc->count), nir_imm_int(b, 0));
       } else {
          nir_def *address = nir_iadd(b, base, nir_u2u64(b, nir_imul_imm(b, element, desc->stride)));
-         if (desc->type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+         /* Mutable layout bindings use the shader's concrete descriptor type. */
+         if (nir_intrinsic_desc_type(in) == nir_descriptor_type_acceleration_structure)
             value = nir_load_global_constant(b, 1, 64, address, .align_mul = 8);
          else
             value = nir_load_global_constant(b, 4, 32, address, .align_mul = 16);
