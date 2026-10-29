@@ -726,6 +726,7 @@ ir_indirect_kernel(unsigned char *arena, unsigned char *scratch,
    args.done = args.draw >= draws;
 }
 
+#if IR_TESSELLATION
 /* Restart closes the current patch segment. Complete patches are numbered
  * continuously across tokens; incomplete segment tails do not form patches.
  */
@@ -765,3 +766,5 @@ ir_tess_indirect_generated_base(unsigned char *arena, unsigned char *scratch,
    for (unsigned patch = 0; patch < patches; patch++)
       args.tess_generated_base += counts[patch] / width;
 }
+
+#endif

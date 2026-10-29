@@ -9,7 +9,7 @@ libinstinct_core = static_library(
   ir_core_sources,
   files('exec/ir_exec.c'),
   ir_embedded_sources,
-  ir_poly_tess_source_h[1],
+  ir_poly_tess_source_h[1], ir_poly_tess_source_h[3],
   include_directories : [inc_instinct, inc_include, inc_src],
   gnu_symbol_visibility : 'hidden',
   c_args : ['-DIR_COMPILER_PATH="' + join_paths(get_option('prefix'), get_option('libexecdir'), 'instinct-compiler') + '"'],
@@ -18,7 +18,7 @@ libinstinct_core = static_library(
 )
 idep_instinct_core = declare_dependency(
   include_directories : inc_instinct,
-  sources : [ir_embedded_sources, ir_poly_tess_source_h[1]],
+  sources : [ir_embedded_sources, ir_poly_tess_source_h[1], ir_poly_tess_source_h[3]],
   link_with : libinstinct_core,
   dependencies : [idep_nir, idep_mesautil, idep_libpoly, dep_dl],
 )

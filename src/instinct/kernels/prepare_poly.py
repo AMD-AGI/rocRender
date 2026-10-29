@@ -50,11 +50,16 @@ prim = prim.replace('static inline', 'static __device__ inline')
 prim = re.sub(r'(uint32_t offsets\[6\] = \{)(.*?)(\};)',
               lambda m: m[1] + re.sub(r'\b(\d+)\b', r'\1u', m[2]) + m[3],
               prim, flags=re.S)
-text = notice + compat + prim_enum + width + prim + heap + vertex + tess + cl
-text += '\n#undef global\n#undef constant\n#undef private\n#undef DEVICE\n#undef PACKED\n'
-
-output = pathlib.Path(sys.argv[2])
-output.write_text(text)
-header = pathlib.Path(sys.argv[3])
-subprocess.run([sys.executable, str(root / 'src/util/xxd.py'), str(output),
-                str(header), '-n', 'ir_poly_tess_source'], check=True)
+# Topology and shader ABI types are also used without tessellation. Keep the
+# actual tessellator in a separate family so ordinary modules never parse it.
+macros = compat[:compat.index('typedef unsigned char')]
+cleanup = '\n#undef global\n#undef constant\n#undef private\n#undef DEVICE\n#undef PACKED\n'
+for text, output, header, symbol in [
+    (notice + compat + prim_enum + width + prim + heap + vertex + tess + cleanup,
+     sys.argv[2], sys.argv[3], 'ir_poly_header'),
+    (notice + macros + cl + cleanup,
+     sys.argv[4], sys.argv[5], 'ir_poly_tess_source'),
+]:
+    pathlib.Path(output).write_text(text)
+    subprocess.run([sys.executable, str(root / 'src/util/xxd.py'), output,
+                    header, '-n', symbol], check=True)

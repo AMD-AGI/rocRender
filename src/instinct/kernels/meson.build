@@ -40,6 +40,7 @@ ir_poly_tess_source_h = custom_target(
            '../../poly/tessellator.h', '../../poly/geometry.h',
            '../../poly/prim.h', '../../compiler/shader_enums.h',
            'ir_poly_compat.hip', files_xxd],
-  output : ['ir_poly_tess.hip', 'ir_poly_tess_source.h'],
-  command : [prog_python, '@INPUT0@', meson.project_source_root(), '@OUTPUT0@', '@OUTPUT1@'],
+  output : ['ir_poly_tess.hip', 'ir_poly_tess_source.h', 'ir_poly.hip', 'ir_poly_header.h'],
+  command : [prog_python, '@INPUT0@', meson.project_source_root(),
+             '@OUTPUT2@', '@OUTPUT3@', '@OUTPUT0@', '@OUTPUT1@'],
 )

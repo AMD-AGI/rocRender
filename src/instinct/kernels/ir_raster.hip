@@ -168,9 +168,11 @@ ir_blend_color(float4 source, float4 secondary, float4 dest, const ir_color_stat
       if (!floating)
          src1[c] = fminf(fmaxf(src1[c], low), 1.f);
    }
+#if IR_ADVANCED_BLEND
    if (target.advanced_blend)
       return ir_advanced_blend(target.advanced_blend,
          make_float4(src[0], src[1], src[2], src[3]), dest);
+#endif
    for (unsigned c = 0; c < 4; c++) {
       unsigned i = c == 3;
       switch (target.blend_func[i]) {

@@ -28,6 +28,7 @@
 #include "ir_device_draw_source.h"
 #include "ir_geometry_source.h"
 #include "ir_poly_tess_source.h"
+#include "ir_poly_header.h"
 #include "ir_tess_source.h"
 #include "poly/geometry.h"
 #include "poly/tessellator.h"
@@ -408,7 +409,7 @@ ir_variant_id(struct util_dynarray *variants, struct ir_shader *shader)
 
 static char *
 ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
-                 size_t *bytes, const char *generic, bool dynamic_samples)
+                 size_t *bytes, const char *generic, bool dynamic_samples, bool advanced_blend)
 {
    struct util_dynarray source = UTIL_DYNARRAY_INIT;
    unsigned count = util_dynarray_num_elements(variants, struct ir_shader *);
@@ -474,6 +475,15 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
       *bytes = source.size;
       return source.data;
    }
+   bool geometry = generic != NULL, tess = generic != NULL, sampling = generic != NULL;
+   util_dynarray_foreach(variants, struct ir_shader *, shader) {
+      mesa_shader_stage stage = (*shader)->nir->info.stage;
+      geometry |= stage == MESA_SHADER_GEOMETRY;
+      tess |= stage == MESA_SHADER_TESS_CTRL || stage == MESA_SHADER_TESS_EVAL;
+      sampling |= (*shader)->resources.images || (*shader)->resources.textures;
+   }
+   ir_source_append(&source, advanced_blend ? "#define IR_ADVANCED_BLEND 1\n" : "#define IR_ADVANCED_BLEND 0\n");
+   ir_source_append(&source, tess ? "#define IR_TESSELLATION 1\n" : "#define IR_TESSELLATION 0\n");
    ir_source_append(&source, dynamic_samples ? "#define IR_DYNAMIC_SAMPLE_LOCATIONS 1\n" : "#define IR_DYNAMIC_SAMPLE_LOCATIONS 0\n");
    ir_source_append(&source, ir_state_header);
    ir_source_append(&source, ir_raster_header);
@@ -483,20 +493,25 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
    ir_source_append(&source, ir_generic_header);
    ir_source_append(&source, ir_vertex_header);
    ir_source_append(&source, ir_format_source);
-   if (screen->enable_bc) {
-      ir_source_append(&source, "#define IR_ENABLE_BC 1\n");
-      ir_source_append(&source, ir_bptc_source);
-      ir_source_append(&source, ir_bc_source);
+   if (sampling) {
+      if (screen->enable_bc) {
+         ir_source_append(&source, "#define IR_ENABLE_BC 1\n");
+         ir_source_append(&source, ir_bptc_source);
+         ir_source_append(&source, ir_bc_source);
+      }
+      ir_source_append(&source, ir_texture_source);
    }
-   ir_source_append(&source, ir_texture_source);
    ir_source_append(&source, ir_memory_source);
-   ir_source_append(&source, ir_poly_tess_source);
+   ir_source_append(&source, ir_poly_header);
+   if (tess)
+      ir_source_append(&source, ir_poly_tess_source);
    ir_source_append(&source, ir_fragment_source);
    util_dynarray_foreach(variants, struct ir_shader *, v)
       ir_source_append(&source, (*v)->source);
    if (generic)
       ir_source_append(&source, generic);
-   ir_source_append(&source, screen->blend_source);
+   if (advanced_blend)
+      ir_source_append(&source, screen->blend_source);
    for (unsigned stage = 0; stage < 2; stage++) {
       ir_source_append(&source, stage ?
          "\n__device__ __forceinline__ bool ir_run_fs(" :
@@ -600,56 +615,61 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
       }
       ir_source_append(&source, "default: return false; } }\n");
    }
-   ir_source_append(&source,
-      "\n__device__ bool ir_run_gs(unsigned variant, const float4 *input, float4 *output, "
-      "const unsigned char *const *ubos, const ir_shader_resources *resources, "
-      "ir_draw_id ids, bool helper, float4 *emitted, unsigned *indices, unsigned *streams, "
-      "unsigned primitive_id, unsigned invocation_id, bool flatshade_first, const unsigned *input_indices) { switch (variant) {\n");
-   if (generic)
-      ir_source_append(&source, "default: return ir_generic_eval(input, output, ubos, resources, ids, helper, ir_sample_info{}, emitted, indices, streams, primitive_id, invocation_id, flatshade_first, input_indices); } }\n");
-   for (unsigned i = 0; i < count; i++) {
-      struct ir_shader *v = *util_dynarray_element(variants, struct ir_shader *, i);
-      if (v->nir->info.stage != MESA_SHADER_GEOMETRY)
-         continue;
-      char call[512];
-      snprintf(call, sizeof(call),
-               "case %u: return %s(input, output, ubos, resources, ids, helper, "
-               "emitted, indices, streams, primitive_id, invocation_id, flatshade_first, input_indices);\n", i, v->name);
-      ir_source_append(&source, call);
-   }
-   if (!generic)
-      ir_source_append(&source, "default: return false; } }\n");
-   for (unsigned stage = 0; stage < 2; stage++) {
-      ir_source_append(&source, stage ? "__device__ bool ir_run_tes("
-                                      : "__device__ bool ir_run_tcs(");
+   if (geometry) {
       ir_source_append(&source,
-         "unsigned variant, const float4 *input, float4 *output, "
+         "\n__device__ bool ir_run_gs(unsigned variant, const float4 *input, float4 *output, "
          "const unsigned char *const *ubos, const ir_shader_resources *resources, "
-         "ir_draw_id ids, bool helper, const poly_tess_params *tp, "
-         "const poly_vertex_params *vp, unsigned id, unsigned patch_base) { switch (variant) {\n");
+         "ir_draw_id ids, bool helper, float4 *emitted, unsigned *indices, unsigned *streams, "
+         "unsigned primitive_id, unsigned invocation_id, bool flatshade_first, const unsigned *input_indices) { switch (variant) {\n");
+      if (generic)
+         ir_source_append(&source, "default: return ir_generic_eval(input, output, ubos, resources, ids, helper, ir_sample_info{}, emitted, indices, streams, primitive_id, invocation_id, flatshade_first, input_indices); } }\n");
       for (unsigned i = 0; i < count; i++) {
-         struct ir_shader *v =
-             *util_dynarray_element(variants, struct ir_shader *, i);
-         if (v->nir->info.stage !=
-             (stage ? MESA_SHADER_TESS_EVAL : MESA_SHADER_TESS_CTRL))
+         struct ir_shader *v = *util_dynarray_element(variants, struct ir_shader *, i);
+         if (v->nir->info.stage != MESA_SHADER_GEOMETRY)
             continue;
          char call[512];
          snprintf(call, sizeof(call),
-                  "case %u: return "
-                  "%s(input, output, ubos, resources, ids, helper, tp, vp, id, patch_base);\n",
-                  i, v->name);
+                  "case %u: return %s(input, output, ubos, resources, ids, helper, "
+                  "emitted, indices, streams, primitive_id, invocation_id, flatshade_first, input_indices);\n", i, v->name);
          ir_source_append(&source, call);
       }
-      if (generic)
-         ir_source_append(&source, stage ?
-            "default: return ir_generic_eval(input,output,ubos,resources,ids,helper,ir_sample_info{},nullptr,nullptr,nullptr,0,0,false,nullptr,uint3{},uint3{},tp,vp,0,patch_base,id); } }\n" :
-            "default: return ir_generic_eval(input,output,ubos,resources,ids,helper,ir_sample_info{},nullptr,nullptr,nullptr,0,0,false,nullptr,uint3{},uint3{},tp,vp,id,patch_base,0); } }\n");
-      else
+      if (!generic)
          ir_source_append(&source, "default: return false; } }\n");
    }
-   ir_source_append(&source, ir_tess_source);
+   if (tess) {
+      for (unsigned stage = 0; stage < 2; stage++) {
+         ir_source_append(&source, stage ? "__device__ bool ir_run_tes("
+                                         : "__device__ bool ir_run_tcs(");
+         ir_source_append(&source,
+            "unsigned variant, const float4 *input, float4 *output, "
+            "const unsigned char *const *ubos, const ir_shader_resources *resources, "
+            "ir_draw_id ids, bool helper, const poly_tess_params *tp, "
+            "const poly_vertex_params *vp, unsigned id, unsigned patch_base) { switch (variant) {\n");
+         for (unsigned i = 0; i < count; i++) {
+            struct ir_shader *v =
+                *util_dynarray_element(variants, struct ir_shader *, i);
+            if (v->nir->info.stage !=
+                (stage ? MESA_SHADER_TESS_EVAL : MESA_SHADER_TESS_CTRL))
+               continue;
+            char call[512];
+            snprintf(call, sizeof(call),
+                     "case %u: return "
+                     "%s(input, output, ubos, resources, ids, helper, tp, vp, id, patch_base);\n",
+                     i, v->name);
+            ir_source_append(&source, call);
+         }
+         if (generic)
+            ir_source_append(&source, stage ?
+               "default: return ir_generic_eval(input,output,ubos,resources,ids,helper,ir_sample_info{},nullptr,nullptr,nullptr,0,0,false,nullptr,uint3{},uint3{},tp,vp,0,patch_base,id); } }\n" :
+               "default: return ir_generic_eval(input,output,ubos,resources,ids,helper,ir_sample_info{},nullptr,nullptr,nullptr,0,0,false,nullptr,uint3{},uint3{},tp,vp,id,patch_base,0); } }\n");
+         else
+            ir_source_append(&source, "default: return false; } }\n");
+      }
+      ir_source_append(&source, ir_tess_source);
+   }
    ir_source_append(&source, ir_vertex_source);
-   ir_source_append(&source, ir_geometry_source);
+   if (geometry)
+      ir_source_append(&source, ir_geometry_source);
    ir_source_append(&source, ir_setup_source);
    ir_source_append(&source, ir_bin_source);
    ir_source_append(&source, ir_raster_source);
@@ -687,7 +707,7 @@ ir_module_job_destroy(struct ir_module_job *job)
  * reference only after completion and graph destruction, even on eviction. */
 static struct ir_hip_module *
 ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
-              const unsigned char key[BLAKE3_OUT_LEN], bool wait, bool dynamic_samples, bool fatal)
+              const unsigned char key[BLAKE3_OUT_LEN], bool wait, bool dynamic_samples, bool advanced_blend, bool fatal)
 {
    struct ir_hip_module *module = NULL;
    if (wait)
@@ -735,7 +755,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
    if (!job && slot < IR_MODULE_CACHE_ENTRIES && pending < IR_COMPILE_JOBS &&
        util_queue_is_initialized(&screen->compile_queue)) {
       size_t bytes;
-      char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples);
+      char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples, advanced_blend);
       bool evict[IR_MODULE_CACHE_ENTRIES] = {false};
       size_t retained = screen->compile_bytes;
       if (screen->modules[slot]) {
@@ -823,7 +843,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
          fprintf(stderr, "instinct compile: synchronous admission fallback\n");
       /* Admission failure is not a rendering fallback. Compile the real source. */
       size_t bytes;
-      char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples), *error = NULL;
+      char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples, advanced_blend), *error = NULL;
       module = ir_hip_compile(screen->hip, source, &error);
       free(source);
       if (!module) {
@@ -848,7 +868,7 @@ struct ir_prewarm_job {
  * screening. Screening never admits a compile job or touches module ownership.
  */
 static void
-ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN], bool dynamic_samples)
+ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN], bool dynamic_samples, bool advanced_blend)
 {
    unsigned n = util_dynarray_num_elements(variants, struct ir_shader *);
    qsort(variants->data, n, sizeof(struct ir_shader *), ir_variant_compare);
@@ -863,6 +883,7 @@ ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN
    blake3_hasher hash;
    _mesa_blake3_init(&hash);
    _mesa_blake3_update(&hash, &dynamic_samples, sizeof(dynamic_samples));
+   _mesa_blake3_update(&hash, &advanced_blend, sizeof(advanced_blend));
    util_dynarray_foreach(variants, struct ir_shader *, v)
       _mesa_blake3_update(&hash, (*v)->name, strlen((*v)->name) + 1);
    _mesa_blake3_final(&hash, key);
@@ -887,8 +908,8 @@ ir_prewarm_execute(void *data, void *gdata, int index)
       util_dynarray_append(&variants, job->shaders[i]);
    }
    unsigned char key[BLAKE3_OUT_LEN];
-   ir_variants_key(&variants, key, false);
-   ir_hip_module_destroy_complete(ir_module_get(job->screen, &variants, key, false, false, true));
+   ir_variants_key(&variants, key, false, false);
+   ir_hip_module_destroy_complete(ir_module_get(job->screen, &variants, key, false, false, false, true));
    util_dynarray_fini(&variants);
 }
 
@@ -960,6 +981,19 @@ ir_frame_dynamic_samples(const struct ir_frame *frame)
    return false;
 }
 
+/* Recorded state includes both GL blend-equation changes and Vulkan dynamic
+ * colorBlendAdvanced. Never reuse an ordinary module for an advanced draw. */
+static bool
+ir_frame_advanced_blend(const struct ir_frame *frame)
+{
+   util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, cmd)
+      if (cmd->type == IR_CMD_DRAW)
+         for (unsigned rt = 0; rt < IR_MAX_RENDER_TARGETS; rt++)
+            if (cmd->d.state.cbufs[rt].advanced_blend)
+               return true;
+   return false;
+}
+
 static void
 ir_frame_variants(struct ir_frame *frame, struct util_dynarray *variants,
                   unsigned char key[BLAKE3_OUT_LEN])
@@ -986,7 +1020,7 @@ ir_frame_variants(struct ir_frame *frame, struct util_dynarray *variants,
          *v = shaders[s];
       }
    }
-   ir_variants_key(variants, key, ir_frame_dynamic_samples(frame));
+   ir_variants_key(variants, key, ir_frame_dynamic_samples(frame), ir_frame_advanced_blend(frame));
 }
 
 static void
@@ -1024,7 +1058,7 @@ ir_frame_module(struct ir_exec_context *ctx, struct ir_frame *frame,
          }
       }
    }
-   struct ir_hip_module *module = ir_module_get(screen, variants, key, !admitted, ir_frame_dynamic_samples(frame), true);
+   struct ir_hip_module *module = ir_module_get(screen, variants, key, !admitted, ir_frame_dynamic_samples(frame), ir_frame_advanced_blend(frame), true);
    if (!module && admitted) {
       module = screen->generic_module;
       ir_hip_module_reference(module);
@@ -2618,10 +2652,13 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
       util_dynarray_fini(&candidate_variants);
    }
    if (mixed) {
-      bool dynamic_samples = false;
-      for (unsigned i = 0; i < count; i++) dynamic_samples |= ir_frame_dynamic_samples(frames[i]);
-      ir_variants_key(&aggregate_variants, plan.key, dynamic_samples);
-      plan.module = ir_module_get(screen, &aggregate_variants, plan.key, false, dynamic_samples, true);
+      bool dynamic_samples = false, advanced_blend = false;
+      for (unsigned i = 0; i < count; i++) {
+         dynamic_samples |= ir_frame_dynamic_samples(frames[i]);
+         advanced_blend |= ir_frame_advanced_blend(frames[i]);
+      }
+      ir_variants_key(&aggregate_variants, plan.key, dynamic_samples, advanced_blend);
+      plan.module = ir_module_get(screen, &aggregate_variants, plan.key, false, dynamic_samples, advanced_blend, true);
       if (ir_hip_device_reset(hip)) goto device_lost;
       if (!plan.module) {
          /* Never wait for union compilation. Cold frames retain the existing
@@ -2762,7 +2799,7 @@ ir_exec_device_init(struct ir_exec_device *screen, struct ir_hip *hip)
    if (generic) {
       struct util_dynarray empty = UTIL_DYNARRAY_INIT;
       size_t bytes;
-      char *source = ir_module_source(screen, &empty, &bytes, generic, true);
+      char *source = ir_module_source(screen, &empty, &bytes, generic, true, true);
       screen->generic_module = ir_hip_compile(screen->hip, source, &generic_error);
       free(source);
       free(generic);
@@ -3430,8 +3467,8 @@ ir_shader_prepare_compute(struct ir_exec_device *device, struct ir_shader *shade
       return false;
    *(struct ir_shader **)variants.data = shader;
    unsigned char key[BLAKE3_OUT_LEN];
-   ir_variants_key(&variants, key, false);
-   struct ir_hip_module *module = ir_module_get(device, &variants, key, true, false, false);
+   ir_variants_key(&variants, key, false, false);
+   struct ir_hip_module *module = ir_module_get(device, &variants, key, true, false, false, false);
    mtx_lock(&device->compile_mutex);
    if (module && !shader->compute_kernel && !shader->compute_indirect_kernel) {
       char entry[sizeof(shader->name) + 8];
