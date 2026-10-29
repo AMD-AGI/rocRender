@@ -233,6 +233,14 @@ ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
       .root = cmd->descriptors[1].root, .trace = *trace, .indirect = indirect,
    };
    ir_offset root = ir_command_stream_alloc(cmd->stream, &data, sizeof(data));
+   for (unsigned i = 0; i < IVK_MAX_SETS; i++) {
+      struct ivk_descriptor_set *push = &cmd->descriptors[1].push[i];
+      if (push->host && cmd->descriptors[1].sets[i] == push) {
+         ir_offset offset = ir_command_stream_alloc(cmd->stream, push->host, push->size);
+         ir_command_stream_relocate(cmd->stream, root +
+            offsetof(struct ir_descriptor_root, sets) + i * 8, offset);
+      }
+   }
    struct ir_ubo_table ubos = {0};
    ubos.sizes[0] = sizeof(data);
    ir_offset ubo_offset = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
