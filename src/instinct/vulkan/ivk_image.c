@@ -21,6 +21,8 @@ ivk_format_to_ir(VkFormat format)
    case VK_FORMAT_R4G4B4A4_UNORM_PACK16: return IR_FORMAT_RGBA4444;
    case VK_FORMAT_B4G4R4A4_UNORM_PACK16: return IR_FORMAT_BGRA4444;
    case VK_FORMAT_A4R4G4B4_UNORM_PACK16: return IR_TEXTURE_B4G4R4A4;
+   case VK_FORMAT_A1B5G5R5_UNORM_PACK16: return IR_FORMAT_ABGR1555;
+   case VK_FORMAT_A8_UNORM: return IR_FORMAT_ALPHA8;
    case VK_FORMAT_A1R5G5B5_UNORM_PACK16: return IR_TEXTURE_B5G5R5A1;
    case VK_FORMAT_R5G5B5A1_UNORM_PACK16: return IR_FORMAT_RGBA5551;
    case VK_FORMAT_B5G5R5A1_UNORM_PACK16: return IR_FORMAT_BGRA5551;
@@ -95,7 +97,7 @@ ivk_format_features(VkFormat format)
            ir_format >= IR_FORMAT_R11G11B10F ?
            VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT : 0) |
           (filterable ? VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0) |
-          (vk_format_is_srgb(format) || (vk_format_get_blocksize(format) == 2 &&
+          (ir_format == IR_FORMAT_ALPHA8 || vk_format_is_srgb(format) || (vk_format_get_blocksize(format) == 2 &&
            !(ir_format & IR_TEXTURE_BUFFER)) ? 0 : VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT) |
           (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT ?
            VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT : 0);
@@ -115,7 +117,7 @@ ivk_image_sample_counts(VkFormat format, VkImageType type, VkImageTiling tiling,
    return IVK_SAMPLE_COUNTS;
 }
 
-static bool
+bool
 ivk_image_layout(struct ivk_image *image)
 {
    if (!ivk_format_features(image->vk.format) || image->vk.mip_levels > IR_MAX_TEXTURE_LEVELS ||
@@ -332,6 +334,38 @@ ivk_GetImageSubresourceLayout(VkDevice device, VkImage _image,
                                    .size = l->layer_stride * extent.depth,
                                    .rowPitch = l->row_stride, .arrayPitch = l->layer_stride,
                                    .depthPitch = l->layer_stride};
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_GetImageSubresourceLayout2(VkDevice device, VkImage image,
+                               const VkImageSubresource2 *subresource, VkSubresourceLayout2 *layout)
+{
+   ivk_GetImageSubresourceLayout(device, image, &subresource->imageSubresource,
+                                &layout->subresourceLayout);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_GetDeviceImageSubresourceLayout(VkDevice _device,
+                                    const VkDeviceImageSubresourceInfo *info,
+                                    VkSubresourceLayout2 *layout)
+{
+   VK_FROM_HANDLE(ivk_device, device, _device);
+   struct ivk_image image = {0};
+   vk_image_init(&device->vk, &image.vk, info->pCreateInfo);
+   if (ivk_image_layout(&image))
+      ivk_GetImageSubresourceLayout(_device, ivk_image_to_handle(&image),
+                                   &info->pSubresource->imageSubresource,
+                                   &layout->subresourceLayout);
+   else
+      layout->subresourceLayout = (VkSubresourceLayout){0};
+   vk_image_finish(&image.vk);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_GetRenderingAreaGranularity(VkDevice device, const VkRenderingAreaInfo *info,
+                                VkExtent2D *granularity)
+{
+   *granularity = (VkExtent2D){1, 1};
 }
 
 ir_address

@@ -184,6 +184,12 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxColorAttachments = 8,
       .maxSampleMaskWords = 1,
       .standardSampleLocations = true,
+      .earlyFragmentMultisampleCoverageAfterSampleCounting = true,
+      .earlyFragmentSampleMaskTestBeforeSampleCounting = true,
+      .depthStencilSwizzleOneSupport = true,
+      .polygonModePointSize = true,
+      .nonStrictSinglePixelWideLinesUseParallelogram = true,
+      .nonStrictWideLinesUseParallelogram = true,
       .supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_AVERAGE_BIT |
                                    VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT,
       .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT,
@@ -385,6 +391,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.computeFullSubgroups = true;
       pdev->vk.supported_extensions.KHR_maintenance4 = true;
       pdev->vk.supported_features.maintenance4 = true;
+      pdev->vk.supported_extensions.KHR_maintenance5 = true;
+      pdev->vk.supported_features.maintenance5 = true;
       pdev->vk.supported_extensions.KHR_storage_buffer_storage_class = true;
       pdev->vk.supported_extensions.KHR_16bit_storage = true;
       pdev->vk.supported_extensions.KHR_8bit_storage = true;

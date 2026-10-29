@@ -116,7 +116,7 @@ ir_color_store(unsigned char *p, unsigned bytes, ir_color_value value)
 static __device__ float4
 ir_color_decode(ir_color_value value, const ir_color_state &target)
 {
-   if (target.format >= IR_FORMAT_R11G11B10F && target.format <= IR_FORMAT_BGRA5551)
+   if (target.format >= IR_FORMAT_R11G11B10F && target.format <= IR_FORMAT_ALPHA8)
       return ir_packed_decode(value.words[0], target.format);
    if (target.format & IR_TEXTURE_BUFFER)
       return ir_plain_decode((const unsigned char *)value.words, target.format);
@@ -282,7 +282,7 @@ ir_color_write(float4 source, float4 secondary, ir_color_value dest, const ir_co
                                target.format == IR_FORMAT_R11G11B10F))
       source = ir_blend_color(source, secondary, ir_color_decode(dest, target), target,
                               state.blend_color);
-   if (target.format == IR_FORMAT_R11G11B10F || target.format == IR_FORMAT_RGB10A2 || IR_FORMAT_IS_PACKED16(target.format)) {
+   if (target.format == IR_FORMAT_R11G11B10F || target.format == IR_FORMAT_RGB10A2 || IR_FORMAT_IS_PACKED16(target.format) || target.format == IR_FORMAT_ALPHA8) {
       unsigned value = ir_packed_encode(source, target.format);
       if (state.logicop_enable && (target.format == IR_FORMAT_RGB10A2 || IR_FORMAT_IS_PACKED16(target.format)))
          value = ir_logicop(value, dest.words[0], state.logicop_func);
@@ -332,7 +332,8 @@ ir_state_valid(const ir_raster_state &state)
           !(state.cbufs[rt].format & IR_TEXTURE_BUFFER) &&
           state.cbufs[rt].format != IR_FORMAT_R11G11B10F &&
           state.cbufs[rt].format != IR_FORMAT_RGB10A2 &&
-          !IR_FORMAT_IS_PACKED16(state.cbufs[rt].format))
+          !IR_FORMAT_IS_PACKED16(state.cbufs[rt].format) &&
+          state.cbufs[rt].format != IR_FORMAT_ALPHA8)
          return false;
    }
    for (unsigned face = 0; face < 2; face++) {

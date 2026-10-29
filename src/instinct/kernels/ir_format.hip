@@ -121,9 +121,11 @@ static __device__ float4 ir_unpack_color(unsigned packed, unsigned format);
 static __device__ float4
 ir_packed_decode(unsigned value, unsigned format)
 {
+   if (format == IR_FORMAT_ALPHA8)
+      return make_float4(0.f, 0.f, 0.f, (value & 255u) * (1.f / 255.f));
    if (IR_FORMAT_IS_PACKED16(format)) {
-      bool reverse = format == IR_FORMAT_BGR565 || format == IR_FORMAT_BGRA4444 || format == IR_FORMAT_BGRA5551;
-      unsigned shift = format == IR_FORMAT_BGR565 ? 0 : format <= IR_FORMAT_BGRA4444 ? 4 : 1;
+      bool reverse = format == IR_FORMAT_BGR565 || format == IR_FORMAT_BGRA4444 || format == IR_FORMAT_BGRA5551 || format == IR_FORMAT_ABGR1555;
+      unsigned shift = format == IR_FORMAT_BGR565 || format == IR_FORMAT_ABGR1555 ? 0 : format <= IR_FORMAT_BGRA4444 ? 4 : 1;
       unsigned raw = ((value >> shift) | (value << (16 - shift))) & 0xffffu;
       float4 c = ir_unpack_color(raw, format == IR_FORMAT_BGR565 ? IR_TEXTURE_B5G6R5 :
                                   format <= IR_FORMAT_BGRA4444 ? IR_TEXTURE_B4G4R4A4 : IR_TEXTURE_B5G5R5A1);
@@ -151,10 +153,12 @@ static __device__ unsigned ir_integer_clamp(unsigned value, unsigned bits, bool 
 static __device__ unsigned
 ir_packed_encode(float4 value, unsigned format)
 {
+   if (format == IR_FORMAT_ALPHA8)
+      return ir_unorm8(value.w);
    if (IR_FORMAT_IS_PACKED16(format)) {
-      bool reverse = format == IR_FORMAT_BGR565 || format == IR_FORMAT_BGRA4444 || format == IR_FORMAT_BGRA5551;
+      bool reverse = format == IR_FORMAT_BGR565 || format == IR_FORMAT_BGRA4444 || format == IR_FORMAT_BGRA5551 || format == IR_FORMAT_ABGR1555;
       if (reverse) value = make_float4(value.z, value.y, value.x, value.w);
-      unsigned shift = format == IR_FORMAT_BGR565 ? 0 : format <= IR_FORMAT_BGRA4444 ? 4 : 1;
+      unsigned shift = format == IR_FORMAT_BGR565 || format == IR_FORMAT_ABGR1555 ? 0 : format <= IR_FORMAT_BGRA4444 ? 4 : 1;
       unsigned raw = ir_pack_color(value, format == IR_FORMAT_BGR565 ? IR_TEXTURE_B5G6R5 :
                                          format <= IR_FORMAT_BGRA4444 ? IR_TEXTURE_B4G4R4A4 : IR_TEXTURE_B5G5R5A1);
       return ((raw << shift) | (raw >> (16 - shift))) & 0xffffu;
@@ -176,6 +180,8 @@ ir_packed_encode(float4 value, unsigned format)
 static __device__ unsigned
 ir_packed_mask(unsigned mask, unsigned format)
 {
+   if (format == IR_FORMAT_ALPHA8)
+      return (mask & 8) ? 255u : 0u;
    if (IR_FORMAT_IS_PACKED16(format))
       return ir_packed_encode(make_float4((mask & 1) ? 1.f : 0.f, (mask & 2) ? 1.f : 0.f,
                                          (mask & 4) ? 1.f : 0.f, (mask & 8) ? 1.f : 0.f), format);

@@ -24,6 +24,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(ivk_image_view, vk.base, VkImageView, VK_OBJECT_T
 /* Pixel-interleaved samples, shared by raster, fetch, clear and transfer. */
 #define IVK_SAMPLE_COUNTS (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | \
                            VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT)
+bool ivk_image_layout(struct ivk_image *image);
 VkSampleCountFlags ivk_image_sample_counts(VkFormat format, VkImageType type,
                                            VkImageTiling tiling, VkImageUsageFlags usage,
                                            VkImageCreateFlags flags);
