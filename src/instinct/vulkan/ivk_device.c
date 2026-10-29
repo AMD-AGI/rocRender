@@ -7,6 +7,7 @@
 #include "ivk_acceleration_structure.h"
 #include "vk_pipeline_cache.h"
 #include "vk_common_entrypoints.h"
+#include "nir_builder.h"
 #include "vulkan/wsi/wsi_common_entrypoints.h"
 
 static VkResult
@@ -88,6 +89,13 @@ ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCre
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail_hip;
    }
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "ivk_noop_fs");
+   device->noop_fs = ir_shader_create(device->exec, b.shader);
+   if (!device->noop_fs || !ir_shader_compile(device->noop_fs, NULL)) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      goto fail_exec;
+   }
    const struct vk_pipeline_cache_create_info cache_info = {.force_enable = true};
    device->vk.mem_cache = vk_pipeline_cache_create(&device->vk, &cache_info, NULL);
    if (!device->vk.mem_cache) {
@@ -148,6 +156,8 @@ fail_queue:
    }
    vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
 fail_exec:
+   if (device->noop_fs)
+      ir_shader_release(device->noop_fs);
    ir_exec_device_destroy(device->exec);
 fail_hip:
    ir_hip_destroy(device->hip);
@@ -177,6 +187,7 @@ ivk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    }
    ivk_device_finish_accel_struct_state(device);
    vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
+   ir_shader_release(device->noop_fs);
    ir_exec_device_destroy(device->exec);
    ir_hip_destroy(device->hip);
    vk_device_finish(&device->vk);

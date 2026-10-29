@@ -296,6 +296,10 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
    for (unsigned i = 0; i < IR_NUM_STAGES; i++)
       if (i != IR_STAGE_COMPUTE && cmd->shaders[mesa_stages[i]])
          stages[i] = container_of(cmd->shaders[mesa_stages[i]], struct ivk_shader, vk)->core;
+   if (!stages[IR_STAGE_FRAGMENT]) {
+      struct ivk_device *device = container_of(cmd->vk.base.device, struct ivk_device, vk);
+      stages[IR_STAGE_FRAGMENT] = device->noop_fs;
+   }
    struct ir_program *program = ir_program_create(stages);
    if (!program) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);

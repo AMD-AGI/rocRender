@@ -42,6 +42,7 @@ struct ivk_device {
    struct vk_device vk;
    struct ir_hip *hip;
    struct ir_exec_device *exec;
+   struct ir_shader *noop_fs;
    struct ivk_queue queues[2];
    bool has_queue[2];
    struct vk_meta_device as_meta;
