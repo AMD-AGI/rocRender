@@ -155,13 +155,13 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
    struct ivk_image *image = container_of(view->vk.image, struct ivk_image, vk);
    uint32_t format = ivk_format_to_ir(view->vk.view_format);
    if (format == UINT32_MAX ||
-       vk_format_get_blocksize(view->vk.view_format) != vk_format_get_blocksize(image->vk.format)) {
+       vk_format_get_blocksize(view->vk.format) != vk_format_get_blocksize(image->vk.format)) {
       vk_image_view_destroy(&device->vk, pAllocator, &view->vk);
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
    if (view->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT) {
-      unsigned offset = view->vk.view_format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 :
-                        view->vk.view_format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 4 : 0;
+      unsigned offset = image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 :
+                        image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 4 : 0;
       format = IR_TEXTURE_STENCIL | offset;
    }
    unsigned dimension = view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D ||
@@ -174,7 +174,7 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
               view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
       .srgb = vk_format_is_srgb(view->vk.view_format),
       .sample_count = 1, .format = format,
-      .bytes = vk_format_get_blocksize(view->vk.view_format),
+      .bytes = vk_format_get_blocksize(image->vk.format),
       .swizzle = {ivk_swizzle(view->vk.swizzle.r), ivk_swizzle(view->vk.swizzle.g),
                   ivk_swizzle(view->vk.swizzle.b), ivk_swizzle(view->vk.swizzle.a)},
    };

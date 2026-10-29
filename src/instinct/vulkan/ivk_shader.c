@@ -147,6 +147,21 @@ ivk_lower_implicit_texture(nir_builder *b, nir_tex_instr *tex, void *data)
 }
 
 static bool
+ivk_lower_draw_id(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   if (in->intrinsic != nir_intrinsic_load_draw_id)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *value = nir_load_ubo(b, 1, 32, nir_imm_int(b, 0),
+                                nir_imm_int(b, sizeof(struct ir_descriptor_root)),
+                                .align_mul = 4, .range_base = sizeof(struct ir_descriptor_root),
+                                .range = 4);
+   nir_def_rewrite_uses(&in->def, value);
+   nir_instr_remove(&in->instr);
+   return true;
+}
+
+static bool
 ivk_lower_fragment_sysval(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
    unsigned location;
@@ -185,6 +200,7 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
       /* Materialize system-value derefs before subgroup lowering, so builtin
        * mask variables take the same path as SPIR-V subgroup instructions. */
       nir_lower_system_values(nir);
+      nir_shader_intrinsics_pass(nir, ivk_lower_draw_id, nir_metadata_control_flow, NULL);
       if (nir->info.stage == MESA_SHADER_FRAGMENT) {
          nir_shader_intrinsics_pass(nir, ivk_lower_fragment_sysval,
                                     nir_metadata_control_flow, NULL);
@@ -195,6 +211,10 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
       /* The core's native half conversion is RTE. Reuse Mesa's bit-exact RTZ
        * lowering instead of silently rounding an explicitly truncated cast. */
       nir_lower_fp16_casts(nir, nir_lower_fp16_rtz);
+      if (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_GEOMETRY) {
+         nir_lower_io_vars_to_temporaries(nir, nir_shader_get_entrypoint(nir), nir_var_shader_out);
+         nir_lower_vars_to_ssa(nir);
+      }
       const nir_lower_subgroups_options subgroups = {
          .subgroup_size = 64, .ballot_bit_size = 32, .ballot_components = 4,
          .lower_to_scalar = true, .lower_subgroup_masks = true,

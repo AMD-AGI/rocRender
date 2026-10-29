@@ -2,6 +2,7 @@
 #include "ivk_private.h"
 #include "ivk_entrypoints.h"
 #include "ivk_image.h"
+#include "vk_format.h"
 #include "vk_util.h"
 #include "util/os_misc.h"
 #include "util/u_math.h"
@@ -115,6 +116,9 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .subPixelPrecisionBits = 8,
       .subTexelPrecisionBits = 8,
       .mipmapPrecisionBits = 8,
+      .maxMultiDrawCount = 2048,
+      .maxVertexAttribDivisor = UINT32_MAX,
+      .supportsNonZeroFirstInstance = true,
       .maxGeometryShaderInvocations = 32,
       .maxGeometryInputComponents = 128,
       .maxGeometryOutputComponents = 128,
@@ -135,7 +139,7 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .discreteQueuePriorities = 1,
       .maxSamplerLodBias = 16,
       .maxSamplerAnisotropy = 16,
-      .maxViewports = 1,
+      .maxViewports = IR_MAX_VIEWPORTS,
       .maxViewportDimensions = {16384, 16384},
       .viewportBoundsRange = {-32768, 32768},
       .viewportSubPixelBits = 8,
@@ -235,8 +239,17 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.synchronization2 = true;
       pdev->vk.supported_extensions.EXT_host_query_reset = true;
       pdev->vk.supported_features.hostQueryReset = true;
-      pdev->vk.supported_features.geometryShader = true;
       pdev->vk.supported_features.samplerAnisotropy = true;
+      pdev->vk.supported_features.geometryShader = true;
+      pdev->vk.supported_features.depthClamp = true;
+      pdev->vk.supported_features.multiViewport = true;
+      pdev->vk.supported_features.shaderDrawParameters = true;
+      pdev->vk.supported_extensions.KHR_shader_draw_parameters = true;
+      pdev->vk.supported_extensions.EXT_multi_draw = true;
+      pdev->vk.supported_features.multiDraw = true;
+      pdev->vk.supported_extensions.EXT_vertex_attribute_divisor = true;
+      pdev->vk.supported_extensions.KHR_vertex_attribute_divisor = true;
+      pdev->vk.supported_features.vertexAttributeInstanceRateDivisor = true;
       pdev->vk.supported_extensions.EXT_index_type_uint8 = true;
       pdev->vk.supported_extensions.KHR_index_type_uint8 = true;
       pdev->vk.supported_features.indexTypeUint8 = true;
@@ -416,6 +429,8 @@ ivk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat
                                 VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT : 0;
    if (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT)
       buffer |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
+   if (ivk_format_to_ir(format) != UINT32_MAX && !vk_format_is_depth_or_stencil(format))
+      buffer |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
    pProperties->formatProperties = (VkFormatProperties){
       .linearTilingFeatures = features, .optimalTilingFeatures = features, .bufferFeatures = buffer,
    };
