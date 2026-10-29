@@ -191,6 +191,11 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.EXT_memory_budget = true;
       pdev->vk.supported_extensions.KHR_swapchain = true;
       pdev->vk.supported_extensions.KHR_driver_properties = true;
+      /* Dedicated allocations use the ordinary memory backing; neither images
+       * nor buffers require a special allocation class. */
+      pdev->vk.supported_extensions.KHR_dedicated_allocation = true;
+      pdev->vk.supported_extensions.KHR_get_memory_requirements2 = true;
+      pdev->vk.supported_extensions.KHR_map_memory2 = true;
       pdev->vk.supported_extensions.KHR_timeline_semaphore = true;
       pdev->vk.supported_features.timelineSemaphore = true;
       pdev->vk.supported_extensions.KHR_synchronization2 = true;
