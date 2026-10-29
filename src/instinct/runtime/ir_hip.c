@@ -1280,15 +1280,24 @@ ir_hip_kernel_destroy(struct ir_hip_kernel *kernel)
 }
 
 bool
-ir_hip_kernel_launch(struct ir_hip_kernel *kernel, const uint32_t grid[3],
-                     const uint32_t block[3], uint32_t shared_bytes, void **args)
+ir_hip_kernel_launch_on(struct ir_hip *hip, struct ir_hip_kernel *kernel,
+                        const uint32_t grid[3], const uint32_t block[3],
+                        uint32_t shared_bytes, void **args)
 {
-   if (!kernel || !ir_hip_select_device(kernel->module->hip))
+   if (!kernel || hip->primary_context != kernel->module->hip->primary_context ||
+       !ir_hip_select_device(hip))
       return false;
-   struct ir_hip *hip = kernel->module->hip;
    return ir_hip_ok(hip, hip->launch(kernel->function, grid[0], grid[1], grid[2],
                                     block[0], block[1], block[2], shared_bytes,
                                     hip->stream, args, NULL), "hipModuleLaunchKernel");
+}
+
+bool
+ir_hip_kernel_launch(struct ir_hip_kernel *kernel, const uint32_t grid[3],
+                     const uint32_t block[3], uint32_t shared_bytes, void **args)
+{
+   return kernel && ir_hip_kernel_launch_on(kernel->module->hip, kernel, grid,
+                                           block, shared_bytes, args);
 }
 
 bool

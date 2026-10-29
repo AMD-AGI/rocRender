@@ -31,6 +31,8 @@ struct ivk_physical_device {
 
 struct ivk_queue {
    struct vk_queue vk;
+   struct ir_hip *hip;
+   struct ir_exec_device *exec;
    struct ir_submission *submission;
 };
 
@@ -38,8 +40,8 @@ struct ivk_device {
    struct vk_device vk;
    struct ir_hip *hip;
    struct ir_exec_device *exec;
-   struct ivk_queue queue;
-   bool has_queue;
+   struct ivk_queue queues[2];
+   bool has_queue[2];
 };
 
 VK_DEFINE_HANDLE_CASTS(ivk_instance, vk.base, VkInstance,

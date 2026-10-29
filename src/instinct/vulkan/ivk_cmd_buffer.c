@@ -30,10 +30,14 @@ static void
 ivk_cmd_buffer_reap(struct vk_command_buffer *vk_cmd)
 {
    struct ivk_device *device = container_of(vk_cmd->base.device, struct ivk_device, vk);
-   simple_mtx_lock(ir_hip_submission_mutex(device->hip));
-   if (device->has_queue)
-      ir_submission_reap(device->queue.submission);
-   simple_mtx_unlock(ir_hip_submission_mutex(device->hip));
+   for (unsigned i = 0; i < ARRAY_SIZE(device->queues); i++) {
+      struct ivk_queue *queue = &device->queues[i];
+      if (!device->has_queue[i])
+         continue;
+      simple_mtx_lock(ir_hip_submission_mutex(queue->hip));
+      ir_submission_reap(queue->submission);
+      simple_mtx_unlock(ir_hip_submission_mutex(queue->hip));
+   }
 }
 
 static void

@@ -24,7 +24,6 @@ static VkResult
 ivk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
    struct ivk_queue *queue = container_of(vk_queue, struct ivk_queue, vk);
-   struct ivk_device *device = container_of(vk_queue->base.device, struct ivk_device, vk);
    struct ir_command_stream **streams = calloc(submit->command_buffer_count, sizeof(*streams));
    if (submit->command_buffer_count && !streams)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -46,10 +45,10 @@ ivk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          waits[wait_count++] = waits[i];
 
    struct ir_hip_event *signal = NULL;
-   simple_mtx_lock(ir_hip_submission_mutex(device->hip));
+   simple_mtx_lock(ir_hip_submission_mutex(queue->hip));
    bool success = ir_submission_submit(queue->submission, streams, submit->command_buffer_count,
                                        false, waits, wait_count, &signal);
-   simple_mtx_unlock(ir_hip_submission_mutex(device->hip));
+   simple_mtx_unlock(ir_hip_submission_mutex(queue->hip));
    for (unsigned i = 0; i < wait_count; i++)
       ir_hip_event_destroy(waits[i]);
    free(waits);
@@ -105,15 +104,33 @@ ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCre
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail_exec;
    }
-   if (pCreateInfo->queueCreateInfoCount) {
-      result = vk_queue_init(&device->queue.vk, &device->vk,
-                             &pCreateInfo->pQueueCreateInfos[0], 0);
+   for (unsigned i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
+      const VkDeviceQueueCreateInfo *info = &pCreateInfo->pQueueCreateInfos[i];
+      struct ivk_queue *queue = &device->queues[info->queueFamilyIndex];
+      result = vk_queue_init(&queue->vk, &device->vk, info, 0);
       if (result != VK_SUCCESS)
-         goto fail_cache;
-      device->has_queue = true;
-      device->queue.vk.driver_submit = ivk_queue_submit;
-      device->queue.submission = ir_submission_create(device->exec);
-      if (!device->queue.submission) {
+         goto fail_queue;
+      device->has_queue[info->queueFamilyIndex] = true;
+      queue->vk.driver_submit = ivk_queue_submit;
+      queue->hip = info->queueFamilyIndex ? ir_hip_create_device(pdev->info.ordinal) : device->hip;
+      if (!queue->hip) {
+         result = VK_ERROR_INITIALIZATION_FAILED;
+         goto fail_queue;
+      }
+      if (info->queueFamilyIndex) {
+         simple_mtx_lock(ir_hip_submission_mutex(queue->hip));
+         bool ready = ir_hip_prepare_transfers(queue->hip);
+         simple_mtx_unlock(ir_hip_submission_mutex(queue->hip));
+         if (!ready) {
+            result = VK_ERROR_INITIALIZATION_FAILED;
+            goto fail_queue;
+         }
+         queue->exec = ir_exec_device_create(queue->hip);
+      } else {
+         queue->exec = device->exec;
+      }
+      queue->submission = queue->exec ? ir_submission_create(queue->exec) : NULL;
+      if (!queue->submission) {
          result = VK_ERROR_OUT_OF_HOST_MEMORY;
          goto fail_queue;
       }
@@ -122,8 +139,17 @@ ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCre
    return VK_SUCCESS;
 
 fail_queue:
-   vk_queue_finish(&device->queue.vk);
-fail_cache:
+   for (unsigned i = 0; i < ARRAY_SIZE(device->queues); i++) {
+      struct ivk_queue *queue = &device->queues[i];
+      if (!device->has_queue[i])
+         continue;
+      vk_queue_finish(&queue->vk);
+      ir_submission_destroy(queue->submission);
+      if (i) {
+         ir_exec_device_destroy(queue->exec);
+         ir_hip_destroy(queue->hip);
+      }
+   }
    vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
 fail_exec:
    ir_exec_device_destroy(device->exec);
@@ -142,9 +168,16 @@ ivk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    VK_FROM_HANDLE(ivk_device, device, _device);
    if (!device)
       return;
-   if (device->has_queue) {
-      vk_queue_finish(&device->queue.vk);
-      ir_submission_destroy(device->queue.submission);
+   for (unsigned i = 0; i < ARRAY_SIZE(device->queues); i++) {
+      struct ivk_queue *queue = &device->queues[i];
+      if (!device->has_queue[i])
+         continue;
+      vk_queue_finish(&queue->vk);
+      ir_submission_destroy(queue->submission);
+      if (i) {
+         ir_exec_device_destroy(queue->exec);
+         ir_hip_destroy(queue->hip);
+      }
    }
    vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
    ir_exec_device_destroy(device->exec);

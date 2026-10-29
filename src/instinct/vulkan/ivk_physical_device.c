@@ -330,12 +330,15 @@ ivk_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice,
                                             VkQueueFamilyProperties2 *pProperties)
 {
    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2, out, pProperties, pCount);
-   vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p) {
-      p->queueFamilyProperties = (VkQueueFamilyProperties){
-         .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
-         .queueCount = 1, .timestampValidBits = 64,
-         .minImageTransferGranularity = {1, 1, 1},
-      };
+   for (unsigned family = 0; family < 2; family++) {
+      vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p) {
+         p->queueFamilyProperties = (VkQueueFamilyProperties){
+            .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT |
+                          (family ? 0 : VK_QUEUE_GRAPHICS_BIT),
+            .queueCount = 1, .timestampValidBits = 64,
+            .minImageTransferGranularity = {1, 1, 1},
+         };
+      }
    }
 }
 

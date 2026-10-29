@@ -2999,8 +2999,8 @@ ir_submission_native(struct ir_submission *submission, struct ir_command_stream 
             void *args[] = {&stream->resident_device, &cs->ubos, &cs->resources};
             struct ir_hip_kernel *kernel = cs->arguments.indirect_address ?
                cs->shader->compute_indirect_kernel : cs->shader->compute_kernel;
-            if (!ir_hip_kernel_launch(kernel, cs->grid, cs->block,
-                                       cs->shader->resources.shared_size, args)) {
+            if (!ir_hip_kernel_launch_on(hip, kernel, cs->grid, cs->block,
+                                          cs->shader->resources.shared_size, args)) {
                if (capture)
                   ir_hip_graph_destroy_complete(ir_hip_graph_end(hip));
                return false;

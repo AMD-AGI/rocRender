@@ -50,6 +50,12 @@ bool ir_hip_get_memory_info(int ordinal, uint64_t *free_bytes, uint64_t *total_b
  */
 struct ir_hip *ir_hip_create_device(int ordinal);
 
+/* Launch a prepared kernel on another ordered owner sharing its HIP primary
+ * context. Kernel/module lifetime remains independent of the target queue. */
+bool ir_hip_kernel_launch_on(struct ir_hip *hip, struct ir_hip_kernel *kernel,
+                            const uint32_t grid[3], const uint32_t block[3],
+                            uint32_t shared_bytes, void **args);
+
 /* Sticky device-loss observation; ordinary API/compile errors do not set it. */
 bool
 ir_hip_device_reset(struct ir_hip *hip);
