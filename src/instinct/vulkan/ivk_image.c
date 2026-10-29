@@ -256,7 +256,8 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
          *texture = view->texture;
       unsigned plane = base_plane + p;
       if (image_planes > 1) {
-         VkFormat plane_format = vk_format_get_plane_format(image->vk.format, plane);
+         VkFormat plane_format = planes == 1 ? view->vk.view_format :
+            vk_format_get_plane_format(image->vk.format, plane);
          texture->format = ivk_format_to_ir(plane_format);
          texture->bytes = vk_format_get_blocksize(plane_format);
          texture->srgb = false;
