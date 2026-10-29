@@ -483,6 +483,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.KHR_shader_integer_dot_product = true;
       pdev->vk.supported_features.shaderIntegerDotProduct = true;
       pdev->vk.supported_features.shaderStorageImageExtendedFormats = true;
+      pdev->vk.supported_features.shaderStorageImageReadWithoutFormat = true;
+      pdev->vk.supported_features.shaderStorageImageWriteWithoutFormat = true;
       pdev->vk.supported_features.shaderInt64 = true;
       pdev->vk.supported_features.shaderInt16 = true;
       pdev->vk.supported_features.shaderInt8 = true;
@@ -593,7 +595,9 @@ ivk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat
    VkFormatFeatureFlags2 features = ivk_format_features(format);
    VkFormatFeatureFlags2 buffer = features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT ?
                                 VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT |
-                                VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT : 0;
+                                VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
+                                VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+                                VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT : 0;
    if (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT)
       buffer |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
    if (ivk_format_to_ir(format) != UINT32_MAX && !vk_format_is_depth_or_stencil(format) &&

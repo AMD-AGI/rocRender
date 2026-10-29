@@ -97,6 +97,11 @@ ivk_format_features(VkFormat format)
              (format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D32_SFLOAT ?
                 VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT : 0);
    bool filterable = !IR_TEXTURE_IS_INTEGER(ir_format);
+   const struct util_format_description *desc = vk_format_description(format);
+   bool storage = !vk_format_is_srgb(format) &&
+      ((ir_format & IR_TEXTURE_BUFFER) ? desc->swizzle[0] == PIPE_SWIZZLE_X :
+       ir_format <= IR_TEXTURE_BGRX8 || ir_format == IR_FORMAT_R11G11B10F ||
+       ir_format == IR_FORMAT_RGB10A2 || ir_format == IR_FORMAT_RGB10A2UI);
    return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
           VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
           (filterable ? VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT : 0) |
@@ -105,8 +110,9 @@ ivk_format_features(VkFormat format)
            ir_format >= IR_FORMAT_R11G11B10F ?
            VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT : 0) |
           (filterable ? VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0) |
-          (ir_format == IR_FORMAT_ALPHA8 || vk_format_is_srgb(format) || (vk_format_get_blocksize(format) == 2 &&
-           !(ir_format & IR_TEXTURE_BUFFER)) ? 0 : VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT) |
+          (storage ? VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+                     VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+                     VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT : 0) |
           (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT ?
            VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT : 0);
 }
