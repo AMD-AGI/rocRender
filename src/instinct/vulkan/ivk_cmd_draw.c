@@ -193,12 +193,15 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
       const struct ir_attachment empty = {0};
       const struct ir_attachment *attachment = cmd->rendering_active ?
          ir_command_stream_map(cmd->stream, cmd->rendering.color_attachments + rt * sizeof(struct ir_attachment)) : &empty;
+      VK_FROM_HANDLE(ivk_image_view, view,
+         cmd->rendering_active ? cmd->attachments[rt].imageView : VK_NULL_HANDLE);
       const struct vk_color_blend_attachment_state *blend = &dyn->cb.attachments[rt];
       struct ir_color_state *color = &state->cbufs[rt];
       *color = (struct ir_color_state){
          .address = attachment->view.address, .stride = attachment->view.row_stride,
          .layer_stride = attachment->view.layer_stride, .layers = attachment->view.layers,
          .format = attachment->view.format, .bytes = attachment->view.element_bytes,
+         .srgb = view && vk_format_is_srgb(view->vk.view_format),
          .mask = dyn->cb.color_write_enables & (1u << rt) ? blend->write_mask : 0,
          .blend_enable = blend->blend_enable && !IR_TEXTURE_IS_INTEGER(attachment->view.format),
          .blend_func = {blend->color_blend_op, blend->alpha_blend_op},
