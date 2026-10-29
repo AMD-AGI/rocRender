@@ -2681,7 +2681,8 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
                     DIV_ROUND_UP(e.nir->scratch_size, 4));
    if (e.nir->info.stage == MESA_SHADER_COMPUTE)
       ir_nir_printf(&e, "extern __shared__ unsigned char ir_shared[];\n"
-                       "const ir_shader_buffer shared = {(unsigned long long)ir_shared, %u, 0};\n",
+                       "ir_shader_buffer shared = {0, %u, 0};\n"
+                       "shared.address = (unsigned long long)ir_shared;\n",
                     e.resources.shared_size);
    nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
    {
@@ -3536,7 +3537,8 @@ ir_nir_generic_source(char **error)
                  "unsigned primitive_id=0, unsigned invocation_id=0, bool flatshade_first=false, const unsigned *input_indices=nullptr, uint3 group_id={}, uint3 group_count={}, const poly_tess_params *tess_params=nullptr, const poly_vertex_params *vertex_params=nullptr, unsigned patch_id=0, unsigned tess_patch_base=0, unsigned tess_index=0) {\n"
                  "const ir_generic_shader *shader = (const ir_generic_shader*)resources->generic_shader;\n"
                  "extern __shared__ unsigned char ir_shared[];\n"
-                 "const ir_shader_buffer shared={(unsigned long long)ir_shared,shader->reserved,0};\n"
+                 "ir_shader_buffer shared={0,shader->reserved,0};\n"
+                 "shared.address=(unsigned long long)ir_shared;\n"
                  "unsigned regs[IR_GENERIC_REGISTERS] = {}; bool demoted = false;\n"
                  "bool active = true, alive = true; unsigned pred = ~0u, current = ~0u, sp = 0;\n"
                  "struct mask_entry { bool loop, parent, condition, live, iteration; };\n"
