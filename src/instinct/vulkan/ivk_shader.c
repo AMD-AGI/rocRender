@@ -183,6 +183,18 @@ ivk_lower_fragment_sysval(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+static bool
+ivk_memory_model_access(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   if (!nir_intrinsic_has_access(in) || !(nir_intrinsic_access(in) & ACCESS_COHERENT))
+      return false;
+   /* HIP fences implement the ordering; volatile prevents LLVM from caching
+    * coherent payload/guard loads across a polling loop or an acquire fence.
+    */
+   nir_intrinsic_set_access(in, nir_intrinsic_access(in) | ACCESS_VOLATILE);
+   return true;
+}
+
 static VkResult
 ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
                      struct vk_shader_compile_info *infos,
@@ -199,6 +211,7 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
          ralloc_free(nir);
          continue;
       }
+      nir_shader_intrinsics_pass(nir, ivk_memory_model_access, nir_metadata_all, NULL);
       ivk_nir_lower_descriptors(nir, &infos[i]);
       /* Materialize system-value derefs before subgroup lowering, so builtin
        * mask variables take the same path as SPIR-V subgroup instructions. */

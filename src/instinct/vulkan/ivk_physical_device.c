@@ -348,6 +348,9 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.shaderSharedFloat32AtomicAdd = true;
       pdev->vk.supported_features.robustBufferAccess = true;
       pdev->vk.supported_features.robustBufferAccess2 = true;
+      pdev->vk.supported_features.vulkanMemoryModel = true;
+      pdev->vk.supported_features.vulkanMemoryModelDeviceScope = true;
+      pdev->vk.supported_extensions.KHR_vulkan_memory_model = true;
       pdev->vk.supported_features.bufferDeviceAddress = true;
       pdev->vk.supported_features.shaderInt64 = true;
       pdev->vk.supported_features.shaderInt16 = true;
