@@ -812,7 +812,8 @@ ir_prewarm_cleanup(void *data, void *gdata, int index)
 void
 ir_exec_prewarm(struct ir_exec_device *screen, struct ir_shader *const shaders[3])
 {
-   if (!shaders[0])
+   if (!shaders[0] ||
+       (shaders[0]->nir->info.stage != MESA_SHADER_COMPUTE && !shaders[1]))
       return;
    unsigned pending = atomic_load(&screen->shader_jobs);
    while (pending < IR_COMPILE_JOBS && util_queue_is_initialized(&screen->shader_queue)) {
