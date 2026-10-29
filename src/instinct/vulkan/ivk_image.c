@@ -263,6 +263,13 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
             texture->format |= IR_TEXTURE_FILTER_FLOAT;
          texture->bytes = vk_format_get_blocksize(plane_format);
          texture->srgb = false;
+         /* The established packed16 codec uses A-high ARGB storage; this
+          * plane-compatible format instead has R-high RGBA storage. */
+         if (plane_format == VK_FORMAT_R4G4B4A4_UNORM_PACK16) {
+            static const uint8_t channels[6] = {3, 0, 1, 2, 4, 5};
+            for (unsigned c = 0; c < 4; c++)
+               texture->swizzle[c] = channels[texture->swizzle[c]];
+         }
       }
       for (unsigned i = 0; i < view->vk.level_count; i++) {
          unsigned level = view->vk.base_mip_level + i;
