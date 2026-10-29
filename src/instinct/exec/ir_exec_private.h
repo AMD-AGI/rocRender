@@ -117,7 +117,7 @@ struct ir_exec_context {
    struct ir_submission submission;
    struct ir_frame frames[3];
    unsigned current_frame;
-   bool robust, profile_enabled, graph_enabled, submit_failed;
+   bool robust, profile_enabled, graph_enabled, submit_failed, out_of_memory;
    unsigned active_occlusion, active_primitive_queries;
    uint64_t next_profile_id;
    struct ir_exec_context *next;

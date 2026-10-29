@@ -446,6 +446,7 @@ bool ir_submission_submit(struct ir_submission *submission,
                           struct ir_command_stream *const *streams, uint32_t count,
                           bool consume, struct ir_hip_event *const *waits,
                           uint32_t wait_count, struct ir_hip_event **signal);
+bool ir_submission_out_of_memory(struct ir_submission *submission);
 bool ir_submission_wait(struct ir_submission *submission, uint64_t timeout_ns);
 /** Release completed submission-owned state and borrowed recordings without a
  * host wait. Call under the owner's submission mutex before resetting/freeing

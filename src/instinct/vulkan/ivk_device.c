@@ -43,6 +43,9 @@ ivk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       ir_hip_event_destroy(waits[i]);
    free(waits);
    free(streams);
+   if (!success && !ir_hip_device_reset(queue->hip) &&
+       ir_submission_out_of_memory(queue->submission))
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    if (!success)
       return vk_queue_set_lost(vk_queue, "HIP submission failed");
    for (unsigned i = 0; i < submit->signal_count; i++)
