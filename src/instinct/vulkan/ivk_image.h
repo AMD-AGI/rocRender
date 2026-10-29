@@ -45,6 +45,7 @@ ivk_image_plane_level_const(const struct ivk_image *image, unsigned plane, unsig
 
 uint32_t ivk_format_to_ir(VkFormat format);
 VkFormatFeatureFlags2 ivk_format_features(VkFormat format);
+bool ivk_image_usage_supported(VkFormat format, VkImageUsageFlags usage);
 ir_address ivk_image_address(const struct ivk_image *image, unsigned level,
                              unsigned layer, const VkOffset3D *offset);
 ir_address ivk_image_plane_address(const struct ivk_image *image, unsigned plane,

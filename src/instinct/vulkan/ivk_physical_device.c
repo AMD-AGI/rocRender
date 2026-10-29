@@ -681,13 +681,7 @@ ivk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
                                            VkImageFormatProperties2 *pProperties)
 {
    pProperties->imageFormatProperties = (VkImageFormatProperties){0};
-   if (!ivk_format_features(pInfo->format) ||
-       ((pInfo->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) &&
-        !(ivk_format_features(pInfo->format) &
-          (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT))) ||
-       ((pInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
-        !(ivk_format_features(pInfo->format) & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) ||
-       (pInfo->usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) ||
+   if (!ivk_image_usage_supported(pInfo->format, pInfo->usage) ||
        (vk_format_get_plane_count(pInfo->format) > 1 &&
         (pInfo->type != VK_IMAGE_TYPE_2D || (pInfo->flags & VK_IMAGE_CREATE_DISJOINT_BIT))) ||
        pInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||

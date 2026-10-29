@@ -117,6 +117,27 @@ ivk_format_features(VkFormat format)
            VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT : 0);
 }
 
+bool
+ivk_image_usage_supported(VkFormat format, VkImageUsageFlags usage)
+{
+   VkFormatFeatureFlags2 features = ivk_format_features(format);
+   VkFormatFeatureFlags2 required = 0;
+   if (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) required |= VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT;
+   if (usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) required |= VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
+   if (usage & VK_IMAGE_USAGE_SAMPLED_BIT) required |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT;
+   if (usage & VK_IMAGE_USAGE_STORAGE_BIT) required |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT;
+   if (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) required |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
+   if (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) required |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
+   if ((usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
+       !(features & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)))
+      return false;
+   return features && (features & required) == required &&
+      !(usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT));
+}
+
 VkSampleCountFlags
 ivk_image_sample_counts(VkFormat format, VkImageType type, VkImageTiling tiling,
                         VkImageUsageFlags usage, VkImageCreateFlags flags)
@@ -172,13 +193,7 @@ ivk_CreateImage(VkDevice _device, const VkImageCreateInfo *pInfo,
    struct ivk_image *image = vk_image_create(&device->vk, pInfo, pAllocator, sizeof(*image));
    if (!image)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   if (!ivk_image_layout(image) ||
-       ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) &&
-        !(ivk_format_features(image->vk.format) &
-          (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT))) ||
-       ((image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
-        !(ivk_format_features(image->vk.format) & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) ||
-       (image->vk.usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))) {
+   if (!ivk_image_layout(image) || !ivk_image_usage_supported(image->vk.format, image->vk.usage)) {
       vk_image_destroy(&device->vk, pAllocator, &image->vk);
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
