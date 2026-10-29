@@ -47,7 +47,7 @@ ir_quantize_depth(float z, unsigned fmt)
 {
    z = fminf(fmaxf(z, 0.f), 1.f);
    if (fmt == 1)
-      return __fdiv_rn((float)__float2uint_rn(z * 16777215.f), 16777215.f);
+      return __fdiv_rn((float)__double2uint_rn((double)z * 16777215.0), 16777215.f);
    if (fmt == 3)
       return __fdiv_rn((float)__float2uint_rn(z * 65535.f), 65535.f);
    return z;
@@ -73,7 +73,7 @@ ir_store_depth(unsigned char *p, unsigned fmt, float z)
 {
    if (fmt == 1) {
       unsigned old = *(unsigned *)p;
-      unsigned z24 = __float2uint_rn(z * 16777215.f) & 0xffffffu;
+      unsigned z24 = __double2uint_rn((double)z * 16777215.0) & 0xffffffu;
       *(unsigned *)p = (old & 0xff000000u) | z24;
    } else if (fmt == 2 || fmt == 4) {
       *(float *)p = z;
