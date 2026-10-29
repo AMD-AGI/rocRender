@@ -202,6 +202,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.synchronization2 = true;
       pdev->vk.supported_extensions.EXT_host_query_reset = true;
       pdev->vk.supported_features.hostQueryReset = true;
+      pdev->vk.supported_extensions.KHR_zero_initialize_workgroup_memory = true;
+      pdev->vk.supported_features.shaderZeroInitializeWorkgroupMemory = true;
       pdev->vk.supported_extensions.KHR_workgroup_memory_explicit_layout = true;
       pdev->vk.supported_features.workgroupMemoryExplicitLayout = true;
       pdev->vk.supported_features.workgroupMemoryExplicitLayoutScalarBlockLayout = true;
