@@ -3311,8 +3311,7 @@ ir_fill_raster_state(struct ir_context *ctx, struct ir_raster_state *state,
 
    state->view_index = ctx->view_index;
    state->sample_count = util_framebuffer_get_num_samples(&ctx->fb);
-   static const float sample_locations[15][2] = IR_GL_SAMPLE_POSITIONS;
-   memcpy(state->sample_locations, sample_locations, sizeof(sample_locations));
+   state->sample_locations = 0; /* Core GL sample-position preset. */
    state->sample_mask = ctx->sample_mask;
    state->multisample = rast->multisample;
    state->per_sample = ctx->min_samples > 1 || rast->force_persample_interp ||

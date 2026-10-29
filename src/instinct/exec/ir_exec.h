@@ -169,8 +169,9 @@ struct ir_resource_use {
 
 /** Index address/type/robust byte bound live in ir_vertex_state; indexedness
  * selects direct/indirect argument interpretation. sample_locations live in
- * ir_raster_state: table indexed by sample_count - 1 + sample, allowing
- * frontend-specific sample ordering.
+ * ir_raster_state: an interned device table indexed by sample_count - 1 +
+ * sample, or zero selecting the GL preset. Other frontends can supply their
+ * own ordering without expanding every draw/epoch state block.
  */
 struct ir_cmd_draw {
    struct ir_program *program;

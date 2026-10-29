@@ -102,8 +102,11 @@ struct ir_raster_state {
    unsigned line_stipple_pattern, line_stipple_factor, line_stipple_reset;
    unsigned face_slot;
    unsigned sample_count, sample_mask, multisample, per_sample;
-   /* Indexed by sample_count - 1 + sample; frontend supplies sample ordering. */
-   float sample_locations[15][2];
+   /* Interned sample state: zero selects the core GL preset; nonzero names a
+    * device float[15][2] table indexed by sample_count - 1 + sample.
+    * Custom tables are immutable and frontend-owned through completion.
+    */
+   unsigned long long sample_locations;
    unsigned alpha_to_coverage, alpha_to_coverage_dither, alpha_to_one;
    unsigned centroid_inputs[2];
    unsigned needs_quads, writes_memory, early_fragment_tests;

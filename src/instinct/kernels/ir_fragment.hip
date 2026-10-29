@@ -57,8 +57,20 @@ ir_interpolation_weights(const ir_setup_triangle &tri, float3 b)
 static __device__ float2
 ir_sample_position(unsigned sample, unsigned samples, const ir_raster_state &state)
 {
-   const float *position = state.sample_locations[samples - 1 + sample];
-   return make_float2(position[0], position[1]);
+   if (state.sample_locations) {
+      const float2 *positions = (const float2 *)state.sample_locations;
+      return positions[samples - 1 + sample];
+   }
+   /* Preset selection is state, not API policy. Keep the proven GL codegen
+    * for the common pattern; other frontends select a device-resident table.
+    */
+   const float2 positions[] = {
+      {.5f,.5f}, {.25f,.25f}, {.75f,.75f},
+      {.375f,.125f}, {.875f,.375f}, {.125f,.625f}, {.625f,.875f},
+      {.5625f,.3125f}, {.4375f,.6875f}, {.8125f,.5625f}, {.3125f,.1875f},
+      {.1875f,.8125f}, {.0625f,.4375f}, {.6875f,.9375f}, {.9375f,.0625f},
+   };
+   return positions[samples - 1 + sample];
 }
 
 /* Keep constant components exact without subtracting potentially huge values. */

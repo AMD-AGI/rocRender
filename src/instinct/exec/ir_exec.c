@@ -931,7 +931,7 @@ ir_epoch_target_equal(const struct ir_cmd_draw *a, const struct ir_cmd_draw *b)
    if (a->depth != b->depth || a->state.width != b->state.width ||
        a->state.height != b->state.height || a->state.nr_cbufs != b->state.nr_cbufs ||
        a->state.sample_count != b->state.sample_count ||
-       memcmp(a->state.sample_locations, b->state.sample_locations, sizeof(a->state.sample_locations)) ||
+       a->state.sample_locations != b->state.sample_locations ||
        a->state.depth_format != b->state.depth_format ||
        a->state.depth_stride != b->state.depth_stride ||
        a->state.layers != b->state.layers || a->state.layered != b->state.layered ||
