@@ -2539,15 +2539,14 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
       ir_nir_hoist_derivatives(e.nir);
    /* Subgroup-uniform control flow is also quad-uniform. Mesa tracks loop
     * break/continue and merge divergence, so uniform branches and uniform
-    * trip counts may use the existing shuffle derivatives safely. Keep a
-    * conservative rejection for derivatives inside divergent blocks until
-    * general quad reconvergence is implemented. Reconverged derivatives and
-    * derivatives before a divergent branch remain valid.
+    * trip counts may use the existing shuffle derivatives safely. Immutable
+    * derivatives are hoisted where possible; remaining non-uniform derivatives
+    * have undefined results and do not invalidate the shader.
     */
    if (e.nir->info.stage != MESA_SHADER_TESS_CTRL &&
        e.nir->info.stage != MESA_SHADER_TESS_EVAL)
       nir_divergence_analysis(e.nir);
-   bool derivatives = false, divergent_derivatives = false;
+   bool derivatives = false;
    nir_metadata_require(impl, nir_metadata_dominance);
    e.post_halt_implicit = _mesa_pointer_set_create(e.nir);
    if (!e.post_halt_implicit) {
@@ -2600,16 +2599,14 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
                               op == nir_intrinsic_ddx_fine || op == nir_intrinsic_ddy_fine ||
                               op == nir_intrinsic_ddx_coarse || op == nir_intrinsic_ddy_coarse;
             derivatives |= derivative;
-            divergent_derivatives |= derivative && block->divergent;
          }
       }
    }
    e.derivatives = derivatives;
    e.resources.needs_quads |= derivatives;
-   if (divergent_derivatives) {
-      ir_nir_fail(&e, "derivatives with divergent control flow need quad reconvergence");
-      goto done;
-   }
+   /* Immutable derivatives were hoisted to participating quads above.
+    * A derivative remaining in non-uniform control flow has undefined
+    * results, not an invalid shader: retain its native lane shuffle. */
    e.descriptor_ranges = _mesa_pointer_hash_table_create(e.nir);
    if (!e.descriptor_ranges) {
       ir_nir_fail(&e, "texture descriptor range allocation failed");
