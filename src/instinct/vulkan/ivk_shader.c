@@ -6,6 +6,7 @@
 #include "nir.h"
 #include "nir_serialize.h"
 #include "nir_builder.h"
+#include "vk_graphics_state.h"
 #include "util/blob.h"
 #include "util/u_math.h"
 
@@ -224,6 +225,11 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
       }
       nir_shader_intrinsics_pass(nir, ivk_memory_model_access, nir_metadata_all, NULL);
       if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+         /* Running every sample is permitted for any positive minimum. Static
+          * pipeline sample shading belongs to shader state, not dynamic MS. */
+         if (state && state->ms && state->ms->sample_shading_enable &&
+             state->ms->min_sample_shading > 0)
+            nir->info.fs.uses_sample_shading = true;
          const nir_input_attachment_options options = {0};
          nir_lower_input_attachments(nir, &options);
          nir_foreach_function_impl(impl, nir) {
@@ -312,8 +318,10 @@ static void
 ivk_hash_state(struct vk_physical_device *device, const struct vk_graphics_pipeline_state *state,
                 const struct vk_features *features, VkShaderStageFlags stages, blake3_hash out)
 {
-   /* Compute shaders do not depend on graphics state or enabled features. */
    memset(out, 0, BLAKE3_OUT_LEN);
+   if (stages & VK_SHADER_STAGE_FRAGMENT_BIT)
+      out[0] = state && state->ms && state->ms->sample_shading_enable &&
+               state->ms->min_sample_shading > 0;
 }
 
 static void
