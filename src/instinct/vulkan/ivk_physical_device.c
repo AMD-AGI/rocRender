@@ -232,6 +232,10 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxTimelineSemaphoreValueDifference = UINT64_MAX,
       .robustStorageBufferAccessSizeAlignment = 1,
       .robustUniformBufferAccessSizeAlignment = 1,
+      .defaultRobustnessStorageBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2,
+      .defaultRobustnessUniformBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2,
+      .defaultRobustnessVertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2,
+      .defaultRobustnessImages = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS,
       .integerDotProduct4x8BitPackedUnsignedAccelerated = true,
       .integerDotProduct4x8BitPackedSignedAccelerated = true,
       .integerDotProductAccumulatingSaturating4x8BitPackedUnsignedAccelerated = true,
@@ -445,6 +449,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
        * loads return zero stored components with normal format completion. */
       pdev->vk.supported_extensions.EXT_image_robustness = true;
       pdev->vk.supported_features.robustImageAccess = true;
+      pdev->vk.supported_extensions.EXT_pipeline_robustness = true;
+      pdev->vk.supported_features.pipelineRobustness = true;
       pdev->vk.supported_extensions.EXT_shader_atomic_float = true;
       pdev->vk.supported_features.shaderBufferFloat32Atomics = true;
       pdev->vk.supported_features.shaderBufferFloat32AtomicAdd = true;
