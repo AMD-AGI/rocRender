@@ -265,6 +265,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.occlusionQueryPrecise = true;
       pdev->vk.supported_features.samplerAnisotropy = true;
       pdev->vk.supported_features.geometryShader = true;
+      pdev->vk.supported_features.fragmentStoresAndAtomics = true;
+      pdev->vk.supported_features.vertexPipelineStoresAndAtomics = true;
       pdev->vk.supported_features.depthClamp = true;
       pdev->vk.supported_features.multiViewport = true;
       pdev->vk.supported_features.shaderOutputLayer = true;

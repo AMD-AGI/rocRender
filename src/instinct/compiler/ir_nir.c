@@ -503,19 +503,17 @@ ir_nir_emit_image(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
    case nir_intrinsic_bindless_image_samples: samples = true; break;
    default: return false;
    }
-   /* Read-only images can be added to graphics separately. Never make image
-    * side effects observable from helper invocations or before late depth.
-    */
+   /* Image side effects are suppressed for helper/demoted invocations. */
    enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
    unsigned bits = store ? in->src[3].ssa->bit_size : in->def.bit_size;
-   if ((e->nir->info.stage != MESA_SHADER_COMPUTE && e->nir->info.stage != MESA_SHADER_FRAGMENT) || bits != 32 ||
+   if (bits != 32 ||
        (!store && (in->def.num_components > 4 || (atomic && in->def.num_components != 1))) ||
        (store && in->src[3].ssa->num_components != 4) ||
        (dim != GLSL_SAMPLER_DIM_1D && dim != GLSL_SAMPLER_DIM_2D &&
         dim != GLSL_SAMPLER_DIM_3D && dim != GLSL_SAMPLER_DIM_RECT &&
         dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_CUBE &&
         dim != GLSL_SAMPLER_DIM_MS)) {
-      ir_nir_fail(e, "images require compute stage and supported dimensions/32-bit data");
+      ir_nir_fail(e, "images require supported dimensions/32-bit data");
       return true;
    }
    char v[4][128], index[128];
@@ -607,11 +605,8 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                     in->intrinsic == nir_intrinsic_ssbo_atomic_swap;
    bool global_atomic = in->intrinsic == nir_intrinsic_global_atomic ||
                         in->intrinsic == nir_intrinsic_global_atomic_swap;
-   if (e->nir->info.stage == MESA_SHADER_FRAGMENT &&
-       (global_atomic || in->intrinsic == nir_intrinsic_store_global)) {
-      ir_nir_fail(e, "fragment memory side effects require helper and depth ordering");
-      return;
-   }
+   if (global_atomic || in->intrinsic == nir_intrinsic_store_global)
+      e->resources.writes_memory = true;
    if (shared_op || buffer_op || global_atomic) {
       bool store = in->intrinsic == nir_intrinsic_store_shared ||
                    in->intrinsic == nir_intrinsic_store_ssbo;
@@ -692,6 +687,8 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          return;
       }
       ir_nir_source(x, sizeof(x), in->src[address], 0, 'u');
+      if (global_store && e->nir->info.stage == MESA_SHADER_FRAGMENT)
+         ir_nir_printf(e, "if (!(helper || demoted)) {\n");
       for (unsigned c = 0; c < (global_store ? in->num_components : n); c++) {
          if (global_store && !(nir_intrinsic_write_mask(in) & (1u << c)))
             continue;
@@ -717,6 +714,8 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                           id, c, x, e->generic ? "ins.imm[1]" : ir_generic_number(c * (bits / 8)), bits / 8);
          }
       }
+      if (global_store && e->nir->info.stage == MESA_SHADER_FRAGMENT)
+         ir_nir_printf(e, "}\n");
       return;
    }
    switch (in->intrinsic) {
