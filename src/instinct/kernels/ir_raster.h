@@ -100,7 +100,7 @@ struct ir_raster_state {
    float primitive_size;
    /* Zero preserves the GL point-size limit; frontends may provide a bound. */
    float point_size_max;
-   unsigned line_smooth, line_rectangular;
+   unsigned line_smooth, line_rectangular, line_bottom_edge;
    unsigned line_stipple_pattern, line_stipple_factor, line_stipple_reset;
    unsigned face_slot;
    unsigned sample_count, sample_mask, multisample, per_sample;

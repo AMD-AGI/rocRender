@@ -409,7 +409,7 @@ ir_line_edges(ir_setup_triangle &tri, float width)
 
 /* Multisampled lines use rectangular coverage, not aliased diamond exits. */
 static __device__ void
-ir_multisample_line_edges(ir_setup_triangle &tri, float width)
+ir_multisample_line_edges(ir_setup_triangle &tri, float width, bool bottom_edge = false)
 {
    float dx = tri.sx[0] - tri.sx[1], dy = tri.sy[0] - tri.sy[1];
    float scale = width * .5f / sqrtf(dx * dx + dy * dy);
@@ -423,7 +423,8 @@ ir_multisample_line_edges(ir_setup_triangle &tri, float width)
       tri.edges[j].x = y[k] - y[j];
       tri.edges[j].y = x[j] - x[k];
       tri.edges[j].constant = (long long)x[k] * y[j] - (long long)y[k] * x[j];
-      if (tri.edges[j].x > 0 || (tri.edges[j].x == 0 && tri.edges[j].y < 0))
+      if (tri.edges[j].x > 0 || (tri.edges[j].x == 0 &&
+          (bottom_edge ? tri.edges[j].y > 0 : tri.edges[j].y < 0)))
          tri.top_left |= 1u << j;
    }
 }
@@ -549,7 +550,7 @@ ir_setup_small(const float4 original[3], ir_primitive &primitive,
       if (state.line_smooth)
          ir_smooth_line_edges(tri, state.primitive_size);
       else if (state.line_rectangular)
-         ir_multisample_line_edges(tri, state.primitive_size);
+         ir_multisample_line_edges(tri, state.primitive_size, state.line_bottom_edge);
       else
          ir_line_edges(tri, state.primitive_size);
    }

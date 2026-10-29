@@ -187,6 +187,7 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
       .polygon_line_width = dyn->rs.line.width, .polygon_point_size = 1,
       .fill_front = dyn->rs.polygon_mode, .fill_back = dyn->rs.polygon_mode,
       .line_rectangular = dyn->rs.line.mode != VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR,
+      .line_bottom_edge = true,
       .line_smooth = dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_KHR,
       .line_stipple_pattern = dyn->rs.line.stipple.pattern,
       .line_stipple_factor = dyn->rs.line.stipple.enable ? dyn->rs.line.stipple.factor : 0,
