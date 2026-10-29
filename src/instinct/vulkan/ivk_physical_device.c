@@ -387,6 +387,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.shaderTerminateInvocation = true;
       pdev->vk.supported_extensions.KHR_shader_expect_assume = true;
       pdev->vk.supported_features.shaderExpectAssume = true;
+      pdev->vk.supported_extensions.EXT_color_write_enable = true;
+      pdev->vk.supported_features.colorWriteEnable = true;
       pdev->vk.supported_extensions.KHR_push_descriptor = true;
       pdev->vk.supported_extensions.EXT_inline_uniform_block = true;
       pdev->vk.supported_features.inlineUniformBlock = true;
