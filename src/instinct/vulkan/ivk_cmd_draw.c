@@ -171,7 +171,7 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
       .flatshade_first = dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
       .scissor_enable = true, .rasterizer_discard = dyn->rs.rasterizer_discard_enable,
       .sample_count = MAX2(dyn->ms.rasterization_samples, 1), .sample_mask = dyn->ms.sample_mask,
-      .multisample = true,
+      .multisample = true, .sample_mask_single = true,
       .per_sample = fs->resources.per_sample || fs->nir->info.fs.uses_sample_shading ||
                     fs->nir->info.fs.uses_sample_qualifier,
       .alpha_to_coverage = dyn->ms.alpha_to_coverage_enable, .alpha_to_one = dyn->ms.alpha_to_one_enable,

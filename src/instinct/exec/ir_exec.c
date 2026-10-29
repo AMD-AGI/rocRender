@@ -549,7 +549,7 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
                "input[%u] = fragcoord; input[%u].x = __uint_as_float(front ? ~0u : 0u);\n"
                "input[%u] = ir_fragment_input<%u>(vertices, primitive, state, triangle, weight, fragcoord, centroid);\n"
                "bool keep = ir_generic_eval(input, output, ubos, resources, ids, helper, sample);\n"
-               "if (shader->sample_mask && state.multisample && state.sample_count > 1) sample_mask &= __float_as_uint(output[%u].x);\n",
+               "if (shader->sample_mask && state.multisample && (state.sample_count > 1 || state.sample_mask_single)) sample_mask &= __float_as_uint(output[%u].x);\n",
                VARYING_SLOT_POS, VARYING_SLOT_FACE, VARYING_SLOT_PNTC, VARYING_SLOT_PNTC, FRAG_RESULT_SAMPLE_MASK);
             ir_source_append(&source, call);
             for (unsigned rt = 0; rt < IR_MAX_RENDER_TARGETS; rt++) {
@@ -599,7 +599,7 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
                   VARYING_SLOT_PNTC, VARYING_SLOT_PNTC, v->name);
          ir_source_append(&source, call);
          if (v->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) {
-            snprintf(call, sizeof(call), "if (state.multisample && state.sample_count > 1) sample_mask &= __float_as_uint(output[%u].x);\n",
+            snprintf(call, sizeof(call), "if (state.multisample && (state.sample_count > 1 || state.sample_mask_single)) sample_mask &= __float_as_uint(output[%u].x);\n",
                      FRAG_RESULT_SAMPLE_MASK);
             ir_source_append(&source, call);
          }
