@@ -271,6 +271,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.synchronization2 = true;
       pdev->vk.supported_extensions.EXT_host_query_reset = true;
       pdev->vk.supported_features.hostQueryReset = true;
+      pdev->vk.supported_extensions.EXT_pipeline_creation_cache_control = true;
+      pdev->vk.supported_features.pipelineCreationCacheControl = true;
       pdev->vk.supported_extensions.EXT_private_data = true;
       pdev->vk.supported_features.privateData = true;
       pdev->vk.supported_features.occlusionQueryPrecise = true;
