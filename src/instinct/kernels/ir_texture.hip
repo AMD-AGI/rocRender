@@ -512,11 +512,23 @@ ir_sample_level(const ir_texture &texture, const ir_sampler &sampler,
       ir_texture_mix_unorm8(a, b, weight) : ir_texture_mix(a, b, weight);
 }
 
+/* Mesa's sampling LOD uses an exponent/mantissa approximation. LOD queries
+ * retain the accurate logarithm required for their unclamped lambda result. */
+static __device__ float
+ir_texture_fast_log2(float rho)
+{
+   unsigned bits = __float_as_uint(rho);
+   return (float)((int)(bits >> 23) - 128) +
+          __uint_as_float((bits & 0x7fffffu) | 0x3f800000u);
+}
+
 static __device__ float
 ir_texture_lod(const ir_texture &texture, const ir_sampler &sampler,
                float dsdx, float dtdx,
-                float dsdy, float dtdy, float drdx = 0.f, float drdy = 0.f)
+                float dsdy, float dtdy, float drdx = 0.f, float drdy = 0.f,
+                bool query = false)
 {
+#pragma clang fp contract(off)
    const ir_texture_level &base = texture.levels[0];
    float width = sampler.unnormalized ? 1.0f : (float)base.width;
    float height = texture.dimension == 1 ? 0.0f :
@@ -530,7 +542,10 @@ ir_texture_lod(const ir_texture &texture, const ir_sampler &sampler,
       dx2 += dxr * dxr;
       dy2 += dyr * dyr;
    }
-   return 0.5f * log2f(fmaxf(dx2, dy2));
+   float rho = fmaxf(dx2, dy2);
+   /* Nearest mip selection must retain its exact half-integer boundary. */
+   return 0.5f * (query || sampler.mip_filter != IR_MIP_LINEAR ?
+                    log2f(rho) : ir_texture_fast_log2(rho));
 }
 
 /* Clamp the combined texture/shader bias before adding the footprint LOD. */

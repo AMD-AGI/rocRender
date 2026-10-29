@@ -1637,8 +1637,9 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
          "float drdx = __shfl(r, base | 1u, 64) - r0;\n"
          "float drdy = __shfl(r, base | 16u, 64) - r0;\n"
          "if (%s || (resources->needs_texture_gradients & (1u << sampler_index))) "
-         "lod += ir_texture_lod(resources->textures[%s], resources->samplers[%s], dsdx, dtdx, dsdy, dtdy, drdx, drdy);\n"
-         "}\n", lod_query ? "true" : "false", lod_query ? "true" : "false", "texture_index", "sampler_index");
+         "lod += ir_texture_lod(resources->textures[%s], resources->samplers[%s], dsdx, dtdx, dsdy, dtdy, drdx, drdy, %s);\n"
+         "}\n", lod_query ? "true" : "false", lod_query ? "true" : "false", "texture_index", "sampler_index",
+         lod_query ? "true" : "false");
    } else if (tex->op == nir_texop_txd) {
       char gradient[6][160] = {"0.0f", "0.0f", "0.0f", "0.0f", "0.0f", "0.0f"};
       ir_nir_source(gradient[0], sizeof(gradient[0]), tex->src[dx].src, 0, 'f');
