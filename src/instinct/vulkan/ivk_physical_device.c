@@ -390,6 +390,9 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.KHR_shader_subgroup_extended_types = true;
       pdev->vk.supported_features.shaderSubgroupExtendedTypes = true;
       pdev->vk.supported_features.subgroupBroadcastDynamicId = true;
+      pdev->vk.supported_extensions.KHR_shader_subgroup_rotate = true;
+      pdev->vk.supported_features.shaderSubgroupRotate = true;
+      pdev->vk.supported_features.shaderSubgroupRotateClustered = true;
       pdev->vk.supported_extensions.EXT_subgroup_size_control = true;
       pdev->vk.supported_features.subgroupSizeControl = true;
       pdev->vk.supported_features.computeFullSubgroups = true;

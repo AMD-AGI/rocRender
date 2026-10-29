@@ -279,10 +279,14 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
       const nir_lower_subgroups_options subgroups = {
          .subgroup_size = 64, .ballot_bit_size = 32, .ballot_components = 4,
          .lower_to_scalar = true, .lower_subgroup_masks = true,
+         .lower_rotate_to_shuffle = true, .lower_rotate_clustered_to_shuffle = true,
          .lower_reduce = true, .lower_relative_shuffle = true, .lower_shuffle_to_32bit = true,
          .lower_vote_feq = true, .lower_vote_ieq = true, .lower_vote_bool_eq = true,
          .lower_first_invocation_to_ballot = true, .lower_inverse_ballot = true,
       };
+      /* Rotation lowering introduces shuffle instructions. Visit again to
+       * scalarize vectors and split64-bit values with the established path. */
+      nir_lower_subgroups(nir, &subgroups);
       nir_lower_subgroups(nir, &subgroups);
       nir_opt_dce(nir);
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
