@@ -11,6 +11,8 @@ ivk_format_to_ir(VkFormat format)
 {
    switch (format) {
    case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
    case VK_FORMAT_R8G8B8A8_SRGB: return IR_TEXTURE_RGBA8;
    case VK_FORMAT_B8G8R8A8_UNORM:
    case VK_FORMAT_B8G8R8A8_SRGB: return IR_TEXTURE_BGRA8;
@@ -25,6 +27,7 @@ ivk_format_to_ir(VkFormat format)
    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return IR_FORMAT_RGB10A2;
    case VK_FORMAT_A2B10G10R10_UINT_PACK32: return IR_FORMAT_RGB10A2UI;
    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return IR_FORMAT_R11G11B10F;
+   case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: return IR_FORMAT_RGB9E5;
    case VK_FORMAT_D16_UNORM: return IR_TEXTURE_Z16;
    case VK_FORMAT_X8_D24_UNORM_PACK32:
    case VK_FORMAT_D24_UNORM_S8_UINT: return IR_TEXTURE_Z24;
@@ -71,6 +74,11 @@ ivk_format_features(VkFormat format)
       return 0;
    /* Attachment and transfer paths share the same storage codecs. */
    unsigned ir_format = ivk_format_to_ir(format);
+   /* RGB9E5 has a shared-exponent decoder, but no device store codec. */
+   if (ir_format == IR_FORMAT_RGB9E5)
+      return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+             VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
+             VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
    if (vk_format_is_depth_or_stencil(format))
       return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
              VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT |
@@ -134,6 +142,9 @@ ivk_CreateImage(VkDevice _device, const VkImageCreateInfo *pInfo,
    if (!image)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    if (!ivk_image_layout(image) ||
+       ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) &&
+        !(ivk_format_features(image->vk.format) &
+          (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT))) ||
        ((image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
         !(ivk_format_features(image->vk.format) & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) ||
        (image->vk.usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))) {
@@ -201,6 +212,12 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
       .swizzle = {ivk_swizzle(view->vk.swizzle.r), ivk_swizzle(view->vk.swizzle.g),
                   ivk_swizzle(view->vk.swizzle.b), ivk_swizzle(view->vk.swizzle.a)},
    };
+   /* Shared exponent is not an alpha channel. Complete missing alpha even
+    * for border texels, before applying the application's component mapping. */
+   if (format == IR_FORMAT_RGB9E5)
+      for (unsigned c = 0; c < 4; c++)
+         if (view->texture.swizzle[c] == 3)
+            view->texture.swizzle[c] = 5;
    for (unsigned i = 0; i < view->vk.level_count; i++) {
       unsigned level = view->vk.base_mip_level + i;
       VkExtent3D extent = vk_image_mip_level_extent(&image->vk, level);

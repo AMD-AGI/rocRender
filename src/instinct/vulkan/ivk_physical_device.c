@@ -507,7 +507,8 @@ ivk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat
                                 VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT : 0;
    if (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT)
       buffer |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
-   if (ivk_format_to_ir(format) != UINT32_MAX && !vk_format_is_depth_or_stencil(format))
+   if (ivk_format_to_ir(format) != UINT32_MAX && !vk_format_is_depth_or_stencil(format) &&
+       !vk_format_is_srgb(format) && format != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)
       buffer |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
    if (vk_acceleration_struct_vtx_format_supported(format))
       buffer |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
@@ -570,6 +571,9 @@ ivk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
 {
    pProperties->imageFormatProperties = (VkImageFormatProperties){0};
    if (!ivk_format_features(pInfo->format) ||
+       ((pInfo->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) &&
+        !(ivk_format_features(pInfo->format) &
+          (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT))) ||
        ((pInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
         !(ivk_format_features(pInfo->format) & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) ||
        (pInfo->usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) ||
