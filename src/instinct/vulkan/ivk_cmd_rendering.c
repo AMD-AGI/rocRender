@@ -6,6 +6,43 @@
 #include "util/format/u_format.h"
 #include "util/u_math.h"
 
+void
+ivk_pack_clear(VkFormat format, VkImageAspectFlags aspects,
+               const VkClearValue *clear, uint32_t packed_value[4], uint32_t packed_mask[4])
+{
+   memset(packed_value, 0, 16);
+   memset(packed_mask, 0, 16);
+   if (aspects & VK_IMAGE_ASPECT_COLOR_BIT) {
+      util_format_pack_rgba(vk_format_to_pipe_format(format),
+                            packed_value, (*clear).color.uint32, 1);
+      memset(packed_mask, 0xff, 16);
+   } else {
+      uint8_t *value = (void *)packed_value;
+      uint8_t *mask = (void *)packed_mask;
+      if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+         if (format == VK_FORMAT_D16_UNORM) {
+            uint16_t depth = llrint((double)CLAMP((*clear).depthStencil.depth, 0.0f, 1.0f) * 65535.0);
+            memcpy(value, &depth, sizeof(depth));
+            memset(mask, 0xff, sizeof(depth));
+         } else if (format == VK_FORMAT_X8_D24_UNORM_PACK32 ||
+                    format == VK_FORMAT_D24_UNORM_S8_UINT) {
+            uint32_t depth = llrint((double)CLAMP((*clear).depthStencil.depth, 0.0f, 1.0f) * 16777215.0);
+            memcpy(value, &depth, 3);
+            memset(mask, 0xff, 3);
+         } else {
+            memcpy(value, &(*clear).depthStencil.depth, sizeof(float));
+            memset(mask, 0xff, sizeof(float));
+         }
+      }
+      if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+         unsigned offset = format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 :
+                           format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 4 : 0;
+         value[offset] = (*clear).depthStencil.stencil;
+         mask[offset] = 0xff;
+      }
+   }
+}
+
 static ir_offset
 ivk_rendering_attachment(struct ivk_cmd_buffer *cmd,
                          const VkRenderingAttachmentInfo *info)
@@ -26,34 +63,8 @@ ivk_rendering_attachment(struct ivk_cmd_buffer *cmd,
                  info->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? IR_LOAD_OP_CLEAR : IR_LOAD_OP_DONT_CARE,
       .store_op = info->storeOp == VK_ATTACHMENT_STORE_OP_STORE ? IR_STORE_OP_STORE : IR_STORE_OP_DONT_CARE,
    };
-   if (view->vk.aspects & VK_IMAGE_ASPECT_COLOR_BIT) {
-      util_format_pack_rgba(vk_format_to_pipe_format(view->vk.view_format),
-                            attachment.clear_value, info->clearValue.color.uint32, 1);
-   } else {
-      uint8_t *value = (void *)attachment.clear_value;
-      uint8_t *mask = (void *)attachment.clear_mask;
-      if (view->vk.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
-         if (view->vk.view_format == VK_FORMAT_D16_UNORM) {
-            uint16_t depth = llrint((double)CLAMP(info->clearValue.depthStencil.depth, 0.0f, 1.0f) * 65535.0);
-            memcpy(value, &depth, sizeof(depth));
-            memset(mask, 0xff, sizeof(depth));
-         } else if (view->vk.view_format == VK_FORMAT_X8_D24_UNORM_PACK32 ||
-                    view->vk.view_format == VK_FORMAT_D24_UNORM_S8_UINT) {
-            uint32_t depth = llrint((double)CLAMP(info->clearValue.depthStencil.depth, 0.0f, 1.0f) * 16777215.0);
-            memcpy(value, &depth, 3);
-            memset(mask, 0xff, 3);
-         } else {
-            memcpy(value, &info->clearValue.depthStencil.depth, sizeof(float));
-            memset(mask, 0xff, sizeof(float));
-         }
-      }
-      if (view->vk.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
-         unsigned offset = view->vk.view_format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 :
-                           view->vk.view_format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 4 : 0;
-         value[offset] = info->clearValue.depthStencil.stencil;
-         mask[offset] = 0xff;
-      }
-   }
+   ivk_pack_clear(view->vk.view_format, view->vk.aspects, &info->clearValue,
+                  attachment.clear_value, attachment.clear_mask);
    return ir_command_stream_alloc(cmd->stream, &attachment, sizeof(attachment));
 }
 

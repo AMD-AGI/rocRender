@@ -167,8 +167,31 @@ ivk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage image, VkIm
                               const VkImageSubresourceRange *pRanges)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
-   /* Depth/stencil images are not admitted until their format path exists. */
-   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   VK_FROM_HANDLE(ivk_image, src, image);
+   VkClearValue value = {.depthStencil = *pClear};
+   for (unsigned i = 0; i < rangeCount; i++) {
+      const VkImageSubresourceRange *range = &pRanges[i];
+      unsigned levels = vk_image_subresource_level_count(&src->vk, range);
+      unsigned layers = vk_image_subresource_layer_count(&src->vk, range);
+      for (unsigned level = range->baseMipLevel; level < range->baseMipLevel + levels; level++) {
+         VkExtent3D extent = vk_image_mip_level_extent(&src->vk, level);
+         const struct ivk_image_level *layout = &src->levels[level];
+         struct ir_cmd clear = {.type = IR_CMD_CLEAR};
+         clear.clear.region.view = (struct ir_image_view){
+            .address = src->address + layout->offset + range->baseArrayLayer * layout->layer_stride,
+            .row_stride = layout->row_stride, .layer_stride = layout->layer_stride,
+            .width = extent.width, .height = extent.height, .layers = layers,
+            .samples = src->vk.samples, .element_bytes = vk_format_get_blocksize(src->vk.format),
+         };
+         clear.clear.region.extent[0] = extent.width;
+         clear.clear.region.extent[1] = extent.height;
+         clear.clear.region.extent[2] = layers;
+         ivk_pack_clear(src->vk.format, range->aspectMask, &value,
+                         clear.clear.region.value, clear.clear.region.mask);
+         if (!ir_command_stream_record(cmd->stream, &clear))
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -177,7 +200,35 @@ ivk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
                         const VkClearRect *pRects)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
-   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   for (unsigned i = 0; i < attachmentCount; i++) {
+      const VkClearAttachment *attachment = &pAttachments[i];
+      unsigned index = attachment->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT ? attachment->colorAttachment :
+                       attachment->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT ? IR_MAX_RENDER_TARGETS : IR_MAX_RENDER_TARGETS + 1;
+      VK_FROM_HANDLE(ivk_image_view, view, cmd->attachments[index].imageView);
+      if (!view)
+         continue;
+      const struct ir_texture_level *level = &view->texture.levels[0];
+      for (unsigned r = 0; r < rectCount; r++) {
+         const VkClearRect *rect = &pRects[r];
+         struct ir_cmd clear = {.type = IR_CMD_CLEAR};
+         clear.clear.region.view = (struct ir_image_view){
+            .address = level->address, .row_stride = level->stride,
+            .layer_stride = level->layer_stride, .width = level->width, .height = level->height,
+            .layers = view->texture.layers, .samples = view->texture.sample_count,
+            .element_bytes = view->texture.bytes,
+         };
+         clear.clear.region.offset[0] = rect->rect.offset.x;
+         clear.clear.region.offset[1] = rect->rect.offset.y;
+         clear.clear.region.offset[2] = rect->baseArrayLayer;
+         clear.clear.region.extent[0] = rect->rect.extent.width;
+         clear.clear.region.extent[1] = rect->rect.extent.height;
+         clear.clear.region.extent[2] = rect->layerCount;
+         ivk_pack_clear(view->vk.view_format, attachment->aspectMask, &attachment->clearValue,
+                         clear.clear.region.value, clear.clear.region.mask);
+         if (!ir_command_stream_record(cmd->stream, &clear))
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
