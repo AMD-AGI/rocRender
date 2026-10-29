@@ -252,7 +252,7 @@ ivk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
                        attachment->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT ? IR_MAX_RENDER_TARGETS : IR_MAX_RENDER_TARGETS + 1;
       VK_FROM_HANDLE(ivk_image_view, view,
          cmd->rendering_active ? cmd->attachments[index].imageView : VK_NULL_HANDLE);
-      VkFormat format = view ? view->vk.view_format : cmd->inherited_formats[index];
+      VkFormat format = view ? view->vk.format : cmd->inherited_formats[index];
       if (format == VK_FORMAT_UNDEFINED)
          continue;
       for (unsigned r = 0; r < rectCount; r++) {
