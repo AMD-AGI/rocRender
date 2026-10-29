@@ -11,36 +11,9 @@
 #include "ir_exec.h"
 #include "instinct_interop.h"
 #include "frontend/winsys_handle.h"
-#include "ir_hip.h"
-#include "ir_nir.h"
-#include "ir_generic.h"
-#include "ir_generic_header.h"
-#include "poly/prim.h"
-#include "ir_raster.h"
-#include "ir_raster_header.h"
-#include "ir_state_header.h"
-#include "ir_raster_source.h"
-#include "ir_fragment_source.h"
-#include "ir_setup_source.h"
-#include "ir_epoch.h"
-#include "ir_epoch_header.h"
-#include "ir_bin.h"
-#include "ir_bin_header.h"
-#include "ir_bin_source.h"
 #include "ir_texture.h"
-#include "ir_texture_header.h"
-#include "ir_texture_source.h"
-#include "ir_memory_source.h"
-#include "ir_format_source.h"
-#include "ir_vertex.h"
-#include "ir_vertex_header.h"
-#include "ir_vertex_source.h"
-#include "ir_geometry_source.h"
-#include "ir_poly_tess_source.h"
-#include "ir_tess_source.h"
-#include "poly/geometry.h"
-#include "poly/tessellator.h"
-#include "poly/nir/poly_nir.h"
+#include "ir_state.h"
+#include "poly/prim.h"
 
 #include "compiler/nir/nir.h"
 #include "compiler/glsl/gl_nir.h"
@@ -53,7 +26,6 @@
 #include "frontend/sw_winsys.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
-#include "util/mesa-blake3.h"
 #include "util/os_time.h"
 #include "util/ralloc.h"
 #include "util/simple_mtx.h"
@@ -67,21 +39,17 @@
 #include "util/u_memory.h"
 #include "util/u_pack_color.h"
 #include "util/u_prim.h"
-#include "util/u_queue.h"
 #include "util/u_screen.h"
 #include "util/u_surface.h"
 #include "util/u_transfer.h"
 #include "util/u_transfer_helper.h"
 #include "util/u_upload_mgr.h"
 
-#include <inttypes.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-
-#include "ir_state.h"
 
 static_assert((unsigned)IR_ADVANCED_BLEND_COLORBURN == (unsigned)PIPE_ADVANCED_BLEND_COLORBURN, "state ABI");
 static_assert((unsigned)IR_ADVANCED_BLEND_COLORDODGE == (unsigned)PIPE_ADVANCED_BLEND_COLORDODGE, "state ABI");

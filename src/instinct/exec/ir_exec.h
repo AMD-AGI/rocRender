@@ -340,7 +340,12 @@ struct ir_cmd {
    };
 };
 
-/** Public recording surface. Append reserves a command in place (no per-draw
+/** Frontend-neutral API: device creation/destruction, ir_command_stream_*
+ * recording/resource/profile operations (except finish_clears below), and
+ * ir_submission_* queue operations. Native frontends use this set directly;
+ * they do not depend on the GL recorder ring conveniences below.
+ *
+ * Public recording surface. Append reserves a command in place (no per-draw
  * copy); callers finish its state before another append and transfer one owned
  * core program/shader reference to each draw/dispatch. append(DRAW) leaves
  * raster state uninitialized for the producer to fill, avoiding duplicate
@@ -365,6 +370,9 @@ void ir_command_stream_reset(struct ir_command_stream *stream);
 void ir_command_stream_reference(struct ir_command_stream *stream, const struct ir_resource_use *use);
 uint32_t ir_command_stream_resource_count(const struct ir_command_stream *stream);
 void ir_command_stream_clear(struct ir_command_stream *stream, const struct ir_hip_clear_cmd *clear);
+/** GL adapter convenience for its incremental clear/draw recorder. Neutral
+ * clients rely on append/seal to finish pending clears automatically.
+ */
 void ir_command_stream_finish_clears(struct ir_command_stream *stream);
 ir_offset ir_command_stream_resources(struct ir_command_stream *stream, unsigned stage,
                                      struct ir_shader_resources *resources,
@@ -385,7 +393,13 @@ bool ir_submission_submit(struct ir_submission *submission,
                           bool consume, struct ir_hip_event *const *waits,
                           uint32_t wait_count, struct ir_hip_event **signal);
 bool ir_submission_wait(struct ir_submission *submission, uint64_t timeout_ns);
-/** GL recorder rings use the same public submit path, collecting already
+/** GL adapter conveniences: ir_exec_context_* (including recording_slot and
+ * active-query tracking) and ir_exec_device_check_completed implement the
+ * Gallium recorder ring/lifetime policy. They are not the native frontend API.
+ * Vulkan must use the neutral stream/submission set above; missing capabilities
+ * are added there rather than bypassed through a GL context or private executor.
+ *
+ * GL recorder rings use the same public submit path, collecting already
  * recorded independent streams without a batch window. Frontends retain their
  * resource references per returned slot until recycle. Queue operations and
  * recorder create/destroy/recycle are externally serialized by the HIP owner
