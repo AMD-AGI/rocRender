@@ -57,10 +57,12 @@ ir_interpolation_weights(const ir_setup_triangle &tri, float3 b)
 static __device__ float2
 ir_sample_position(unsigned sample, unsigned samples, const ir_raster_state &state)
 {
+#if IR_DYNAMIC_SAMPLE_LOCATIONS
    if (state.sample_locations) {
       const float2 *positions = (const float2 *)state.sample_locations;
       return positions[samples - 1 + sample];
    }
+#endif
    /* Preset selection is state, not API policy. Keep the proven GL codegen
     * for the common pattern; other frontends select a device-resident table.
     */

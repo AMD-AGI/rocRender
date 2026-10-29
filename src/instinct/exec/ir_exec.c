@@ -399,10 +399,11 @@ ir_variant_id(struct util_dynarray *variants, struct ir_shader *shader)
 
 static char *
 ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
-                 size_t *bytes, const char *generic)
+                 size_t *bytes, const char *generic, bool dynamic_samples)
 {
    struct util_dynarray source = UTIL_DYNARRAY_INIT;
    unsigned count = util_dynarray_num_elements(variants, struct ir_shader *);
+   ir_source_append(&source, dynamic_samples ? "#define IR_DYNAMIC_SAMPLE_LOCATIONS 1\n" : "#define IR_DYNAMIC_SAMPLE_LOCATIONS 0\n");
    ir_source_append(&source, ir_state_header);
    ir_source_append(&source, ir_raster_header);
    ir_source_append(&source, ir_epoch_header);
@@ -609,7 +610,7 @@ ir_module_job_destroy(struct ir_module_job *job)
  * reference only after completion and graph destruction, even on eviction. */
 static struct ir_hip_module *
 ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
-              const unsigned char key[BLAKE3_OUT_LEN], bool wait)
+              const unsigned char key[BLAKE3_OUT_LEN], bool wait, bool dynamic_samples)
 {
    struct ir_hip_module *module = NULL;
    if (wait)
@@ -642,7 +643,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
    if (!job && slot < IR_MODULE_CACHE_ENTRIES && pending < IR_COMPILE_JOBS &&
        util_queue_is_initialized(&screen->compile_queue)) {
       size_t bytes;
-      char *source = ir_module_source(screen, variants, &bytes, NULL);
+      char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples);
       bool evict[IR_MODULE_CACHE_ENTRIES] = {false};
       size_t retained = screen->compile_bytes;
       if (screen->modules[slot]) {
@@ -726,7 +727,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
          fprintf(stderr, "instinct compile: synchronous admission fallback\n");
       /* Admission failure is not a rendering fallback. Compile the real source. */
       size_t bytes;
-      char *source = ir_module_source(screen, variants, &bytes, NULL), *error = NULL;
+      char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples), *error = NULL;
       module = ir_hip_compile(screen->hip, source, &error);
       free(source);
       if (!module) {
@@ -751,7 +752,7 @@ struct ir_prewarm_job {
  * screening. Screening never admits a compile job or touches module ownership.
  */
 static void
-ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN])
+ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN], bool dynamic_samples)
 {
    unsigned n = util_dynarray_num_elements(variants, struct ir_shader *);
    qsort(variants->data, n, sizeof(struct ir_shader *), ir_variant_compare);
@@ -765,6 +766,7 @@ ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN
    variants->size = count * sizeof(struct ir_shader *);
    blake3_hasher hash;
    _mesa_blake3_init(&hash);
+   _mesa_blake3_update(&hash, &dynamic_samples, sizeof(dynamic_samples));
    util_dynarray_foreach(variants, struct ir_shader *, v)
       _mesa_blake3_update(&hash, (*v)->name, strlen((*v)->name) + 1);
    _mesa_blake3_final(&hash, key);
@@ -789,8 +791,8 @@ ir_prewarm_execute(void *data, void *gdata, int index)
       util_dynarray_append(&variants, job->shaders[i]);
    }
    unsigned char key[BLAKE3_OUT_LEN];
-   ir_variants_key(&variants, key);
-   ir_hip_module_destroy_complete(ir_module_get(job->screen, &variants, key, false));
+   ir_variants_key(&variants, key, false);
+   ir_hip_module_destroy_complete(ir_module_get(job->screen, &variants, key, false, false));
    util_dynarray_fini(&variants);
 }
 
@@ -851,6 +853,15 @@ ir_compile_destroy(struct ir_exec_device *screen)
    mtx_destroy(&screen->compile_mutex);
 }
 
+static bool
+ir_frame_dynamic_samples(const struct ir_frame *frame)
+{
+   util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, cmd)
+      if (cmd->type == IR_CMD_DRAW && cmd->d.state.sample_locations)
+         return true;
+   return false;
+}
+
 static void
 ir_frame_variants(struct ir_frame *frame, struct util_dynarray *variants,
                   unsigned char key[BLAKE3_OUT_LEN])
@@ -877,7 +888,7 @@ ir_frame_variants(struct ir_frame *frame, struct util_dynarray *variants,
          *v = shaders[s];
       }
    }
-   ir_variants_key(variants, key);
+   ir_variants_key(variants, key, ir_frame_dynamic_samples(frame));
 }
 
 static void
@@ -912,7 +923,7 @@ ir_frame_module(struct ir_exec_context *ctx, struct ir_frame *frame,
          }
       }
    }
-   struct ir_hip_module *module = ir_module_get(screen, variants, key, !admitted);
+   struct ir_hip_module *module = ir_module_get(screen, variants, key, !admitted, ir_frame_dynamic_samples(frame));
    if (!module && admitted) {
       module = screen->generic_module;
       ir_hip_module_reference(module);
@@ -2124,8 +2135,10 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
       util_dynarray_fini(&candidate_variants);
    }
    if (mixed) {
-      ir_variants_key(&aggregate_variants, plan.key);
-      plan.module = ir_module_get(screen, &aggregate_variants, plan.key, false);
+      bool dynamic_samples = false;
+      for (unsigned i = 0; i < count; i++) dynamic_samples |= ir_frame_dynamic_samples(frames[i]);
+      ir_variants_key(&aggregate_variants, plan.key, dynamic_samples);
+      plan.module = ir_module_get(screen, &aggregate_variants, plan.key, false, dynamic_samples);
       if (ir_hip_device_reset(hip)) goto device_lost;
       if (!plan.module) {
          /* Never wait for union compilation. Cold frames retain the existing
@@ -2265,7 +2278,7 @@ ir_exec_device_init(struct ir_exec_device *screen, struct ir_hip *hip)
    if (generic) {
       struct util_dynarray empty = UTIL_DYNARRAY_INIT;
       size_t bytes;
-      char *source = ir_module_source(screen, &empty, &bytes, generic);
+      char *source = ir_module_source(screen, &empty, &bytes, generic, true);
       screen->generic_module = ir_hip_compile(screen->hip, source, &generic_error);
       free(source);
       free(generic);
