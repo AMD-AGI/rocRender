@@ -4,6 +4,7 @@
 #include "ivk_entrypoints.h"
 #include "vk_format.h"
 #include "util/format/u_format.h"
+#include "vulkan/wsi/wsi_common.h"
 
 uint32_t
 ivk_format_to_ir(VkFormat format)
@@ -107,6 +108,8 @@ ivk_CreateImage(VkDevice _device, const VkImageCreateInfo *pInfo,
                 const VkAllocationCallbacks *pAllocator, VkImage *pImage)
 {
    VK_FROM_HANDLE(ivk_device, device, _device);
+   if (wsi_common_is_swapchain_image(pInfo))
+      return wsi_common_create_swapchain_image(device->vk.physical->wsi_device, pInfo, pImage);
    struct ivk_image *image = vk_image_create(&device->vk, pInfo, pAllocator, sizeof(*image));
    if (!image)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -261,7 +264,16 @@ ivk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount, const VkBindImageM
    for (unsigned i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(ivk_image, image, pBindInfos[i].image);
       VK_FROM_HANDLE(ivk_device_memory, memory, pBindInfos[i].memory);
-      image->address = memory->address + pBindInfos[i].memoryOffset;
+      VkDeviceSize offset = pBindInfos[i].memoryOffset;
+      if (!memory) {
+         const VkBindImageMemorySwapchainInfoKHR *swapchain =
+            vk_find_struct_const(pBindInfos[i].pNext, BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR);
+         assert(swapchain && swapchain->swapchain != VK_NULL_HANDLE);
+         memory = ivk_device_memory_from_handle(wsi_common_get_memory(swapchain->swapchain,
+                                                                     swapchain->imageIndex));
+         offset = 0;
+      }
+      image->address = memory->address + offset;
    }
    return VK_SUCCESS;
 }

@@ -234,6 +234,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.KHR_external_semaphore = true;
       pdev->vk.supported_extensions.KHR_external_semaphore_fd = true;
       pdev->vk.supported_extensions.KHR_swapchain = true;
+      pdev->vk.supported_extensions.KHR_bind_memory2 = true;
       pdev->vk.supported_extensions.KHR_driver_properties = true;
       /* Dedicated allocations use the ordinary memory backing; neither images
        * nor buffers require a special allocation class. */
@@ -483,7 +484,7 @@ ivk_GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physicalDevice,
    VkResult result = wsi_GetPhysicalDeviceSurfaceCapabilities2KHR(physicalDevice, pInfo, pCaps);
    if (result == VK_SUCCESS) {
       VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                               VK_IMAGE_USAGE_SAMPLED_BIT;
+                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
       /* Every advertised surface format must support the reported usage. */
       pCaps->surfaceCapabilities.supportedUsageFlags &= usage;
       VkImageUsageFlags2CreateInfoKHR *usage2 = vk_find_struct(pCaps->pNext, IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR);
