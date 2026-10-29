@@ -1154,7 +1154,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                if (!ir_depth_compare(alpha, ref, state.alpha_func))
                   continue;
             }
-            if (state.alpha_to_coverage && samples > 1 && !IR_TEXTURE_IS_INTEGER(state.cbufs[0].format)) {
+            if (state.alpha_to_coverage && (samples > 1 || state.single_sample_coverage) && !IR_TEXTURE_IS_INTEGER(state.cbufs[0].format)) {
                float alpha = fragment_color[0].w;
                if (state.alpha_to_coverage_dither) {
                   /* Match Mesa llvmpipe's ordered 2x2 coverage thresholds.
@@ -1169,7 +1169,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                      coverage &= ~(1u << sample);
                }
             }
-            if (state.alpha_to_one && samples > 1) {
+            if (state.alpha_to_one && (samples > 1 || state.single_sample_coverage)) {
                for (unsigned rt = 0; rt < state.nr_cbufs; rt++)
                   if (!IR_TEXTURE_IS_INTEGER(state.cbufs[rt].format))
                      fragment_color[rt].w = 1.f;
