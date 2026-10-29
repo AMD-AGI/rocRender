@@ -202,7 +202,7 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .timestampComputeAndGraphics = true,
       .pointSizeRange = {1, 256},
       .lineWidthRange = {1, 8},
-      .pointSizeGranularity = 1,
+      .pointSizeGranularity = 1.f / 256.f,
       .lineWidthGranularity = 1.f / 256.f,
       .lineSubPixelPrecisionBits = 8,
       .optimalBufferCopyOffsetAlignment = 16,
