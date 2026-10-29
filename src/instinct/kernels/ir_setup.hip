@@ -913,7 +913,7 @@ ir_setup_kernel(const ir_frame_plane *planes)
    primitive.point_size = state.primitive_size;
    if (state.primitive_kind == IR_PRIMITIVE_POINT && state.point_size_slot) {
       float size = ir_output_slot(vertices, primitive.ids[0], state.point_size_slot - 1, state).x;
-      state.primitive_size = fminf(fmaxf(size, 1.f), 8.f);
+      state.primitive_size = fminf(fmaxf(size, 1.f), state.point_size_max > 0.f ? state.point_size_max : 8.f);
       primitive.point_size = state.primitive_size;
    }
    /* Mesa's AA point stage expands fixed-size points below2 to diameter2.
@@ -1038,7 +1038,7 @@ ir_setup_kernel(const ir_frame_plane *planes)
                float weights[3] = {a.weight.x,a.weight.y,a.weight.z};
                for (unsigned j=0;j<3;j++)
                   size += weights[j] * ir_output_slot(vertices,primitive.ids[j],state.point_size_slot-1,state).x;
-               raster.primitive_size = fminf(fmaxf(size,1.f),8.f);
+               raster.primitive_size = fminf(fmaxf(size,1.f),state.point_size_max > 0.f ? state.point_size_max : 8.f);
             }
             float4 ends[3]={a.position,b.position,b.position};
             ir_setup_small(ends,sub,vertices,raster,error,true);

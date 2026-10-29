@@ -200,7 +200,7 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .independentResolveNone = true, .independentResolve = true,
       .timestampPeriod = 1000000.0f / pdev->info.timestamp_khz,
       .timestampComputeAndGraphics = true,
-      .pointSizeRange = {1, 1},
+      .pointSizeRange = {1, 256},
       .lineWidthRange = {1, 8},
       .pointSizeGranularity = 1,
       .lineWidthGranularity = 1.f / 256.f,
@@ -407,6 +407,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.stippledRectangularLines = true;
       pdev->vk.supported_features.stippledSmoothLines = true;
       pdev->vk.supported_features.wideLines = true;
+      pdev->vk.supported_features.largePoints = true;
       pdev->vk.supported_features.extendedDynamicState3LineRasterizationMode = true;
       pdev->vk.supported_features.extendedDynamicState3LineStippleEnable = true;
       pdev->vk.supported_extensions.EXT_color_write_enable = true;
