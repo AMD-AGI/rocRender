@@ -84,6 +84,8 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .bufferImageGranularity = 64,
       .maxBoundDescriptorSets = IVK_MAX_SETS,
       .maxPushDescriptors = 32,
+      .maxCombinedImageSamplerDescriptorCount = 1,
+      .blockTexelViewCompatibleMultipleLayers = false,
       .maxInlineUniformBlockSize = 4096,
       .maxInlineUniformTotalSize = 65536,
       .maxPerSetDescriptors = 500000,
@@ -393,6 +395,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.maintenance4 = true;
       pdev->vk.supported_extensions.KHR_maintenance5 = true;
       pdev->vk.supported_features.maintenance5 = true;
+      pdev->vk.supported_extensions.KHR_maintenance6 = true;
+      pdev->vk.supported_features.maintenance6 = true;
       pdev->vk.supported_extensions.KHR_storage_buffer_storage_class = true;
       pdev->vk.supported_extensions.KHR_16bit_storage = true;
       pdev->vk.supported_extensions.KHR_8bit_storage = true;

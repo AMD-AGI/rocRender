@@ -319,6 +319,9 @@ ivk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount, const VkBindImageM
          offset = 0;
       }
       image->address = memory->address + offset;
+      const VkBindMemoryStatus *status = vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+      if (status)
+         *status->pResult = VK_SUCCESS;
    }
    return VK_SUCCESS;
 }

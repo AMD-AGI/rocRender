@@ -79,6 +79,9 @@ ivk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
       VK_FROM_HANDLE(ivk_buffer, buffer, pBindInfos[i].buffer);
       VK_FROM_HANDLE(ivk_device_memory, memory, pBindInfos[i].memory);
       buffer->vk.device_address = memory->address + pBindInfos[i].memoryOffset;
+      const VkBindMemoryStatus *status = vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+      if (status)
+         *status->pResult = VK_SUCCESS;
    }
    return VK_SUCCESS;
 }
