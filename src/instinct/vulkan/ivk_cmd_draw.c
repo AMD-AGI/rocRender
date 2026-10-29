@@ -266,15 +266,18 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
    memcpy(state->viewport_scale, viewports[0].scale, sizeof(state->viewport_scale));
    memcpy(state->viewport_translate, viewports[0].translate, sizeof(state->viewport_translate));
    draw->viewports = ir_command_stream_alloc(cmd->stream, viewports, sizeof(viewports));
-   float samples[15][2];
-   for (unsigned count = 1; count <= 8; count *= 2) {
-      const struct vk_sample_locations_state *locations = vk_standard_sample_locations_state(count);
-      for (unsigned i = 0; i < count; i++) {
-         samples[count - 1 + i][0] = locations->locations[i].x;
-         samples[count - 1 + i][1] = locations->locations[i].y;
+   if (!cmd->standard_samples) {
+      float samples[15][2];
+      for (unsigned count = 1; count <= 8; count *= 2) {
+         const struct vk_sample_locations_state *locations = vk_standard_sample_locations_state(count);
+         for (unsigned i = 0; i < count; i++) {
+            samples[count - 1 + i][0] = locations->locations[i].x;
+            samples[count - 1 + i][1] = locations->locations[i].y;
+         }
       }
+      cmd->standard_samples = ir_command_stream_alloc(cmd->stream, samples, sizeof(samples));
    }
-   draw->sample_locations = ir_command_stream_alloc(cmd->stream, samples, sizeof(samples));
+   draw->sample_locations = cmd->standard_samples;
 }
 
 static void
@@ -340,12 +343,22 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
             indices[p * 3 + v] = poly_vertex_id_for_topology(mode, draw.d.state.flatshade_first, p,
                mode == MESA_PRIM_LINE_STRIP ? MIN2(v, 1) : v, primitives);
    }
+   ir_offset push_offsets[IVK_MAX_SETS] = {0};
+   for (unsigned i = 0; i < IVK_MAX_SETS; i++) {
+      struct ivk_descriptor_set *push = &cmd->descriptors[0].push[i];
+      if (push->host && cmd->descriptors[0].sets[i] == push)
+         push_offsets[i] = ir_command_stream_alloc(cmd->stream, push->host, push->size);
+   }
    struct ir_descriptor_root root = cmd->descriptors[0].root;
    ir_offset root_offset = ir_command_stream_alloc(cmd->stream, &root, sizeof(root));
    struct ir_ubo_table ubos = {0};
    ubos.sizes[0] = sizeof(root);
    ir_offset uniform_offset = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
    ir_command_stream_relocate(cmd->stream, uniform_offset, root_offset);
+   for (unsigned i = 0; i < IVK_MAX_SETS; i++)
+      if (push_offsets[i])
+         ir_command_stream_relocate(cmd->stream, root_offset + offsetof(struct ir_descriptor_root, sets) + i * 8,
+                                    push_offsets[i]);
    for (unsigned i = 0; i < IR_NUM_STAGES; i++)
       if (stages[i])
          draw.d.ubos[i] = uniform_offset;

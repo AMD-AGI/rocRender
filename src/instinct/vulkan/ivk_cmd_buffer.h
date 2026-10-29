@@ -20,6 +20,7 @@ struct ivk_cmd_buffer {
    struct ir_compute_resources resource_snapshot;
    struct vk_vertex_input_state vertex_input;
    struct vk_sample_locations_state sample_locations;
+   ir_offset standard_samples;
    struct {
       ir_address address;
       uint64_t size;

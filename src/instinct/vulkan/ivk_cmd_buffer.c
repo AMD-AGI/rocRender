@@ -71,6 +71,7 @@ ivk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd, VkCommandBufferResetFlags
    cmd->compute_root = cmd->compute_ubos = cmd->compute_resources = 0;
    memset(cmd->vertex_buffers, 0, sizeof(cmd->vertex_buffers));
    cmd->index_address = cmd->index_size = 0;
+   cmd->standard_samples = 0;
    cmd->rendering_active = false;
    vk_dynamic_graphics_state_clear(&cmd->vk.dynamic_graphics_state);
    vk_command_buffer_reset(vk_cmd);
