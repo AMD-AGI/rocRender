@@ -383,6 +383,11 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.KHR_shader_float16_int8 = true;
       pdev->vk.supported_extensions.KHR_buffer_device_address = true;
       pdev->vk.supported_extensions.EXT_robustness2 = true;
+      /* Both image pointers and texel fetches validate signed coordinates
+       * against the view before address arithmetic. OOB stores/atomics no-op;
+       * loads return zero stored components with normal format completion. */
+      pdev->vk.supported_extensions.EXT_image_robustness = true;
+      pdev->vk.supported_features.robustImageAccess = true;
       pdev->vk.supported_extensions.EXT_shader_atomic_float = true;
       pdev->vk.supported_features.shaderBufferFloat32Atomics = true;
       pdev->vk.supported_features.shaderBufferFloat32AtomicAdd = true;

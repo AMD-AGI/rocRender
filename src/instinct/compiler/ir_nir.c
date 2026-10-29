@@ -1812,7 +1812,7 @@ ir_nir_emit_bindless_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
       }
       if (fetch)
          ir_nir_printf(e, "float4 texel = ir_texel_fetch_2d(texture, (%s)+(%s), (%s)+(%s), (%s)+(%s), %s);\n",
-                       position[0], offsets[0], position[1], offsets[1], layer,
+                       position[0], offsets[0], dimension == 1 ? "0" : position[1], offsets[1], layer,
                        dimension == 3 ? offsets[2] : "0", level);
       else if (tex->op == nir_texop_txd && dimension == 2 && !cube) {
          char gradient[4][160];
