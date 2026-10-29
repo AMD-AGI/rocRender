@@ -246,7 +246,10 @@ ivk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
          void *s = ivk_descriptor_pointer(src, &sb, &se);
          void *d = ivk_descriptor_pointer(dst, &db, &de);
          const struct ivk_descriptor_binding *binding = &dst->layout->bindings[db];
-         unsigned bytes = src->layout->bindings[sb].stride;
+         /* Mutable descriptors share the same payload prefix but may be larger
+          * than a concrete destination binding. Do not copy its padding into
+          * adjacent ordinary descriptors. */
+         unsigned bytes = MIN2(src->layout->bindings[sb].stride, binding->stride);
          if (binding->immutable_offset)
             bytes = binding->type == VK_DESCRIPTOR_TYPE_SAMPLER ? 0 : sizeof(struct ir_texture);
          memcpy(d, s, bytes);
