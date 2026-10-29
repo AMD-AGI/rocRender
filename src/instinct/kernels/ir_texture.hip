@@ -753,6 +753,18 @@ ir_texture_gather(const ir_texture &texture, const ir_sampler &sampler,
    return make_float4(result[0], result[1], result[2], result[3]);
 }
 
+/* Runtime descriptor gathers share one codec body instead of cloning all
+ * format/cube/border paths at every constant-component shader call site.
+ * Indexed GL gathers retain their existing inlining/specialization path. */
+static __device__ __attribute__((noinline)) float4
+ir_texture_gather_dynamic(const ir_texture &texture, const ir_sampler &sampler,
+                          float s, float t, float layer, bool shadow,
+                          float reference, unsigned component, int2 offset)
+{
+   return ir_texture_gather(texture, sampler, s, t, layer, shadow, reference,
+                            component, offset);
+}
+
 static __device__ float4
 ir_texture_gather(const ir_shader_resources *resources, unsigned texture_index,
                   unsigned sampler_index, float s, float t, float layer_coord,

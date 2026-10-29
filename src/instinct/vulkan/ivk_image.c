@@ -275,6 +275,15 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
             view->texture.swizzle[c] = desc->swizzle[channel];
       }
    }
+   if (vk_format_is_depth_or_stencil(view->vk.view_format)) {
+      for (unsigned c = 0; c < 4; c++) {
+         unsigned channel = view->texture.swizzle[c];
+         if (channel == 1 || channel == 2)
+            view->texture.swizzle[c] = 4;
+         else if (channel == 3)
+            view->texture.swizzle[c] = 5;
+      }
+   }
    /* Shared exponent is not an alpha channel. Complete missing alpha even
     * for border texels, before applying the application's component mapping. */
    if (format == IR_FORMAT_RGB9E5)

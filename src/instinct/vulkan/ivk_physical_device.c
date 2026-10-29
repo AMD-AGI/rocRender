@@ -157,6 +157,8 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxDrawIndexedIndexValue = UINT32_MAX,
       .maxDrawIndirectCount = 65535,
       .minTexelOffset = -8, .maxTexelOffset = 7,
+      .minTexelGatherOffset = -8,
+      .maxTexelGatherOffset = 7,
       .minInterpolationOffset = -0.5f, .maxInterpolationOffset = 0.4375f,
       .subPixelInterpolationOffsetBits = 4,
       .discreteQueuePriorities = 2,
@@ -468,6 +470,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.KHR_variable_pointers = true;
       pdev->vk.supported_features.samplerMirrorClampToEdge = true;
       pdev->vk.supported_extensions.KHR_sampler_mirror_clamp_to_edge = true;
+      pdev->vk.supported_features.shaderImageGatherExtended = true;
       pdev->vk.supported_features.fullDrawIndexUint32 = true;
       pdev->vk.supported_features.independentBlend = true;
       pdev->vk.supported_features.depthBiasClamp = true;
