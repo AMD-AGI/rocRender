@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Shared backend; future Vulkan registration enters here before Gallium.
+# Shared backend for the Gallium and Vulkan frontends.
 inc_instinct = include_directories('compiler', 'kernels', 'exec', 'runtime')
 subdir('kernels')
 subdir('runtime')
@@ -22,3 +22,7 @@ idep_instinct_core = declare_dependency(
   link_with : libinstinct_core,
   dependencies : [idep_nir, idep_mesautil, idep_libpoly, dep_dl],
 )
+
+if with_instinct_vk
+  subdir('vulkan')
+endif

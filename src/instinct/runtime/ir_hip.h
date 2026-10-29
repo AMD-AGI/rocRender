@@ -24,6 +24,30 @@ void *ir_hip_frontend_context_list(struct ir_hip *hip);
 struct ir_hip *
 ir_hip_create(void);
 
+/* Discovery uses HIP-visible ordinals and does not create streams or compile
+ * kernels. A missing runtime or no visible devices yields a zero count.
+ * Calls are thread-safe and preserve the caller's current HIP context.
+ */
+struct ir_hip_device_info {
+   int ordinal;
+   char name[256];
+   uint8_t uuid[16];
+   uint64_t memory_size;
+   uint32_t pci_device_id;
+   uint32_t block_size[3], grid_size[3];
+   uint32_t max_threads, shared_size, subgroup_size;
+};
+bool ir_hip_enumerate_devices(uint32_t *count);
+bool ir_hip_get_device_info(int ordinal, struct ir_hip_device_info *info);
+
+/* Explicit device owner with one ordered stream. Shares HIP's primary context
+ * and on-disk compiler cache with other owners, but not GL's recorder registry
+ * or stream. Queue submission is externally serialized using submission_mutex;
+ * allocations and compilation may run concurrently. Legacy create retains its
+ * current-device, process-wide GL deduplication policy.
+ */
+struct ir_hip *ir_hip_create_device(int ordinal);
+
 /* Sticky device-loss observation; ordinary API/compile errors do not set it. */
 bool
 ir_hip_device_reset(struct ir_hip *hip);

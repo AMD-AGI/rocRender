@@ -121,7 +121,7 @@ endif
 if with_gallium_asahi or with_asahi_vk or with_tools.contains('asahi')
   subdir('asahi')
 endif
-if with_gallium_instinct
+if with_gallium_instinct or with_instinct_vk
   subdir('instinct')
 endif
 if with_kosmickrisp_vk

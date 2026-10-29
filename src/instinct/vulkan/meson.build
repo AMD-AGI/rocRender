@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: MIT
+ivk_entrypoints = custom_target(
+  'ivk_entrypoints',
+  input : [vk_entrypoints_gen, vk_api_xml],
+  output : ['ivk_entrypoints.h', 'ivk_entrypoints.c'],
+  command : [prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
+             '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'ivk',
+             '--beta', with_vulkan_beta.to_string()],
+  depend_files : vk_entrypoints_gen_depend_files,
+)
+
+libvulkan_instinct = shared_library(
+  'vulkan_instinct',
+  files('ivk_instance.c', 'ivk_physical_device.c', 'ivk_device.c', 'ivk_sync.c',
+        'ivk_device_memory.c', 'ivk_buffer.c'),
+  ivk_entrypoints,
+  include_directories : [inc_include, inc_src],
+  dependencies : [idep_instinct_core, idep_vulkan_runtime, idep_vulkan_util,
+                  idep_vulkan_wsi, idep_vulkan_wsi_headers],
+  link_args : [ld_args_build_id],
+  gnu_symbol_visibility : 'hidden',
+  install : true,
+)
+
+foreach installed : [true, false]
+  ivk_icd = custom_target(
+    installed ? 'instinct_icd' : 'instinct_devenv_icd',
+    input : [vk_icd_gen, vk_api_xml],
+    output : (installed ? 'instinct_icd.' : 'instinct_devenv_icd.') + vulkan_manifest_suffix,
+    command : [prog_python, '@INPUT0@', '--api-version', '1.3', '--xml', '@INPUT1@',
+               '--icd-lib-path', installed ? vulkan_icd_lib_path : meson.current_build_dir(),
+               '--icd-filename', libname_prefix + 'vulkan_instinct.' + libname_suffix,
+               '--out', '@OUTPUT@'],
+    build_by_default : true,
+    install : installed,
+    install_dir : with_vulkan_icd_dir,
+    install_tag : 'runtime',
+  )
+  if not installed
+    devenv.append('VK_DRIVER_FILES', ivk_icd.full_path())
+  endif
+endforeach

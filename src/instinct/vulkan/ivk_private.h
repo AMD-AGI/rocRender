@@ -1,0 +1,54 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef IVK_PRIVATE_H
+#define IVK_PRIVATE_H
+
+#include "ir_exec.h"
+#include "vk_alloc.h"
+#include "vk_device.h"
+#include "vk_instance.h"
+#include "vk_physical_device.h"
+#include "vk_queue.h"
+#include "vk_sync_timeline.h"
+
+#define IVK_API_VERSION VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION)
+#define IVK_MAX_SETS 8
+#define IVK_MAX_PUSH_SIZE 256
+#define IVK_MAX_DYNAMIC_BUFFERS 32
+
+struct ivk_instance {
+   struct vk_instance vk;
+   uint8_t driver_uuid[VK_UUID_SIZE];
+};
+
+struct ivk_physical_device {
+   struct vk_physical_device vk;
+   struct ir_hip_device_info info;
+   struct vk_sync_timeline_type timeline_type;
+   const struct vk_sync_type *sync_types[3];
+};
+
+struct ivk_queue {
+   struct vk_queue vk;
+   struct ir_submission *submission;
+};
+
+struct ivk_device {
+   struct vk_device vk;
+   struct ir_hip *hip;
+   struct ir_exec_device *exec;
+   struct ivk_queue queue;
+   bool has_queue;
+};
+
+VK_DEFINE_HANDLE_CASTS(ivk_instance, vk.base, VkInstance,
+                      VK_OBJECT_TYPE_INSTANCE)
+VK_DEFINE_HANDLE_CASTS(ivk_physical_device, vk.base, VkPhysicalDevice,
+                      VK_OBJECT_TYPE_PHYSICAL_DEVICE)
+VK_DEFINE_HANDLE_CASTS(ivk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
+VK_DEFINE_HANDLE_CASTS(ivk_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
+
+VkResult ivk_enumerate_physical_devices(struct vk_instance *instance);
+void ivk_physical_device_destroy(struct vk_physical_device *pdev);
+extern const struct vk_sync_type ivk_sync_type;
+
+#endif

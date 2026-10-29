@@ -1,0 +1,214 @@
+/* SPDX-License-Identifier: MIT */
+#include "ivk_private.h"
+#include "ivk_entrypoints.h"
+#include "vk_util.h"
+#include "util/os_misc.h"
+#include "util/u_math.h"
+
+static void
+ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instance)
+{
+   /* Optional shader features stay disabled until their lowering/execution path
+    * is validated. Reporting an API version is not a conformance claim.
+    */
+   struct vk_properties *p = &pdev->vk.properties;
+   *p = (struct vk_properties){
+      .apiVersion = IVK_API_VERSION,
+      .driverVersion = vk_get_driver_version(),
+      .vendorID = 0x1002,
+      .deviceID = pdev->info.pci_device_id,
+      /* No Khronos-registered Instinct driver ID yet; do not impersonate a
+       * registered implementation. See the V2 ledger registration TODO.
+       */
+      .driverID = 0,
+      .deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+      .maxImageDimension1D = 16384,
+      .maxImageDimension2D = 16384,
+      .maxImageDimension3D = 2048,
+      .maxImageDimensionCube = 16384,
+      .maxImageArrayLayers = 2048,
+      .maxTexelBufferElements = 1 << 27,
+      .maxUniformBufferRange = 65536,
+      .maxStorageBufferRange = UINT32_MAX,
+      .maxPushConstantsSize = IVK_MAX_PUSH_SIZE,
+      .maxMemoryAllocationCount = 4096,
+      .maxSamplerAllocationCount = 4000,
+      .bufferImageGranularity = 64,
+      .maxBoundDescriptorSets = IVK_MAX_SETS,
+      .maxPerStageDescriptorSamplers = 16,
+      .maxPerStageDescriptorUniformBuffers = 16,
+      .maxPerStageDescriptorStorageBuffers = 16,
+      .maxPerStageDescriptorSampledImages = 16,
+      .maxPerStageDescriptorStorageImages = 16,
+      .maxPerStageDescriptorInputAttachments = 8,
+      .maxPerStageResources = 128,
+      .maxDescriptorSetSamplers = 96,
+      .maxDescriptorSetUniformBuffers = 96,
+      .maxDescriptorSetUniformBuffersDynamic = 16,
+      .maxDescriptorSetStorageBuffers = 96,
+      .maxDescriptorSetStorageBuffersDynamic = 16,
+      .maxDescriptorSetSampledImages = 96,
+      .maxDescriptorSetStorageImages = 96,
+      .maxDescriptorSetInputAttachments = 8,
+      .maxComputeSharedMemorySize = pdev->info.shared_size,
+      .maxComputeWorkGroupInvocations = pdev->info.max_threads,
+      .maxComputeWorkGroupCount = {pdev->info.grid_size[0], pdev->info.grid_size[1],
+                                   pdev->info.grid_size[2]},
+      .maxComputeWorkGroupSize = {pdev->info.block_size[0], pdev->info.block_size[1],
+                                  pdev->info.block_size[2]},
+      .subPixelPrecisionBits = 8,
+      .subTexelPrecisionBits = 8,
+      .mipmapPrecisionBits = 8,
+      .maxDrawIndexedIndexValue = UINT32_MAX,
+      .maxDrawIndirectCount = 1,
+      .maxSamplerLodBias = 16,
+      .maxSamplerAnisotropy = 1,
+      .maxViewports = 1,
+      .maxViewportDimensions = {16384, 16384},
+      .viewportBoundsRange = {-32768, 32768},
+      .viewportSubPixelBits = 8,
+      .minMemoryMapAlignment = 64,
+      .minTexelBufferOffsetAlignment = 16,
+      .minUniformBufferOffsetAlignment = 16,
+      .minStorageBufferOffsetAlignment = 16,
+      .maxFramebufferWidth = 16384,
+      .maxFramebufferHeight = 16384,
+      .maxFramebufferLayers = 2048,
+      .framebufferColorSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .framebufferStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .sampledImageColorSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .sampledImageDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .maxColorAttachments = 8,
+      .maxSampleMaskWords = 1,
+      .timestampPeriod = 1,
+      .pointSizeRange = {1, 1},
+      .lineWidthRange = {1, 1},
+      .pointSizeGranularity = 1,
+      .lineWidthGranularity = 1,
+      .optimalBufferCopyOffsetAlignment = 16,
+      .optimalBufferCopyRowPitchAlignment = 16,
+      .nonCoherentAtomSize = 64,
+      .subgroupSize = 64,
+      .minSubgroupSize = 64,
+      .maxSubgroupSize = 64,
+      .maxComputeWorkgroupSubgroups = pdev->info.max_threads / 64,
+      .maxMemoryAllocationSize = pdev->info.memory_size,
+      .maxBufferSize = pdev->info.memory_size,
+      .maxTimelineSemaphoreValueDifference = UINT64_MAX,
+   };
+   /* ROCm may expose the generic "AMD Radeon Graphics" marketing string for
+    * CDNA. The verified MI355 PCI ID is more useful than that fallback.
+    */
+   const char *name = pdev->info.pci_device_id == 0x75a3 ? "AMD Instinct MI355X" : pdev->info.name;
+   snprintf(p->deviceName, sizeof(p->deviceName), "%s (Instinct)", name);
+   snprintf(p->driverName, sizeof(p->driverName), "instinct");
+   snprintf(p->driverInfo, sizeof(p->driverInfo), "Mesa %s (experimental)", PACKAGE_VERSION);
+   memcpy(p->deviceUUID, pdev->info.uuid, VK_UUID_SIZE);
+   memcpy(p->driverUUID, instance->driver_uuid, VK_UUID_SIZE);
+   memcpy(p->pipelineCacheUUID, instance->driver_uuid, VK_UUID_SIZE);
+}
+
+VkResult
+ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
+{
+   struct ivk_instance *instance = container_of(vk_instance, struct ivk_instance, vk);
+   uint32_t count;
+   if (!ir_hip_enumerate_devices(&count))
+      return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "HIP device enumeration failed");
+
+   for (uint32_t i = 0; i < count; i++) {
+      struct ir_hip_device_info info;
+      if (!ir_hip_get_device_info(i, &info))
+         continue;
+      struct ivk_physical_device *pdev = vk_zalloc(&instance->vk.alloc, sizeof(*pdev), 8,
+                                                  VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+      if (!pdev)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      struct vk_physical_device_dispatch_table dispatch;
+      vk_physical_device_dispatch_table_from_entrypoints(&dispatch,
+                                                         &ivk_physical_device_entrypoints, true);
+      VkResult result = vk_physical_device_init(&pdev->vk, &instance->vk,
+                                               NULL, NULL, NULL, &dispatch);
+      if (result != VK_SUCCESS) {
+         vk_free(&instance->vk.alloc, pdev);
+         return result;
+      }
+      pdev->info = info;
+      pdev->vk.supported_extensions.KHR_driver_properties = true;
+      pdev->vk.supported_extensions.KHR_timeline_semaphore = true;
+      pdev->vk.supported_features.timelineSemaphore = true;
+      ivk_get_properties(pdev, instance);
+      pdev->timeline_type = vk_sync_timeline_get_type(&ivk_sync_type);
+      pdev->sync_types[0] = &ivk_sync_type;
+      pdev->sync_types[1] = &pdev->timeline_type.sync;
+      pdev->vk.supported_sync_types = pdev->sync_types;
+      list_addtail(&pdev->vk.link, &instance->vk.physical_devices.list);
+   }
+   return VK_SUCCESS;
+}
+
+void
+ivk_physical_device_destroy(struct vk_physical_device *vk_pdev)
+{
+   struct ivk_physical_device *pdev = container_of(vk_pdev, struct ivk_physical_device, vk);
+   vk_physical_device_finish(&pdev->vk);
+   vk_free(&vk_pdev->instance->alloc, pdev);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice,
+                                            uint32_t *pCount,
+                                            VkQueueFamilyProperties2 *pProperties)
+{
+   VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2, out, pProperties, pCount);
+   vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p) {
+      p->queueFamilyProperties = (VkQueueFamilyProperties){
+         .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+         .queueCount = 1,
+         .minImageTransferGranularity = {1, 1, 1},
+      };
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
+                                      VkPhysicalDeviceMemoryProperties2 *pProperties)
+{
+   VK_FROM_HANDLE(ivk_physical_device, pdev, physicalDevice);
+   pProperties->memoryProperties = (VkPhysicalDeviceMemoryProperties){
+      .memoryHeapCount = 1,
+      .memoryHeaps[0] = {.size = pdev->info.memory_size, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT},
+      .memoryTypeCount = 2,
+      .memoryTypes[0] = {.propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, .heapIndex = 0},
+      .memoryTypes[1] = {.propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, .heapIndex = 0},
+   };
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat format,
+                                      VkFormatProperties2 *pProperties)
+{
+   /* Format support is enabled together with image/buffer-view implementation. */
+   pProperties->formatProperties = (VkFormatProperties){0};
+   vk_foreach_struct(ext, pProperties->pNext) {
+      if (ext->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3)
+         ((VkFormatProperties3 *)ext)->linearTilingFeatures =
+         ((VkFormatProperties3 *)ext)->optimalTilingFeatures =
+         ((VkFormatProperties3 *)ext)->bufferFeatures = 0;
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ivk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
+                                           const VkPhysicalDeviceImageFormatInfo2 *pInfo,
+                                           VkImageFormatProperties2 *pProperties)
+{
+   pProperties->imageFormatProperties = (VkImageFormatProperties){0};
+   return VK_ERROR_FORMAT_NOT_SUPPORTED;
+}

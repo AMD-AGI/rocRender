@@ -80,7 +80,7 @@ struct ir_hip {
    struct ir_retired_allocation *retired;
    struct ir_hip_memory *retired_memory;
    struct ir_hip *registry_next;
-   bool registered, quarantined;
+   bool registered, quarantined, private_owner;
    simple_mtx_t submit_mutex;
    struct ir_exec_context *contexts;
    void *frontend_contexts;
@@ -692,8 +692,79 @@ ir_hip_init_timestamp(struct ir_hip *hip)
 #endif
 }
 
-struct ir_hip *
-ir_hip_create(void)
+bool
+ir_hip_enumerate_devices(uint32_t *count)
+{
+   *count = 0;
+   void *runtime = ir_hip_open_runtime();
+   if (!runtime)
+      return true;
+   int (*get_count)(int *) = dlsym(runtime, "hipGetDeviceCount");
+   int devices = 0;
+   int status = get_count ? get_count(&devices) : -1;
+   dlclose(runtime);
+   /* hipErrorNoDevice is normal on a machine without a supported GPU. */
+   if (status == 100)
+      return true;
+   if (status || devices < 0)
+      return false;
+   *count = devices;
+   return true;
+}
+
+bool
+ir_hip_get_device_info(int ordinal, struct ir_hip_device_info *info)
+{
+   void *runtime = ir_hip_open_runtime();
+   if (!runtime)
+      return false;
+   int (*get_name)(char *, int, int) = dlsym(runtime, "hipDeviceGetName");
+   int (*get_uuid)(void *, int) = dlsym(runtime, "hipDeviceGetUuid");
+   int (*get_memory)(size_t *, int) = dlsym(runtime, "hipDeviceTotalMem");
+   int (*get_attribute)(int *, int, int) = dlsym(runtime, "hipDeviceGetAttribute");
+   struct ir_hip probe = {.runtime = runtime, .device = ordinal};
+   struct ir_kfd_device kfd;
+   size_t memory = 0;
+   *info = (struct ir_hip_device_info){.ordinal = ordinal};
+   bool success = get_name && get_uuid && get_memory && get_attribute &&
+                  ir_hip_kfd_device(&probe, &kfd) &&
+                  kfd.vendor_id == 0x1002 && kfd.gfx_target_version == 90500 &&
+                  !get_name(info->name, sizeof(info->name), ordinal) &&
+                  !get_uuid(info->uuid, ordinal) && !get_memory(&memory, ordinal);
+   const int attributes[] = {26, 27, 28, 29, 30, 31, 56, 74, 87};
+   uint32_t *outputs[] = {
+      &info->block_size[0], &info->block_size[1], &info->block_size[2],
+      &info->grid_size[0], &info->grid_size[1], &info->grid_size[2],
+      &info->max_threads, &info->shared_size, &info->subgroup_size,
+   };
+   for (unsigned i = 0; success && i < ARRAY_SIZE(attributes); i++) {
+      int value = 0;
+      success = !get_attribute(&value, attributes[i], ordinal) && value > 0;
+      *outputs[i] = value;
+   }
+   info->memory_size = memory;
+   int (*get_pci)(char *, int, int) = dlsym(runtime, "hipDeviceGetPCIBusId");
+   char pci[32], path[128];
+   unsigned device_id = 0;
+   if (success && get_pci && !get_pci(pci, sizeof(pci), ordinal)) {
+      snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/device", pci);
+      FILE *file = fopen(path, "r");
+      if (file) {
+         success = fscanf(file, "%x", &device_id) == 1 && device_id <= UINT16_MAX;
+         fclose(file);
+      } else {
+         success = false;
+      }
+   } else {
+      success = false;
+   }
+   info->pci_device_id = device_id;
+   dlclose(runtime);
+   return success && info->subgroup_size == 64;
+}
+
+static struct ir_hip *
+ir_hip_create_internal(int ordinal)
 {
    int (*get_device)(int *);
    int (*get_name)(char *, int, int);
@@ -778,7 +849,9 @@ ir_hip_create(void)
    *(void **)(&hip->module_occupancy) =
       dlsym(hip->runtime, "hipModuleOccupancyMaxActiveBlocksPerMultiprocessor");
 
-   if (!ir_hip_ok(hip, get_device(&hip->device), "hipGetDevice") ||
+   hip->private_owner = ordinal >= 0;
+   if ((ordinal >= 0 && !ir_hip_ok(hip, hip->set_device(ordinal), "hipSetDevice(create)")) ||
+       !ir_hip_ok(hip, get_device(&hip->device), "hipGetDevice") ||
        !ir_hip_ok(hip, get_name(device_name, sizeof(device_name), hip->device),
                   "hipDeviceGetName"))
       goto fail;
@@ -793,7 +866,8 @@ ir_hip_create(void)
    }
    simple_mtx_lock(&ir_hip_registry_mutex);
    for (struct ir_hip *owner = ir_hip_registry; owner; owner = owner->registry_next) {
-      if (owner->runtime_id == hip->runtime_id && owner->device == hip->device &&
+      if (!hip->private_owner && !owner->private_owner &&
+          owner->runtime_id == hip->runtime_id && owner->device == hip->device &&
           owner->primary_context == hip->primary_context) {
          if (owner->quarantined || ir_hip_device_reset(owner)) {
             simple_mtx_unlock(&ir_hip_registry_mutex);
@@ -872,6 +946,35 @@ fail:
    ir_hip_release(hip);
    simple_mtx_unlock(&ir_hip_init_mutex);
    return NULL;
+}
+
+struct ir_hip *
+ir_hip_create(void)
+{
+   return ir_hip_create_internal(-1);
+}
+
+struct ir_hip *
+ir_hip_create_device(int ordinal)
+{
+   if (ordinal < 0)
+      return NULL;
+   void *runtime = ir_hip_open_runtime();
+   if (!runtime)
+      return NULL;
+   int (*get_current)(void **) = dlsym(runtime, "hipCtxGetCurrent");
+   int (*set_current)(void *) = dlsym(runtime, "hipCtxSetCurrent");
+   void *current = NULL;
+   struct ir_hip *hip = NULL;
+   if (get_current && set_current && !get_current(&current)) {
+      hip = ir_hip_create_internal(ordinal);
+      if (set_current(current)) {
+         ir_hip_destroy(hip);
+         hip = NULL;
+      }
+   }
+   dlclose(runtime);
+   return hip;
 }
 
 static simple_mtx_t ir_rtc_mutex = SIMPLE_MTX_INITIALIZER;

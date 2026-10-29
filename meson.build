@@ -298,7 +298,7 @@ elif _vulkan_drivers.contains('all')
    _vulkan_drivers = ['amd', 'intel', 'intel_hasvk', 'swrast',
                       'freedreno', 'panfrost', 'virtio', 'broadcom',
                       'imagination', 'microsoft-experimental',
-                      'nouveau', 'asahi', 'gfxstream', 'kosmickrisp']
+                      'nouveau', 'asahi', 'gfxstream', 'kosmickrisp', 'instinct']
 endif
 
 with_intel_vk = _vulkan_drivers.contains('intel')
@@ -316,6 +316,7 @@ with_nouveau_vk = _vulkan_drivers.contains('nouveau')
 with_asahi_vk = _vulkan_drivers.contains('asahi')
 with_gfxstream_vk = _vulkan_drivers.contains('gfxstream')
 with_kosmickrisp_vk = _vulkan_drivers.contains('kosmickrisp')
+with_instinct_vk = _vulkan_drivers.contains('instinct')
 with_any_vk = _vulkan_drivers.length() != 0
 
 with_llvm = with_llvm \
@@ -960,7 +961,7 @@ with_driver_using_cl = [
   with_gallium_panfrost, with_panfrost_vk,
   with_gallium_rusticl,
   with_nouveau_vk, with_imagination_vk,
-  with_kosmickrisp_vk, with_gallium_instinct,
+  with_kosmickrisp_vk, with_gallium_instinct, with_instinct_vk,
 ].contains(true)
 
 if get_option('mesa-clc') == 'system'
@@ -979,7 +980,7 @@ with_llvm = with_llvm \
 
 with_poly = [
   with_gallium_asahi, with_asahi_vk, with_tools.contains('asahi'),
-  with_kosmickrisp_vk, with_gallium_instinct,
+  with_kosmickrisp_vk, with_gallium_instinct, with_instinct_vk,
 ].contains(true)
 
 dep_clc = null_dep
