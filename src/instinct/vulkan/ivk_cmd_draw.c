@@ -105,6 +105,7 @@ ivk_draw_vertex_state(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
       }
       element->stride = dyn->vi_binding_strides[attribute->binding];
       element->divisor = binding->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE ? binding->divisor : 0;
+      element->zero_divisor = binding->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE && !binding->divisor;
       element->slot = VERT_ATTRIB_GENERIC0 + location;
       element->bytes = format->block.bits / 8;
       element->pure_integer = vk_format_is_int(attribute->format);

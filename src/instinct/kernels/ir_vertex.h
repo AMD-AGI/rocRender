@@ -43,7 +43,7 @@ struct ir_vertex_channel {
 struct ir_vertex_element {
    unsigned long long address, size;
    unsigned stride, divisor, slot, bytes;
-   unsigned pure_integer;
+   unsigned pure_integer, zero_divisor;
    struct ir_vertex_channel channel[4];
    unsigned swizzle[4];
 };

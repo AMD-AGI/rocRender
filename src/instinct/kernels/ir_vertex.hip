@@ -130,7 +130,7 @@ ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
    for (unsigned i = 0; i < IR_VERTEX_INPUT_SLOTS; i++) input[i] = make_float4(0.f, 0.f, 0.f, 0.f);
    for (unsigned a = 0; a < state->num_elements; a++) {
       const ir_vertex_element &elem = state->elements[a];
-      unsigned long long index = elem.divisor ?
+      unsigned long long index = elem.zero_divisor ? state->base_instance : elem.divisor ?
          (unsigned long long)state->base_instance + instance / elem.divisor : vertex;
       bool valid = !invalid_index && elem.address &&
                    (!elem.stride || index <= elem.size / elem.stride);

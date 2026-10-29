@@ -334,6 +334,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.EXT_vertex_attribute_divisor = true;
       pdev->vk.supported_extensions.KHR_vertex_attribute_divisor = true;
       pdev->vk.supported_features.vertexAttributeInstanceRateDivisor = true;
+      pdev->vk.supported_features.vertexAttributeInstanceRateZeroDivisor = true;
       pdev->vk.supported_extensions.EXT_index_type_uint8 = true;
       pdev->vk.supported_extensions.KHR_index_type_uint8 = true;
       pdev->vk.supported_features.indexTypeUint8 = true;
