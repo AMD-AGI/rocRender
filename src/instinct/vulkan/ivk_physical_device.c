@@ -413,6 +413,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_extensions.EXT_color_write_enable = true;
       pdev->vk.supported_features.colorWriteEnable = true;
       pdev->vk.supported_extensions.KHR_push_descriptor = true;
+      pdev->vk.supported_features.pushDescriptor = true;
       pdev->vk.supported_extensions.EXT_inline_uniform_block = true;
       pdev->vk.supported_features.inlineUniformBlock = true;
       pdev->vk.supported_features.descriptorBindingInlineUniformBlockUpdateAfterBind = true;
