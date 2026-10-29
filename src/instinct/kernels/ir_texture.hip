@@ -428,7 +428,7 @@ ir_texture_uses_unorm8_filter(const ir_texture &texture,
       (texture.format == IR_TEXTURE_RGBA8 || texture.format == IR_TEXTURE_BGRA8 ||
        texture.format == IR_TEXTURE_RGBX8 || texture.format == IR_TEXTURE_BGRX8 ||
        ((texture.format & IR_TEXTURE_BUFFER) && !(texture.format & IR_TEXTURE_BUFFER_TYPE) &&
-        (texture.format & 7u) == 1 && ((texture.format >> 4) & 7u) <= 2));
+        (texture.format & 15u) == 1 && ((texture.format >> 4) & 7u) <= 2));
 }
 
 static __device__ float4

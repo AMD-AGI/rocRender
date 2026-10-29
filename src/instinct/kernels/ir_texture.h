@@ -48,6 +48,9 @@ enum ir_texture_format {
 #define IR_TEXTURE_BUFFER_FLOAT 0x3000u
 #define IR_TEXTURE_BUFFER_SNORM 0x4000u
 #define IR_TEXTURE_BUFFER_TYPE 0x7000u
+/* Retain full floating filtering precision for frontend conversion planes.
+ * Width occupies bits0..2; bit3 is ignored by the ordinary storage codecs. */
+#define IR_TEXTURE_FILTER_FLOAT 0x8u
 
 /* Packed formats use the same identifiers for sampling and color storage. */
 #define IR_FORMAT_R11G11B10F 0x40000u
