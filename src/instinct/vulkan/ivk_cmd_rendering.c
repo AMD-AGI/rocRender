@@ -45,7 +45,7 @@ ivk_pack_clear(VkFormat format, VkImageAspectFlags aspects,
 
 static ir_offset
 ivk_rendering_attachment(struct ivk_cmd_buffer *cmd,
-                         const VkRenderingAttachmentInfo *info)
+                         const VkRenderingAttachmentInfo *info, VkImageAspectFlags aspects)
 {
    if (!info || info->imageView == VK_NULL_HANDLE)
       return 0;
@@ -63,7 +63,7 @@ ivk_rendering_attachment(struct ivk_cmd_buffer *cmd,
                  info->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? IR_LOAD_OP_CLEAR : IR_LOAD_OP_DONT_CARE,
       .store_op = info->storeOp == VK_ATTACHMENT_STORE_OP_STORE ? IR_STORE_OP_STORE : IR_STORE_OP_DONT_CARE,
    };
-   ivk_pack_clear(view->vk.format, view->vk.aspects, &info->clearValue,
+   ivk_pack_clear(view->vk.format, aspects, &info->clearValue,
                   attachment.clear_value, attachment.clear_mask);
    return ir_command_stream_alloc(cmd->stream, &attachment, sizeof(attachment));
 }
@@ -84,7 +84,7 @@ ivk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *info
    struct ir_attachment colors[IR_MAX_RENDER_TARGETS] = {0};
    for (unsigned i = 0; i < info->colorAttachmentCount; i++) {
       cmd->attachments[i] = info->pColorAttachments[i];
-      ir_offset offset = ivk_rendering_attachment(cmd, &info->pColorAttachments[i]);
+      ir_offset offset = ivk_rendering_attachment(cmd, &info->pColorAttachments[i], VK_IMAGE_ASPECT_COLOR_BIT);
       if (offset)
          memcpy(&colors[i], ir_command_stream_map(cmd->stream, offset), sizeof(colors[i]));
    }
@@ -95,8 +95,8 @@ ivk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *info
       cmd->attachments[IR_MAX_RENDER_TARGETS] = *info->pDepthAttachment;
    if (info->pStencilAttachment)
       cmd->attachments[IR_MAX_RENDER_TARGETS + 1] = *info->pStencilAttachment;
-   cmd->rendering.depth_attachment = ivk_rendering_attachment(cmd, info->pDepthAttachment);
-   cmd->rendering.stencil_attachment = ivk_rendering_attachment(cmd, info->pStencilAttachment);
+   cmd->rendering.depth_attachment = ivk_rendering_attachment(cmd, info->pDepthAttachment, VK_IMAGE_ASPECT_DEPTH_BIT);
+   cmd->rendering.stencil_attachment = ivk_rendering_attachment(cmd, info->pStencilAttachment, VK_IMAGE_ASPECT_STENCIL_BIT);
    vk_cmd_set_cb_attachment_count(&cmd->vk, info->colorAttachmentCount);
    if (!(info->flags & VK_RENDERING_RESUMING_BIT)) {
       struct ir_cmd begin = {.type = IR_CMD_EPOCH_BEGIN, .rendering = cmd->rendering};

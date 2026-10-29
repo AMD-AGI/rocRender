@@ -223,6 +223,23 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
          nir_lower_returns(nir);
       }
       nir_shader_intrinsics_pass(nir, ivk_memory_model_access, nir_metadata_all, NULL);
+      if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+         const nir_input_attachment_options options = {0};
+         nir_lower_input_attachments(nir, &options);
+         nir_foreach_function_impl(impl, nir) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_tex)
+                     continue;
+                  nir_tex_instr *tex = nir_instr_as_tex(instr);
+                  if (tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS)
+                     tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+                  else if (tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS)
+                     tex->sampler_dim = GLSL_SAMPLER_DIM_MS;
+               }
+            }
+         }
+      }
       ivk_nir_lower_descriptors(nir, &infos[i]);
       ivk_nir_lower_ray_queries(nir);
       /* Materialize system-value derefs before subgroup lowering, so builtin
