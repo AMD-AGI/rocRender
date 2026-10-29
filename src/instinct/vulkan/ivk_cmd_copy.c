@@ -234,16 +234,17 @@ ivk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage image, VkIm
       for (unsigned level = range->baseMipLevel; level < range->baseMipLevel + levels; level++) {
          VkExtent3D extent = vk_image_mip_level_extent(&src->vk, level);
          const struct ivk_image_level *layout = &src->levels[level];
+         unsigned slices = MAX2(layers, extent.depth);
          struct ir_cmd clear = {.type = IR_CMD_CLEAR};
          clear.clear.region.view = (struct ir_image_view){
             .address = src->address + layout->offset + range->baseArrayLayer * layout->layer_stride,
             .row_stride = layout->row_stride, .layer_stride = layout->layer_stride,
-            .width = extent.width, .height = extent.height, .layers = layers,
+            .width = extent.width, .height = extent.height, .layers = slices,
             .samples = src->vk.samples, .element_bytes = vk_format_get_blocksize(src->vk.format),
          };
          clear.clear.region.extent[0] = extent.width;
          clear.clear.region.extent[1] = extent.height;
-         clear.clear.region.extent[2] = layers;
+         clear.clear.region.extent[2] = slices;
          ivk_pack_clear(src->vk.format, range->aspectMask, &value,
                          clear.clear.region.value, clear.clear.region.mask);
          if (!ir_command_stream_record(cmd->stream, &clear))
