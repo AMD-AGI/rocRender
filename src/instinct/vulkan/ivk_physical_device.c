@@ -362,6 +362,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.separateDepthStencilLayouts = true;
       pdev->vk.supported_extensions.EXT_shader_demote_to_helper_invocation = true;
       pdev->vk.supported_features.shaderDemoteToHelperInvocation = true;
+      pdev->vk.supported_extensions.KHR_shader_terminate_invocation = true;
+      pdev->vk.supported_features.shaderTerminateInvocation = true;
       pdev->vk.supported_extensions.KHR_push_descriptor = true;
       pdev->vk.supported_extensions.EXT_inline_uniform_block = true;
       pdev->vk.supported_features.inlineUniformBlock = true;
