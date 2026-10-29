@@ -250,6 +250,16 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
       .swizzle = {ivk_swizzle(view->vk.swizzle.r), ivk_swizzle(view->vk.swizzle.g),
                   ivk_swizzle(view->vk.swizzle.b), ivk_swizzle(view->vk.swizzle.a)},
    };
+   /* Plain storage decodes channels in memory order. Compose the format's
+    * logical channel mapping with the application's sampled-view swizzle. */
+   if (format & IR_TEXTURE_BUFFER) {
+      const struct util_format_description *desc = vk_format_description(view->vk.view_format);
+      for (unsigned c = 0; c < 4; c++) {
+         unsigned channel = view->texture.swizzle[c];
+         if (channel < 4)
+            view->texture.swizzle[c] = desc->swizzle[channel];
+      }
+   }
    /* Shared exponent is not an alpha channel. Complete missing alpha even
     * for border texels, before applying the application's component mapping. */
    if (format == IR_FORMAT_RGB9E5)

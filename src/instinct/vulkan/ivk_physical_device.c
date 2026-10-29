@@ -466,6 +466,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.variablePointers = true;
       pdev->vk.supported_features.variablePointersStorageBuffer = true;
       pdev->vk.supported_extensions.KHR_variable_pointers = true;
+      pdev->vk.supported_features.samplerMirrorClampToEdge = true;
+      pdev->vk.supported_extensions.KHR_sampler_mirror_clamp_to_edge = true;
       pdev->vk.supported_features.fullDrawIndexUint32 = true;
       pdev->vk.supported_features.independentBlend = true;
       pdev->vk.supported_features.depthBiasClamp = true;
