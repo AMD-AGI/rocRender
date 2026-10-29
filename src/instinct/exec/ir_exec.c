@@ -679,8 +679,23 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
    struct ir_hip_module *module = NULL;
    if (wait)
       mtx_lock(&screen->compile_mutex);
-   else if (mtx_trylock(&screen->compile_mutex) != thrd_success)
-      return NULL;
+   else if (mtx_trylock(&screen->compile_mutex) != thrd_success) {
+      /* Prewarm may own the compile lock even when this exact set is ready.
+       * Pin under the publication lock so eviction cannot free the match. */
+      mtx_lock(&screen->ready_mutex);
+      for (unsigned i = 0; i < IR_MODULE_CACHE_ENTRIES; i++) {
+         struct ir_module_job *entry = screen->modules[i];
+         if (entry && !memcmp(entry->key, key, BLAKE3_OUT_LEN) &&
+             atomic_load_explicit(&entry->done, memory_order_acquire)) {
+            module = entry->module;
+            if (module)
+               ir_hip_module_reference(module);
+            break;
+         }
+      }
+      mtx_unlock(&screen->ready_mutex);
+      return module;
+   }
    struct ir_module_job *job = NULL;
    bool debug = debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false);
    unsigned empty = IR_MODULE_CACHE_ENTRIES, victim = IR_MODULE_CACHE_ENTRIES;
@@ -742,7 +757,9 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
                if (evict[i]) {
                   struct ir_module_job *old = screen->modules[i];
                   screen->compile_bytes -= old->bytes;
+                  mtx_lock(&screen->ready_mutex);
                   screen->modules[i] = NULL;
+                  mtx_unlock(&screen->ready_mutex);
                   ir_module_job_destroy(old);
                }
             }
@@ -753,7 +770,9 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
             job->hip = screen->hip;
             ir_hip_reference(job->hip);
             memcpy(job->key, key, BLAKE3_OUT_LEN);
+            mtx_lock(&screen->ready_mutex);
             screen->modules[slot] = job;
+            mtx_unlock(&screen->ready_mutex);
             screen->compile_bytes += bytes;
             if (debug)
                fprintf(stderr, "instinct compile: queued %s %zu bytes\n", wait ? "demand" : "prewarm", bytes);
@@ -915,6 +934,7 @@ ir_compile_destroy(struct ir_exec_device *screen)
       if (screen->modules[i])
          ir_module_job_destroy(screen->modules[i]);
    ir_hip_module_destroy_complete(screen->generic_module);
+   mtx_destroy(&screen->ready_mutex);
    mtx_destroy(&screen->compile_mutex);
 }
 
@@ -2713,6 +2733,7 @@ ir_exec_device_init(struct ir_exec_device *screen, struct ir_hip *hip)
    screen->hip = hip;
    screen->submit_mutex = ir_hip_submission_mutex(hip);
    mtx_init(&screen->compile_mutex, mtx_plain);
+   mtx_init(&screen->ready_mutex, mtx_plain);
    atomic_init(&screen->shader_jobs, 0);
    util_queue_init(&screen->shader_queue, "ir_emit", IR_COMPILE_JOBS, 1,
                    UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY, NULL);
