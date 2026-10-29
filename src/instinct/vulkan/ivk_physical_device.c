@@ -70,6 +70,13 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxDescriptorSetAccelerationStructures = 32768,
       .maxDescriptorSetUpdateAfterBindAccelerationStructures = 32768,
       .minAccelerationStructureScratchOffsetAlignment = 8,
+      .shaderGroupHandleSize = 32,
+      .maxRayRecursionDepth = 31,
+      .maxShaderGroupStride = 16384,
+      .shaderGroupBaseAlignment = 32,
+      .shaderGroupHandleAlignment = 16,
+      .maxRayDispatchInvocationCount = 1u << 30,
+      .maxRayHitAttributeSize = 32,
       .maxMemoryAllocationCount = 4096,
       .maxSamplerAllocationCount = 4000,
       .bufferImageGranularity = 64,
@@ -358,10 +365,12 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.robustBufferAccess2 = true;
       pdev->vk.supported_extensions.KHR_acceleration_structure = true;
       pdev->vk.supported_extensions.KHR_ray_query = true;
+      pdev->vk.supported_extensions.KHR_ray_tracing_pipeline = true;
       pdev->vk.supported_extensions.KHR_deferred_host_operations = true;
       pdev->vk.supported_features.accelerationStructure = true;
       pdev->vk.supported_features.descriptorBindingAccelerationStructureUpdateAfterBind = true;
       pdev->vk.supported_features.rayQuery = true;
+      pdev->vk.supported_features.rayTracingPipeline = true;
       pdev->vk.supported_features.vulkanMemoryModel = true;
       pdev->vk.supported_features.vulkanMemoryModelDeviceScope = true;
       pdev->vk.supported_extensions.KHR_vulkan_memory_model = true;

@@ -10,6 +10,7 @@ struct ivk_cmd_buffer {
    struct vk_command_buffer vk;
    struct ir_command_stream *stream;
    struct vk_shader *shaders[MESA_SHADER_STAGES];
+   struct ivk_rt_pipeline *rt_pipeline;
    struct {
       struct ivk_descriptor_set *sets[IVK_MAX_SETS];
       struct ivk_descriptor_set push[IVK_MAX_SETS];

@@ -3,6 +3,7 @@
 #include "ivk_entrypoints.h"
 #include "ivk_memory.h"
 #include "ivk_shader.h"
+#include "ivk_rt_pipeline.h"
 #include "vk_pipeline_layout.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_util.h"
@@ -13,7 +14,7 @@ ivk_CmdBindDescriptorSets2(VkCommandBuffer commandBuffer, const VkBindDescriptor
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(vk_pipeline_layout, layout, pInfo->layout);
    for (unsigned state = 0; state < 2; state++) {
-      VkShaderStageFlags mask = state ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_ALL_GRAPHICS;
+      VkShaderStageFlags mask = state ? (VK_SHADER_STAGE_COMPUTE_BIT | IVK_RT_STAGES) : VK_SHADER_STAGE_ALL_GRAPHICS;
       if (!(pInfo->stageFlags & mask))
          continue;
       unsigned dynamic = 0;
@@ -50,7 +51,7 @@ ivk_CmdPushConstants2(VkCommandBuffer commandBuffer, const VkPushConstantsInfo *
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    if (pInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
       memcpy(cmd->descriptors[0].root.push + pInfo->offset, pInfo->pValues, pInfo->size);
-   if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
+   if (pInfo->stageFlags & (VK_SHADER_STAGE_COMPUTE_BIT | IVK_RT_STAGES))
       memcpy(cmd->descriptors[1].root.push + pInfo->offset, pInfo->pValues, pInfo->size);
 }
 
@@ -96,7 +97,7 @@ ivk_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer, const VkPushDescript
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(vk_pipeline_layout, layout, pInfo->layout);
    for (unsigned state = 0; state < 2; state++) {
-      if (!(pInfo->stageFlags & (state ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_ALL_GRAPHICS)))
+      if (!(pInfo->stageFlags & (state ? (VK_SHADER_STAGE_COMPUTE_BIT | IVK_RT_STAGES) : VK_SHADER_STAGE_ALL_GRAPHICS)))
          continue;
       struct ivk_descriptor_set *push = ivk_push_set(cmd, state, layout, pInfo->set);
       if (!push)
@@ -119,7 +120,7 @@ ivk_CmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(vk_descriptor_update_template, template, pInfo->descriptorUpdateTemplate);
    VkShaderStageFlags stages = vk_shader_stages_from_bind_point(template->bind_point);
    for (unsigned state = 0; state < 2; state++) {
-      if (!(stages & (state ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_ALL_GRAPHICS)))
+      if (!(stages & (state ? (VK_SHADER_STAGE_COMPUTE_BIT | IVK_RT_STAGES) : VK_SHADER_STAGE_ALL_GRAPHICS)))
          continue;
       struct ivk_descriptor_set *push = ivk_push_set(cmd, state, layout, pInfo->set);
       if (!push)
@@ -222,4 +223,33 @@ ivk_dispatch_unaligned(struct ivk_cmd_buffer *cmd, uint32_t x, uint32_t y, uint3
    const uint32_t base[3] = {0}, limit[3] = {x, y, z};
    const uint32_t grid[3] = {DIV_ROUND_UP(x, shader->block[0]), DIV_ROUND_UP(y, shader->block[1]), DIV_ROUND_UP(z, shader->block[2])};
    ivk_record_dispatch(cmd, base, grid, 0, limit);
+}
+
+void
+ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
+                       const VkTraceRaysIndirectCommand2KHR *trace, uint64_t indirect)
+{
+   struct { struct ir_descriptor_root root; VkTraceRaysIndirectCommand2KHR trace; } data = {
+      .root = cmd->descriptors[1].root, .trace = *trace,
+   };
+   ir_offset root = ir_command_stream_alloc(cmd->stream, &data, sizeof(data));
+   struct ir_ubo_table ubos = {0};
+   ubos.sizes[0] = sizeof(data);
+   ir_offset ubo_offset = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
+   ir_command_stream_relocate(cmd->stream, ubo_offset, root);
+   struct ir_compute_resources resources = {0};
+   ir_offset resource_offset = ir_command_stream_alloc(cmd->stream, &resources, sizeof(resources));
+   struct ir_cmd dispatch = {
+      .type = IR_CMD_DISPATCH,
+      .cs = {.shader = shader->core, .ubos = ubo_offset, .resources = resource_offset, .native = true,
+             .descriptor_table = {.arena_offset = root, .size = sizeof(data)}},
+   };
+   memcpy(dispatch.cs.block, shader->block, sizeof(shader->block));
+   dispatch.cs.grid[0] = DIV_ROUND_UP(trace->width, shader->block[0]);
+   dispatch.cs.grid[1] = trace->height;
+   dispatch.cs.grid[2] = trace->depth;
+   memcpy(dispatch.cs.arguments.block, dispatch.cs.block, sizeof(dispatch.cs.block));
+   memcpy(dispatch.cs.arguments.grid, dispatch.cs.grid, sizeof(dispatch.cs.grid));
+   if (!ir_command_stream_record(cmd->stream, &dispatch))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
 }

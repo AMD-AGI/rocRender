@@ -1,0 +1,1230 @@
+/* Software intersections adapted from lavapipe (Valve, MIT).
+ * Mesa shader-call continuations run in a per-ray compute state machine.
+ */
+#include "ivk_rt_pipeline.h"
+#include "ivk_acceleration_structure.h"
+#include "ivk_nir.h"
+#include "ivk_shader.h"
+#include "ivk_cmd_buffer.h"
+#include "ivk_descriptor_set.h"
+#include "ivk_entrypoints.h"
+#include "vk_pipeline_layout.h"
+#include "compiler/spirv/spirv.h"
+#include "util/hash_table.h"
+#include "util/u_math.h"
+
+static bool
+ivk_lower_ray_tracing_derefs(nir_shader *shader)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+
+   bool progress = false;
+
+   nir_builder _b = nir_builder_at(nir_before_impl(impl));
+   nir_builder *b = &_b;
+
+   nir_def *arg_offset = nir_load_shader_call_data_offset_lvp(b);
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type != nir_instr_type_deref)
+            continue;
+
+         nir_deref_instr *deref = nir_instr_as_deref(instr);
+         if (!nir_deref_mode_is_one_of(deref, nir_var_shader_call_data |
+                                       nir_var_ray_hit_attrib))
+            continue;
+
+         bool is_shader_call_data = nir_deref_mode_is(deref, nir_var_shader_call_data);
+
+         deref->modes = nir_var_function_temp;
+         progress = true;
+
+         if (deref->deref_type == nir_deref_type_var) {
+            b->cursor = nir_before_instr(&deref->instr);
+            nir_def *offset = is_shader_call_data ? arg_offset : nir_imm_int(b, 0);
+            nir_deref_instr *replacement =
+               nir_build_deref_cast(b, offset, nir_var_function_temp, deref->var->type, 0);
+            nir_def_replace(&deref->def, &replacement->def);
+         }
+      }
+   }
+
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+static bool
+ivk_move_ray_tracing_intrinsic(nir_builder *b, nir_intrinsic_instr *instr, void *data)
+{
+   switch (instr->intrinsic) {
+   case nir_intrinsic_load_shader_record_ptr:
+   case nir_intrinsic_load_ray_flags:
+   case nir_intrinsic_load_ray_object_origin:
+   case nir_intrinsic_load_ray_world_origin:
+   case nir_intrinsic_load_ray_t_min:
+   case nir_intrinsic_load_ray_object_direction:
+   case nir_intrinsic_load_ray_world_direction:
+   case nir_intrinsic_load_ray_t_max:
+      nir_instr_move(nir_before_impl(b->impl), &instr->instr);
+      return true;
+   default:
+      return false;
+   }
+}
+
+static nir_def *
+ivk_load_trace_ray_command_field(nir_builder *b, uint32_t command_offset,
+                                 uint32_t num_components, uint32_t bit_size)
+{
+   return nir_load_ubo(b, num_components, bit_size, nir_imm_int(b, 0),
+                        nir_imm_int(b, sizeof(struct ir_descriptor_root) + command_offset),
+                        .align_mul = 4, .range = sizeof(VkTraceRaysIndirectCommand2KHR));
+}
+
+struct ivk_sbt_entry {
+   nir_def *value;
+   nir_def *shader_record_ptr;
+};
+
+static struct ivk_sbt_entry
+ivk_load_sbt_entry(nir_builder *b, nir_def *index,
+                   uint32_t command_offset, uint32_t index_offset)
+{
+   nir_def *addr = ivk_load_trace_ray_command_field(b, command_offset, 1, 64);
+
+   if (index) {
+      /* The 32 high bits of stride can be ignored. */
+      nir_def *stride = ivk_load_trace_ray_command_field(
+         b, command_offset + sizeof(VkDeviceSize) * 2, 1, 32);
+      addr = nir_iadd(b, addr, nir_u2u64(b, nir_imul(b, index, stride)));
+   }
+
+   return (struct ivk_sbt_entry) {
+      .value = nir_load_global(b, 1, 32, nir_iadd_imm(b, addr, index_offset)),
+      .shader_record_ptr = nir_iadd_imm(b, addr, IVK_RAY_TRACING_GROUP_HANDLE_SIZE),
+   };
+}
+
+struct ivk_ray_traversal_state {
+   nir_variable *origin;
+   nir_variable *dir;
+   nir_variable *inv_dir;
+   nir_variable *bvh_base;
+   nir_variable *current_node;
+   nir_variable *stack_base;
+   nir_variable *stack_ptr;
+   nir_variable *stack;
+   nir_variable *hit;
+
+   nir_variable *instance_addr;
+   nir_variable *sbt_offset_and_flags;
+};
+
+struct ivk_ray_tracing_state {
+   nir_variable *bvh_base;
+   nir_variable *flags;
+   nir_variable *cull_mask;
+   nir_variable *sbt_offset;
+   nir_variable *sbt_stride;
+   nir_variable *miss_index;
+   nir_variable *origin;
+   nir_variable *tmin;
+   nir_variable *dir;
+   nir_variable *tmax;
+
+   nir_variable *instance_addr;
+   nir_variable *primitive_addr;
+   nir_variable *primitive_id;
+   nir_variable *geometry_id_and_flags;
+   nir_variable *hit_kind;
+   nir_variable *sbt_index;
+
+   nir_variable *shader_record_ptr;
+   nir_variable *stack_ptr;
+   nir_variable *shader_call_data_offset;
+
+   nir_variable *accept;
+   nir_variable *terminate;
+   nir_variable *opaque;
+
+   struct ivk_ray_traversal_state traversal;
+};
+
+struct ivk_ray_tracing_pipeline_compiler {
+   struct ivk_rt_pipeline *pipeline;
+   VkPipelineCreateFlags2KHR flags;
+
+   struct ivk_ray_tracing_state state;
+
+   struct hash_table *functions;
+
+   uint32_t raygen_size;
+   uint32_t ahit_size;
+   uint32_t chit_size;
+   uint32_t miss_size;
+   uint32_t isec_size;
+   uint32_t callable_size;
+   nir_variable *next_pc;
+   nir_variable *call_depth;
+   nir_variable *return_pc;
+   nir_variable *return_sp;
+   nir_variable *return_payload;
+   uint32_t current_resume;
+   uint32_t current_frame;
+
+};
+
+static uint32_t
+ivk_ray_tracing_pipeline_compiler_get_stack_size(
+   struct ivk_ray_tracing_pipeline_compiler *compiler, nir_function *function)
+{
+   hash_table_foreach(compiler->functions, entry) {
+      if (entry->data == function) {
+         const nir_shader *shader = entry->key;
+         return shader->scratch_size;
+      }
+   }
+   return 0;
+}
+
+static void
+ivk_ray_tracing_state_init(nir_shader *nir, struct ivk_ray_tracing_pipeline_compiler *compiler)
+{
+   struct ivk_ray_tracing_state *state = &compiler->state;
+
+   state->bvh_base = nir_variable_create(nir, nir_var_shader_temp, glsl_uint64_t_type(), "bvh_base");
+   state->flags = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "flags");
+   state->cull_mask = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "cull_mask");
+   state->sbt_offset = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "sbt_offset");
+   state->sbt_stride = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "sbt_stride");
+   state->miss_index = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "miss_index");
+   state->origin = nir_variable_create(nir, nir_var_shader_temp, glsl_vec_type(3), "origin");
+   state->tmin = nir_variable_create(nir, nir_var_shader_temp, glsl_float_type(), "tmin");
+   state->dir = nir_variable_create(nir, nir_var_shader_temp, glsl_vec_type(3), "dir");
+   state->tmax = nir_variable_create(nir, nir_var_shader_temp, glsl_float_type(), "tmax");
+
+   state->instance_addr = nir_variable_create(nir, nir_var_shader_temp, glsl_uint64_t_type(), "instance_addr");
+   state->primitive_id = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "primitive_id");
+   state->geometry_id_and_flags = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "geometry_id_and_flags");
+   state->hit_kind = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "hit_kind");
+   state->sbt_index = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "sbt_index");
+
+   state->shader_record_ptr = nir_variable_create(nir, nir_var_shader_temp, glsl_uint64_t_type(), "shader_record_ptr");
+   state->stack_ptr = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "stack_ptr");
+   state->shader_call_data_offset = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "shader_call_data_offset");
+
+   state->accept = nir_variable_create(nir, nir_var_shader_temp, glsl_bool_type(), "accept");
+   state->terminate = nir_variable_create(nir, nir_var_shader_temp, glsl_bool_type(), "terminate");
+   state->opaque = nir_variable_create(nir, nir_var_shader_temp, glsl_bool_type(), "opaque");
+
+   struct ivk_device *device = container_of(compiler->pipeline->vk.base.device, struct ivk_device, vk);
+   if (device->vk.enabled_features.rayTracingPositionFetch)
+      state->primitive_addr = nir_variable_create(nir, nir_var_shader_temp, glsl_uint64_t_type(), "primitive_addr");
+}
+
+static void
+ivk_ray_traversal_state_init(nir_function_impl *impl, struct ivk_ray_traversal_state *state)
+{
+   state->origin = nir_local_variable_create(impl, glsl_vec_type(3), "traversal.origin");
+   state->dir = nir_local_variable_create(impl, glsl_vec_type(3), "traversal.dir");
+   state->inv_dir = nir_local_variable_create(impl, glsl_vec_type(3), "traversal.inv_dir");
+   state->bvh_base = nir_local_variable_create(impl, glsl_uint64_t_type(), "traversal.bvh_base");
+   state->current_node = nir_local_variable_create(impl, glsl_uint_type(), "traversal.current_node");
+   state->stack_base = nir_local_variable_create(impl, glsl_uint_type(), "traversal.stack_base");
+   state->stack_ptr = nir_local_variable_create(impl, glsl_uint_type(), "traversal.stack_ptr");
+   state->stack = nir_local_variable_create(impl, glsl_array_type(glsl_uint_type(), IVK_MAX_TLAS_DEPTH + IVK_MAX_BLAS_DEPTH, 0), "traversal.stack");
+   state->hit = nir_local_variable_create(impl, glsl_bool_type(), "traversal.hit");
+
+   state->instance_addr = nir_local_variable_create(impl, glsl_uint64_t_type(), "traversal.instance_addr");
+   state->sbt_offset_and_flags = nir_local_variable_create(impl, glsl_uint_type(), "traversal.sbt_offset_and_flags");
+}
+
+static bool ivk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data);
+
+static void
+ivk_call_ray_tracing_stage(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compiler, nir_shader *stage)
+{
+   if (stage->info.stage != MESA_SHADER_ANY_HIT && stage->info.stage != MESA_SHADER_INTERSECTION) {
+      for (uint32_t i = 0; i < compiler->pipeline->stage_count; i++)
+         if (compiler->pipeline->stages[i].nir == stage) {
+            nir_store_var(b, compiler->next_pc, nir_imm_int(b, compiler->pipeline->stages[i].pc), 1);
+            return;
+         }
+      UNREACHABLE("unknown RT stage");
+   }
+   nir_function *function;
+
+   struct hash_entry *entry = _mesa_hash_table_search(compiler->functions, stage);
+   if (entry) {
+      function = entry->data;
+   } else {
+      nir_function_impl *stage_entrypoint = nir_shader_get_entrypoint(stage);
+      nir_function_impl *copy = nir_function_impl_clone(b->shader, stage_entrypoint);
+
+      struct hash_table *var_remap = _mesa_pointer_hash_table_create(NULL);
+
+      nir_foreach_block(block, copy) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            if (deref->deref_type != nir_deref_type_var ||
+                deref->var->data.mode == nir_var_function_temp)
+               continue;
+
+            struct hash_entry *entry =
+               _mesa_hash_table_search(var_remap, deref->var);
+            if (!entry) {
+               nir_variable *new_var = nir_variable_clone(deref->var, b->shader);
+               nir_shader_add_variable(b->shader, new_var);
+               entry = _mesa_hash_table_insert(var_remap,
+                                               deref->var, new_var);
+            }
+            deref->var = entry->data;
+         }
+      }
+
+      function = nir_function_create(
+         b->shader, _mesa_shader_stage_to_string(stage->info.stage));
+      nir_function_set_impl(function, copy);
+      nir_builder lower = nir_builder_create(copy);
+      nir_foreach_block(block, copy) {
+         nir_foreach_instr_safe(instr, block)
+            ivk_lower_ray_tracing_instr(&lower, instr, compiler);
+      }
+
+      ralloc_free(var_remap);
+
+      _mesa_hash_table_insert(compiler->functions, stage, function);
+   }
+
+   nir_build_call(b, function, 0, NULL);
+
+   switch(stage->info.stage) {
+   case MESA_SHADER_RAYGEN:
+      compiler->raygen_size = MAX2(compiler->raygen_size, stage->scratch_size);
+      break;
+   case MESA_SHADER_ANY_HIT:
+      compiler->ahit_size = MAX2(compiler->ahit_size, stage->scratch_size);
+      break;
+   case MESA_SHADER_CLOSEST_HIT:
+      compiler->chit_size = MAX2(compiler->chit_size, stage->scratch_size);
+      break;
+   case MESA_SHADER_MISS:
+      compiler->miss_size = MAX2(compiler->miss_size, stage->scratch_size);
+      break;
+   case MESA_SHADER_INTERSECTION:
+      compiler->isec_size = MAX2(compiler->isec_size, stage->scratch_size);
+      break;
+   case MESA_SHADER_CALLABLE:
+      compiler->callable_size = MAX2(compiler->callable_size, stage->scratch_size);
+      break;
+   default:
+      UNREACHABLE("Invalid ray tracing stage");
+      break;
+   }
+}
+
+static void
+ivk_execute_callable(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compiler,
+                     nir_intrinsic_instr *instr)
+{
+   struct ivk_ray_tracing_state *state = &compiler->state;
+
+   nir_def *sbt_index = instr->src[0].ssa;
+   nir_def *payload = instr->src[1].ssa;
+
+   struct ivk_sbt_entry callable_entry = ivk_load_sbt_entry(
+      b,
+      sbt_index,
+      offsetof(VkTraceRaysIndirectCommand2KHR, callableShaderBindingTableAddress),
+      offsetof(struct ivk_ray_tracing_group_handle, index));
+   nir_store_var(b, compiler->state.shader_record_ptr, callable_entry.shader_record_ptr, 0x1);
+
+   uint32_t stack_size = compiler->current_frame;
+   nir_def *stack_ptr = nir_load_var(b, state->stack_ptr);
+   nir_def *depth = nir_load_var(b, compiler->call_depth);
+   nir_store_deref(b, nir_build_deref_array(b, nir_build_deref_var(b, compiler->return_pc), depth), nir_imm_int(b, compiler->current_resume), 1);
+   nir_store_deref(b, nir_build_deref_array(b, nir_build_deref_var(b, compiler->return_sp), depth), stack_ptr, 1);
+   nir_store_deref(b, nir_build_deref_array(b, nir_build_deref_var(b, compiler->return_payload), depth), nir_load_var(b, state->shader_call_data_offset), 1);
+   nir_store_var(b, compiler->call_depth, nir_iadd_imm(b, depth, 1), 1);
+   nir_store_var(b, state->stack_ptr, nir_iadd_imm(b, stack_ptr, stack_size), 0x1);
+
+   nir_store_var(b, state->shader_call_data_offset, nir_iadd_imm(b, payload, -stack_size), 0x1);
+
+   for (uint32_t i = 0; i < compiler->pipeline->group_count; i++) {
+      struct ivk_ray_tracing_group *group = compiler->pipeline->groups + i;
+      if (group->recursive_index == VK_SHADER_UNUSED_KHR)
+         continue;
+
+      nir_shader *stage = compiler->pipeline->stages[group->recursive_index].nir;
+      if (stage->info.stage != MESA_SHADER_CALLABLE)
+         continue;
+
+      nir_push_if(b, nir_ieq_imm(b, callable_entry.value, group->handle.index));
+      ivk_call_ray_tracing_stage(b, compiler, stage);
+      nir_pop_if(b, NULL);
+   }
+
+
+}
+
+struct ivk_lower_isec_intrinsic_state {
+   struct ivk_ray_tracing_pipeline_compiler *compiler;
+   nir_shader *ahit;
+};
+
+static bool
+ivk_lower_isec_intrinsic(nir_builder *b, nir_intrinsic_instr *instr, void *data)
+{
+   if (instr->intrinsic != nir_intrinsic_report_ray_intersection)
+      return false;
+
+   struct ivk_lower_isec_intrinsic_state *isec_state = data;
+   struct ivk_ray_tracing_pipeline_compiler *compiler = isec_state->compiler;
+   struct ivk_ray_tracing_state *state = &compiler->state;
+
+   b->cursor = nir_after_instr(&instr->instr);
+
+   nir_def *t = instr->src[0].ssa;
+   nir_def *hit_kind = instr->src[1].ssa;
+
+   nir_def *prev_accept = nir_load_var(b, state->accept);
+   nir_def *prev_tmax = nir_load_var(b, state->tmax);
+   nir_def *prev_hit_kind = nir_load_var(b, state->hit_kind);
+
+   nir_variable *commit = nir_local_variable_create(b->impl, glsl_bool_type(), "commit");
+   nir_store_var(b, commit, nir_imm_false(b), 0x1);
+
+   nir_def *in_range = nir_iand(b, nir_fge(b, t, nir_load_var(b, state->tmin)), nir_fge(b, nir_load_var(b, state->tmax), t));
+   nir_def *terminated = nir_iand(b, nir_load_var(b, state->terminate), nir_load_var(b, state->accept));
+   nir_push_if(b, nir_iand(b, in_range, nir_inot(b, terminated)));
+   {
+      nir_store_var(b, state->accept, nir_imm_true(b), 0x1);
+
+      nir_store_var(b, state->tmax, t, 1);
+      nir_store_var(b, state->hit_kind, hit_kind, 1);
+
+      if (isec_state->ahit) {
+         nir_def *prev_terminate = nir_load_var(b, state->terminate);
+         nir_store_var(b, state->terminate, nir_imm_false(b), 0x1);
+
+         nir_push_if(b, nir_inot(b, nir_load_var(b, state->opaque)));
+         {
+            ivk_call_ray_tracing_stage(b, compiler, isec_state->ahit);
+         }
+         nir_pop_if(b, NULL);
+
+         nir_def *terminate = nir_load_var(b, state->terminate);
+         nir_store_var(b, state->terminate, nir_ior(b, terminate, prev_terminate), 0x1);
+
+         nir_push_if(b, terminate);
+         nir_jump(b, nir_jump_return);
+         nir_pop_if(b, NULL);
+      }
+
+      nir_push_if(b, nir_load_var(b, state->accept));
+      {
+         nir_store_var(b, commit, nir_imm_true(b), 0x1);
+      }
+      nir_push_else(b, NULL);
+      {
+         nir_store_var(b, state->accept, prev_accept, 0x1);
+         nir_store_var(b, state->tmax, prev_tmax, 1);
+         nir_store_var(b, state->hit_kind, prev_hit_kind, 1);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+
+   nir_def_replace(&instr->def, nir_load_var(b, commit));
+
+   return true;
+}
+
+static void
+ivk_handle_aabb_intersection(nir_builder *b, struct ivk_leaf_intersection *intersection,
+                             const struct ivk_ray_traversal_args *args,
+                             const struct ivk_ray_flags *ray_flags)
+{
+   struct ivk_ray_tracing_pipeline_compiler *compiler = args->data;
+   struct ivk_ray_tracing_state *state = &compiler->state;
+
+   bool has_isec = false;
+   for (uint32_t i = 0; i < compiler->pipeline->group_count; i++) {
+      struct ivk_ray_tracing_group *group = compiler->pipeline->groups + i;
+      if (group->isec_index != VK_SHADER_UNUSED_KHR) {
+         has_isec = true;
+         break;
+      }
+   }
+
+   if (!has_isec)
+      return;
+
+   nir_store_var(b, state->accept, nir_imm_false(b), 0x1);
+   nir_store_var(b, state->terminate, ray_flags->terminate_on_first_hit, 0x1);
+   nir_store_var(b, state->opaque, intersection->opaque, 0x1);
+
+   nir_def *prev_instance_addr = nir_load_var(b, state->instance_addr);
+   nir_def *prev_primitive_id = nir_load_var(b, state->primitive_id);
+   nir_def *prev_geometry_id_and_flags = nir_load_var(b, state->geometry_id_and_flags);
+
+   nir_store_var(b, state->instance_addr, nir_load_var(b, state->traversal.instance_addr), 0x1);
+   nir_store_var(b, state->primitive_id, intersection->primitive_id, 0x1);
+   nir_store_var(b, state->geometry_id_and_flags, intersection->geometry_id_and_flags, 0x1);
+
+   nir_def *geometry_id = nir_iand_imm(b, intersection->geometry_id_and_flags, 0xfffffff);
+   nir_def *sbt_index =
+      nir_iadd(b,
+               nir_iadd(b, nir_load_var(b, state->sbt_offset),
+                        nir_iand_imm(b, nir_load_var(b, state->traversal.sbt_offset_and_flags), 0xffffff)),
+               nir_imul(b, nir_load_var(b, state->sbt_stride), geometry_id));
+
+   struct ivk_sbt_entry isec_entry = ivk_load_sbt_entry(
+      b,
+      sbt_index,
+      offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress),
+      offsetof(struct ivk_ray_tracing_group_handle, index));
+   nir_store_var(b, compiler->state.shader_record_ptr, isec_entry.shader_record_ptr, 0x1);
+
+   for (uint32_t i = 0; i < compiler->pipeline->group_count; i++) {
+      struct ivk_ray_tracing_group *group = compiler->pipeline->groups + i;
+      if (group->isec_index == VK_SHADER_UNUSED_KHR)
+         continue;
+
+      nir_shader *stage = compiler->pipeline->stages[group->isec_index].nir;
+
+      nir_push_if(b, nir_ieq_imm(b, isec_entry.value, group->handle.index));
+      ivk_call_ray_tracing_stage(b, compiler, stage);
+      nir_pop_if(b, NULL);
+
+      nir_shader *ahit_stage = NULL;
+      if (group->ahit_index != VK_SHADER_UNUSED_KHR)
+         ahit_stage = compiler->pipeline->stages[group->ahit_index].nir;
+
+      struct ivk_lower_isec_intrinsic_state isec_state = {
+         .compiler = compiler,
+         .ahit = ahit_stage,
+      };
+      nir_shader_intrinsics_pass(b->shader, ivk_lower_isec_intrinsic,
+                                 nir_metadata_none, &isec_state);
+   }
+
+   nir_push_if(b, nir_load_var(b, state->accept));
+   {
+      nir_store_var(b, state->sbt_index, sbt_index, 0x1);
+      nir_store_var(b, state->traversal.hit, nir_imm_true(b), 0x1);
+
+      nir_break_if(b, nir_load_var(b, state->terminate));
+   }
+   nir_push_else(b, NULL);
+   {
+      nir_store_var(b, state->instance_addr, prev_instance_addr, 0x1);
+      nir_store_var(b, state->primitive_id, prev_primitive_id, 0x1);
+      nir_store_var(b, state->geometry_id_and_flags, prev_geometry_id_and_flags, 0x1);
+   }
+   nir_pop_if(b, NULL);
+}
+
+static void
+ivk_handle_triangle_intersection(nir_builder *b,
+                                 struct ivk_triangle_intersection *intersection,
+                                 const struct ivk_ray_traversal_args *args,
+                                 const struct ivk_ray_flags *ray_flags)
+{
+   struct ivk_ray_tracing_pipeline_compiler *compiler = args->data;
+   struct ivk_ray_tracing_state *state = &compiler->state;
+
+   nir_store_var(b, state->accept, nir_imm_true(b), 0x1);
+   nir_store_var(b, state->terminate, ray_flags->terminate_on_first_hit, 0x1);
+
+   nir_def *barycentrics_offset = nir_load_var(b, state->stack_ptr);
+
+   nir_def *prev_tmax = nir_load_var(b, state->tmax);
+   nir_def *prev_instance_addr = nir_load_var(b, state->instance_addr);
+   nir_def *prev_primitive_id = nir_load_var(b, state->primitive_id);
+   nir_def *prev_geometry_id_and_flags = nir_load_var(b, state->geometry_id_and_flags);
+   nir_def *prev_hit_kind = nir_load_var(b, state->hit_kind);
+   nir_def *prev_barycentrics = nir_load_scratch(b, 2, 32, barycentrics_offset);
+
+   nir_store_var(b, state->tmax, intersection->t, 0x1);
+   nir_store_var(b, state->instance_addr, nir_load_var(b, state->traversal.instance_addr), 0x1);
+   nir_store_var(b, state->primitive_id, intersection->base.primitive_id, 0x1);
+   nir_store_var(b, state->geometry_id_and_flags, intersection->base.geometry_id_and_flags, 0x1);
+   nir_store_var(b, state->hit_kind,
+                 nir_bcsel(b, intersection->frontface, nir_imm_int(b, 0xFE), nir_imm_int(b, 0xFF)), 0x1);
+
+   nir_def *prev_primitive_addr = NULL;
+   if (state->primitive_addr) {
+      prev_primitive_addr = nir_load_var(b, state->primitive_addr);
+      nir_store_var(b, state->primitive_addr, intersection->base.node_addr, 0x1);
+   }
+
+   nir_store_scratch(b, intersection->barycentrics, barycentrics_offset);
+
+   nir_def *geometry_id = nir_iand_imm(b, intersection->base.geometry_id_and_flags, 0xfffffff);
+   nir_def *sbt_index =
+      nir_iadd(b,
+               nir_iadd(b, nir_load_var(b, state->sbt_offset),
+                        nir_iand_imm(b, nir_load_var(b, state->traversal.sbt_offset_and_flags), 0xffffff)),
+               nir_imul(b, nir_load_var(b, state->sbt_stride), geometry_id));
+
+   nir_push_if(b, nir_inot(b, intersection->base.opaque));
+   {
+      struct ivk_sbt_entry ahit_entry = ivk_load_sbt_entry(
+         b,
+         sbt_index,
+         offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress),
+         offsetof(struct ivk_ray_tracing_group_handle, index));
+      nir_store_var(b, compiler->state.shader_record_ptr, ahit_entry.shader_record_ptr, 0x1);
+
+      for (uint32_t i = 0; i < compiler->pipeline->group_count; i++) {
+         struct ivk_ray_tracing_group *group = compiler->pipeline->groups + i;
+         if (group->ahit_index == VK_SHADER_UNUSED_KHR)
+            continue;
+
+         nir_shader *stage = compiler->pipeline->stages[group->ahit_index].nir;
+
+         nir_push_if(b, nir_ieq_imm(b, ahit_entry.value, group->handle.index));
+         ivk_call_ray_tracing_stage(b, compiler, stage);
+         nir_pop_if(b, NULL);
+      }
+   }
+   nir_pop_if(b, NULL);
+
+   nir_push_if(b, nir_load_var(b, state->accept));
+   {
+      nir_store_var(b, state->sbt_index, sbt_index, 0x1);
+      nir_store_var(b, state->traversal.hit, nir_imm_true(b), 0x1);
+
+      nir_break_if(b, nir_load_var(b, state->terminate));
+   }
+   nir_push_else(b, NULL);
+   {
+      nir_store_var(b, state->tmax, prev_tmax, 0x1);
+      nir_store_var(b, state->instance_addr, prev_instance_addr, 0x1);
+      nir_store_var(b, state->primitive_id, prev_primitive_id, 0x1);
+      nir_store_var(b, state->geometry_id_and_flags, prev_geometry_id_and_flags, 0x1);
+      nir_store_var(b, state->hit_kind, prev_hit_kind, 0x1);
+      nir_store_scratch(b, prev_barycentrics, barycentrics_offset);
+      if (state->primitive_addr)
+         nir_store_var(b, state->primitive_addr, prev_primitive_addr, 0x1);
+   }
+   nir_pop_if(b, NULL);
+}
+
+static void
+ivk_trace_ray(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compiler,
+              nir_intrinsic_instr *instr)
+{
+   struct ivk_ray_tracing_state *state = &compiler->state;
+
+   nir_def *accel_struct = instr->src[0].ssa;
+   nir_def *flags = instr->src[1].ssa;
+   nir_def *cull_mask = instr->src[2].ssa;
+   nir_def *sbt_offset = nir_iand_imm(b, instr->src[3].ssa, 0xF);
+   nir_def *sbt_stride = nir_iand_imm(b, instr->src[4].ssa, 0xF);
+   nir_def *miss_index = nir_iand_imm(b, instr->src[5].ssa, 0xFFFF);
+   nir_def *origin = instr->src[6].ssa;
+   nir_def *tmin = instr->src[7].ssa;
+   nir_def *dir = instr->src[8].ssa;
+   nir_def *tmax = instr->src[9].ssa;
+   nir_def *payload = instr->src[10].ssa;
+
+   uint32_t stack_size = compiler->current_frame;
+   nir_def *stack_ptr = nir_load_var(b, state->stack_ptr);
+   nir_def *depth = nir_load_var(b, compiler->call_depth);
+   nir_store_deref(b, nir_build_deref_array(b, nir_build_deref_var(b, compiler->return_pc), depth), nir_imm_int(b, compiler->current_resume), 1);
+   nir_store_deref(b, nir_build_deref_array(b, nir_build_deref_var(b, compiler->return_sp), depth), stack_ptr, 1);
+   nir_store_deref(b, nir_build_deref_array(b, nir_build_deref_var(b, compiler->return_payload), depth), nir_load_var(b, state->shader_call_data_offset), 1);
+   nir_store_var(b, compiler->call_depth, nir_iadd_imm(b, depth, 1), 1);
+   nir_store_var(b, state->stack_ptr, nir_iadd_imm(b, stack_ptr, stack_size), 0x1);
+
+   nir_store_var(b, state->shader_call_data_offset, nir_iadd_imm(b, payload, -stack_size), 0x1);
+
+   ivk_ray_traversal_state_init(b->impl, &state->traversal);
+
+   nir_store_var(b, state->bvh_base, accel_struct, 0x1);
+   nir_store_var(b, state->flags, flags, 0x1);
+   nir_store_var(b, state->cull_mask, cull_mask, 0x1);
+   nir_store_var(b, state->sbt_offset, sbt_offset, 0x1);
+   nir_store_var(b, state->sbt_stride, sbt_stride, 0x1);
+   nir_store_var(b, state->miss_index, miss_index, 0x1);
+   nir_store_var(b, state->origin, origin, 0x7);
+   nir_store_var(b, state->tmin, tmin, 0x1);
+   nir_store_var(b, state->dir, dir, 0x7);
+   nir_store_var(b, state->tmax, tmax, 0x1);
+
+   nir_store_var(b, state->traversal.bvh_base, accel_struct, 0x1);
+   nir_store_var(b, state->traversal.origin, origin, 0x7);
+   nir_store_var(b, state->traversal.dir, dir, 0x7);
+   nir_store_var(b, state->traversal.inv_dir, nir_frcp(b, dir), 0x7);
+   nir_store_var(b, state->traversal.current_node, nir_imm_int(b, IVK_BVH_ROOT_NODE), 0x1);
+   nir_store_var(b, state->traversal.stack_base, nir_imm_int(b, -1), 0x1);
+   nir_store_var(b, state->traversal.stack_ptr, nir_imm_int(b, 0), 0x1);
+
+   nir_store_var(b, state->traversal.hit, nir_imm_false(b), 0x1);
+
+   struct ivk_ray_traversal_vars vars = {
+      .tmax = nir_build_deref_var(b, state->tmax),
+      .origin = nir_build_deref_var(b, state->traversal.origin),
+      .dir = nir_build_deref_var(b, state->traversal.dir),
+      .inv_dir = nir_build_deref_var(b, state->traversal.inv_dir),
+      .bvh_base = nir_build_deref_var(b, state->traversal.bvh_base),
+      .current_node = nir_build_deref_var(b, state->traversal.current_node),
+      .stack_base = nir_build_deref_var(b, state->traversal.stack_base),
+      .stack_ptr = nir_build_deref_var(b, state->traversal.stack_ptr),
+      .stack = nir_build_deref_var(b, state->traversal.stack),
+      .instance_addr = nir_build_deref_var(b, state->traversal.instance_addr),
+      .sbt_offset_and_flags = nir_build_deref_var(b, state->traversal.sbt_offset_and_flags),
+   };
+
+   struct ivk_ray_traversal_args args = {
+      .root_bvh_base = accel_struct,
+      .flags = flags,
+      .cull_mask = nir_ishl_imm(b, cull_mask, 24),
+      .origin = origin,
+      .tmin = tmin,
+      .dir = dir,
+      .vars = vars,
+      .aabb_cb = (compiler->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR) ?
+                 NULL : ivk_handle_aabb_intersection,
+      .triangle_cb = (compiler->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR) ?
+                     NULL : ivk_handle_triangle_intersection,
+      .data = compiler,
+   };
+
+   nir_push_if(b, nir_ine_imm(b, accel_struct, 0));
+   ivk_build_ray_traversal(b, &args);
+   nir_pop_if(b, NULL);
+
+   nir_push_if(b, nir_load_var(b, state->traversal.hit));
+   {
+      nir_def *skip_chit = nir_test_mask(b, flags, SpvRayFlagsSkipClosestHitShaderKHRMask);
+      nir_push_if(b, nir_inot(b, skip_chit));
+
+      struct ivk_sbt_entry chit_entry = ivk_load_sbt_entry(
+         b,
+         nir_load_var(b, state->sbt_index),
+         offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress),
+         offsetof(struct ivk_ray_tracing_group_handle, index));
+      nir_store_var(b, compiler->state.shader_record_ptr, chit_entry.shader_record_ptr, 0x1);
+
+      for (uint32_t i = 0; i < compiler->pipeline->group_count; i++) {
+         struct ivk_ray_tracing_group *group = compiler->pipeline->groups + i;
+         if (group->recursive_index == VK_SHADER_UNUSED_KHR)
+            continue;
+
+         nir_shader *stage = compiler->pipeline->stages[group->recursive_index].nir;
+         if (stage->info.stage != MESA_SHADER_CLOSEST_HIT)
+            continue;
+
+         nir_push_if(b, nir_ieq_imm(b, chit_entry.value, group->handle.index));
+         ivk_call_ray_tracing_stage(b, compiler, stage);
+         nir_pop_if(b, NULL);
+      }
+
+      nir_pop_if(b, NULL);
+   }
+   nir_push_else(b, NULL);
+   {
+      struct ivk_sbt_entry miss_entry = ivk_load_sbt_entry(
+         b,
+         miss_index,
+         offsetof(VkTraceRaysIndirectCommand2KHR, missShaderBindingTableAddress),
+         offsetof(struct ivk_ray_tracing_group_handle, index));
+      nir_store_var(b, compiler->state.shader_record_ptr, miss_entry.shader_record_ptr, 0x1);
+
+      for (uint32_t i = 0; i < compiler->pipeline->group_count; i++) {
+         struct ivk_ray_tracing_group *group = compiler->pipeline->groups + i;
+         if (group->recursive_index == VK_SHADER_UNUSED_KHR)
+            continue;
+
+         nir_shader *stage = compiler->pipeline->stages[group->recursive_index].nir;
+         if (stage->info.stage != MESA_SHADER_MISS)
+            continue;
+
+         nir_push_if(b, nir_ieq_imm(b, miss_entry.value, group->handle.index));
+         ivk_call_ray_tracing_stage(b, compiler, stage);
+         nir_pop_if(b, NULL);
+      }
+   }
+   nir_pop_if(b, NULL);
+
+
+}
+
+static bool
+ivk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   struct ivk_ray_tracing_pipeline_compiler *compiler = data;
+   struct ivk_ray_tracing_state *state = &compiler->state;
+
+   if (instr->type == nir_instr_type_jump) {
+      nir_jump_instr *jump = nir_instr_as_jump(instr);
+      if (jump->type == nir_jump_halt) {
+         jump->type = nir_jump_return;
+         return true;
+      }
+      return false;
+   } else if (instr->type != nir_instr_type_intrinsic) {
+      return false;
+   }
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+   nir_def *def = NULL;
+
+   b->cursor = nir_before_instr(instr);
+
+   switch (intr->intrinsic) {
+   /* Ray tracing instructions */
+   case nir_intrinsic_rt_execute_callable:
+      compiler->current_resume = compiler->pipeline->current_resume_base + nir_intrinsic_call_idx(intr);
+      compiler->current_frame = nir_intrinsic_stack_size(intr);
+      ivk_execute_callable(b, compiler, intr);
+      break;
+   case nir_intrinsic_rt_trace_ray:
+      compiler->current_resume = compiler->pipeline->current_resume_base + nir_intrinsic_call_idx(intr);
+      compiler->current_frame = nir_intrinsic_stack_size(intr);
+      ivk_trace_ray(b, compiler, intr);
+      break;
+   case nir_intrinsic_rt_resume:
+      break;
+   case nir_intrinsic_ignore_ray_intersection: {
+      nir_store_var(b, state->accept, nir_imm_false(b), 0x1);
+
+      nir_push_if(b, nir_imm_true(b));
+      nir_jump(b, nir_jump_return);
+      nir_pop_if(b, NULL);
+      break;
+   }
+   case nir_intrinsic_terminate_ray: {
+      nir_store_var(b, state->accept, nir_imm_true(b), 0x1);
+      nir_store_var(b, state->terminate, nir_imm_true(b), 0x1);
+
+      nir_push_if(b, nir_imm_true(b));
+      nir_jump(b, nir_jump_return);
+      nir_pop_if(b, NULL);
+      break;
+   }
+   /* Ray tracing system values */
+   case nir_intrinsic_load_ray_launch_id:
+      def = nir_load_global_invocation_id(b, 32);
+      break;
+   case nir_intrinsic_load_ray_launch_size:
+      def = ivk_load_trace_ray_command_field(
+         b, offsetof(VkTraceRaysIndirectCommand2KHR, width), 3, 32);
+      break;
+   case nir_intrinsic_load_shader_record_ptr:
+      def = nir_load_var(b, state->shader_record_ptr);
+      break;
+   case nir_intrinsic_load_ray_t_min:
+      def = nir_load_var(b, state->tmin);
+      break;
+   case nir_intrinsic_load_ray_t_max:
+      def = nir_load_var(b, state->tmax);
+      break;
+   case nir_intrinsic_load_ray_world_origin:
+      def = nir_load_var(b, state->origin);
+      break;
+   case nir_intrinsic_load_ray_world_direction:
+      def = nir_load_var(b, state->dir);
+      break;
+   case nir_intrinsic_load_ray_instance_custom_index: {
+      nir_def *instance_node_addr = nir_load_var(b, state->instance_addr);
+      nir_def *custom_instance_and_mask = nir_load_global(
+         b, 1, 32,
+         nir_iadd_imm(b, instance_node_addr, offsetof(struct ivk_bvh_instance_node, custom_instance_and_mask)));
+      def = nir_iand_imm(b, custom_instance_and_mask, 0xFFFFFF);
+      break;
+   }
+   case nir_intrinsic_load_primitive_id:
+      def = nir_load_var(b, state->primitive_id);
+      break;
+   case nir_intrinsic_load_ray_geometry_index:
+      def = nir_load_var(b, state->geometry_id_and_flags);
+      def = nir_iand_imm(b, def, 0xFFFFFFF);
+      break;
+   case nir_intrinsic_load_instance_id: {
+      nir_def *instance_node_addr = nir_load_var(b, state->instance_addr);
+      def = nir_load_global(
+         b, 1, 32, nir_iadd_imm(b, instance_node_addr, offsetof(struct ivk_bvh_instance_node, instance_id)));
+      break;
+   }
+   case nir_intrinsic_load_ray_flags:
+      def = nir_load_var(b, state->flags);
+      break;
+   case nir_intrinsic_load_ray_hit_kind:
+      def = nir_load_var(b, state->hit_kind);
+      break;
+   case nir_intrinsic_load_ray_world_to_object: {
+      unsigned c = nir_intrinsic_column(intr);
+      nir_def *instance_node_addr = nir_load_var(b, state->instance_addr);
+      nir_def *wto_matrix[3];
+      ivk_load_wto_matrix(b, instance_node_addr, NULL, wto_matrix);
+
+      nir_def *vals[3];
+      for (unsigned i = 0; i < 3; ++i)
+         vals[i] = nir_channel(b, wto_matrix[i], c);
+
+      def = nir_vec(b, vals, 3);
+      break;
+   }
+   case nir_intrinsic_load_ray_object_to_world: {
+      unsigned c = nir_intrinsic_column(intr);
+      nir_def *instance_node_addr = nir_load_var(b, state->instance_addr);
+      nir_def *rows[3];
+      for (unsigned r = 0; r < 3; ++r)
+         rows[r] = nir_load_global(
+            b, 4, 32,
+            nir_iadd_imm(b, instance_node_addr, offsetof(struct ivk_bvh_instance_node, otw_matrix) + r * 16));
+      def = nir_vec3(b, nir_channel(b, rows[0], c), nir_channel(b, rows[1], c), nir_channel(b, rows[2], c));
+      break;
+   }
+   case nir_intrinsic_load_ray_object_origin: {
+      nir_def *instance_node_addr = nir_load_var(b, state->instance_addr);
+      nir_def *wto_matrix[3];
+      ivk_load_wto_matrix(b, instance_node_addr, NULL, wto_matrix);
+      def = ivk_mul_vec3_mat(b, nir_load_var(b, state->origin), wto_matrix, true);
+      break;
+   }
+   case nir_intrinsic_load_ray_object_direction: {
+      nir_def *instance_node_addr = nir_load_var(b, state->instance_addr);
+      nir_def *wto_matrix[3];
+      ivk_load_wto_matrix(b, instance_node_addr, NULL, wto_matrix);
+      def = ivk_mul_vec3_mat(b, nir_load_var(b, state->dir), wto_matrix, false);
+      break;
+   }
+   case nir_intrinsic_load_cull_mask:
+      def = nir_iand_imm(b, nir_load_var(b, state->cull_mask), 0xFF);
+      break;
+   /* Ray tracing stack lowering */
+   case nir_intrinsic_load_scratch: {
+      nir_src_rewrite(&intr->src[0], nir_iadd(b, nir_load_var(b, state->stack_ptr), intr->src[0].ssa));
+      return true;
+   }
+   case nir_intrinsic_store_scratch: {
+      nir_src_rewrite(&intr->src[1], nir_iadd(b, nir_load_var(b, state->stack_ptr), intr->src[1].ssa));
+      return true;
+   }
+   case nir_intrinsic_load_ray_triangle_vertex_positions: {
+      def = ivk_load_vertex_position(
+         b, nir_load_var(b, state->primitive_addr), nir_intrinsic_column(intr));
+      break;
+   }
+   /* Internal system values */
+   case nir_intrinsic_load_shader_call_data_offset_lvp:
+      def = nir_load_var(b, state->shader_call_data_offset);
+      break;
+   default:
+      return false;
+   }
+
+   if (def)
+      nir_def_rewrite_uses(&intr->def, def);
+   nir_instr_remove(instr);
+
+   return true;
+}
+
+
+static void
+ivk_rt_optimize(nir_shader *nir)
+{
+   bool progress;
+   do {
+      progress = nir_lower_vars_to_ssa(nir);
+
+      progress |= nir_opt_copy_prop(nir);
+      progress |= nir_opt_dce(nir);
+      progress |= nir_opt_dead_cf(nir);
+      progress |= nir_opt_cse(nir);
+      progress |= nir_opt_constant_folding(nir);
+      progress |= nir_opt_algebraic(nir);
+      progress |= nir_lower_flrp(nir, 16 | 32 | 64, true);
+   } while (progress);
+}
+
+static VkResult
+ivk_rt_compile_stage(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
+                     const VkPipelineShaderStageCreateInfo *info, struct ivk_rt_stage *stage)
+{
+   const nir_shader_compiler_options *options = device->vk.shader_ops->get_nir_options(device->vk.physical, vk_to_mesa_shader_stage(info->stage), &vk_robustness_disabled);
+   struct spirv_to_nir_options spirv = device->vk.shader_ops->get_spirv_options(device->vk.physical, vk_to_mesa_shader_stage(info->stage), &vk_robustness_disabled);
+   VkResult result = vk_pipeline_shader_stage_to_nir(&device->vk, pipeline->vk.flags, info, &spirv, options, NULL, &stage->nir);
+   if (result != VK_SUCCESS)
+      return result;
+   nir_shader *nir = stage->nir;
+   struct vk_shader_compile_info ci = {
+      .nir = nir, .stage = nir->info.stage, .set_layout_count = pipeline->layout->set_count,
+      .set_layouts = pipeline->layout->set_layouts,
+      .push_constant_range_count = pipeline->layout->push_range_count,
+      .push_constant_ranges = pipeline->layout->push_ranges,
+   };
+   ivk_nir_lower_descriptors(nir, &ci);
+   ivk_nir_lower_ray_queries(nir);
+   nir_lower_system_values(nir);
+   if (nir->info.stage == MESA_SHADER_ANY_HIT || nir->info.stage == MESA_SHADER_CLOSEST_HIT || nir->info.stage == MESA_SHADER_INTERSECTION)
+      nir->scratch_size = IVK_RAY_HIT_ATTRIBS_SIZE;
+   nir_lower_vars_to_explicit_types(nir, nir_var_function_temp | nir_var_shader_temp | nir_var_shader_call_data | nir_var_ray_hit_attrib, glsl_get_natural_size_align_bytes);
+   ivk_lower_ray_tracing_derefs(nir);
+   nir_lower_explicit_io(nir, nir_var_function_temp | nir_var_shader_temp, nir_address_format_32bit_offset);
+   nir_shader_intrinsics_pass(nir, ivk_move_ray_tracing_intrinsic, nir_metadata_control_flow, NULL);
+   ivk_rt_optimize(nir);
+   if (nir->info.stage != MESA_SHADER_ANY_HIT && nir->info.stage != MESA_SHADER_INTERSECTION) {
+      const nir_lower_shader_calls_options calls = {.address_format = nir_address_format_32bit_offset, .stack_alignment = 16};
+      nir_lower_shader_calls(nir, &calls, &stage->resumes, &stage->resume_count, nir);
+   }
+   stage->stack_size = nir->scratch_size;
+   return VK_SUCCESS;
+}
+
+static void
+ivk_rt_inline_stage(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compiler,
+                    nir_shader *stage, uint32_t resume_base)
+{
+   nir_shader *copy = nir_shader_clone(NULL, stage);
+   compiler->pipeline->current_resume_base = resume_base;
+   nir_shader_instructions_pass(copy, ivk_lower_ray_tracing_instr, nir_metadata_none, compiler);
+   nir_inline_functions(copy);
+   nir_remove_non_entrypoints(copy);
+   /* Synchronous stage functions are owned by this temporary continuation. */
+   _mesa_hash_table_clear(compiler->functions, NULL);
+   nir_lower_continue_constructs(copy);
+   nir_lower_returns(copy);
+   nir_function_impl *impl = nir_function_impl_clone(b->shader, nir_shader_get_entrypoint(copy));
+   struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_deref)
+            continue;
+         nir_deref_instr *deref = nir_instr_as_deref(instr);
+         if (deref->deref_type != nir_deref_type_var || deref->var->data.mode == nir_var_function_temp)
+            continue;
+         bool shared = false;
+         nir_foreach_variable_in_list(var, &b->shader->variables)
+            shared |= var == deref->var;
+         if (shared)
+            continue;
+         struct hash_entry *entry = _mesa_hash_table_search(remap, deref->var);
+         if (!entry) {
+            nir_variable *var = nir_variable_clone(deref->var, b->shader);
+            nir_shader_add_variable(b->shader, var);
+            entry = _mesa_hash_table_insert(remap, deref->var, var);
+         }
+         deref->var = entry->data;
+      }
+   }
+   nir_function *function = nir_function_create(b->shader, "rt stage");
+   nir_function_set_impl(function, impl);
+   nir_build_call(b, function, 0, NULL);
+   ralloc_free(remap);
+   ralloc_free(copy);
+}
+
+static VkResult
+ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
+               const VkAllocationCallbacks *alloc)
+{
+   const nir_shader_compiler_options *options = device->vk.shader_ops->get_nir_options(device->vk.physical, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options, "software ray tracing pipeline");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.first_ubo_is_default_ubo = true;
+   struct ivk_ray_tracing_pipeline_compiler compiler = {.pipeline = pipeline, .flags = pipeline->vk.flags};
+   ivk_ray_tracing_state_init(b.shader, &compiler);
+   compiler.functions = _mesa_pointer_hash_table_create(NULL);
+   compiler.next_pc = nir_variable_create(b.shader, nir_var_shader_temp, glsl_uint_type(), "next stage");
+   compiler.call_depth = nir_variable_create(b.shader, nir_var_shader_temp, glsl_uint_type(), "call depth");
+   const struct glsl_type *array = glsl_array_type(glsl_uint_type(), pipeline->recursion_depth + 32, 0);
+   compiler.return_pc = nir_variable_create(b.shader, nir_var_shader_temp, array, "return stage");
+   compiler.return_sp = nir_variable_create(b.shader, nir_var_shader_temp, array, "return stack");
+   compiler.return_payload = nir_variable_create(b.shader, nir_var_shader_temp, array, "return payload");
+   nir_def *id = nir_load_global_invocation_id(&b, 32);
+   nir_def *size = ivk_load_trace_ray_command_field(&b, offsetof(VkTraceRaysIndirectCommand2KHR, width), 3, 32);
+   nir_push_if(&b, nir_bany(&b, nir_uge(&b, id, size)));
+   nir_jump(&b, nir_jump_return);
+   nir_pop_if(&b, NULL);
+   nir_store_var(&b, compiler.state.stack_ptr, nir_load_ray_tracing_stack_base_lvp(&b), 1);
+   nir_store_var(&b, compiler.call_depth, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, compiler.state.shader_call_data_offset, nir_imm_int(&b, 0), 1);
+   struct ivk_sbt_entry raygen = ivk_load_sbt_entry(&b, NULL, offsetof(VkTraceRaysIndirectCommand2KHR, raygenShaderRecordAddress), 0);
+   nir_store_var(&b, compiler.state.shader_record_ptr, raygen.shader_record_ptr, 1);
+   nir_store_var(&b, compiler.next_pc, nir_imm_int(&b, 0), 1);
+   uint32_t pc = 1, max_frame = 0;
+   for (uint32_t i = 0; i < pipeline->stage_count; i++) {
+      struct ivk_rt_stage *stage = pipeline->stages + i;
+      stage->pc = pc++;
+      stage->resume_base = pc;
+      pc += stage->resume_count;
+      max_frame = MAX2(max_frame, stage->stack_size);
+   }
+   for (uint32_t i = 0; i < pipeline->group_count; i++) {
+      struct ivk_ray_tracing_group *group = pipeline->groups + i;
+      if (group->recursive_index == VK_SHADER_UNUSED_KHR || pipeline->stages[group->recursive_index].nir->info.stage != MESA_SHADER_RAYGEN)
+         continue;
+      nir_push_if(&b, nir_ieq_imm(&b, raygen.value, group->handle.index));
+      nir_store_var(&b, compiler.next_pc, nir_imm_int(&b, pipeline->stages[group->recursive_index].pc), 1);
+      nir_pop_if(&b, NULL);
+   }
+   nir_push_loop(&b);
+   nir_def *current_pc = nir_load_var(&b, compiler.next_pc);
+   nir_store_var(&b, compiler.next_pc, nir_imm_int(&b, 0), 1);
+   for (uint32_t i = 0; i < pipeline->stage_count; i++) {
+      struct ivk_rt_stage *stage = pipeline->stages + i;
+      if (stage->nir->info.stage == MESA_SHADER_ANY_HIT || stage->nir->info.stage == MESA_SHADER_INTERSECTION)
+         continue;
+      for (uint32_t j = 0; j <= stage->resume_count; j++) {
+         uint32_t entry_pc = j ? stage->resume_base + j - 1 : stage->pc;
+         nir_push_if(&b, nir_ieq_imm(&b, current_pc, entry_pc));
+         ivk_rt_inline_stage(&b, &compiler, j ? stage->resumes[j - 1] : stage->nir, stage->resume_base);
+         nir_pop_if(&b, NULL);
+      }
+   }
+   nir_push_if(&b, nir_ieq_imm(&b, nir_load_var(&b, compiler.next_pc), 0));
+   nir_def *depth = nir_load_var(&b, compiler.call_depth);
+   nir_break_if(&b, nir_ieq_imm(&b, depth, 0));
+   depth = nir_iadd_imm(&b, depth, -1);
+   nir_store_var(&b, compiler.call_depth, depth, 1);
+   nir_store_var(&b, compiler.next_pc, nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, compiler.return_pc), depth)), 1);
+   nir_store_var(&b, compiler.state.stack_ptr, nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, compiler.return_sp), depth)), 1);
+   nir_store_var(&b, compiler.state.shader_call_data_offset, nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, compiler.return_payload), depth)), 1);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, NULL);
+   nir_inline_functions(b.shader);
+   nir_remove_non_entrypoints(b.shader);
+   nir_lower_returns(b.shader);
+   nir_lower_global_vars_to_local(b.shader);
+   ivk_rt_optimize(b.shader);
+   nir_lower_vars_to_scratch(b.shader, 0, glsl_get_word_size_align_bytes, glsl_get_word_size_align_bytes);
+   nir_inline_sysval(b.shader, nir_intrinsic_load_ray_tracing_stack_base_lvp, b.shader->scratch_size);
+   b.shader->scratch_size += (pipeline->recursion_depth + 32) * align(max_frame, 16);
+   if (getenv("IVK_RT_DUMP_NIR")) nir_print_shader(b.shader, stderr);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   struct vk_shader_compile_info ci = {.nir = b.shader, .stage = MESA_SHADER_COMPUTE};
+   struct vk_shader *shader = NULL;
+   VkResult result = device->vk.shader_ops->compile(&device->vk, 1, &ci, NULL, &device->vk.enabled_features, alloc, &shader);
+   pipeline->shader = shader ? container_of(shader, struct ivk_shader, vk) : NULL;
+   _mesa_hash_table_destroy(compiler.functions, NULL);
+   return result;
+}
+
+static void
+ivk_rt_destroy(struct vk_device *device, struct vk_pipeline *base, const VkAllocationCallbacks *alloc)
+{
+   struct ivk_rt_pipeline *pipeline = container_of(base, struct ivk_rt_pipeline, vk);
+   if (pipeline->shader)
+      vk_shader_destroy(device, &pipeline->shader->vk, alloc);
+   for (uint32_t i = 0; pipeline->stages && i < pipeline->stage_count; i++)
+      ralloc_free(pipeline->stages[i].nir);
+   free(pipeline->stages);
+   free(pipeline->groups);
+   if (pipeline->layout)
+      vk_pipeline_layout_unref(device, pipeline->layout);
+   vk_pipeline_free(device, alloc, base);
+}
+
+static void
+ivk_rt_bind(struct vk_command_buffer *base, struct vk_pipeline *pipeline)
+{
+   struct ivk_cmd_buffer *cmd = container_of(base, struct ivk_cmd_buffer, vk);
+   cmd->rt_pipeline = container_of(pipeline, struct ivk_rt_pipeline, vk);
+}
+
+static const struct vk_pipeline_ops ivk_rt_ops = {.destroy = ivk_rt_destroy, .cmd_bind = ivk_rt_bind};
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferred, VkPipelineCache cache,
+   uint32_t count, const VkRayTracingPipelineCreateInfoKHR *infos, const VkAllocationCallbacks *alloc,
+   VkPipeline *pipelines)
+{
+   VK_FROM_HANDLE(ivk_device, device, handle);
+   memset(pipelines, 0, count * sizeof(*pipelines));
+   VkResult result = VK_SUCCESS;
+   for (uint32_t n = 0; n < count; n++) {
+      const VkRayTracingPipelineCreateInfoKHR *info = infos + n;
+      if (info->pLibraryInfo && info->pLibraryInfo->libraryCount) {
+         result = VK_ERROR_FEATURE_NOT_PRESENT;
+         continue;
+      }
+      struct ivk_rt_pipeline *pipeline = vk_pipeline_zalloc(&device->vk, &ivk_rt_ops,
+         VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, vk_rt_pipeline_create_flags(info), alloc, sizeof(*pipeline));
+      if (!pipeline) { result = VK_ERROR_OUT_OF_HOST_MEMORY; break; }
+      pipeline->stage_count = info->stageCount;
+      pipeline->group_count = info->groupCount;
+      pipeline->recursion_depth = info->maxPipelineRayRecursionDepth;
+      pipeline->layout = vk_pipeline_layout_from_handle(info->layout);
+      vk_pipeline_layout_ref(pipeline->layout);
+      pipeline->stages = calloc(info->stageCount, sizeof(*pipeline->stages));
+      pipeline->groups = calloc(info->groupCount, sizeof(*pipeline->groups));
+      VkResult error = pipeline->stages && pipeline->groups ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+      for (uint32_t i = 0; error == VK_SUCCESS && i < info->stageCount; i++)
+         error = ivk_rt_compile_stage(device, pipeline, info->pStages + i, pipeline->stages + i);
+      for (uint32_t i = 0; error == VK_SUCCESS && i < info->groupCount; i++) {
+         const VkRayTracingShaderGroupCreateInfoKHR *group = info->pGroups + i;
+         pipeline->groups[i] = (struct ivk_ray_tracing_group){
+            .handle.index = i + 1,
+            .recursive_index = group->type == VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR ? group->generalShader : group->closestHitShader,
+            .ahit_index = group->anyHitShader, .isec_index = group->intersectionShader,
+         };
+      }
+      if (error == VK_SUCCESS)
+         error = ivk_rt_compile(device, pipeline, alloc);
+      if (error == VK_SUCCESS)
+         pipelines[n] = vk_pipeline_to_handle(&pipeline->vk);
+      else {
+         ivk_rt_destroy(&device->vk, &pipeline->vk, alloc);
+         result = error;
+         if (vk_rt_pipeline_create_flags(info) & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR)
+            break;
+      }
+   }
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ivk_GetRayTracingShaderGroupHandlesKHR(VkDevice device, VkPipeline handle, uint32_t first, uint32_t count,
+                                       size_t size, void *data)
+{
+   struct ivk_rt_pipeline *pipeline = container_of(vk_pipeline_from_handle(handle), struct ivk_rt_pipeline, vk);
+   if (size < (uint64_t)count * IVK_RAY_TRACING_GROUP_HANDLE_SIZE)
+      return VK_INCOMPLETE;
+   memset(data, 0, count * IVK_RAY_TRACING_GROUP_HANDLE_SIZE);
+   for (uint32_t i = 0; i < count; i++)
+      memcpy((uint8_t *)data + i * IVK_RAY_TRACING_GROUP_HANDLE_SIZE, &pipeline->groups[first + i].handle, sizeof(struct ivk_ray_tracing_group_handle));
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkDeviceSize VKAPI_CALL
+ivk_GetRayTracingShaderGroupStackSizeKHR(VkDevice device, VkPipeline handle, uint32_t group, VkShaderGroupShaderKHR kind)
+{
+   struct ivk_rt_pipeline *pipeline = container_of(vk_pipeline_from_handle(handle), struct ivk_rt_pipeline, vk);
+   struct ivk_ray_tracing_group *g = pipeline->groups + group;
+   uint32_t index = kind == VK_SHADER_GROUP_SHADER_ANY_HIT_KHR ? g->ahit_index : kind == VK_SHADER_GROUP_SHADER_INTERSECTION_KHR ? g->isec_index : g->recursive_index;
+   return index == VK_SHADER_UNUSED_KHR ? 0 : pipeline->stages[index].stack_size;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdSetRayTracingPipelineStackSizeKHR(VkCommandBuffer buffer, uint32_t size)
+{
+   /* The compiled private stack already covers the pipeline's declared depth. */
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdTraceRaysKHR(VkCommandBuffer buffer, const VkStridedDeviceAddressRegionKHR *raygen,
+   const VkStridedDeviceAddressRegionKHR *miss, const VkStridedDeviceAddressRegionKHR *hit,
+   const VkStridedDeviceAddressRegionKHR *callable, uint32_t width, uint32_t height, uint32_t depth)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, buffer);
+   VkTraceRaysIndirectCommand2KHR trace = {
+      .raygenShaderRecordAddress = raygen->deviceAddress, .raygenShaderRecordSize = raygen->size,
+      .missShaderBindingTableAddress = miss->deviceAddress, .missShaderBindingTableSize = miss->size, .missShaderBindingTableStride = miss->stride,
+      .hitShaderBindingTableAddress = hit->deviceAddress, .hitShaderBindingTableSize = hit->size, .hitShaderBindingTableStride = hit->stride,
+      .callableShaderBindingTableAddress = callable->deviceAddress, .callableShaderBindingTableSize = callable->size, .callableShaderBindingTableStride = callable->stride,
+      .width = width, .height = height, .depth = depth,
+   };
+   ivk_record_rt_dispatch(cmd, cmd->rt_pipeline->shader, &trace, 0);
+}

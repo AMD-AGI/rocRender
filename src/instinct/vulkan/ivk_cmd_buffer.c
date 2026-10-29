@@ -67,6 +67,7 @@ ivk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd, VkCommandBufferResetFlags
    ir_command_stream_reset(cmd->stream);
    ivk_cmd_buffer_free_push(cmd);
    memset(cmd->shaders, 0, sizeof(cmd->shaders));
+   cmd->rt_pipeline = NULL;
    memset(cmd->descriptors, 0, sizeof(cmd->descriptors));
    cmd->compute_root = cmd->compute_ubos = cmd->compute_resources = 0;
    memset(cmd->vertex_buffers, 0, sizeof(cmd->vertex_buffers));
@@ -150,6 +151,7 @@ ivk_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCoun
    }
    /* Vulkan command state is undefined after executing secondaries. */
    memset(cmd->shaders, 0, sizeof(cmd->shaders));
+   cmd->rt_pipeline = NULL;
 }
 
 VKAPI_ATTR void VKAPI_CALL

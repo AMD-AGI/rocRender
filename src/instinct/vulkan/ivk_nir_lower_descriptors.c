@@ -181,7 +181,7 @@ bool
 ivk_nir_lower_descriptors(nir_shader *nir, const struct vk_shader_compile_info *info)
 {
    nir_lower_explicit_io(nir, nir_var_mem_push_const, nir_address_format_32bit_offset);
-   nir_lower_explicit_io(nir, nir_var_mem_global, nir_address_format_64bit_global);
+   nir_lower_explicit_io(nir, nir_var_mem_global | nir_var_mem_constant, nir_address_format_64bit_global);
    nir_lower_explicit_io(nir, nir_var_mem_ubo | nir_var_mem_ssbo,
                          nir_address_format_64bit_bounded_global);
    bool progress = nir_shader_intrinsics_pass(nir, ivk_lower_descriptor,

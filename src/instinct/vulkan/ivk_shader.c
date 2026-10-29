@@ -235,7 +235,7 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
          nir_shader_tex_pass(nir, ivk_lower_implicit_texture,
                              nir_metadata_control_flow, NULL);
       }
-      nir_lower_flrp(nir, 16, true);
+      nir_lower_flrp(nir, 16 | 32 | 64, true);
       /* The core's native half conversion is RTE. Reuse Mesa's bit-exact RTZ
        * lowering instead of silently rounding an explicitly truncated cast. */
       nir_lower_fp16_casts(nir, nir_lower_fp16_rtz);
