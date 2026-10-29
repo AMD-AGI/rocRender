@@ -79,6 +79,8 @@ ivk_lower_descriptor(nir_builder *b, nir_intrinsic_instr *in, void *data)
        in->intrinsic == nir_intrinsic_image_deref_size ||
        in->intrinsic == nir_intrinsic_image_deref_samples) {
       nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
+      nir_variable *var = nir_deref_instr_get_variable(deref);
+      nir_intrinsic_set_format(in, var->data.image.format);
       b->cursor = nir_before_instr(&in->instr);
       nir_def *address = ivk_descriptor_address(b, deref, info, false);
       switch (in->intrinsic) {
