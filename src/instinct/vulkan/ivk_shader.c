@@ -28,6 +28,12 @@ static const nir_shader_compiler_options ivk_nir_options = {
    .lower_fmod = true,
    .lower_ffract = true,
    .lower_scmp = true,
+   .has_sdot_4x8 = true,
+   .has_udot_4x8 = true,
+   .has_sdot_4x8_sat = true,
+   .has_udot_4x8_sat = true,
+   .lower_iadd_sat = true,
+   .lower_uadd_sat = true,
 };
 
 static const nir_shader_compiler_options *

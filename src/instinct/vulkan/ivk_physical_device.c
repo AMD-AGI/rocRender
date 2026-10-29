@@ -210,6 +210,10 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxTimelineSemaphoreValueDifference = UINT64_MAX,
       .robustStorageBufferAccessSizeAlignment = 1,
       .robustUniformBufferAccessSizeAlignment = 1,
+      .integerDotProduct4x8BitPackedUnsignedAccelerated = true,
+      .integerDotProduct4x8BitPackedSignedAccelerated = true,
+      .integerDotProductAccumulatingSaturating4x8BitPackedUnsignedAccelerated = true,
+      .integerDotProductAccumulatingSaturating4x8BitPackedSignedAccelerated = true,
    };
    /* ROCm may expose the generic "AMD Radeon Graphics" marketing string for
     * CDNA. The verified MI355 PCI ID is more useful than that fallback.
@@ -408,6 +412,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.vulkanMemoryModelDeviceScope = true;
       pdev->vk.supported_extensions.KHR_vulkan_memory_model = true;
       pdev->vk.supported_features.bufferDeviceAddress = true;
+      pdev->vk.supported_extensions.KHR_shader_integer_dot_product = true;
+      pdev->vk.supported_features.shaderIntegerDotProduct = true;
       pdev->vk.supported_features.shaderInt64 = true;
       pdev->vk.supported_features.shaderInt16 = true;
       pdev->vk.supported_features.shaderInt8 = true;

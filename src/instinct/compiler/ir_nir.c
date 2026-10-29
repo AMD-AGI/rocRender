@@ -213,6 +213,10 @@ static bool
 ir_nir_emit_integer(struct ir_nir_emitter *e, nir_alu_instr *a)
 {
    static const struct ir_alu_expression expressions[] = {
+      { "sdot_4x8_iadd", "(unsigned)__builtin_amdgcn_sdot4(x, y, z, false)" },
+      { "udot_4x8_uadd", "__builtin_amdgcn_udot4(x, y, z, false)" },
+      { "sdot_4x8_iadd_sat", "(unsigned)__builtin_amdgcn_sdot4(x, y, z, true)" },
+      { "udot_4x8_uadd_sat", "__builtin_amdgcn_udot4(x, y, z, true)" },
       { "udiv", "y == 0 ? 0u : x / y" },
       { "umod", "y == 0 ? 0u : x % y" },
       { "idiv", "y == 0 || (x == 0x80000000u && y == ~0u) ? 0u : "
@@ -2401,6 +2405,11 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
    options.lower_flrp32 = options.lower_flrp64 = true;
    options.lower_fmod = options.lower_ffract = true;
    options.lower_scmp = true;
+   /* gfx950 has native signed/unsigned packed dot4, including saturation.
+    * Mesa lowers mixed sign and 2x16 to wrapping arithmetic/comparisons. */
+   options.has_sdot_4x8 = options.has_udot_4x8 = true;
+   options.has_sdot_4x8_sat = options.has_udot_4x8_sat = true;
+   options.lower_iadd_sat = options.lower_uadd_sat = true;
    options.lower_pack_unorm_2x16 = options.lower_pack_unorm_4x8 = true;
    options.lower_pack_snorm_2x16 = options.lower_pack_snorm_4x8 = true;
    options.lower_unpack_unorm_2x16 = options.lower_unpack_unorm_4x8 = true;
