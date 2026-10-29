@@ -7,6 +7,7 @@
 
 #include "ir_hip.h"
 #include "ir_clear_source.h"
+#include "ir_transfer_source.h"
 #include "util/disk_cache.h"
 #include "util/macros.h"
 #include "util/os_file.h"
@@ -98,6 +99,7 @@ struct ir_hip {
    bool preserve_current;
    int (*primary_release)(int);
    void *clear_batch, *stencil_blit, *timestamp;
+   void *transfer_module, *copy_buffer, *fill_buffer, *wait_value;
    int timestamp_fd;
    uint32_t timestamp_gpu;
    uint64_t timestamp_frequency;
@@ -299,6 +301,11 @@ ir_hip_release(struct ir_hip *hip)
          goto quarantine;
       hip->retired = allocation->next;
       free(allocation);
+   }
+   if (hip->transfer_module && hip->module_unload) {
+      if (!ir_hip_ok(hip, hip->module_unload(hip->transfer_module), "hipModuleUnload(transfer)"))
+         goto quarantine;
+      hip->transfer_module = NULL;
    }
    if (hip->module && hip->module_unload) {
       if (!ir_hip_ok(hip, hip->module_unload(hip->module), "hipModuleUnload"))
@@ -1376,6 +1383,78 @@ bool
 ir_hip_copy_d2h(struct ir_hip *hip, void *dst, const void *src, size_t bytes)
 {
    return ir_hip_copy(hip, dst, src, bytes, IR_HIP_MEMCPY_D2H);
+}
+
+bool
+ir_hip_prepare_transfers(struct ir_hip *hip)
+{
+   if (hip->transfer_module)
+      return true;
+   char *error = NULL;
+   struct ir_hip_module *module = ir_hip_compile(hip, ir_hip_transfer_source, &error);
+   if (!module) {
+      fprintf(stderr, "instinct: transfer compilation failed: %s\n", error ? error : "out of memory");
+      free(error);
+      return false;
+   }
+   void *copy = NULL, *fill = NULL, *wait = NULL;
+   if (!ir_hip_ok(hip, hip->module_function(&copy, module->module, "ir_copy_buffer"), "hipModuleGetFunction(copy)") ||
+       !ir_hip_ok(hip, hip->module_function(&fill, module->module, "ir_fill_buffer"), "hipModuleGetFunction(fill)") ||
+       !ir_hip_ok(hip, hip->module_function(&wait, module->module, "ir_wait_value"), "hipModuleGetFunction(wait)")) {
+      ir_hip_module_destroy_complete(module);
+      return false;
+   }
+   hip->transfer_module = module->module;
+   hip->copy_buffer = copy;
+   hip->fill_buffer = fill;
+   hip->wait_value = wait;
+   free(module);
+   atomic_fetch_sub(&hip->refs, 1);
+   return true;
+}
+
+bool
+ir_hip_copy_buffer(struct ir_hip *hip, uint64_t dst, uint64_t src, uint64_t bytes)
+{
+   if (!bytes)
+      return true;
+   /* Large aligned transfers are bandwidth-bound. HIP's optimized copy path
+    * beats the portable vector kernel on gfx950; retain the kernel for small
+    * and byte-unaligned regions. The stream/lifetime contract is identical.
+    */
+   if (bytes >= 1 << 20 && !((dst | src | bytes) & 15))
+      return ir_hip_copy_d2d_async(hip, (void *)(uintptr_t)dst, (const void *)(uintptr_t)src, bytes);
+   if (!ir_hip_select_device(hip) || !ir_hip_prepare_transfers(hip))
+      return false;
+   unsigned blocks = MIN2((bytes - 1) / (256 * 16) + 1, 4096);
+   void *args[] = {&dst, &src, &bytes};
+   return ir_hip_ok(hip, hip->launch(hip->copy_buffer, blocks, 1, 1, 256, 1, 1, 0,
+                                    hip->stream, args, NULL), "hipModuleLaunchKernel(copy)");
+}
+
+bool
+ir_hip_fill_buffer(struct ir_hip *hip, uint64_t dst, uint32_t value, uint64_t bytes)
+{
+   if (!bytes)
+      return true;
+   if ((dst | bytes) & 3 || !ir_hip_select_device(hip) || !ir_hip_prepare_transfers(hip))
+      return false;
+   uint64_t words = bytes / 4;
+   unsigned blocks = MIN2((words - 1) / (256 * 4) + 1, 4096);
+   void *args[] = {&dst, &value, &words};
+   return ir_hip_ok(hip, hip->launch(hip->fill_buffer, blocks, 1, 1, 256, 1, 1, 0,
+                                    hip->stream, args, NULL), "hipModuleLaunchKernel(fill)");
+}
+
+bool
+ir_hip_wait_value(struct ir_hip *hip, uint64_t address, uint64_t value, uint32_t bits)
+{
+   if ((bits != 32 && bits != 64) || address % (bits / 8) ||
+       !ir_hip_select_device(hip) || !ir_hip_prepare_transfers(hip))
+      return false;
+   void *args[] = {&address, &value, &bits};
+   return ir_hip_ok(hip, hip->launch(hip->wait_value, 1, 1, 1, 1, 1, 1, 0,
+                                    hip->stream, args, NULL), "hipModuleLaunchKernel(wait)");
 }
 
 bool

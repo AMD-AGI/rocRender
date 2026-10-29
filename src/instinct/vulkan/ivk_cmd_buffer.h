@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef IVK_CMD_BUFFER_H
+#define IVK_CMD_BUFFER_H
+#include "ivk_private.h"
+#include "vk_command_buffer.h"
+#include "vk_command_pool.h"
+#include "ivk_descriptor_set.h"
+
+struct ivk_cmd_buffer {
+   struct vk_command_buffer vk;
+   struct ir_command_stream *stream;
+   struct vk_shader *shaders[MESA_SHADER_STAGES];
+   struct {
+      struct ivk_descriptor_set *sets[IVK_MAX_SETS];
+      struct ir_descriptor_root root;
+   } descriptors[2];
+};
+VK_DEFINE_HANDLE_CASTS(ivk_cmd_buffer, vk.base, VkCommandBuffer,
+                      VK_OBJECT_TYPE_COMMAND_BUFFER)
+extern const struct vk_command_buffer_ops ivk_cmd_buffer_ops;
+#endif

@@ -1,0 +1,126 @@
+/* SPDX-License-Identifier: MIT */
+#include "ivk_cmd_buffer.h"
+#include "ivk_entrypoints.h"
+#include "ivk_image.h"
+#include "ivk_memory.h"
+#include "vk_format.h"
+#include "util/format/u_format.h"
+
+static void
+ivk_copy_region(struct ivk_cmd_buffer *cmd, ir_address dst, ir_address src, uint64_t size)
+{
+   struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {.dst = dst, .src = src, .size = size}};
+   if (!ir_command_stream_record(cmd->stream, &copy))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+
+static void
+ivk_copy_buffer_image(struct ivk_cmd_buffer *cmd, const struct ivk_image *image,
+                       ir_address buffer, const VkBufferImageCopy2 *region, bool to_image)
+{
+   struct vk_image_buffer_layout layout = vk_image_buffer_copy_layout(&image->vk, region);
+   const VkImageSubresourceLayers *s = &region->imageSubresource;
+   const struct ivk_image_level *l = &image->levels[s->mipLevel];
+   ir_address image_base = ivk_image_address(image, s->mipLevel, s->baseArrayLayer, &region->imageOffset);
+   unsigned depth = MAX2(region->imageExtent.depth, vk_image_subresource_layer_count(&image->vk, s));
+   for (unsigned z = 0; z < depth; z++) {
+      for (unsigned y = 0; y < region->imageExtent.height; y++) {
+         ir_address a = image_base + z * l->layer_stride + y * l->row_stride;
+         ir_address b = buffer + region->bufferOffset + z * layout.image_stride_B + y * layout.row_stride_B;
+         ivk_copy_region(cmd, to_image ? a : b, to_image ? b : a,
+                          (uint64_t)region->imageExtent.width * layout.element_size_B);
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToImageInfo2 *pInfo)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(ivk_image, image, pInfo->dstImage);
+   VK_FROM_HANDLE(ivk_buffer, buffer, pInfo->srcBuffer);
+   for (unsigned i = 0; i < pInfo->regionCount; i++)
+      ivk_copy_buffer_image(cmd, image, buffer->vk.device_address, &pInfo->pRegions[i], true);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBufferInfo2 *pInfo)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(ivk_image, image, pInfo->srcImage);
+   VK_FROM_HANDLE(ivk_buffer, buffer, pInfo->dstBuffer);
+   for (unsigned i = 0; i < pInfo->regionCount; i++)
+      ivk_copy_buffer_image(cmd, image, buffer->vk.device_address, &pInfo->pRegions[i], false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(ivk_image, src, pInfo->srcImage);
+   VK_FROM_HANDLE(ivk_image, dst, pInfo->dstImage);
+   for (unsigned i = 0; i < pInfo->regionCount; i++) {
+      const VkImageCopy2 *r = &pInfo->pRegions[i];
+      ir_address s = ivk_image_address(src, r->srcSubresource.mipLevel,
+                                       r->srcSubresource.baseArrayLayer, &r->srcOffset);
+      ir_address d = ivk_image_address(dst, r->dstSubresource.mipLevel,
+                                       r->dstSubresource.baseArrayLayer, &r->dstOffset);
+      const struct ivk_image_level *sl = &src->levels[r->srcSubresource.mipLevel];
+      const struct ivk_image_level *dl = &dst->levels[r->dstSubresource.mipLevel];
+      unsigned depth = MAX2(r->extent.depth, vk_image_subresource_layer_count(&src->vk, &r->srcSubresource));
+      for (unsigned z = 0; z < depth; z++)
+         for (unsigned y = 0; y < r->extent.height; y++)
+            ivk_copy_region(cmd, d + z * dl->layer_stride + y * dl->row_stride,
+                             s + z * sl->layer_stride + y * sl->row_stride,
+                             (uint64_t)r->extent.width * vk_format_get_blocksize(src->vk.format));
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image, VkImageLayout layout,
+                       const VkClearColorValue *pColor, uint32_t rangeCount,
+                       const VkImageSubresourceRange *pRanges)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(ivk_image, image, _image);
+   uint8_t value[16] = {0};
+   util_format_pack_rgba(vk_format_to_pipe_format(image->vk.format), value, pColor->uint32, 1);
+   for (unsigned i = 0; i < rangeCount; i++) {
+      const VkImageSubresourceRange *r = &pRanges[i];
+      unsigned levels = vk_image_subresource_level_count(&image->vk, r);
+      unsigned layers = vk_image_subresource_layer_count(&image->vk, r);
+      for (unsigned level = r->baseMipLevel; level < r->baseMipLevel + levels; level++) {
+         VkExtent3D extent = vk_image_mip_level_extent(&image->vk, level);
+         const struct ivk_image_level *l = &image->levels[level];
+         struct ir_cmd clear = {.type = IR_CMD_CLEAR};
+         clear.clear.region.view = (struct ir_image_view){
+            .address = image->address + l->offset + r->baseArrayLayer * l->layer_stride,
+            .width = extent.width, .height = extent.height, .layers = MAX2(layers, extent.depth),
+            .row_stride = l->row_stride, .layer_stride = l->layer_stride,
+            .samples = 1, .element_bytes = vk_format_get_blocksize(image->vk.format),
+         };
+         clear.clear.region.extent[0] = extent.width;
+         clear.clear.region.extent[1] = extent.height;
+         clear.clear.region.extent[2] = MAX2(layers, extent.depth);
+         memcpy(clear.clear.region.value, value, sizeof(value));
+         memset(clear.clear.region.mask, 0xff, sizeof(clear.clear.region.mask));
+         if (!ir_command_stream_record(cmd->stream, &clear))
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pInfo)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   /* Blits require format conversion/filtering and are enabled with V3 meta. */
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *pInfo)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+}

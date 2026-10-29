@@ -1,0 +1,206 @@
+/* SPDX-License-Identifier: MIT */
+#include "ivk_shader.h"
+#include "ivk_cmd_buffer.h"
+#include "ivk_descriptor_set.h"
+#include "nir.h"
+#include "nir_serialize.h"
+#include "util/blob.h"
+#include "util/u_math.h"
+
+static const nir_shader_compiler_options ivk_nir_options = {
+   .float_mul_add32 = nir_float_muladd_support_has_ffma,
+   .float_mul_add64 = nir_float_muladd_support_has_ffma,
+   .lower_uniforms_to_ubo = true,
+   .lower_fdph = true,
+   .lower_iabs = true,
+   .lower_isign = true,
+   .lower_bitfield_extract = true,
+   .lower_bitfield_insert = true,
+   .lower_flrp32 = true,
+   .lower_flrp64 = true,
+   .lower_fmod = true,
+   .lower_ffract = true,
+   .lower_scmp = true,
+};
+
+static const nir_shader_compiler_options *
+ivk_get_nir_options(struct vk_physical_device *device, mesa_shader_stage stage,
+                     const struct vk_pipeline_robustness_state *rs)
+{
+   return &ivk_nir_options;
+}
+
+static struct spirv_to_nir_options
+ivk_get_spirv_options(struct vk_physical_device *device, mesa_shader_stage stage,
+                      const struct vk_pipeline_robustness_state *rs)
+{
+   return (struct spirv_to_nir_options){
+      .environment = NIR_SPIRV_VULKAN,
+      .ssbo_addr_format = nir_address_format_64bit_bounded_global,
+      .ubo_addr_format = nir_address_format_64bit_bounded_global,
+      .phys_ssbo_addr_format = nir_address_format_64bit_global,
+      .shared_addr_format = nir_address_format_32bit_offset,
+      .min_ssbo_alignment = 16,
+      .min_ubo_alignment = 16,
+   };
+}
+
+static void
+ivk_shader_destroy(struct vk_device *device, struct vk_shader *vk_shader,
+                    const VkAllocationCallbacks *alloc)
+{
+   struct ivk_shader *shader = container_of(vk_shader, struct ivk_shader, vk);
+   ir_shader_release(shader->core);
+   vk_shader_free(device, alloc, vk_shader);
+}
+
+static bool
+ivk_shader_serialize(struct vk_device *device, const struct vk_shader *vk_shader,
+                      struct blob *blob)
+{
+   const struct ivk_shader *shader = container_of(vk_shader, struct ivk_shader, vk);
+   blob_write_uint32(blob, shader->vk.stage);
+   blob_write_bytes(blob, shader->block, sizeof(shader->block));
+   /* Lowered NIR regenerates exactly the same source/hipRTC disk-cache key.
+    * The runtime validates the enclosing UUID/checksum before deserializing.
+    */
+   nir_serialize(blob, shader->core->nir, false);
+   return !blob->out_of_memory;
+}
+
+static const struct vk_shader_ops ivk_shader_ops = {
+   .destroy = ivk_shader_destroy,
+   .serialize = ivk_shader_serialize,
+};
+
+static VkResult
+ivk_compile_core(struct ivk_device *device, nir_shader *nir,
+                  const VkAllocationCallbacks *alloc, struct vk_shader **out)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE) {
+      ralloc_free(nir);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+   struct ivk_shader *shader = vk_shader_zalloc(&device->vk, &ivk_shader_ops,
+                                               nir->info.stage, alloc, sizeof(*shader));
+   if (!shader) {
+      ralloc_free(nir);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   uint64_t threads = 1;
+   for (unsigned i = 0; i < 3; i++) {
+      shader->block[i] = nir->info.workgroup_size[i];
+      if (!shader->block[i] || shader->block[i] > device->vk.physical->properties.maxComputeWorkGroupSize[i]) {
+         ralloc_free(nir);
+         vk_shader_free(&device->vk, alloc, &shader->vk);
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
+      threads *= shader->block[i];
+   }
+   if (threads > device->vk.physical->properties.maxComputeWorkGroupInvocations) {
+      ralloc_free(nir);
+      vk_shader_free(&device->vk, alloc, &shader->vk);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+   shader->core = ir_shader_create(device->exec, nir);
+   if (!shader->core) {
+      vk_shader_free(&device->vk, alloc, &shader->vk);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   char *error = NULL;
+   if (!ir_shader_compile(shader->core, &error)) {
+      VkResult result = vk_errorf(device, VK_ERROR_UNKNOWN, "HIP shader emission: %s",
+                                  error ? error : "out of memory");
+      free(error);
+      ivk_shader_destroy(&device->vk, &shader->vk, alloc);
+      return result;
+   }
+   if (!ir_shader_prepare_compute(device->exec, shader->core)) {
+      ivk_shader_destroy(&device->vk, &shader->vk, alloc);
+      return ir_hip_device_reset(device->hip) ? VK_ERROR_DEVICE_LOST : VK_ERROR_UNKNOWN;
+   }
+   *out = &shader->vk;
+   return VK_SUCCESS;
+}
+
+static VkResult
+ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
+                     struct vk_shader_compile_info *infos,
+                     const struct vk_graphics_pipeline_state *state,
+                     const struct vk_features *features,
+                     const VkAllocationCallbacks *alloc, struct vk_shader **out)
+{
+   struct ivk_device *device = container_of(vk_device, struct ivk_device, vk);
+   memset(out, 0, count * sizeof(*out));
+   VkResult result = VK_SUCCESS;
+   for (unsigned i = 0; i < count; i++) {
+      nir_shader *nir = infos[i].nir;
+      if (result != VK_SUCCESS) {
+         ralloc_free(nir);
+         continue;
+      }
+      if (nir->info.stage != MESA_SHADER_COMPUTE) {
+         ralloc_free(nir);
+         result = VK_ERROR_FEATURE_NOT_PRESENT;
+         continue;
+      }
+      ivk_nir_lower_descriptors(nir, &infos[i]);
+      nir_opt_dce(nir);
+      result = ivk_compile_core(device, nir, alloc, &out[i]);
+   }
+   if (result != VK_SUCCESS) {
+      for (unsigned i = 0; i < count; i++) {
+         if (out[i])
+            ivk_shader_destroy(vk_device, out[i], alloc);
+         out[i] = NULL;
+      }
+   }
+   return result;
+}
+
+static VkResult
+ivk_shader_deserialize(struct vk_device *vk_device, struct blob_reader *blob,
+                        uint32_t binary_version, const VkAllocationCallbacks *alloc,
+                        struct vk_shader **out)
+{
+   uint32_t stage = blob_read_uint32(blob);
+   uint32_t block[3];
+   blob_copy_bytes(blob, block, sizeof(block));
+   if (blob->overrun || stage != MESA_SHADER_COMPUTE)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   nir_shader *nir = nir_deserialize(NULL, &ivk_nir_options, blob);
+   if (!nir || blob->overrun || nir->info.stage != stage ||
+       nir->info.workgroup_size[0] != block[0] ||
+       nir->info.workgroup_size[1] != block[1] ||
+       nir->info.workgroup_size[2] != block[2]) {
+      ralloc_free(nir);
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   }
+   return ivk_compile_core(container_of(vk_device, struct ivk_device, vk), nir, alloc, out);
+}
+
+static void
+ivk_hash_state(struct vk_physical_device *device, const struct vk_graphics_pipeline_state *state,
+                const struct vk_features *features, VkShaderStageFlags stages, blake3_hash out)
+{
+   /* Compute shaders do not depend on graphics state or enabled features. */
+   memset(out, 0, BLAKE3_OUT_LEN);
+}
+
+static void
+ivk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t count,
+                      const mesa_shader_stage *stages, struct vk_shader **const shaders)
+{
+   struct ivk_cmd_buffer *cmd = container_of(vk_cmd, struct ivk_cmd_buffer, vk);
+   for (unsigned i = 0; i < count; i++)
+      cmd->shaders[stages[i]] = shaders[i];
+}
+
+const struct vk_device_shader_ops ivk_device_shader_ops = {
+   .get_nir_options = ivk_get_nir_options,
+   .get_spirv_options = ivk_get_spirv_options,
+   .hash_state = ivk_hash_state,
+   .compile = ivk_compile_shaders,
+   .deserialize = ivk_shader_deserialize,
+   .cmd_bind_shaders = ivk_cmd_bind_shaders,
+};

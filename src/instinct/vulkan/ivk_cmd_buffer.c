@@ -1,0 +1,163 @@
+/* SPDX-License-Identifier: MIT */
+#include "ivk_cmd_buffer.h"
+#include "ivk_entrypoints.h"
+#include "ivk_memory.h"
+
+static VkResult
+ivk_cmd_buffer_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
+                       struct vk_command_buffer **out)
+{
+   struct ivk_cmd_buffer *cmd = vk_zalloc(&pool->alloc, sizeof(*cmd), 8,
+                                         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!cmd)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   VkResult result = vk_command_buffer_init(pool, &cmd->vk, &ivk_cmd_buffer_ops, level);
+   if (result != VK_SUCCESS) {
+      vk_free(&pool->alloc, cmd);
+      return result;
+   }
+   cmd->stream = ir_command_stream_create();
+   if (!cmd->stream) {
+      vk_command_buffer_finish(&cmd->vk);
+      vk_free(&pool->alloc, cmd);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   *out = &cmd->vk;
+   return VK_SUCCESS;
+}
+
+static void
+ivk_cmd_buffer_reap(struct vk_command_buffer *vk_cmd)
+{
+   struct ivk_device *device = container_of(vk_cmd->base.device, struct ivk_device, vk);
+   simple_mtx_lock(ir_hip_submission_mutex(device->hip));
+   if (device->has_queue)
+      ir_submission_reap(device->queue.submission);
+   simple_mtx_unlock(ir_hip_submission_mutex(device->hip));
+}
+
+static void
+ivk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd, VkCommandBufferResetFlags flags)
+{
+   struct ivk_cmd_buffer *cmd = container_of(vk_cmd, struct ivk_cmd_buffer, vk);
+   ivk_cmd_buffer_reap(vk_cmd);
+   ir_command_stream_reset(cmd->stream);
+   memset(cmd->shaders, 0, sizeof(cmd->shaders));
+   memset(cmd->descriptors, 0, sizeof(cmd->descriptors));
+   vk_command_buffer_reset(vk_cmd);
+}
+
+static void
+ivk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
+{
+   struct ivk_cmd_buffer *cmd = container_of(vk_cmd, struct ivk_cmd_buffer, vk);
+   struct vk_command_pool *pool = vk_cmd->pool;
+   ivk_cmd_buffer_reap(vk_cmd);
+   ir_command_stream_destroy(cmd->stream);
+   vk_command_buffer_finish(vk_cmd);
+   vk_free(&pool->alloc, cmd);
+}
+
+const struct vk_command_buffer_ops ivk_cmd_buffer_ops = {
+   .create = ivk_cmd_buffer_create,
+   .reset = ivk_cmd_buffer_reset,
+   .destroy = ivk_cmd_buffer_destroy,
+};
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ivk_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo *pInfo)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   vk_command_buffer_begin(&cmd->vk, pInfo);
+   if (!ir_command_stream_begin(cmd->stream))
+      return vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ivk_EndCommandBuffer(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   if (!ir_command_stream_seal(cmd->stream))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   return vk_command_buffer_end(&cmd->vk);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCount,
+                       const VkCommandBuffer *pCommandBuffers)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   for (unsigned i = 0; i < commandBufferCount; i++) {
+      VK_FROM_HANDLE(ivk_cmd_buffer, secondary, pCommandBuffers[i]);
+      if (!ir_command_stream_execute(cmd->stream, secondary->stream)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+   }
+   /* Vulkan command state is undefined after executing secondaries. */
+   memset(cmd->shaders, 0, sizeof(cmd->shaders));
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *pInfo)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   struct ir_cmd barrier = {.type = IR_CMD_BARRIER,
+                            .barrier = {.src_stages = IR_STAGE_ALL_BITS,
+                                        .dst_stages = IR_STAGE_ALL_BITS,
+                                        .src_access = IR_ACCESS_READ_BIT | IR_ACCESS_WRITE_BIT,
+                                        .dst_access = IR_ACCESS_READ_BIT | IR_ACCESS_WRITE_BIT}};
+   /* One ordered stream, coherent host storage and linear images: no cache
+    * flush/layout transition is needed. The core barrier closes tile epochs.
+    */
+   if (!ir_command_stream_record(cmd->stream, &barrier))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *pInfo)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(ivk_buffer, src, pInfo->srcBuffer);
+   VK_FROM_HANDLE(ivk_buffer, dst, pInfo->dstBuffer);
+   for (unsigned i = 0; i < pInfo->regionCount; i++) {
+      const VkBufferCopy2 *region = &pInfo->pRegions[i];
+      struct ir_cmd copy = {.type = IR_CMD_COPY,
+                            .copy = {.src = src->vk.device_address + region->srcOffset,
+                                     .dst = dst->vk.device_address + region->dstOffset,
+                                     .size = region->size}};
+      if (!ir_command_stream_record(cmd->stream, &copy)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
+                  VkDeviceSize dstOffset, VkDeviceSize size, uint32_t data)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(ivk_buffer, dst, dstBuffer);
+   struct ir_cmd fill = {.type = IR_CMD_FILL,
+                         .fill = {.dst = dst->vk.device_address + dstOffset,
+                                  .size = vk_buffer_range(&dst->vk, dstOffset, size) & ~3ull,
+                                  .value = data}};
+   if (!ir_command_stream_record(cmd->stream, &fill))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
+                    VkDeviceSize dstOffset, VkDeviceSize dataSize, const void *pData)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(ivk_buffer, dst, dstBuffer);
+   ir_offset offset = ir_command_stream_alloc(cmd->stream, pData, dataSize);
+   struct ir_cmd copy = {.type = IR_CMD_COPY,
+                         .copy = {.src_offset = offset,
+                                  .dst = dst->vk.device_address + dstOffset, .size = dataSize}};
+   if (!ir_command_stream_record(cmd->stream, &copy))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+}

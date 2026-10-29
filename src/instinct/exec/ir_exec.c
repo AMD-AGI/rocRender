@@ -177,7 +177,7 @@ struct ir_program *ir_program_create(struct ir_shader *const shaders[IR_NUM_STAG
    if (!shaders[IR_STAGE_VERTEX] || !shaders[IR_STAGE_FRAGMENT]) return NULL;
    struct ir_program *program = calloc(1, sizeof(*program));
    if (!program) return NULL;
-   program->refs = 1;
+   atomic_init(&program->refs, 1);
    program->vs = shaders[IR_STAGE_VERTEX];
    program->fs = shaders[IR_STAGE_FRAGMENT];
    program->gs = shaders[IR_STAGE_GEOMETRY];
@@ -191,7 +191,7 @@ struct ir_program *ir_program_create(struct ir_shader *const shaders[IR_NUM_STAG
 void
 ir_program_release(struct ir_program *program)
 {
-   if (--program->refs)
+   if (atomic_fetch_sub(&program->refs, 1) != 1)
       return;
    ir_shader_release(program->vs);
    ir_shader_release(program->fs);
@@ -303,7 +303,7 @@ ir_command_stream_finish_clears(struct ir_command_stream *stream)
 
 struct ir_epoch {
    struct ir_cmd_draw *target;
-   struct ir_cmd *clear, *compute;
+   struct ir_cmd *clear, *compute, *transfer;
    bool barrier;
    unsigned commands, vertex_work, geometry_work, tess_work, tess_groups,
        setup_work, planes;
@@ -403,6 +403,40 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
 {
    struct util_dynarray source = UTIL_DYNARRAY_INIT;
    unsigned count = util_dynarray_num_elements(variants, struct ir_shader *);
+   bool compute_only = count > 0 && generic == NULL;
+   util_dynarray_foreach(variants, struct ir_shader *, shader)
+      compute_only &= (*shader)->nir->info.stage == MESA_SHADER_COMPUTE;
+   if (compute_only) {
+      /* Compute modules have no raster/geometry entrypoints. Preserve the same
+       * shader ABI/helpers without parsing and optimizing unused graphics code.
+       */
+      ir_source_append(&source, ir_texture_header);
+      ir_source_append(&source, ir_vertex_header);
+      ir_source_append(&source, ir_memory_source);
+      bool sampling = false, format = false;
+      util_dynarray_foreach(variants, struct ir_shader *, shader) {
+         const struct ir_nir_resources *r = &(*shader)->resources;
+         sampling |= r->images || r->textures;
+         format |= strstr((*shader)->source, "ir_half_to_float") != NULL ||
+                   strstr((*shader)->source, "ir_float_to_half") != NULL;
+      }
+      if (sampling) {
+         ir_source_append(&source, ir_state_header);
+         ir_source_append(&source, ir_raster_header);
+      }
+      if (sampling || format)
+         ir_source_append(&source, ir_format_source);
+      if (sampling)
+         ir_source_append(&source, ir_texture_source);
+      util_dynarray_foreach(variants, struct ir_shader *, shader)
+         ir_source_append(&source, (*shader)->source);
+      char *zero = util_dynarray_grow(&source, char, 1);
+      if (!zero)
+         ir_reject("compute source terminator");
+      *zero = 0;
+      *bytes = source.size;
+      return source.data;
+   }
    ir_source_append(&source, dynamic_samples ? "#define IR_DYNAMIC_SAMPLE_LOCATIONS 1\n" : "#define IR_DYNAMIC_SAMPLE_LOCATIONS 0\n");
    ir_source_append(&source, ir_state_header);
    ir_source_append(&source, ir_raster_header);
@@ -1105,6 +1139,11 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
          first++;
          continue;
       }
+      if (head->type == IR_CMD_COPY || head->type == IR_CMD_FILL || head->type == IR_CMD_WAIT_VALUE) {
+         epoch->transfer = head;
+         first++;
+         continue;
+      }
       if ((head->type == IR_CMD_DISPATCH)) {
          epoch->compute = head;
          first++;
@@ -1128,7 +1167,8 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
          if (end != first && ir_epoch_dependency(frame, target, target))
             break;
          struct ir_cmd *cmd = util_dynarray_element(&frame->stream.commands, struct ir_cmd, end);
-         if (cmd->type == IR_CMD_DISPATCH || cmd->type == IR_CMD_BARRIER)
+         if (cmd->type == IR_CMD_DISPATCH || cmd->type == IR_CMD_BARRIER ||
+             cmd->type == IR_CMD_COPY || cmd->type == IR_CMD_FILL || cmd->type == IR_CMD_WAIT_VALUE)
             break;
          if ((cmd->type == IR_CMD_DRAW)) {
             struct ir_cmd_draw *d = &cmd->d;
@@ -1688,7 +1728,10 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
       util_dynarray_foreach(&epochs, struct ir_epoch, e)
          indirect_frame |= e->indirect != 0;
       /* GPU-dependent continuation waits cannot be captured in a static graph. */
-      if (!plane && ctx->graph_enabled && !indirect_frame && ir_hip_graph_supported(hip)) {
+      bool transfer_frame = false;
+      util_dynarray_foreach(&epochs, struct ir_epoch, e)
+         transfer_frame |= e->transfer != NULL;
+      if (!plane && ctx->graph_enabled && !indirect_frame && !transfer_frame && ir_hip_graph_supported(hip)) {
          ir_frame_graph_key(frame, &epochs, graph_key);
          bool same = frame->graph_seen &&
             !memcmp(graph_key, frame->graph_key, sizeof(graph_key));
@@ -1707,6 +1750,24 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
          util_dynarray_foreach(&epochs, struct ir_epoch, epoch) {
             if (epoch->barrier)
                continue;
+            if (epoch->transfer) {
+               struct ir_cmd *cmd = epoch->transfer;
+               bool success;
+               if (cmd->type == IR_CMD_COPY) {
+                  ir_address src = cmd->copy.src_offset ?
+                     (uintptr_t)frame->device + cmd->copy.src_offset : cmd->copy.src;
+                  success = ir_hip_copy_buffer(hip, cmd->copy.dst, src, cmd->copy.size);
+               } else if (cmd->type == IR_CMD_FILL) {
+                  success = ir_hip_fill_buffer(hip, cmd->fill.dst, cmd->fill.value, cmd->fill.size);
+               } else {
+                  success = ir_hip_wait_value(hip, cmd->value.address, cmd->value.value, cmd->value.bits);
+               }
+               if (!success)
+                  IR_SUBMIT_FAIL("transfer submission");
+               if (frame->stream.profile.enabled)
+                  frame->stream.profile.launches++;
+               continue;
+            }
             if (epoch->compute) {
                struct ir_cmd_dispatch *cs = &epoch->compute->cs;
                char entry[sizeof(cs->shader->name) + 8];
@@ -2394,7 +2455,8 @@ void *ir_command_stream_map(struct ir_command_stream *stream, ir_offset offset)
 struct ir_cmd *ir_command_stream_append(struct ir_command_stream *stream, enum ir_command_type type)
 {
    assert(!stream->sealed);
-   if (type != IR_CMD_DRAW && type != IR_CMD_DISPATCH && type != IR_CMD_BARRIER)
+   if (type != IR_CMD_DRAW && type != IR_CMD_DISPATCH && type != IR_CMD_BARRIER &&
+       type != IR_CMD_COPY && type != IR_CMD_FILL && type != IR_CMD_WAIT_VALUE)
       return NULL;
    if (!stream->upload.size) ir_command_stream_begin(stream);
    ir_command_stream_finish_clears(stream);
@@ -2408,6 +2470,12 @@ struct ir_cmd *ir_command_stream_append(struct ir_command_stream *stream, enum i
          memset((char *)&cmd->d + end, 0, sizeof(cmd->d) - end);
       } else if (type == IR_CMD_DISPATCH) {
          memset(&cmd->cs, 0, sizeof(cmd->cs));
+      } else if (type == IR_CMD_COPY) {
+         memset(&cmd->copy, 0, sizeof(cmd->copy));
+      } else if (type == IR_CMD_FILL) {
+         memset(&cmd->fill, 0, sizeof(cmd->fill));
+      } else if (type == IR_CMD_WAIT_VALUE) {
+         memset(&cmd->value, 0, sizeof(cmd->value));
       } else {
          memset(&cmd->barrier, 0, sizeof(cmd->barrier));
       }
@@ -2424,6 +2492,20 @@ ir_command_stream_record(struct ir_command_stream *stream, const struct ir_cmd *
    if (stream->sealed) return false;
    if (command->type == IR_CMD_DRAW && !command->d.program) return false;
    if (command->type == IR_CMD_DISPATCH && !command->cs.shader) return false;
+   if (command->type == IR_CMD_COPY && command->copy.size &&
+       (!command->copy.dst || (!!command->copy.src == !!command->copy.src_offset) ||
+        (command->copy.src_offset && (command->copy.src_offset > stream->upload.size ||
+         command->copy.size > stream->upload.size - command->copy.src_offset))))
+      return false;
+   if (command->type == IR_CMD_FILL &&
+       ((command->fill.dst | command->fill.size) & 3 ||
+        (command->fill.size && !command->fill.dst)))
+      return false;
+   if (command->type == IR_CMD_WAIT_VALUE &&
+       (!command->value.address || (command->value.bits != 32 && command->value.bits != 64) ||
+        command->value.address % (command->value.bits / 8) ||
+        command->value.compare != IR_VALUE_EQUAL))
+      return false;
    if (command->type == IR_CMD_CLEAR) {
       const struct ir_cmd_clear *c = &command->clear.region;
       if (c->attachment || !c->view.address || !c->view.element_bytes ||
@@ -2448,6 +2530,107 @@ ir_command_stream_record(struct ir_command_stream *stream, const struct ir_cmd *
    else if (cmd->type == IR_CMD_DISPATCH) atomic_fetch_add(&cmd->cs.shader->refs, 1);
    return true;
 }
+static ir_offset
+ir_rebase_offset(ir_offset offset, ir_offset base)
+{
+   return offset ? offset + base : 0;
+}
+
+static void
+ir_rebase_command(struct ir_cmd *cmd, ir_offset base)
+{
+   switch (cmd->type) {
+   case IR_CMD_DRAW: {
+      struct ir_cmd_draw *d = &cmd->d;
+      d->constants = ir_rebase_offset(d->constants, base);
+      unsigned *offsets[] = {&d->vertex_state, &d->indices, &d->edge_masks,
+                             &d->indirect, &d->stream_output, &d->viewports};
+      for (unsigned i = 0; i < ARRAY_SIZE(offsets); i++)
+         *offsets[i] = ir_rebase_offset(*offsets[i], base);
+      for (unsigned i = 0; i < IR_NUM_STAGES; i++) {
+         d->ubos[i] = ir_rebase_offset(d->ubos[i], base);
+         d->resources[i] = ir_rebase_offset(d->resources[i], base);
+         d->descriptor_tables[i].arena_offset =
+            ir_rebase_offset(d->descriptor_tables[i].arena_offset, base);
+      }
+      d->program->refs++;
+      break;
+   }
+   case IR_CMD_DISPATCH:
+      cmd->cs.constants = ir_rebase_offset(cmd->cs.constants, base);
+      cmd->cs.ubos = ir_rebase_offset(cmd->cs.ubos, base);
+      cmd->cs.resources = ir_rebase_offset(cmd->cs.resources, base);
+      cmd->cs.descriptor_table.arena_offset =
+         ir_rebase_offset(cmd->cs.descriptor_table.arena_offset, base);
+      atomic_fetch_add(&cmd->cs.shader->refs, 1);
+      break;
+   case IR_CMD_CLEAR:
+      cmd->clear.offset = ir_rebase_offset(cmd->clear.offset, base);
+      break;
+   case IR_CMD_COPY:
+      cmd->copy.src_offset = ir_rebase_offset(cmd->copy.src_offset, base);
+      break;
+   case IR_CMD_FILL:
+   case IR_CMD_WAIT_VALUE:
+   case IR_CMD_BARRIER:
+      break;
+   default:
+      UNREACHABLE("unsupported sealed command");
+   }
+}
+
+bool
+ir_command_stream_execute(struct ir_command_stream *dst, const struct ir_command_stream *src)
+{
+   if (dst == src || dst->sealed || !src->sealed)
+      return false;
+   if (!src->upload.size && !src->commands.size)
+      return true;
+   /* Reserve all storage before changing logical content, including the pending
+    * clear batch that must precede the appended recording.
+    */
+   uint64_t clears = util_dynarray_num_elements(&dst->clears, struct ir_hip_clear_cmd);
+   uint64_t base = align64(dst->upload.size, 16);
+   if (clears)
+      base = align64(base + clears * 2 * sizeof(struct ir_hip_clear_record), 16);
+   uint64_t commands = dst->commands.size + (clears ? sizeof(struct ir_cmd) : 0) +
+                       (uint64_t)src->commands.size;
+   uint64_t resources = (uint64_t)dst->resources.size + src->resources.size;
+   uint64_t relocations = (uint64_t)dst->relocations.size + src->relocations.size;
+   if (base + src->upload.size > UINT_MAX || commands > UINT_MAX ||
+       resources > UINT_MAX || relocations > UINT_MAX)
+      return false;
+   if (!util_dynarray_ensure_cap(&dst->upload, base + src->upload.size) ||
+       !util_dynarray_ensure_cap(&dst->commands, commands) ||
+       (resources && !util_dynarray_ensure_cap(&dst->resources, resources)) ||
+       (relocations && !util_dynarray_ensure_cap(&dst->relocations, relocations)))
+      return false;
+   ir_command_stream_finish_clears(dst);
+   memset((uint8_t *)dst->upload.data + dst->upload.size, 0, base - dst->upload.size);
+   memcpy((uint8_t *)dst->upload.data + base, src->upload.data, src->upload.size);
+   dst->upload.size = base + src->upload.size;
+   unsigned first = dst->commands.size;
+   if (src->commands.size)
+      memcpy((uint8_t *)dst->commands.data + first, src->commands.data, src->commands.size);
+   dst->commands.size = commands;
+   for (unsigned offset = first; offset < dst->commands.size; offset += sizeof(struct ir_cmd))
+      ir_rebase_command((struct ir_cmd *)((uint8_t *)dst->commands.data + offset), base);
+   if (src->resources.size)
+      memcpy((uint8_t *)dst->resources.data + dst->resources.size,
+             src->resources.data, src->resources.size);
+   dst->resources.size = resources;
+   util_dynarray_foreach(&src->relocations, struct ir_relocation, rel) {
+      struct ir_relocation rebased = {rel->offset + base, rel->target + base};
+      util_dynarray_append(&dst->relocations, rebased);
+   }
+   if (dst->profile.enabled) {
+      dst->profile.draws += src->profile.draws;
+      dst->profile.dispatches += src->profile.dispatches;
+      dst->profile.clears += src->profile.clears;
+   }
+   return true;
+}
+
 bool
 ir_command_stream_seal(struct ir_command_stream *stream)
 {
@@ -2621,6 +2804,25 @@ ir_shader_prewarm(struct ir_exec_device *device, struct ir_shader *const shaders
    ir_exec_prewarm(device, shaders);
 }
 
+bool
+ir_shader_prepare_compute(struct ir_exec_device *device, struct ir_shader *shader)
+{
+   if (!shader || !atomic_load_explicit(&shader->emitted, memory_order_acquire) ||
+       !shader->source || shader->nir->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+   struct util_dynarray variants = UTIL_DYNARRAY_INIT;
+   if (!util_dynarray_grow(&variants, struct ir_shader *, 1))
+      return false;
+   *(struct ir_shader **)variants.data = shader;
+   unsigned char key[BLAKE3_OUT_LEN];
+   ir_variants_key(&variants, key, false);
+   struct ir_hip_module *module = ir_module_get(device, &variants, key, true, false);
+   bool success = module != NULL;
+   ir_hip_module_destroy_complete(module);
+   util_dynarray_fini(&variants);
+   return success;
+}
+
 struct ir_submission *ir_submission_create(struct ir_exec_device *device)
 {
    struct ir_submission *submission = calloc(1, sizeof(*submission));
@@ -2640,6 +2842,18 @@ ir_submission_destroy(struct ir_submission *submission)
    if (submission->context_owned) ir_exec_context_destroy(submission->context);
    free(submission);
 }
+void
+ir_submission_reap(struct ir_submission *submission)
+{
+   struct ir_exec_context *ctx = submission->context;
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->frames); i++) {
+      struct ir_frame *frame = &ctx->frames[i];
+      if (frame->fence && (ir_hip_device_reset(submission->device->hip) ||
+                          ir_hip_event_ready(frame->fence->event)))
+         ir_frame_recycle(submission->device, frame);
+   }
+}
+
 bool
 ir_submission_wait(struct ir_submission *submission, uint64_t timeout_ns)
 {

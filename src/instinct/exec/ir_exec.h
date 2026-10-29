@@ -233,6 +233,10 @@ struct ir_cmd_clear {
 struct ir_copy {
    ir_address src, dst;
    uint64_t size;
+   /* An arena source is uploaded with the recording (e.g. host updates).
+    * Exactly one of src/src_offset is nonzero for a nonempty copy.
+    */
+   ir_offset src_offset;
 };
 
 struct ir_fill {
@@ -366,6 +370,14 @@ void ir_command_stream_relocate(struct ir_command_stream *stream, ir_offset offs
 struct ir_cmd *ir_command_stream_append(struct ir_command_stream *stream, enum ir_command_type type);
 bool ir_command_stream_record(struct ir_command_stream *stream, const struct ir_cmd *command);
 bool ir_command_stream_seal(struct ir_command_stream *stream);
+/** Copy a sealed recording into an unsealed destination, adjusting arena
+ * offsets/relocations and retaining shader references. Source remains immutable
+ * and independently reusable; external descriptor/resource addresses are not
+ * copied or specialized. Recording is single-writer; sealed sources may be
+ * read concurrently. On failure, destination is unchanged.
+ */
+bool ir_command_stream_execute(struct ir_command_stream *dst,
+                               const struct ir_command_stream *src);
 void ir_command_stream_reset(struct ir_command_stream *stream);
 void ir_command_stream_reference(struct ir_command_stream *stream, const struct ir_resource_use *use);
 uint32_t ir_command_stream_resource_count(const struct ir_command_stream *stream);
@@ -393,6 +405,11 @@ bool ir_submission_submit(struct ir_submission *submission,
                           bool consume, struct ir_hip_event *const *waits,
                           uint32_t wait_count, struct ir_hip_event **signal);
 bool ir_submission_wait(struct ir_submission *submission, uint64_t timeout_ns);
+/** Release completed submission-owned state and borrowed recordings without a
+ * host wait. Call under the owner's submission mutex before resetting/freeing
+ * a recording whose uses have completed. Incomplete uses stay borrowed.
+ */
+void ir_submission_reap(struct ir_submission *submission);
 /** GL adapter conveniences: ir_exec_context_* (including recording_slot and
  * active-query tracking) and ir_exec_device_check_completed implement the
  * Gallium recorder ring/lifetime policy. They are not the native frontend API.

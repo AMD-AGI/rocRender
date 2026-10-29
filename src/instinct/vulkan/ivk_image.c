@@ -1,0 +1,201 @@
+/* SPDX-License-Identifier: MIT */
+#include "ivk_image.h"
+#include "ivk_memory.h"
+#include "ivk_entrypoints.h"
+#include "vk_format.h"
+#include "util/format/u_format.h"
+
+uint32_t
+ivk_format_to_ir(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB: return IR_TEXTURE_RGBA8;
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB: return IR_TEXTURE_BGRA8;
+   case VK_FORMAT_B5G6R5_UNORM_PACK16: return IR_TEXTURE_B5G6R5;
+   case VK_FORMAT_R4G4B4A4_UNORM_PACK16: return IR_TEXTURE_B4G4R4A4;
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return IR_FORMAT_RGB10A2;
+   case VK_FORMAT_A2B10G10R10_UINT_PACK32: return IR_FORMAT_RGB10A2UI;
+   case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return IR_FORMAT_R11G11B10F;
+   default: break;
+   }
+   const struct util_format_description *desc = vk_format_description(format);
+   if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
+       !desc->nr_channels || desc->nr_channels > 4)
+      return UINT32_MAX;
+   const struct util_format_channel_description *ch = &desc->channel[0];
+   if ((ch->size != 8 && ch->size != 16 && ch->size != 32) ||
+       desc->block.bits != ch->size * desc->nr_channels)
+      return UINT32_MAX;
+   unsigned type;
+   if (ch->type == UTIL_FORMAT_TYPE_FLOAT && ch->size >= 16)
+      type = IR_TEXTURE_BUFFER_FLOAT;
+   else if (ch->pure_integer && ch->type == UTIL_FORMAT_TYPE_UNSIGNED)
+      type = IR_TEXTURE_BUFFER_UINT;
+   else if (ch->pure_integer && ch->type == UTIL_FORMAT_TYPE_SIGNED)
+      type = IR_TEXTURE_BUFFER_SINT;
+   else if (ch->normalized && ch->type == UTIL_FORMAT_TYPE_UNSIGNED && ch->size <= 16)
+      type = 0;
+   else if (ch->normalized && ch->type == UTIL_FORMAT_TYPE_SIGNED && ch->size <= 16)
+      type = IR_TEXTURE_BUFFER_SNORM;
+   else
+      return UINT32_MAX;
+   for (unsigned i = 0; i < desc->nr_channels; i++) {
+      const struct util_format_channel_description *c = &desc->channel[i];
+      if (c->size != ch->size || c->type != ch->type || c->shift != i * ch->size ||
+          c->pure_integer != ch->pure_integer || c->normalized != ch->normalized)
+         return UINT32_MAX;
+   }
+   return IR_TEXTURE_BUFFER | type | (desc->nr_channels << 4) | (ch->size / 8);
+}
+
+VkFormatFeatureFlags2
+ivk_format_features(VkFormat format)
+{
+   if (ivk_format_to_ir(format) == UINT32_MAX)
+      return 0;
+   /* No attachment or blit feature until V3; linear image memory/copies exist.
+    * Storage/sampling become enabled with the descriptor lowering path.
+    */
+   return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
+}
+
+static bool
+ivk_image_layout(struct ivk_image *image)
+{
+   if (!ivk_format_features(image->vk.format) || image->vk.mip_levels > IR_MAX_TEXTURE_LEVELS ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT)
+      return false;
+   uint64_t size = 0;
+   unsigned bytes = vk_format_get_blocksize(image->vk.format);
+   for (unsigned level = 0; level < image->vk.mip_levels; level++) {
+      VkExtent3D extent = vk_image_mip_level_extent(&image->vk, level);
+      struct ivk_image_level *l = &image->levels[level];
+      l->offset = align64(size, 64);
+      l->row_stride = align64((uint64_t)extent.width * bytes, 64);
+      l->layer_stride = l->row_stride * extent.height;
+      size = l->offset + l->layer_stride * extent.depth * image->vk.array_layers;
+   }
+   image->size = align64(size, 64);
+   return true;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ivk_CreateImage(VkDevice _device, const VkImageCreateInfo *pInfo,
+                const VkAllocationCallbacks *pAllocator, VkImage *pImage)
+{
+   VK_FROM_HANDLE(ivk_device, device, _device);
+   struct ivk_image *image = vk_image_create(&device->vk, pInfo, pAllocator, sizeof(*image));
+   if (!image)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (!ivk_image_layout(image) ||
+       (image->vk.usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))) {
+      vk_image_destroy(&device->vk, pAllocator, &image->vk);
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
+   *pImage = ivk_image_to_handle(image);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_DestroyImage(VkDevice _device, VkImage _image, const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(ivk_device, device, _device);
+   VK_FROM_HANDLE(ivk_image, image, _image);
+   if (image)
+      vk_image_destroy(&device->vk, pAllocator, &image->vk);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
+                    const VkAllocationCallbacks *pAllocator, VkImageView *pView)
+{
+   VK_FROM_HANDLE(ivk_device, device, _device);
+   struct ivk_image_view *view = vk_image_view_create(&device->vk, pInfo, pAllocator, sizeof(*view));
+   if (!view)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   /* Descriptor encoding is populated when storage/sampling is enabled. */
+   *pView = ivk_image_view_to_handle(view);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_DestroyImageView(VkDevice _device, VkImageView _view, const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(ivk_device, device, _device);
+   VK_FROM_HANDLE(ivk_image_view, view, _view);
+   if (view)
+      vk_image_view_destroy(&device->vk, pAllocator, &view->vk);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_GetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsInfo2 *pInfo,
+                                VkMemoryRequirements2 *pRequirements)
+{
+   VK_FROM_HANDLE(ivk_image, image, pInfo->image);
+   pRequirements->memoryRequirements = (VkMemoryRequirements){
+      .size = image->size, .alignment = 64, .memoryTypeBits = 3,
+   };
+   vk_foreach_struct(ext, pRequirements->pNext) {
+      if (ext->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+         VkMemoryDedicatedRequirements *d = (void *)ext;
+         d->prefersDedicatedAllocation = false;
+         d->requiresDedicatedAllocation = false;
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_GetDeviceImageMemoryRequirements(VkDevice device, const VkDeviceImageMemoryRequirements *pInfo,
+                                     VkMemoryRequirements2 *pRequirements)
+{
+   VK_FROM_HANDLE(ivk_device, dev, device);
+   struct ivk_image image = {0};
+   vk_image_init(&dev->vk, &image.vk, pInfo->pCreateInfo);
+   bool supported = ivk_image_layout(&image);
+   pRequirements->memoryRequirements = (VkMemoryRequirements){
+      .size = supported ? image.size : 0, .alignment = 64, .memoryTypeBits = 3,
+   };
+   vk_foreach_struct(ext, pRequirements->pNext) {
+      if (ext->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+         VkMemoryDedicatedRequirements *d = (void *)ext;
+         d->prefersDedicatedAllocation = false;
+         d->requiresDedicatedAllocation = false;
+      }
+   }
+   vk_image_finish(&image.vk);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ivk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount, const VkBindImageMemoryInfo *pBindInfos)
+{
+   for (unsigned i = 0; i < bindInfoCount; i++) {
+      VK_FROM_HANDLE(ivk_image, image, pBindInfos[i].image);
+      VK_FROM_HANDLE(ivk_device_memory, memory, pBindInfos[i].memory);
+      image->address = memory->address + pBindInfos[i].memoryOffset;
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_GetImageSubresourceLayout(VkDevice device, VkImage _image,
+                              const VkImageSubresource *pSubresource, VkSubresourceLayout *pLayout)
+{
+   VK_FROM_HANDLE(ivk_image, image, _image);
+   const struct ivk_image_level *l = &image->levels[pSubresource->mipLevel];
+   VkExtent3D extent = vk_image_mip_level_extent(&image->vk, pSubresource->mipLevel);
+   *pLayout = (VkSubresourceLayout){.offset = l->offset + l->layer_stride * pSubresource->arrayLayer,
+                                   .size = l->layer_stride * extent.depth,
+                                   .rowPitch = l->row_stride, .arrayPitch = l->layer_stride,
+                                   .depthPitch = l->layer_stride};
+}
+
+ir_address
+ivk_image_address(const struct ivk_image *image, unsigned level, unsigned layer, const VkOffset3D *offset)
+{
+   const struct ivk_image_level *l = &image->levels[level];
+   return image->address + l->offset + l->layer_stride * (layer + offset->z) +
+          l->row_stride * offset->y + (uint64_t)offset->x * vk_format_get_blocksize(image->vk.format);
+}

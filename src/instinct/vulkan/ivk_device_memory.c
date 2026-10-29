@@ -7,6 +7,8 @@ ivk_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pInfo,
                    const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMemory)
 {
    VK_FROM_HANDLE(ivk_device, device, _device);
+   if (pInfo->allocationSize > device->vk.physical->properties.maxMemoryAllocationSize)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    struct ivk_device_memory *memory = vk_device_memory_create(&device->vk, pInfo,
                                                              pAllocator, sizeof(*memory));
    if (!memory)

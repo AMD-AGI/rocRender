@@ -63,7 +63,7 @@ struct ir_shader {
    unsigned output_slot[IR_MAX_SLOTS];
 };
 struct ir_program {
-   unsigned refs;
+   atomic_uint refs;
    struct ir_shader *vs;
    struct ir_shader *fs;
    struct ir_shader *gs, *tcs, *tes;
@@ -87,6 +87,11 @@ void ir_shader_release(struct ir_shader *shader);
 struct ir_program *ir_program_create(struct ir_shader *const shaders[IR_NUM_STAGES]);
 void ir_program_release(struct ir_program *program);
 void ir_shader_prewarm(struct ir_exec_device *device, struct ir_shader *const shaders[3]);
+/** Compile the exact compute module before publishing a frontend pipeline.
+ * Reuses the shared module/disk cache and isolated compile helper. Emission
+ * must have completed. Does not queue GPU work or require submission_mutex.
+ */
+bool ir_shader_prepare_compute(struct ir_exec_device *device, struct ir_shader *shader);
 
 /* Returns malloc-owned HIP source, or NULL and a malloc-owned diagnostic.
  * Does not modify the input shader. Generated ABI:

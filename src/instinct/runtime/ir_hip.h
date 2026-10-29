@@ -117,6 +117,14 @@ void ir_hip_module_reference(struct ir_hip_module *module);
 struct ir_hip_module *
 ir_hip_compile(struct ir_hip *hip, const char *source, char **error);
 
+/* Prewarm only when the frontend records transfer commands. The caller holds
+ * submission_mutex; unchanged GL never compiles this module.
+ */
+bool ir_hip_prepare_transfers(struct ir_hip *hip);
+bool ir_hip_copy_buffer(struct ir_hip *hip, uint64_t dst, uint64_t src, uint64_t bytes);
+bool ir_hip_fill_buffer(struct ir_hip *hip, uint64_t dst, uint32_t value, uint64_t bytes);
+bool ir_hip_wait_value(struct ir_hip *hip, uint64_t address, uint64_t value, uint32_t bits);
+
 /* Resource admission only; non-admitted shaders retain HIP specialization. */
 bool
 ir_hip_kernel_admitted(struct ir_hip_module *module, const char *name,

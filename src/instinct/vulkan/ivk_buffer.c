@@ -8,6 +8,8 @@ ivk_CreateBuffer(VkDevice _device, const VkBufferCreateInfo *pInfo,
                   const VkAllocationCallbacks *pAllocator, VkBuffer *pBuffer)
 {
    VK_FROM_HANDLE(ivk_device, device, _device);
+   if (pInfo->size > device->vk.physical->properties.maxBufferSize)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    struct ivk_buffer *buffer = vk_buffer_create(&device->vk, pInfo, pAllocator, sizeof(*buffer));
    if (!buffer)
       return VK_ERROR_OUT_OF_HOST_MEMORY;

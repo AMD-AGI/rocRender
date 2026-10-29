@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "ivk_private.h"
 #include "ivk_entrypoints.h"
+#include "ivk_image.h"
 #include "vk_util.h"
 #include "util/os_misc.h"
 #include "util/u_math.h"
@@ -194,14 +195,26 @@ VKAPI_ATTR void VKAPI_CALL
 ivk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat format,
                                       VkFormatProperties2 *pProperties)
 {
-   /* Format support is enabled together with image/buffer-view implementation. */
-   pProperties->formatProperties = (VkFormatProperties){0};
+   VkFormatFeatureFlags2 features = ivk_format_features(format);
+   pProperties->formatProperties = (VkFormatProperties){
+      .linearTilingFeatures = features, .optimalTilingFeatures = features,
+   };
    vk_foreach_struct(ext, pProperties->pNext) {
-      if (ext->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3)
-         ((VkFormatProperties3 *)ext)->linearTilingFeatures =
-         ((VkFormatProperties3 *)ext)->optimalTilingFeatures =
-         ((VkFormatProperties3 *)ext)->bufferFeatures = 0;
+      if (ext->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3) {
+         VkFormatProperties3 *p = (void *)ext;
+         p->linearTilingFeatures = p->optimalTilingFeatures = features;
+         p->bufferFeatures = 0;
+      }
    }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_GetPhysicalDeviceSparseImageFormatProperties2(VkPhysicalDevice physicalDevice,
+                                                 const VkPhysicalDeviceSparseImageFormatInfo2 *pInfo,
+                                                 uint32_t *pCount, VkSparseImageFormatProperties2 *pProperties)
+{
+   /* Sparse residency is unsupported for every format and tiling. */
+   *pCount = 0;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -210,5 +223,19 @@ ivk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
                                            VkImageFormatProperties2 *pProperties)
 {
    pProperties->imageFormatProperties = (VkImageFormatProperties){0};
-   return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if (!ivk_format_features(pInfo->format) ||
+       (pInfo->usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) ||
+       pInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+       (pInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   uint32_t dimension = pInfo->type == VK_IMAGE_TYPE_3D ? 2048 : 16384;
+   pProperties->imageFormatProperties = (VkImageFormatProperties){
+      .maxExtent = {dimension, pInfo->type == VK_IMAGE_TYPE_1D ? 1 : dimension,
+                    pInfo->type == VK_IMAGE_TYPE_3D ? dimension : 1},
+      .maxMipLevels = pInfo->type == VK_IMAGE_TYPE_3D ? 12 : 15,
+      .maxArrayLayers = pInfo->type == VK_IMAGE_TYPE_3D ? 1 : 2048,
+      .sampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .maxResourceSize = UINT32_MAX,
+   };
+   return VK_SUCCESS;
 }
