@@ -590,18 +590,16 @@ ivk_handle_triangle_intersection(nir_builder *b,
          b,
          sbt_index,
          offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress),
-         offsetof(struct ivk_ray_tracing_group_handle, index));
+         offsetof(struct ivk_ray_tracing_group_handle, ahit));
       nir_store_var(b, compiler->state.shader_record_ptr, ahit_entry.shader_record_ptr, 0x1);
 
-      for (uint32_t i = 0; i < compiler->pipeline->group_count; i++) {
-         struct ivk_ray_tracing_group *group = compiler->pipeline->groups + i;
-         if (group->ahit_index == VK_SHADER_UNUSED_KHR)
+      for (uint32_t i = 0; i < compiler->pipeline->stage_count; i++) {
+         struct ivk_rt_stage *stage = compiler->pipeline->stages + i;
+         if (stage->canonical != i || stage->nir->info.stage != MESA_SHADER_ANY_HIT)
             continue;
 
-         nir_shader *stage = compiler->pipeline->stages[group->ahit_index].nir;
-
-         nir_push_if(b, nir_ieq_imm(b, ahit_entry.value, group->handle.index));
-         ivk_call_ray_tracing_stage(b, compiler, stage);
+         nir_push_if(b, nir_ieq_imm(b, ahit_entry.value, i + 1));
+         ivk_call_ray_tracing_stage(b, compiler, stage->nir);
          nir_pop_if(b, NULL);
       }
    }
@@ -1105,6 +1103,11 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
    uint32_t pc = 1, max_frame = 0;
    for (uint32_t i = 0; i < pipeline->stage_count; i++) {
       struct ivk_rt_stage *stage = pipeline->stages + i;
+      if (stage->canonical != i) {
+         stage->pc = pipeline->stages[stage->canonical].pc;
+         stage->resume_base = pipeline->stages[stage->canonical].resume_base;
+         continue;
+      }
       stage->pc = pc++;
       stage->resume_base = pc;
       pc += stage->resume_count;
@@ -1127,7 +1130,7 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
    nir_pop_if(&b, NULL);
    for (uint32_t i = 0; i < pipeline->stage_count; i++) {
       struct ivk_rt_stage *stage = pipeline->stages + i;
-      if (stage->nir->info.stage == MESA_SHADER_ANY_HIT || stage->nir->info.stage == MESA_SHADER_INTERSECTION)
+      if (stage->canonical != i || stage->nir->info.stage == MESA_SHADER_ANY_HIT || stage->nir->info.stage == MESA_SHADER_INTERSECTION)
          continue;
       for (uint32_t j = 0; j <= stage->resume_count; j++) {
          uint32_t entry_pc = j ? stage->resume_base + j - 1 : stage->pc;
@@ -1173,7 +1176,8 @@ ivk_rt_destroy(struct vk_device *device, struct vk_pipeline *base, const VkAlloc
    if (pipeline->shader)
       vk_shader_destroy(device, &pipeline->shader->vk, alloc);
    for (uint32_t i = 0; pipeline->stages && i < pipeline->stage_count; i++)
-      ralloc_free(pipeline->stages[i].nir);
+      if (pipeline->stages[i].canonical == i)
+         ralloc_free(pipeline->stages[i].nir);
    free(pipeline->stages);
    free(pipeline->groups);
    if (pipeline->layout)
@@ -1218,8 +1222,19 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
       pipeline->stages = calloc(MAX2(pipeline->stage_count, 1), sizeof(*pipeline->stages));
       pipeline->groups = calloc(MAX2(pipeline->group_count, 1), sizeof(*pipeline->groups));
       VkResult error = pipeline->stages && pipeline->groups ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
-      for (uint32_t i = 0; error == VK_SUCCESS && i < info->stageCount; i++)
-         error = ivk_rt_compile_stage(device, pipeline, info->pStages + i, pipeline->stages + i);
+      for (uint32_t i = 0; error == VK_SUCCESS && i < info->stageCount; i++) {
+         struct ivk_rt_stage *stage = pipeline->stages + i;
+         stage->canonical = i;
+         vk_pipeline_hash_shader_stage(pipeline->vk.flags, info->pStages + i, NULL, stage->hash);
+         for (uint32_t j = 0; j < i; j++) {
+            if (!memcmp(stage->hash, pipeline->stages[j].hash, sizeof(stage->hash))) {
+               *stage = pipeline->stages[j];
+               break;
+            }
+         }
+         if (stage->canonical == i)
+            error = ivk_rt_compile_stage(device, pipeline, info->pStages + i, stage);
+      }
       for (uint32_t i = 0; error == VK_SUCCESS && i < info->groupCount; i++) {
          const VkRayTracingShaderGroupCreateInfoKHR *group = info->pGroups + i;
          pipeline->groups[i] = (struct ivk_ray_tracing_group){
@@ -1235,6 +1250,16 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
             for (uint32_t j = 0; error == VK_SUCCESS && j < library->stage_count; j++) {
                const struct ivk_rt_stage *src = library->stages + j;
                struct ivk_rt_stage *dst = pipeline->stages + stage_base + j;
+               dst->canonical = stage_base + j;
+               memcpy(dst->hash, src->hash, sizeof(dst->hash));
+               for (uint32_t k = 0; k < stage_base + j; k++) {
+                  if (!memcmp(dst->hash, pipeline->stages[k].hash, sizeof(dst->hash))) {
+                     *dst = pipeline->stages[k];
+                     break;
+                  }
+               }
+               if (dst->canonical != stage_base + j)
+                  continue;
                dst->nir = nir_shader_clone(NULL, src->nir);
                dst->stack_size = src->stack_size;
                dst->resume_count = src->resume_count;
@@ -1256,6 +1281,13 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
             }
             stage_base += library->stage_count;
             group_base += library->group_count;
+         }
+      }
+      if (error == VK_SUCCESS) {
+         for (uint32_t i = 0; i < pipeline->group_count; i++) {
+            struct ivk_ray_tracing_group *group = pipeline->groups + i;
+            group->handle.ahit = group->ahit_index == VK_SHADER_UNUSED_KHR ? 0 :
+               pipeline->stages[group->ahit_index].canonical + 1;
          }
       }
       if (error == VK_SUCCESS && !(pipeline->vk.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR))

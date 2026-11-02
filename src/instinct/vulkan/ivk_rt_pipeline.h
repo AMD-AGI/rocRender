@@ -3,7 +3,8 @@
 #define IVK_RT_PIPELINE_H
 #include "ivk_private.h"
 #include "vk_pipeline.h"
-struct ivk_ray_tracing_group_handle { uint32_t index; };
+#include "util/mesa-blake3.h"
+struct ivk_ray_tracing_group_handle { uint32_t index, ahit; };
 struct ivk_ray_tracing_group {
    struct ivk_ray_tracing_group_handle handle;
    uint32_t recursive_index, ahit_index, isec_index;
@@ -11,7 +12,8 @@ struct ivk_ray_tracing_group {
 struct ivk_rt_stage {
    nir_shader *nir;
    nir_shader **resumes;
-   uint32_t resume_count, pc, resume_base, stack_size;
+   uint32_t resume_count, pc, resume_base, stack_size, canonical;
+   unsigned char hash[BLAKE3_OUT_LEN];
 };
 struct ivk_rt_pipeline {
    struct vk_pipeline vk;
