@@ -176,6 +176,10 @@ ivk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tm
                             nir_def *origin, nir_def *dir, nir_def *inv_dir)
 {
    const struct glsl_type *vec4_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
+   nir_fp_math_control saved_fp = b->fp_math_ctrl;
+   /* Shared edges must evaluate opposite products identically. Contracting
+    * just one product of the difference destroys the watertight edge test. */
+   b->fp_math_ctrl = nir_fp_exact;
 
    const uint32_t coord_offsets[3] = {
       offsetof(struct ivk_bvh_triangle_node, coords[0]),
@@ -361,6 +365,7 @@ ivk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tm
    }
    nir_pop_if(b, NULL);
 
+   b->fp_math_ctrl = saved_fp;
    return nir_load_var(b, result);
 }
 
