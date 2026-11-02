@@ -244,12 +244,13 @@ ir_nir_emit_integer(struct ir_nir_emitter *e, nir_alu_instr *a)
    for (unsigned i = 0; i < ARRAY_SIZE(expressions); i++) {
       if (strcmp(info->name, expressions[i].name))
          continue;
-      if (a->def.bit_size != 32) {
-         ir_nir_fail(e, "%s requires 32-bit operands", info->name);
-         return true;
-      }
+      unsigned bits = a->def.bit_size;
+      bool divide = a->op == nir_op_idiv || a->op == nir_op_udiv ||
+                    a->op == nir_op_irem || a->op == nir_op_imod || a->op == nir_op_umod;
+      if (bits != 32 && !(divide && (bits == 8 || bits == 16)))
+         return false;
       for (unsigned j = 0; j < info->num_inputs; j++) {
-         if (a->src[j].src.ssa->bit_size != 32) {
+         if (a->src[j].src.ssa->bit_size != bits) {
             ir_nir_fail(e, "%s requires 32-bit operands", info->name);
             return true;
          }
@@ -259,11 +260,15 @@ ir_nir_emit_integer(struct ir_nir_emitter *e, nir_alu_instr *a)
          for (unsigned j = 0; j < info->num_inputs; j++) {
             char src[160];
             ir_nir_source(src, sizeof(src), a->src[j].src,
-                          a->src[j].swizzle[c], 'u');
+                          a->src[j].swizzle[c],
+                          nir_alu_type_get_base_type(info->input_types[j]) == nir_type_int ? 'i' : 'u');
             ir_nir_printf(e, "unsigned %c = %s;\n", "xyzw"[j], src);
          }
-         ir_nir_printf(e, "s%u[%u] = %s;\n}\n", a->def.index, c,
+         ir_nir_printf(e, "s%u[%u] = %s;\n", a->def.index, c,
                        expressions[i].format);
+         if (bits < 32)
+            ir_nir_printf(e, "s%u[%u] &= %uu;\n", a->def.index, c, (1u << bits) - 1);
+         ir_nir_printf(e, "}\n");
       }
       return true;
    }
@@ -277,7 +282,7 @@ ir_nir_emit_alu(struct ir_nir_emitter *e, nir_alu_instr *a)
    const char *op = info->name;
    unsigned size = a->def.bit_size;
 
-   if (size == 32 && ir_nir_emit_integer(e, a))
+   if ((size == 8 || size == 16 || size == 32) && ir_nir_emit_integer(e, a))
       return;
 
    if (size != 64 && size != 32 && size != 16 && size != 8 && size != 1) {
