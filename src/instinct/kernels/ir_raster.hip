@@ -95,9 +95,12 @@ ir_color_load(const unsigned char *p, unsigned bytes)
       value.words[0] = *p;
    else if (bytes == 2)
       value.words[0] = *(const unsigned short *)p;
-   else
+   else if (bytes % 4 == 0)
       for (unsigned w = 0; w < bytes / 4; w++)
          value.words[w] = ((const unsigned *)p)[w];
+   else
+      for (unsigned b = 0; b < bytes; b++)
+         value.words[b / 4] |= (unsigned)p[b] << (8 * (b % 4));
    return value;
 }
 
@@ -108,9 +111,12 @@ ir_color_store(unsigned char *p, unsigned bytes, ir_color_value value)
       *p = value.words[0];
    else if (bytes == 2)
       *(unsigned short *)p = value.words[0];
-   else
+   else if (bytes % 4 == 0)
       for (unsigned w = 0; w < bytes / 4; w++)
          ((unsigned *)p)[w] = value.words[w];
+   else
+      for (unsigned b = 0; b < bytes; b++)
+         p[b] = value.words[b / 4] >> (8 * (b % 4));
 }
 
 static __device__ float4
@@ -367,7 +373,7 @@ ir_tile_color_offset(const ir_raster_state &state, unsigned target)
 {
    unsigned words = 0;
    for (unsigned rt = 0; rt < target; rt++)
-      words += max(state.cbufs[rt].bytes / 4, 1u);
+      words += max((state.cbufs[rt].bytes + 3) / 4, 1u);
    return words;
 }
 
@@ -376,7 +382,7 @@ ir_tile_color_load(const unsigned *tile, unsigned offset, unsigned sample,
                    unsigned bytes, unsigned samples)
 {
    ir_color_value value = {};
-   unsigned words = max(bytes / 4, 1u);
+   unsigned words = max((bytes + 3) / 4, 1u);
    for (unsigned w = 0; w < words; w++)
       value.words[w] = tile[(offset * samples + sample * words + w) * blockDim.x];
    return value;
@@ -386,7 +392,7 @@ static __device__ void
 ir_tile_color_store(unsigned *tile, unsigned offset, unsigned sample, unsigned bytes,
                     unsigned samples, ir_color_value value)
 {
-   unsigned words = max(bytes / 4, 1u);
+   unsigned words = max((bytes + 3) / 4, 1u);
    for (unsigned w = 0; w < words; w++)
       tile[(offset * samples + sample * words + w) * blockDim.x] = value.words[w];
 }

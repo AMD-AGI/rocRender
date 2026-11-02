@@ -1315,7 +1315,7 @@ ir_epoch_storage(struct ir_frame *frame, struct ir_epoch *epoch, size_t *scratch
    bins->chunks = DIV_ROUND_UP(bins->count, IR_BIN_CHUNK);
    unsigned color_words = 0;
    for (unsigned rt = 0; rt < epoch->target->state.nr_cbufs; rt++)
-      color_words += MAX2(epoch->target->state.cbufs[rt].bytes / 4, 1);
+      color_words += MAX2(DIV_ROUND_UP(epoch->target->state.cbufs[rt].bytes, 4), 1);
    bins->tile_words = (color_words + 2) * epoch->target->state.sample_count + epoch->target->state.nr_cbufs;
    bins->tile_height = ir_raster_tile_height(epoch->target->state.width, epoch->target->state.height,
                         bins->tile_words);
@@ -2014,7 +2014,7 @@ split:
    struct ir_bins *bins = &plane.bins;
    unsigned color_words = 0;
    for (unsigned i = 0; i < draw->state.nr_cbufs; i++)
-      color_words += MAX2(draw->state.cbufs[i].bytes / 4, 1);
+      color_words += MAX2(DIV_ROUND_UP(draw->state.cbufs[i].bytes, 4), 1);
    bins->tile_words = (color_words + 2) * draw->state.sample_count + draw->state.nr_cbufs;
    bins->tile_height = ir_raster_tile_height(draw->state.width, draw->state.height, bins->tile_words);
    bins->tiles_x = DIV_ROUND_UP(draw->state.width, 16);
@@ -2674,7 +2674,7 @@ ir_batch_eligible(struct ir_exec_context *ctx, struct ir_bins *shape)
    }
    unsigned words = 0;
    for (unsigned rt = 0; rt < target->state.nr_cbufs; rt++)
-      words += MAX2(target->state.cbufs[rt].bytes / 4, 1);
+      words += MAX2(DIV_ROUND_UP(target->state.cbufs[rt].bytes, 4), 1);
    *shape = (struct ir_bins){.tile_height = IR_RASTER_TILE_HEIGHT,
       .tile_words = (words + 2) * target->state.sample_count + target->state.nr_cbufs};
    shape->tile_height = ir_raster_tile_height(target->state.width, target->state.height,

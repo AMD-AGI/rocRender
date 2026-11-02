@@ -166,7 +166,7 @@ ir_image_load(const ir_texture &image, const unsigned char *ptr)
     */
    alignas(16) unsigned char texel[16] = {};
    if (ptr) {
-      if (image.bytes >= 4 && !((unsigned long long)ptr & 3u)) {
+      if (image.bytes % 4 == 0 && !((unsigned long long)ptr & 3u)) {
          for (unsigned w = 0; w < image.bytes / 4; w++)
             ((unsigned *)texel)[w] = ((const volatile unsigned *)ptr)[w];
       } else {
