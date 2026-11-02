@@ -111,14 +111,15 @@ ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
       invalid_index |= !state->indices || offset > state->index_bytes ||
                        state->index_size > state->index_bytes - min(offset, state->index_bytes);
       if (invalid_index) {
-         /* Use the same bounded fetch fallback even without robust access. */
+         /* Robust index replacement is zero, not a failed vertex fetch. */
          raw = 0;
+         invalid_index = false;
       } else {
          raw = ir_vertex_load((const unsigned char *)state->indices + offset,
                               state->index_size);
-         if (state->restart && raw == state->restart_index)
-            return;
       }
+      if (state->restart && raw == state->restart_index)
+         return;
       zero_base = raw;
    }
    unsigned vertex = raw + (state->index_size ? state->base_vertex : 0);
@@ -172,7 +173,7 @@ ir_restart_token(const ir_vertex_state &state, unsigned v)
 {
    unsigned long long offset = ((unsigned long long)state.start + v) * state.index_size;
    if (!state.indices || offset > state.index_bytes || state.index_size > state.index_bytes - min(offset, state.index_bytes)) {
-      return true;
+      return state.restart_index == 0;
    }
    return ir_vertex_load((const unsigned char *)state.indices + offset,
                          state.index_size) == state.restart_index;
