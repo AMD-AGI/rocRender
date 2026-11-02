@@ -231,6 +231,8 @@ void
 ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
                        const VkTraceRaysIndirectCommand2KHR *trace, uint64_t indirect)
 {
+   if (!indirect && (!trace->width || !trace->height || !trace->depth))
+      return;
    struct { struct ir_descriptor_root root; VkTraceRaysIndirectCommand2KHR trace; uint64_t indirect; } data = {
       .root = cmd->descriptors[2].root, .trace = *trace, .indirect = indirect,
    };
