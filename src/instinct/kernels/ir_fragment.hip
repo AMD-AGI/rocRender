@@ -26,7 +26,8 @@ ir_pixel_barycentric(const ir_setup_triangle &tri, const ir_raster_state &state,
       return make_float3(1.f, 0.f, 0.f);
    if (kind == IR_PRIMITIVE_LINE) {
       float dx = tri.sx[1] - tri.sx[0], dy = tri.sy[1] - tri.sy[0];
-      float b = state.line_smooth || (state.sample_count > 1 && state.multisample) ?
+      float b = state.line_smooth || state.line_rectangular ||
+                (state.sample_count > 1 && state.multisample) ?
          ((x - tri.sx[0]) * dx + (y - tri.sy[0]) * dy) / (dx * dx + dy * dy) :
          fabsf(dx) >= fabsf(dy) ? (x - tri.sx[0]) / dx : (y - tri.sy[0]) / dy;
       if (state.line_smooth) {
