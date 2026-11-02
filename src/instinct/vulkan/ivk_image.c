@@ -339,7 +339,8 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
       for (unsigned c = 0; c < 4; c++)
          if (view->texture.swizzle[c] < 3)
             view->texture.swizzle[c] = 4;
-   if (format == IR_FORMAT_RGB9E5 || format == IR_TEXTURE_B5G6R5 || format == IR_FORMAT_BGR565)
+   if (format == IR_FORMAT_R11G11B10F || format == IR_FORMAT_RGB9E5 ||
+       format == IR_TEXTURE_B5G6R5 || format == IR_FORMAT_BGR565)
       for (unsigned c = 0; c < 4; c++)
          if (view->texture.swizzle[c] == 3)
             view->texture.swizzle[c] = 5;
