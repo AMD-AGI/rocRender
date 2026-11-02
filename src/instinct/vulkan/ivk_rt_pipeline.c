@@ -12,6 +12,8 @@
 #include "compiler/spirv/spirv.h"
 #include "util/hash_table.h"
 #include "util/u_math.h"
+#include "nir_serialize.h"
+#include "util/blob.h"
 
 static bool
 ivk_lower_ray_tracing_derefs(nir_shader *shader)
@@ -352,7 +354,7 @@ ivk_execute_callable(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *c
       b,
       sbt_index,
       offsetof(VkTraceRaysIndirectCommand2KHR, callableShaderBindingTableAddress),
-      offsetof(struct ivk_ray_tracing_group_handle, index));
+      offsetof(struct ivk_ray_tracing_group_handle, recursive));
    nir_store_var(b, compiler->state.shader_record_ptr, callable_entry.shader_record_ptr, 0x1);
 
    uint32_t stack_size = compiler->current_frame;
@@ -366,19 +368,7 @@ ivk_execute_callable(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *c
 
    nir_store_var(b, state->shader_call_data_offset, nir_iadd_imm(b, payload, -stack_size), 0x1);
 
-   for (uint32_t i = 0; i < compiler->pipeline->group_count; i++) {
-      struct ivk_ray_tracing_group *group = compiler->pipeline->groups + i;
-      if (group->recursive_index == VK_SHADER_UNUSED_KHR)
-         continue;
-
-      nir_shader *stage = compiler->pipeline->stages[group->recursive_index].nir;
-      if (stage->info.stage != MESA_SHADER_CALLABLE)
-         continue;
-
-      nir_push_if(b, nir_ieq_imm(b, callable_entry.value, group->handle.index));
-      ivk_call_ray_tracing_stage(b, compiler, stage);
-      nir_pop_if(b, NULL);
-   }
+   nir_store_var(b, compiler->next_pc, callable_entry.value, 1);
 
 
 }
@@ -1019,6 +1009,15 @@ ivk_rt_compile_stage(struct ivk_device *device, struct ivk_rt_pipeline *pipeline
       nir_lower_shader_calls(nir, &calls, &stage->resumes, &stage->resume_count, nir);
    }
    stage->stack_size = nir->scratch_size;
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, true);
+   if (blob.out_of_memory) {
+      blob_finish(&blob);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   _mesa_blake3_compute(blob.data, blob.size, stage->lowered_hash);
+   blob_finish(&blob);
    return VK_SUCCESS;
 }
 
@@ -1114,6 +1113,11 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
       max_frame = MAX2(max_frame, stage->stack_size);
    }
    compiler.traversal_pc = pc;
+   for (uint32_t i = 0; i < pipeline->group_count; i++) {
+      struct ivk_ray_tracing_group *group = pipeline->groups + i;
+      group->handle.recursive = group->recursive_index == VK_SHADER_UNUSED_KHR ? 0 :
+         pipeline->stages[group->recursive_index].pc;
+   }
    for (uint32_t i = 0; i < pipeline->group_count; i++) {
       struct ivk_ray_tracing_group *group = pipeline->groups + i;
       if (group->recursive_index == VK_SHADER_UNUSED_KHR || pipeline->stages[group->recursive_index].nir->info.stage != MESA_SHADER_RAYGEN)
@@ -1234,6 +1238,21 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
          }
          if (stage->canonical == i)
             error = ivk_rt_compile_stage(device, pipeline, info->pStages + i, stage);
+         /* Distinct SPIR-V modules can optimize to identical non-suspending
+          * stages. Their SBT records still retain independent record data. */
+         if (error == VK_SUCCESS && stage->canonical == i && !stage->resume_count) {
+            for (uint32_t j = 0; j < i; j++) {
+               if (pipeline->stages[j].resume_count ||
+                   memcmp(stage->lowered_hash, pipeline->stages[j].lowered_hash, sizeof(stage->lowered_hash)))
+                  continue;
+               ralloc_free(stage->nir);
+               unsigned char hash[BLAKE3_OUT_LEN];
+               memcpy(hash, stage->hash, sizeof(hash));
+               *stage = pipeline->stages[j];
+               memcpy(stage->hash, hash, sizeof(hash));
+               break;
+            }
+         }
       }
       for (uint32_t i = 0; error == VK_SUCCESS && i < info->groupCount; i++) {
          const VkRayTracingShaderGroupCreateInfoKHR *group = info->pGroups + i;
@@ -1252,6 +1271,7 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
                struct ivk_rt_stage *dst = pipeline->stages + stage_base + j;
                dst->canonical = stage_base + j;
                memcpy(dst->hash, src->hash, sizeof(dst->hash));
+               memcpy(dst->lowered_hash, src->lowered_hash, sizeof(dst->lowered_hash));
                for (uint32_t k = 0; k < stage_base + j; k++) {
                   if (!memcmp(dst->hash, pipeline->stages[k].hash, sizeof(dst->hash))) {
                      *dst = pipeline->stages[k];
@@ -1288,6 +1308,8 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
             struct ivk_ray_tracing_group *group = pipeline->groups + i;
             group->handle.ahit = group->ahit_index == VK_SHADER_UNUSED_KHR ? 0 :
                pipeline->stages[group->ahit_index].canonical + 1;
+            group->handle.recursive = group->recursive_index == VK_SHADER_UNUSED_KHR ? 0 :
+               pipeline->stages[group->recursive_index].canonical + 1;
          }
       }
       if (error == VK_SUCCESS && !(pipeline->vk.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR))
