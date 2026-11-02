@@ -2135,7 +2135,8 @@ split:
             ir_hip_fill_buffer(hip, (uintptr_t)plane.active_tile_count, 0, 4) &&
             ir_profile_launch(frame, frame->module, "ir_bin_active_tiles", DIV_ROUND_UP(tiles, 256), 1, 1,
                               256, 1, 1, 0, setup_args) &&
-            ir_profile_launch(frame, frame->module, "ir_raster_active_kernel", 1024, 1, 1,
+            ir_profile_launch(frame, frame->module, bins->tile_height <= 4 ?
+                              "ir_raster_active_small_kernel" : "ir_raster_active_kernel", tiles, 1, 1,
                               16 * bins->tile_height, 1, 1,
                               ir_raster_tile_bytes(bins->tile_words, bins->tile_height), setup_args);
       }

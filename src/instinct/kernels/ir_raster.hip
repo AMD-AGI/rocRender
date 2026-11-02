@@ -577,6 +577,7 @@ ir_pass_lanes(unsigned long long hits, unsigned flags)
    return hits | ((hits & 0x0000ffff0000ffffull) << 16) | ((hits >> 16) & 0x0000ffff0000ffffull);
 }
 
+template<unsigned MaxThreads = IR_RASTER_MAX_THREADS>
 __device__ __forceinline__ void
 ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                  const ir_epoch_command *commands, const ir_primitive *primitives,
@@ -681,7 +682,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
    /* Each wave merges and filters up to 64 candidates against its own rows,
     * then runs survivors in primitive order; waves of a tall tile proceed
     * independently. */
-   __shared__ ir_fast_tri fast_storage[IR_RASTER_MAX_THREADS / 64 + 1][64];
+   __shared__ ir_fast_tri fast_storage[(MaxThreads + 63) / 64][64];
    ir_fast_tri *fast = fast_storage[threadIdx.x / 64];
    unsigned wave_row = (threadIdx.x & ~63u) / 16;
    unsigned wave_rows = min(4u, bins.tile_height - min(wave_row, bins.tile_height));
@@ -1295,16 +1296,29 @@ ir_raster_kernel(const ir_frame_plane *planes)
                      planes + blockIdx.z, max(p.raster_ranges, 1u), blockIdx.x, blockIdx.y);
 }
 
-extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
-ir_raster_active_kernel(const ir_frame_plane *planes)
+template<unsigned MaxThreads>
+__device__ __forceinline__ void
+ir_raster_active_execute(const ir_frame_plane *planes)
 {
    const ir_frame_plane &p = planes[blockIdx.z];
    unsigned count = *p.active_tile_count;
    for (unsigned i = blockIdx.x; i < count; i += gridDim.x) {
       unsigned tile = p.active_tiles[i];
-      ir_raster_execute(p.arena, p.scratch, p.commands, p.primitives, p.bins,
+      ir_raster_execute<MaxThreads>(p.arena, p.scratch, p.commands, p.primitives, p.bins,
          p.depth, p.state, p.error, p.layer, planes + blockIdx.z, max(p.raster_ranges, 1u),
          tile % p.bins.tiles_x, tile / p.bins.tiles_x);
       __syncthreads();
    }
+}
+
+extern "C" __global__ __launch_bounds__(64) void
+ir_raster_active_small_kernel(const ir_frame_plane *planes)
+{
+   ir_raster_active_execute<64>(planes);
+}
+
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
+ir_raster_active_kernel(const ir_frame_plane *planes)
+{
+   ir_raster_active_execute<IR_RASTER_MAX_THREADS>(planes);
 }
