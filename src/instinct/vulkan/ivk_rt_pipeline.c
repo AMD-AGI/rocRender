@@ -999,9 +999,18 @@ ivk_rt_compile_stage(struct ivk_device *device, struct ivk_rt_pipeline *pipeline
    bool synchronous = nir->info.stage == MESA_SHADER_ANY_HIT || nir->info.stage == MESA_SHADER_INTERSECTION;
    if (synchronous || nir->info.stage == MESA_SHADER_CLOSEST_HIT)
       nir->scratch_size = IVK_RAY_HIT_ATTRIBS_SIZE;
-   /* Synchronous stages share hit attributes, not private locals. Keep their
-    * locals as derefs until inlining assigns disjoint storage in the caller. */
-   nir_variable_mode temps = synchronous ? 0 : nir_var_function_temp | nir_var_shader_temp;
+   bool has_calls = false;
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         has_calls |= op == nir_intrinsic_trace_ray || op == nir_intrinsic_execute_callable;
+      }
+   }
+   /* Only suspended stages need private locals in the continuation stack.
+    * Other stages get disjoint local storage when they are inlined. */
+   nir_variable_mode temps = has_calls ? nir_var_function_temp | nir_var_shader_temp : 0;
    nir_lower_vars_to_explicit_types(nir, temps | nir_var_shader_call_data | nir_var_ray_hit_attrib, glsl_get_natural_size_align_bytes);
    ivk_lower_ray_tracing_derefs(nir);
    nir_lower_explicit_io(nir, temps | nir_var_shader_temp, nir_address_format_32bit_offset);
