@@ -2656,6 +2656,10 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
    }
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_tex) {
+            nir_texop op = nir_instr_as_tex(instr)->op;
+            derivatives |= op == nir_texop_lod || op == nir_texop_txb;
+         }
          if (instr->type == nir_instr_type_intrinsic) {
             nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
             e.resources.needs_quads |= op == nir_intrinsic_is_helper_invocation ||
