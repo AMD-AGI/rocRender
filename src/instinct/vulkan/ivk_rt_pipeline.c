@@ -1084,7 +1084,13 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
    compiler.functions = _mesa_pointer_hash_table_create(NULL);
    compiler.next_pc = nir_variable_create(b.shader, nir_var_shader_temp, glsl_uint_type(), "next stage");
    compiler.call_depth = nir_variable_create(b.shader, nir_var_shader_temp, glsl_uint_type(), "call depth");
-   const struct glsl_type *array = glsl_array_type(glsl_uint_type(), pipeline->recursion_depth + 32, 0);
+   bool has_callable = false;
+   for (uint32_t i = 0; i < pipeline->stage_count; i++)
+      has_callable |= pipeline->stages[i].nir->info.stage == MESA_SHADER_CALLABLE;
+   /* Callable nesting is separate from trace recursion. Do not reserve that
+    * budget for pipelines which cannot execute a callable stage. */
+   uint32_t stack_depth = pipeline->recursion_depth + (has_callable ? 32 : 1);
+   const struct glsl_type *array = glsl_array_type(glsl_uint_type(), stack_depth, 0);
    compiler.return_pc = nir_variable_create(b.shader, nir_var_shader_temp, array, "return stage");
    compiler.return_sp = nir_variable_create(b.shader, nir_var_shader_temp, array, "return stack");
    compiler.return_payload = nir_variable_create(b.shader, nir_var_shader_temp, array, "return payload");
@@ -1162,7 +1168,7 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
    ivk_rt_optimize(b.shader);
    nir_lower_vars_to_scratch(b.shader, 0, glsl_get_word_size_align_bytes, glsl_get_word_size_align_bytes);
    nir_inline_sysval(b.shader, nir_intrinsic_load_ray_tracing_stack_base_lvp, b.shader->scratch_size);
-   b.shader->scratch_size += (pipeline->recursion_depth + 32) * align(max_frame, 16);
+   b.shader->scratch_size += stack_depth * align(max_frame, 16);
    if (getenv("IVK_RT_DUMP_NIR")) nir_print_shader(b.shader, stderr);
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    struct vk_shader_compile_info ci = {.nir = b.shader, .stage = MESA_SHADER_COMPUTE};
