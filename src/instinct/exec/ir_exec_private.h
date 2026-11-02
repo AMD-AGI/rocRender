@@ -87,6 +87,7 @@ struct ir_command_stream {
 struct ir_indirect_allocation {
    void *pointer;
    size_t size;
+   bool raster;
 };
 struct ir_frame {
    struct ir_command_stream stream;

@@ -1825,14 +1825,18 @@ ir_device_draw_alloc(struct ir_exec_context *ctx, struct ir_frame *frame, size_t
    struct ir_indirect_allocation *allocation;
    if (index < util_dynarray_num_elements(&frame->indirect_allocations, struct ir_indirect_allocation)) {
       allocation = util_dynarray_element(&frame->indirect_allocations, struct ir_indirect_allocation, index);
-      if (allocation->size >= bytes)
+      if (allocation->pointer && allocation->size >= bytes &&
+          (allocation->size <= (size_t)1 << 30 || allocation->size / 2 <= bytes))
          return allocation->pointer;
       ir_hip_free(ctx->screen->hip, allocation->pointer);
+      if (allocation->raster && allocation->pointer)
+         ir_hip_raster_account(ctx->screen->hip, allocation->size, false);
    } else {
       allocation = util_dynarray_grow(&frame->indirect_allocations, struct ir_indirect_allocation, 1);
       if (!allocation)
          return NULL;
    }
+   allocation->raster = false;
    allocation->size = MAX2(bytes, 256);
    allocation->pointer = ir_hip_alloc(ctx->screen->hip, allocation->size);
    return allocation->pointer;
@@ -2037,14 +2041,58 @@ split:
    }
    unsigned ranges = draw->state.layers == 1 ?
       MIN2(DIV_ROUND_UP(pc, IR_BIN_BATCH), IR_BIN_MAX_RANGES) : 1;
-   ranges = MIN2(ranges, MAX2(((size_t)1 << 30) / range_bytes, 1));
+   size_t reusable = 0;
+   unsigned storage_start = frame->indirect_allocation_cursor;
+   unsigned allocated_slots = util_dynarray_num_elements(
+      &frame->indirect_allocations, struct ir_indirect_allocation);
+   for (unsigned i = storage_start; i < MIN2(storage_start + ARRAY_SIZE(sizes), allocated_slots); i++) {
+      struct ir_indirect_allocation *a = util_dynarray_element(
+         &frame->indirect_allocations, struct ir_indirect_allocation, i);
+      if (a->raster && a->pointer)
+         reusable += a->size;
+   }
+   size_t budget = ir_hip_raster_budget(hip, reusable);
+   ranges = MIN2(ranges, MAX2(budget / range_bytes, 1));
+   if (debug_get_bool_option("INSTINCT_RANGE_DEBUG", false))
+      fprintf(stderr, "ir-ranges primitives=%u layers=%u tiles=%zu range_bytes=%zu budget=%zu ranges=%u waves=%u\n",
+              pc, draw->state.layers, tiles, range_bytes, budget, ranges,
+              DIV_ROUND_UP(pc, ranges * IR_BIN_BATCH));
    void *storage[ARRAY_SIZE(sizes)];
-   for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
-      storage[i] = ir_device_draw_alloc(ctx, frame, sizes[i] * ranges);
-      if (!storage[i]) {
+   for (;;) {
+      bool allocated = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
+         storage[i] = ir_device_draw_alloc(ctx, frame, sizes[i] * ranges);
+         if (!storage[i]) {
+            allocated = false;
+            break;
+         }
+         struct ir_indirect_allocation *a = util_dynarray_element(
+            &frame->indirect_allocations, struct ir_indirect_allocation, storage_start + i);
+         if (!a->raster) {
+            ir_hip_raster_account(hip, a->size, true);
+            a->raster = true;
+         }
+      }
+      if (allocated)
+         break;
+      if (ranges == 1 || ir_hip_device_reset(hip)) {
          ctx->out_of_memory = !ir_hip_device_reset(hip);
          return false;
       }
+      /* No work has consumed these slots. Release a failed larger wave and
+       * retry the old split (or smaller under concurrent memory pressure). */
+      unsigned allocated_slots = util_dynarray_num_elements(
+         &frame->indirect_allocations, struct ir_indirect_allocation);
+      for (unsigned i = storage_start; i < MIN2(frame->indirect_allocation_cursor, allocated_slots); i++) {
+         struct ir_indirect_allocation *a = util_dynarray_element(
+            &frame->indirect_allocations, struct ir_indirect_allocation, i);
+         ir_hip_free(hip, a->pointer);
+         if (a->raster && a->pointer)
+            ir_hip_raster_account(hip, a->size, false);
+         *a = (struct ir_indirect_allocation){0};
+      }
+      frame->indirect_allocation_cursor = storage_start;
+      ranges = MIN2(MAX2(ranges / 2, 1), MAX2(((size_t)1 << 30) / range_bytes, 1));
    }
    plane.active_tiles = ir_device_draw_alloc(ctx, frame, tiles * sizeof(unsigned));
    plane.active_tile_count = ir_device_draw_alloc(ctx, frame, sizeof(unsigned));
@@ -3003,8 +3051,11 @@ ir_exec_context_finish(struct ir_exec_context *ctx)
       ir_frame_graph_discard(frame);
       ir_hip_free(ctx->screen->hip, frame->device);
       ir_hip_free(ctx->screen->hip, frame->scratch);
-      util_dynarray_foreach(&frame->indirect_allocations, struct ir_indirect_allocation, allocation)
+      util_dynarray_foreach(&frame->indirect_allocations, struct ir_indirect_allocation, allocation) {
          ir_hip_free(ctx->screen->hip, allocation->pointer);
+         if (allocation->raster && allocation->pointer)
+            ir_hip_raster_account(ctx->screen->hip, allocation->size, false);
+      }
       util_dynarray_fini(&frame->indirect_allocations);
       util_dynarray_fini(&frame->indirect_metadata);
       ir_hip_module_destroy_complete(frame->module);

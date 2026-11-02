@@ -99,6 +99,7 @@ struct ir_hip {
    void *frontend_contexts;
    atomic_bool reset;
    atomic_uint_fast64_t timestamp_last;
+   atomic_uint_fast64_t raster_bytes;
    struct disk_cache *cache;
    char device_lib_option[PATH_MAX];
    char compiler_path[PATH_MAX];
@@ -829,6 +830,34 @@ ir_hip_get_memory_info(int ordinal, uint64_t *free_bytes, uint64_t *total_bytes)
    return success;
 }
 
+/* Bounded scratch allowance for resident ordered raster ranges. Leave most
+ * currently free memory to frontend resources and other queue owners. */
+size_t
+ir_hip_raster_budget(struct ir_hip *hip, size_t reusable)
+{
+   uint64_t available, total;
+   if (!ir_hip_get_memory_info(hip->device, &available, &total))
+      return (size_t)1 << 30;
+   uint64_t retained = 0;
+   simple_mtx_lock(&ir_hip_registry_mutex);
+   for (struct ir_hip *owner = ir_hip_registry; owner; owner = owner->registry_next)
+      if (owner->runtime_id == hip->runtime_id && owner->device == hip->device)
+         retained += atomic_load(&owner->raster_bytes);
+   simple_mtx_unlock(&ir_hip_registry_mutex);
+   retained -= MIN2(retained, reusable);
+   uint64_t room = available / 4 > retained ? available / 4 - retained : 0;
+   return MAX2((uint64_t)1 << 30, MIN3(available / 16, (uint64_t)16 << 30, room));
+}
+
+void
+ir_hip_raster_account(struct ir_hip *hip, size_t bytes, bool allocate)
+{
+   if (allocate)
+      atomic_fetch_add(&hip->raster_bytes, bytes);
+   else
+      atomic_fetch_sub(&hip->raster_bytes, bytes);
+}
+
 static struct ir_hip *
 ir_hip_create_internal(int ordinal, float priority)
 {
@@ -854,6 +883,7 @@ ir_hip_create_internal(int ordinal, float priority)
    atomic_init(&hip->refs, 1);
    atomic_init(&hip->reset, false);
    atomic_init(&hip->timestamp_last, 0);
+   atomic_init(&hip->raster_bytes, 0);
    hip->timestamp_fd = -1;
 
    hip->runtime = ir_hip_open_runtime();
