@@ -389,6 +389,17 @@ ir_texture_fetch(const ir_texture &texture, const ir_sampler &sampler,
    return value;
 }
 
+/* Robust fetches replace stored components with zero before format completion
+ * and view swizzling. Null descriptors instead return zero in every component.
+ */
+static __device__ float4
+ir_texture_zero(const ir_texture &texture)
+{
+   if (!texture.levels[0].address)
+      return make_float4(0.f, 0.f, 0.f, 0.f);
+   return ir_texture_swizzle(texture, ir_image_load(texture, nullptr));
+}
+
 /* Multisample fetches never apply sampler filtering, wrapping or comparison. */
 static __device__ float4
 ir_texel_fetch_ms(const ir_texture &texture, int x, int y, int layer, int sample)
@@ -397,7 +408,7 @@ ir_texel_fetch_ms(const ir_texture &texture, int x, int y, int layer, int sample
    if (x < 0 || y < 0 || layer < 0 || (unsigned)layer >= texture.layers || sample < 0 ||
        (unsigned)x >= level.width || (unsigned)y >= level.height ||
        (unsigned)sample >= texture.sample_count)
-      return make_float4(0.f, 0.f, 0.f, 0.f);
+      return ir_texture_zero(texture);
    return ir_texture_swizzle(texture, ir_texture_load(texture, level, x, y, layer, sample));
 }
 
@@ -405,11 +416,11 @@ static __device__ float4
 ir_texel_fetch_2d(const ir_texture &texture, int x, int y, int layer, int lod)
 {
    if (lod < 0 || (unsigned)lod > texture.last_level || layer < 0)
-      return make_float4(0.f, 0.f, 0.f, 0.f);
+      return ir_texture_zero(texture);
    const ir_texture_level &level = texture.levels[lod];
    if (x < 0 || y < 0 || (unsigned)x >= level.width || (unsigned)y >= level.height ||
        (unsigned)layer >= (texture.dimension == 3 ? level.depth : texture.layers))
-      return make_float4(0.f, 0.f, 0.f, 0.f);
+      return ir_texture_zero(texture);
    return ir_texture_swizzle(texture, ir_texture_load(texture, level, x, y, layer));
 }
 
