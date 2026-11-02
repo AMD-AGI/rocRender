@@ -37,14 +37,14 @@ ivk_lower_ray_tracing_derefs(nir_shader *shader)
 
          bool is_shader_call_data = nir_deref_mode_is(deref, nir_var_shader_call_data);
 
-         deref->modes = nir_var_function_temp;
+         deref->modes = nir_var_shader_temp;
          progress = true;
 
          if (deref->deref_type == nir_deref_type_var) {
             b->cursor = nir_before_instr(&deref->instr);
             nir_def *offset = is_shader_call_data ? arg_offset : nir_imm_int(b, 0);
             nir_deref_instr *replacement =
-               nir_build_deref_cast(b, offset, nir_var_function_temp, deref->var->type, 0);
+               nir_build_deref_cast(b, offset, nir_var_shader_temp, deref->var->type, 0);
             nir_def_replace(&deref->def, &replacement->def);
          }
       }
@@ -993,11 +993,18 @@ ivk_rt_compile_stage(struct ivk_device *device, struct ivk_rt_pipeline *pipeline
    ivk_nir_lower_descriptors(nir, &ci);
    ivk_nir_lower_ray_queries(nir);
    nir_lower_system_values(nir);
-   if (nir->info.stage == MESA_SHADER_ANY_HIT || nir->info.stage == MESA_SHADER_CLOSEST_HIT || nir->info.stage == MESA_SHADER_INTERSECTION)
+   nir_lower_var_copies(nir);
+   nir_lower_global_vars_to_local(nir);
+   ivk_rt_optimize(nir);
+   bool synchronous = nir->info.stage == MESA_SHADER_ANY_HIT || nir->info.stage == MESA_SHADER_INTERSECTION;
+   if (synchronous || nir->info.stage == MESA_SHADER_CLOSEST_HIT)
       nir->scratch_size = IVK_RAY_HIT_ATTRIBS_SIZE;
-   nir_lower_vars_to_explicit_types(nir, nir_var_function_temp | nir_var_shader_temp | nir_var_shader_call_data | nir_var_ray_hit_attrib, glsl_get_natural_size_align_bytes);
+   /* Synchronous stages share hit attributes, not private locals. Keep their
+    * locals as derefs until inlining assigns disjoint storage in the caller. */
+   nir_variable_mode temps = synchronous ? 0 : nir_var_function_temp | nir_var_shader_temp;
+   nir_lower_vars_to_explicit_types(nir, temps | nir_var_shader_call_data | nir_var_ray_hit_attrib, glsl_get_natural_size_align_bytes);
    ivk_lower_ray_tracing_derefs(nir);
-   nir_lower_explicit_io(nir, nir_var_function_temp | nir_var_shader_temp, nir_address_format_32bit_offset);
+   nir_lower_explicit_io(nir, temps | nir_var_shader_temp, nir_address_format_32bit_offset);
    nir_shader_intrinsics_pass(nir, ivk_move_ray_tracing_intrinsic, nir_metadata_control_flow, NULL);
    ivk_rt_optimize(nir);
    if (nir->info.stage != MESA_SHADER_ANY_HIT && nir->info.stage != MESA_SHADER_INTERSECTION) {
