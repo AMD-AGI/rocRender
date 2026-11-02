@@ -727,7 +727,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             bool ms = samples > 1 && (f.flags & 64);
             unsigned covered = 0;
             bool hit = live && ir_fast_live(f, x, y, ms ? samples : 1, ms,
-                                            dst_z, dst_stencil, depth_ptr != nullptr, covered, state);
+                                            dst_z, dst_stencil, depth_ptr != nullptr, covered, commands[f.command].state);
             if (!__ballot(hit))
                pending &= ~(1ull << c);
             /* Later tests would need the tile values this candidate may write. */
@@ -745,7 +745,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
          bool ms = samples > 1 && (f.flags & 64);
          unsigned covered = 0;
          bool hit = live && ir_fast_live(f, x, y, ms ? samples : 1, ms,
-                                         dst_z, dst_stencil, depth_ptr != nullptr, covered, state);
+                                         dst_z, dst_stencil, depth_ptr != nullptr, covered, commands[f.command].state);
          unsigned long long busy = ir_pass_lanes(__ballot(hit), f.flags);
          if (!busy)
             continue;
@@ -762,7 +762,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             if (!(g.flags & 256))
                break;
             hit = live && ir_fast_live(g, x, y, ms ? samples : 1, ms,
-                                       dst_z, dst_stencil, depth_ptr != nullptr, covered, state);
+                                       dst_z, dst_stencil, depth_ptr != nullptr, covered, commands[g.command].state);
             unsigned long long lanes = ir_pass_lanes(__ballot(hit), g.flags);
             unsigned long long touched = __ballot(covered != 0);
             if (g.command != f.command || (lanes & busy) || (touched & blocked)) {
