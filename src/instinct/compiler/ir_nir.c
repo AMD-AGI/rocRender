@@ -701,6 +701,21 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          return;
       }
       ir_nir_source(x, sizeof(x), in->src[address], 0, 'u');
+      if (global_load && !e->generic && bits == 32 && n > 1 &&
+          !(nir_intrinsic_access(in) & ACCESS_VOLATILE) && nir_intrinsic_align(in) >= 8) {
+         /* Copy exactly the requested components, including vec3, without
+          * vector-type padding or stronger alignment than NIR guarantees.
+          */
+         ir_nir_printf(e, "{ unsigned value[%u]; "
+                          "const unsigned *ptr = (const unsigned *)"
+                          "__builtin_assume_aligned((const void *)%s, %u); "
+                          "__builtin_memcpy(value, ptr, %u);\n",
+                       n, x, nir_intrinsic_align(in), n * 4);
+         for (unsigned c = 0; c < n; c++)
+            ir_nir_printf(e, "s%u[%u] = value[%u];\n", id, c, c);
+         ir_nir_printf(e, "}\n");
+         return;
+      }
       if (global_store && e->nir->info.stage == MESA_SHADER_FRAGMENT)
          ir_nir_printf(e, "if (!(helper || demoted)) {\n");
       for (unsigned c = 0; c < (global_store ? in->num_components : n); c++) {

@@ -45,20 +45,33 @@ ivk_load_wto_matrix(nir_builder *b, nir_def *instance_addr, nir_def **node_data,
 {
    unsigned offset = offsetof(struct ivk_bvh_instance_node, wto_matrix);
    for (unsigned i = 0; i < 3; ++i) {
-      out[i] = nir_load_global(b, 4, 32, nir_iadd_imm(b, instance_addr, offset + i * 16));
-      out[i] = nir_vec4(b,
-         ivk_load_node_data(b, instance_addr, node_data, offset + i * 16 + 0),
-         ivk_load_node_data(b, instance_addr, node_data, offset + i * 16 + 4),
-         ivk_load_node_data(b, instance_addr, node_data, offset + i * 16 + 8),
-         ivk_load_node_data(b, instance_addr, node_data, offset + i * 16 + 12)
-      );
+      unsigned row_offset = offset + i * 16;
+      if (!node_data) {
+         out[i] = nir_load_global(b, 4, 32, nir_iadd_imm(b, instance_addr, row_offset),
+                                 .align_mul = 8);
+      } else {
+         nir_def *components[4];
+         unsigned cached = MIN2(4, (IVK_BVH_NODE_PREFETCH_SIZE - row_offset) / 4);
+         for (unsigned c = 0; c < cached; c++)
+            components[c] = node_data[row_offset / 4 + c];
+         if (cached < 4) {
+            nir_def *tail = nir_load_global(b, 4 - cached, 32,
+                                           nir_iadd_imm(b, instance_addr, row_offset + cached * 4),
+                                           .align_mul = 8);
+            for (unsigned c = cached; c < 4; c++)
+               components[c] = nir_channel(b, tail, c - cached);
+         }
+         out[i] = nir_vec(b, components, 4);
+      }
    }
 }
 
 nir_def *
 ivk_load_vertex_position(nir_builder *b, nir_def *primitive_addr, uint32_t index)
 {
-   return nir_load_global(b, 3, 32, nir_iadd_imm(b, primitive_addr, index * 3 * sizeof(float)));
+   unsigned offset = index * 3 * sizeof(float);
+   return nir_load_global(b, 3, 32, nir_iadd_imm(b, primitive_addr, offset),
+                          .align_mul = 8, .align_offset = offset % 8);
 }
 
 static nir_def *
@@ -536,8 +549,16 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *arg
       nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, nir_iand_imm(b, bvh_node, ~3u)));
 
       nir_def *node_data[IVK_BVH_NODE_PREFETCH_SIZE / 4];
-      for (uint32_t i = 0; i < ARRAY_SIZE(node_data); i++)
-         node_data[i] = nir_load_global(b, 1, 32, nir_iadd_imm(b, node_addr, i * 4));
+      /* Header (40 B) and all encoded node strides (56/48/32/120 B)
+       * are multiples of eight, not sixteen; see ivk_bvh_encode.comp.
+       */
+      for (uint32_t i = 0; i < ARRAY_SIZE(node_data); i += 4) {
+         unsigned count = MIN2(4, ARRAY_SIZE(node_data) - i);
+         nir_def *data = nir_load_global(b, count, 32, nir_iadd_imm(b, node_addr, i * 4),
+                                        .align_mul = 8);
+         for (unsigned c = 0; c < count; c++)
+            node_data[i + c] = nir_channel(b, data, c);
+      }
 
       nir_def *tmax = nir_load_deref(b, args->vars.tmax);
 
