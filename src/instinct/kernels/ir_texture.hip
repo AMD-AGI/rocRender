@@ -101,7 +101,7 @@ ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
    }
    if (texture.format & IR_TEXTURE_BUFFER)
       return ir_plain_decode(p, texture.format);
-   if (texture.format >= IR_FORMAT_R11G11B10F && texture.format <= IR_FORMAT_ALPHA8)
+   if (texture.format >= IR_FORMAT_R11G11B10F && texture.format <= IR_FORMAT_PACKED_LAST)
       return ir_packed_decode(texture.bytes == 1 ? *p : texture.bytes == 2 ? *(const unsigned short *)p : *(const unsigned *)p, texture.format);
    if (texture.format >= IR_TEXTURE_B5G6R5 &&
        texture.format <= IR_TEXTURE_B5G5R5A1) {
@@ -196,8 +196,8 @@ ir_image_store(const ir_texture &image, unsigned char *ptr, float4 value)
       *(volatile unsigned *)ptr = channels[0] | (channels[1] << 8) | (channels[2] << 16) | (channels[3] << 24);
       return;
    }
-   if (image.format == IR_FORMAT_R11G11B10F || image.format == IR_FORMAT_RGB10A2 ||
-       image.format == IR_FORMAT_RGB10A2UI || IR_FORMAT_IS_PACKED16(image.format) || image.format == IR_FORMAT_ALPHA8) {
+   if (image.format == IR_FORMAT_R11G11B10F || (image.format == IR_FORMAT_RGB10A2 || image.format == IR_FORMAT_BGR10A2) ||
+       (image.format == IR_FORMAT_RGB10A2UI || image.format == IR_FORMAT_BGR10A2UI) || IR_FORMAT_IS_PACKED16(image.format) || image.format == IR_FORMAT_ALPHA8) {
       if (image.bytes == 1)
          *ptr = ir_packed_encode(value, image.format);
       else if (image.bytes == 2)
@@ -365,7 +365,7 @@ ir_texture_fetch(const ir_texture &texture, const ir_sampler &sampler,
       for (unsigned c = 0; c < 4; c++) {
          if (IR_TEXTURE_IS_INTEGER(texture.format))
             border[c] = __uint_as_float(ir_integer_clamp(__float_as_uint(sampler.border[c]),
-               texture.format == IR_FORMAT_RGB10A2UI ? (c == 3 ? 2 : 10) :
+               (texture.format == IR_FORMAT_RGB10A2UI || texture.format == IR_FORMAT_BGR10A2UI) ? (c == 3 ? 2 : 10) :
                   (texture.format & IR_TEXTURE_STENCIL) ? 8 : (texture.format & 7u) * 8,
                (texture.format & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_SINT));
          else if (texture.format == IR_FORMAT_R11G11B10F)

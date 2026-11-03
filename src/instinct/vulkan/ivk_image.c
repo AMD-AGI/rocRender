@@ -22,6 +22,7 @@ ivk_format_to_ir(VkFormat format)
    case VK_FORMAT_R4G4B4A4_UNORM_PACK16: return IR_FORMAT_RGBA4444;
    case VK_FORMAT_B4G4R4A4_UNORM_PACK16: return IR_FORMAT_BGRA4444;
    case VK_FORMAT_A4R4G4B4_UNORM_PACK16: return IR_TEXTURE_B4G4R4A4;
+   case VK_FORMAT_A4B4G4R4_UNORM_PACK16: return IR_FORMAT_ABGR4444;
    case VK_FORMAT_A1B5G5R5_UNORM_PACK16: return IR_FORMAT_ABGR1555;
    case VK_FORMAT_A8_UNORM: return IR_FORMAT_ALPHA8;
    case VK_FORMAT_A1R5G5B5_UNORM_PACK16: return IR_TEXTURE_B5G5R5A1;
@@ -29,6 +30,8 @@ ivk_format_to_ir(VkFormat format)
    case VK_FORMAT_B5G5R5A1_UNORM_PACK16: return IR_FORMAT_BGRA5551;
    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return IR_FORMAT_RGB10A2;
    case VK_FORMAT_A2B10G10R10_UINT_PACK32: return IR_FORMAT_RGB10A2UI;
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return IR_FORMAT_BGR10A2;
+   case VK_FORMAT_A2R10G10B10_UINT_PACK32: return IR_FORMAT_BGR10A2UI;
    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return IR_FORMAT_R11G11B10F;
    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: return IR_FORMAT_RGB9E5;
    case VK_FORMAT_BC1_RGB_UNORM_BLOCK: return IR_FORMAT_BC | 0u;
@@ -123,7 +126,8 @@ ivk_format_features(VkFormat format)
    bool storage = !vk_format_is_srgb(format) &&
       ((ir_format & IR_TEXTURE_BUFFER) ? desc->swizzle[0] == PIPE_SWIZZLE_X :
        ir_format <= IR_TEXTURE_BGRX8 || ir_format == IR_FORMAT_R11G11B10F ||
-       ir_format == IR_FORMAT_RGB10A2 || ir_format == IR_FORMAT_RGB10A2UI);
+       ir_format == IR_FORMAT_RGB10A2 || ir_format == IR_FORMAT_RGB10A2UI ||
+       ir_format == IR_FORMAT_BGR10A2 || ir_format == IR_FORMAT_BGR10A2UI);
    /* Plain raster codecs use memory-order channels and have no attachment
     * swizzle. Reordered formats remain supported for sampling and transfers. */
    bool attachment = !(ir_format & IR_TEXTURE_BUFFER) || desc->swizzle[0] == PIPE_SWIZZLE_X;

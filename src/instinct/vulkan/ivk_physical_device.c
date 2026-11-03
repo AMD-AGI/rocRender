@@ -314,6 +314,11 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
          return result;
       }
       pdev->info = info;
+      /* Both A-high 4444 layouts have real sampled/attachment codecs. Their
+       * uniform-texel support is independent of optional storage-image use. */
+      pdev->vk.supported_extensions.EXT_4444_formats = true;
+      pdev->vk.supported_features.formatA4R4G4B4 = true;
+      pdev->vk.supported_features.formatA4B4G4R4 = true;
       pdev->vk.supported_extensions.EXT_memory_budget = true;
       pdev->vk.supported_extensions.EXT_pci_bus_info = true;
       pdev->vk.supported_extensions.KHR_external_memory = true;
@@ -683,11 +688,17 @@ ivk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat
                                       VkFormatProperties2 *pProperties)
 {
    VkFormatFeatureFlags2 features = ivk_format_features(format);
-   VkFormatFeatureFlags2 buffer = features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT ?
-                                VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT |
-                                VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
-                                VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
-                                VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT : 0;
+   /* Texel fetch only needs a decode codec, not image-store support. Packed16
+    * and reordered plain colors decode logical channels in buffer views too. */
+   bool texel_fetch = ivk_format_to_ir(format) != UINT32_MAX &&
+                      !vk_format_is_depth_or_stencil(format) &&
+                      !vk_format_is_compressed(format) && !vk_format_is_srgb(format) &&
+                      vk_format_get_plane_count(format) == 1;
+   VkFormatFeatureFlags2 buffer = texel_fetch ? VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT : 0;
+   if (features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)
+      buffer |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
+                VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+                VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
    if (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT)
       buffer |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
    if (ivk_format_to_ir(format) != UINT32_MAX && !vk_format_is_depth_or_stencil(format) &&
