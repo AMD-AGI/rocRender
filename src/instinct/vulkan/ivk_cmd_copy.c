@@ -215,10 +215,12 @@ ivk_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pInfo)
             if (dst_format->swizzle[channel] == c)
                blit.blit.dst_swizzle[c] = channel;
       }
-      /* Packed codecs already expose logical RGBA channels. */
-      if (!(blit.blit.src.format & IR_TEXTURE_BUFFER))
+      /* Packed and plain BGR codecs already expose logical RGBA channels. */
+      if (!(blit.blit.src.format & IR_TEXTURE_BUFFER) ||
+          (blit.blit.src.format & IR_TEXTURE_BUFFER_BGR))
          for (unsigned c = 0; c < 4; c++) blit.blit.src_swizzle[c] = c;
-      if (!(blit.blit.dst.format & IR_TEXTURE_BUFFER))
+      if (!(blit.blit.dst.format & IR_TEXTURE_BUFFER) ||
+          (blit.blit.dst.format & IR_TEXTURE_BUFFER_BGR))
          for (unsigned c = 0; c < 4; c++) blit.blit.dst_swizzle[c] = c;
       memcpy(blit.blit.src_offset, r->srcOffsets, sizeof(blit.blit.src_offset));
       memcpy(blit.blit.dst_offset, r->dstOffsets, sizeof(blit.blit.dst_offset));

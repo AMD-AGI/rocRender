@@ -321,9 +321,11 @@ ir_color_write(float4 source, float4 secondary, ir_color_value dest, const ir_co
    } else if (target.format & IR_TEXTURE_BUFFER) {
       unsigned bytes = target.format & 7u, bits = bytes * 8;
       unsigned components = (target.format >> 4) & 7u;
+      source = ir_plain_order(source, target.format);
+      unsigned write_mask = ir_plain_mask(target.mask, target.format);
       float channels[4] = {source.x, source.y, source.z, source.w};
       for (unsigned c = 0; c < components; c++) {
-         if (!(target.mask & (1u << c)))
+         if (!(write_mask & (1u << c)))
             continue;
          unsigned word = c * bytes / 4, shift = (c * bytes % 4) * 8;
          unsigned mask = bits == 32 ? ~0u : (1u << bits) - 1u;

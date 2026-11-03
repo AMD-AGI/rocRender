@@ -26,7 +26,8 @@ ivk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pInfo,
    const struct util_format_description *desc = vk_format_description(pInfo->format);
    if (format & IR_TEXTURE_BUFFER)
       for (unsigned c = 0; c < 4; c++)
-         view->texture.swizzle[c] = desc->swizzle[c];
+         view->texture.swizzle[c] = (format & IR_TEXTURE_BUFFER_BGR) &&
+            desc->swizzle[c] < PIPE_SWIZZLE_0 ? c : desc->swizzle[c];
    /* Packed codecs already return logical RGBA, including BGR565 and
     * RGBA4444. A second legacy layout swizzle would corrupt texel fetches. */
    *pView = ivk_buffer_view_to_handle(view);

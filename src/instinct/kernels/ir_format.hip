@@ -298,6 +298,22 @@ ir_plain_channel_encode(float value, unsigned format)
    }
 }
 
+/* The permutation is its own inverse: decode returns logical RGBA, encode
+ * takes logical RGBA to memory order, and write masks follow the same order. */
+static __device__ float4
+ir_plain_order(float4 value, unsigned format)
+{
+   return (format & IR_TEXTURE_BUFFER_BGR) ?
+      make_float4(value.z, value.y, value.x, value.w) : value;
+}
+
+static __device__ unsigned
+ir_plain_mask(unsigned mask, unsigned format)
+{
+   return (format & IR_TEXTURE_BUFFER_BGR) ?
+      (mask & 10u) | ((mask & 1u) << 2) | ((mask & 4u) >> 2) : mask;
+}
+
 static __device__ float4
 ir_plain_decode(const unsigned char *p, unsigned format)
 {
@@ -309,7 +325,7 @@ ir_plain_decode(const unsigned char *p, unsigned format)
          raw |= (unsigned)p[c * bytes + b] << (8 * b);
       value[c] = ir_plain_channel_decode(raw, format);
    }
-   return make_float4(value[0], value[1], value[2], value[3]);
+   return ir_plain_order(make_float4(value[0], value[1], value[2], value[3]), format);
 }
 
 /* Integer color writes and border colors clamp before narrowing storage. */

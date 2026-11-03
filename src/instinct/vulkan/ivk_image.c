@@ -86,7 +86,11 @@ ivk_format_to_ir(VkFormat format)
           c->pure_integer != ch->pure_integer || c->normalized != ch->normalized)
          return UINT32_MAX;
    }
-   return IR_TEXTURE_BUFFER | type | (desc->nr_channels << 4) | (ch->size / 8);
+   bool bgr = desc->nr_channels >= 3 && desc->swizzle[0] == PIPE_SWIZZLE_Z &&
+      desc->swizzle[1] == PIPE_SWIZZLE_Y && desc->swizzle[2] == PIPE_SWIZZLE_X &&
+      desc->swizzle[3] == (desc->nr_channels == 4 ? PIPE_SWIZZLE_W : PIPE_SWIZZLE_1);
+   return IR_TEXTURE_BUFFER | type | (bgr ? IR_TEXTURE_BUFFER_BGR : 0) |
+          (desc->nr_channels << 4) | (ch->size / 8);
 }
 
 VkFormatFeatureFlags2
@@ -124,13 +128,14 @@ ivk_format_features(VkFormat format)
    bool filterable = !IR_TEXTURE_IS_INTEGER(ir_format);
    const struct util_format_description *desc = vk_format_description(format);
    bool storage = !vk_format_is_srgb(format) &&
-      ((ir_format & IR_TEXTURE_BUFFER) ? desc->swizzle[0] == PIPE_SWIZZLE_X :
+      ((ir_format & IR_TEXTURE_BUFFER) ?
+       (desc->swizzle[0] == PIPE_SWIZZLE_X || (ir_format & IR_TEXTURE_BUFFER_BGR)) :
        ir_format <= IR_TEXTURE_BGRX8 || ir_format == IR_FORMAT_R11G11B10F ||
        ir_format == IR_FORMAT_RGB10A2 || ir_format == IR_FORMAT_RGB10A2UI ||
        ir_format == IR_FORMAT_BGR10A2 || ir_format == IR_FORMAT_BGR10A2UI);
-   /* Plain raster codecs use memory-order channels and have no attachment
-    * swizzle. Reordered formats remain supported for sampling and transfers. */
-   bool attachment = !(ir_format & IR_TEXTURE_BUFFER) || desc->swizzle[0] == PIPE_SWIZZLE_X;
+   /* Plain BGR codecs expose logical channels, including attachment masks. */
+   bool attachment = !(ir_format & IR_TEXTURE_BUFFER) ||
+      desc->swizzle[0] == PIPE_SWIZZLE_X || (ir_format & IR_TEXTURE_BUFFER_BGR);
    return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
           (attachment ? VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT : 0) |
           (attachment && filterable ? VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT : 0) |
@@ -318,14 +323,15 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
       .swizzle = {ivk_swizzle(view->vk.swizzle.r), ivk_swizzle(view->vk.swizzle.g),
                   ivk_swizzle(view->vk.swizzle.b), ivk_swizzle(view->vk.swizzle.a)},
    };
-   /* Plain storage decodes channels in memory order. Compose the format's
-    * logical channel mapping with the application's sampled-view swizzle. */
+   /* Plain BGR codecs already return logical RGB. Preserve format-defined
+    * absent channels while composing the application's sampled-view swizzle. */
    if (format & IR_TEXTURE_BUFFER) {
       const struct util_format_description *desc = vk_format_description(view->vk.view_format);
       for (unsigned c = 0; c < 4; c++) {
          unsigned channel = view->texture.swizzle[c];
          if (channel < 4)
-            view->texture.swizzle[c] = desc->swizzle[channel];
+            view->texture.swizzle[c] = (format & IR_TEXTURE_BUFFER_BGR) &&
+               desc->swizzle[channel] < PIPE_SWIZZLE_0 ? channel : desc->swizzle[channel];
       }
    }
    if (vk_format_is_depth_or_stencil(view->vk.view_format)) {

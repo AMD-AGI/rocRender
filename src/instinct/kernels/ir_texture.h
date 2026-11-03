@@ -48,6 +48,8 @@ enum ir_texture_format {
 #define IR_TEXTURE_BUFFER_FLOAT 0x3000u
 #define IR_TEXTURE_BUFFER_SNORM 0x4000u
 #define IR_TEXTURE_BUFFER_TYPE 0x7000u
+/* Plain BGR storage permutes R/B in the shared load/store codecs. */
+#define IR_TEXTURE_BUFFER_BGR 0x8000u
 /* Retain full floating filtering precision for frontend conversion planes.
  * Width occupies bits0..2; bit3 is ignored by the ordinary storage codecs. */
 #define IR_TEXTURE_FILTER_FLOAT 0x8u

@@ -212,6 +212,7 @@ ir_image_store(const ir_texture &image, unsigned char *ptr, float4 value)
    }
    unsigned bytes = image.format & 7u;
    unsigned channels = (image.format >> 4) & 7u;
+   value = ir_plain_order(value, image.format);
    float v[4] = {value.x, value.y, value.z, value.w};
    for (unsigned c = 0; c < channels; c++) {
       unsigned raw = ir_plain_channel_encode(v[c], image.format);
