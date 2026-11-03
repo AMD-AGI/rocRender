@@ -42,7 +42,6 @@ struct ir_nir_emitter {
    struct hash_table *generic_descriptors;
    struct hash_table *uniform_descriptors;
    struct hash_table *descriptor_ranges;
-   struct set *post_halt_implicit;
 };
 
 static void
@@ -2002,11 +2001,8 @@ ir_nir_emit_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
    ir_nir_printf(e, "{ unsigned texture_index = %uu + (%s); "
                     "unsigned sampler_index = %uu + (%s);\n",
                  tex->texture_index, texture_offset, tex->sampler_index, sampler_offset);
-   if (e->nir->info.stage == MESA_SHADER_FRAGMENT &&
-       (tex->op == nir_texop_tex || tex->op == nir_texop_txb) &&
-       (tex->instr.block->divergent ||
-        (e->post_halt_implicit && _mesa_set_search(e->post_halt_implicit, tex))))
-      e->resources.divergent_implicit_samplers |= e->sampler_mask;
+   /* Non-uniform implicit derivatives have undefined results, not invalid
+    * bindings. Do not arm the descriptor-time divergent-gradient rejection. */
    ir_nir_emit_texture_static(e, tex);
    ir_nir_printf(e, "}\n");
 }
@@ -2415,6 +2411,59 @@ ir_nir_emit_compute_kernel(struct ir_nir_emitter *e, const char *kernel, const c
          bounds, kernel, callee, callee);
 }
 
+static bool
+ir_nir_is_quad_op(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_tex) {
+      nir_texop op = nir_instr_as_tex(instr)->op;
+      return op == nir_texop_tex || op == nir_texop_txb || op == nir_texop_lod;
+   }
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+      return op == nir_intrinsic_ddx || op == nir_intrinsic_ddy ||
+             op == nir_intrinsic_ddx_fine || op == nir_intrinsic_ddy_fine ||
+             op == nir_intrinsic_ddx_coarse || op == nir_intrinsic_ddy_coarse;
+   }
+   return false;
+}
+
+static bool
+ir_nir_demote_terminate(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   if (in->intrinsic != nir_intrinsic_terminate &&
+       in->intrinsic != nir_intrinsic_terminate_if)
+      return false;
+   /* Keep Mesa's demote+halt inside loops, including nested ifs and continue
+    * constructs: a discarded lane must not spin in a data-dependent loop. */
+   for (nir_cf_node *node = in->instr.block->cf_node.parent; node; node = node->parent)
+      if (node->type == nir_cf_node_loop)
+         return false;
+   in->intrinsic = in->intrinsic == nir_intrinsic_terminate ?
+      nir_intrinsic_demote : nir_intrinsic_demote_if;
+   return true;
+}
+
+static void
+ir_nir_preserve_discard_helpers(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (!ir_nir_is_quad_op(instr))
+               continue;
+            /* Keep discarded quad partners running for subsequent derivatives.
+             * Both emitters suppress their memory effects and kill outputs via
+             * !demoted, just as for explicit demote-to-helper instructions. */
+            nir_shader_intrinsics_pass(nir, ir_nir_demote_terminate,
+                                       nir_metadata_all, NULL);
+            return;
+         }
+      }
+   }
+}
+
 char *
 ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
             struct ir_nir_resources *resources, struct ir_generic_shader **generic, char **error)
@@ -2495,6 +2544,7 @@ ir_nir_emit_with_null_descriptors(const struct nir_shader *shader, const char *n
    options.skip_lower_packing_ops = 0;
    e.nir->options = &options;
    nir_inline_functions(e.nir);
+   ir_nir_preserve_discard_helpers(e.nir);
    nir_lower_terminate_to_demote(e.nir);
    /* Common passes and backend CFG emission consume lowered continue edges. */
    nir_lower_continue_constructs(e.nir);
@@ -2630,48 +2680,9 @@ ir_nir_emit_with_null_descriptors(const struct nir_shader *shader, const char *n
        e.nir->info.stage != MESA_SHADER_TESS_EVAL)
       nir_divergence_analysis(e.nir);
    bool derivatives = false;
-   nir_metadata_require(impl, nir_metadata_dominance);
-   e.post_halt_implicit = _mesa_pointer_set_create(e.nir);
-   if (!e.post_halt_implicit) {
-      ir_nir_fail(&e, "post-termination texture proof allocation failed");
-      goto done;
-   }
-   nir_foreach_block(block, impl) {
-      nir_foreach_instr(instr, block) {
-         bool quad = false;
-         if (instr->type == nir_instr_type_tex) {
-            nir_texop op = nir_instr_as_tex(instr)->op;
-            quad = op == nir_texop_tex || op == nir_texop_txb || op == nir_texop_lod;
-         } else if (instr->type == nir_instr_type_intrinsic) {
-            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
-            quad = op == nir_intrinsic_ddx || op == nir_intrinsic_ddy ||
-                   op == nir_intrinsic_ddx_fine || op == nir_intrinsic_ddy_fine ||
-                   op == nir_intrinsic_ddx_coarse || op == nir_intrinsic_ddy_coarse;
-         }
-         if (!quad)
-            continue;
-         nir_foreach_block(exit, impl) {
-            nir_instr *last = nir_block_last_instr(exit);
-            if (exit->divergent && last && last->type == nir_instr_type_jump &&
-                nir_instr_as_jump(last)->type == nir_jump_halt &&
-                !nir_block_dominates(block, exit)) {
-               if (instr->type == nir_instr_type_tex &&
-                   nir_instr_as_tex(instr)->op != nir_texop_lod) {
-                  /* Sampling without mip selection or differing min/mag
-                   * filters executes no shuffle. Reuse the descriptor-time
-                   * gradient gate; reject only bindings needing those quads. */
-                  if (!_mesa_set_add(e.post_halt_implicit, nir_instr_as_tex(instr))) {
-                     ir_nir_fail(&e, "post-termination texture proof allocation failed");
-                     goto done;
-                  }
-               } else {
-                  ir_nir_fail(&e, "derivatives after divergent termination need quad reconvergence");
-                  goto done;
-               }
-            }
-         }
-      }
-   }
+   /* Loop-local termination still halts to avoid spinning helper invocations.
+    * Quads after such a divergent halt may have undefined derivatives; emit
+    * the normal shuffle rather than rejecting a valid shader or its bindings. */
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_tex) {
