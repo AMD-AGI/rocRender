@@ -102,23 +102,17 @@ ir_texture_float(unsigned format)
            (format & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_FLOAT);
 }
 
+/* Decode an already addressed texel (or BC block). Addressing is shared by
+ * the bilinear footprint, while all format completion remains in one codec. */
 static __device__ __attribute__((always_inline)) float4
-ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
-                int x, int y, unsigned layer, unsigned sample = 0)
+ir_texture_decode(const ir_texture &texture, const unsigned char *p, int x, int y)
 {
 #ifdef IR_ENABLE_BC
    if (texture.format & IR_FORMAT_BC) {
-      const unsigned char *block = (const unsigned char *)level.address +
-         (unsigned long long)layer * level.layer_stride +
-         (unsigned long long)(y >> 2) * level.stride + (unsigned long long)(x >> 2) * texture.bytes;
-      float4 value = ir_bc_decode(block, x & 3, y & 3, texture.format);
+      float4 value = ir_bc_decode(p, x & 3, y & 3, texture.format);
       return texture.srgb ? ir_srgb_decode(value) : value;
    }
 #endif
-   const unsigned char *p = (const unsigned char *)level.address +
-      (unsigned long long)layer * level.layer_stride +
-      (unsigned long long)y * level.stride +
-      ((unsigned long long)x * texture.sample_count + sample) * texture.bytes;
    if (texture.format & IR_TEXTURE_STENCIL) {
       unsigned offset = texture.format & IR_TEXTURE_STENCIL_OFFSET;
       return make_float4(__uint_as_float(p[offset]), 0.f, 0.f, __uint_as_float(1u));
@@ -146,6 +140,26 @@ ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
                      ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
    float4 value = ir_unpack_color(packed, texture.format);
    return texture.srgb ? ir_srgb_decode(value) : value;
+}
+
+
+static __device__ __attribute__((always_inline)) float4
+ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
+                int x, int y, unsigned layer, unsigned sample = 0)
+{
+#ifdef IR_ENABLE_BC
+   if (texture.format & IR_FORMAT_BC) {
+      const unsigned char *block = (const unsigned char *)level.address +
+         (unsigned long long)layer * level.layer_stride +
+         (unsigned long long)(y >> 2) * level.stride + (unsigned long long)(x >> 2) * texture.bytes;
+      return ir_texture_decode(texture, block, x, y);
+   }
+#endif
+   const unsigned char *p = (const unsigned char *)level.address +
+      (unsigned long long)layer * level.layer_stride +
+      (unsigned long long)y * level.stride +
+      ((unsigned long long)x * texture.sample_count + sample) * texture.bytes;
+   return ir_texture_decode(texture, p, x, y);
 }
 
 /* Image coordinates never wrap. Validate signed coordinates before any
@@ -372,6 +386,30 @@ ir_cube_fetch(const ir_texture &texture, const ir_sampler &sampler,
    return ir_cube_tap<Traits>(texture, sampler, level, x, y, face, shadow, reference);
 }
 
+/* Border conversion is independent of the tap coordinates. */
+static __device__ __attribute__((always_inline)) float4
+ir_texture_border(const ir_texture &texture, const ir_sampler &sampler)
+{
+   float border[4];
+   for (unsigned c = 0; c < 4; c++) {
+      if (IR_TEXTURE_IS_INTEGER(texture.format))
+         border[c] = __uint_as_float(ir_integer_clamp(__float_as_uint(sampler.border[c]),
+            (texture.format == IR_FORMAT_RGB10A2UI || texture.format == IR_FORMAT_BGR10A2UI) ? (c == 3 ? 2 : 10) :
+               (texture.format & IR_TEXTURE_STENCIL) ? 8 : (texture.format & 7u) * 8,
+            (texture.format & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_SINT));
+      else if (texture.format == IR_FORMAT_R11G11B10F)
+         border[c] = fmaxf(sampler.border[c], 0.f);
+      else if (texture.format == IR_FORMAT_RGB9E5)
+         border[c] = fminf(fmaxf(sampler.border[c], 0.f), 65408.f);
+      else
+         border[c] = ir_texture_float(texture.format) ? sampler.border[c] :
+                     fminf(fmaxf(sampler.border[c],
+                        (texture.format & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_SNORM ?
+                        -1.f : 0.f), 1.f);
+   }
+   return make_float4(border[0], border[1], border[2], border[3]);
+}
+
 template <class Traits = ir_texture_traits<>>
 static __device__ __attribute__((always_inline)) float4
 ir_texture_fetch(const ir_texture &texture, const ir_sampler &sampler,
@@ -392,24 +430,7 @@ ir_texture_fetch(const ir_texture &texture, const ir_sampler &sampler,
    float4 value;
    if (x < 0 || y < 0 || x >= level.width || y >= level.height ||
        (Traits::dimension(texture) == 3 && (layer < 0 || (unsigned)layer >= level.depth))) {
-      float border[4];
-      for (unsigned c = 0; c < 4; c++) {
-         if (IR_TEXTURE_IS_INTEGER(texture.format))
-            border[c] = __uint_as_float(ir_integer_clamp(__float_as_uint(sampler.border[c]),
-               (texture.format == IR_FORMAT_RGB10A2UI || texture.format == IR_FORMAT_BGR10A2UI) ? (c == 3 ? 2 : 10) :
-                  (texture.format & IR_TEXTURE_STENCIL) ? 8 : (texture.format & 7u) * 8,
-               (texture.format & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_SINT));
-         else if (texture.format == IR_FORMAT_R11G11B10F)
-            border[c] = fmaxf(sampler.border[c], 0.f);
-         else if (texture.format == IR_FORMAT_RGB9E5)
-            border[c] = fminf(fmaxf(sampler.border[c], 0.f), 65408.f);
-         else
-            border[c] = ir_texture_float(texture.format) ? sampler.border[c] :
-                        fminf(fmaxf(sampler.border[c],
-                           (texture.format & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_SNORM ?
-                           -1.f : 0.f), 1.f);
-      }
-      value = make_float4(border[0], border[1], border[2], border[3]);
+      value = ir_texture_border(texture, sampler);
    } else {
       value = ir_texture_load(texture, level, x, y, layer);
    }
@@ -418,6 +439,85 @@ ir_texture_fetch(const ir_texture &texture, const ir_sampler &sampler,
       return make_float4(result, result, result, result);
    }
    return value;
+}
+
+/* The ordinary bilinear footprint wraps each axis once and shares row bases.
+ * Seamless cube edges retain the original per-tap face/corner handling. */
+template <class Traits = ir_texture_traits<>>
+static __device__ __attribute__((always_inline)) void
+ir_texture_fetch_quad(const ir_texture &texture, const ir_sampler &sampler,
+                      const ir_texture_level &level, int x, int y, int layer,
+                      bool shadow, float reference, float4 (&taps)[4])
+{
+   shadow = Traits::shadow(shadow);
+   bool one_d = Traits::dimension(texture) == 1;
+   bool seamless = Traits::cube(texture) && sampler.seamless_cube;
+   if (seamless && (x < 0 || y < 0 || x + 1 >= level.width ||
+                   y + (one_d ? 0 : 1) >= level.width)) {
+      taps[0] = ir_texture_fetch<Traits>(texture, sampler, level, true, x, y, layer, shadow, reference);
+      taps[1] = ir_texture_fetch<Traits>(texture, sampler, level, true, x + 1, y, layer, shadow, reference);
+      if (!one_d) {
+         taps[2] = ir_texture_fetch<Traits>(texture, sampler, level, true, x, y + 1, layer, shadow, reference);
+         taps[3] = ir_texture_fetch<Traits>(texture, sampler, level, true, x + 1, y + 1, layer, shadow, reference);
+      }
+      return;
+   }
+
+   /* Seamless interior taps bypass sampler wraps, just like ir_cube_tap. */
+   int ix[2] = {x, x + 1}, iy[2] = {y, y + 1};
+   if (!seamless) {
+      ix[0] = ir_texture_index(x, level.width, sampler.wrap_s, true);
+      ix[1] = ir_texture_index(x + 1, level.width, sampler.wrap_s, true);
+      iy[0] = one_d ? 0 : ir_texture_index(y, level.height, sampler.wrap_t, true);
+      if (!one_d)
+         iy[1] = ir_texture_index(y + 1, level.height, sampler.wrap_t, true);
+      if (Traits::dimension(texture) == 3)
+         layer = ir_texture_index(layer, level.depth, sampler.wrap_r, true);
+   }
+   bool layer_valid = seamless || Traits::dimension(texture) != 3 ||
+      (layer >= 0 && (unsigned)layer < level.depth);
+   bool vx[2] = {ix[0] >= 0 && (unsigned)ix[0] < level.width,
+                 ix[1] >= 0 && (unsigned)ix[1] < level.width};
+   bool vy[2] = {layer_valid && iy[0] >= 0 && (unsigned)iy[0] < level.height,
+                 !one_d && layer_valid && iy[1] >= 0 && (unsigned)iy[1] < level.height};
+   /* Cube tap validity is face-local (width on both axes), not height. */
+   if (seamless) {
+      vx[0] = vx[1] = vy[0] = true;
+      vy[1] = !one_d;
+   }
+   float4 border = {};
+   if (!(vx[0] && vx[1] && vy[0] && (one_d || vy[1])))
+      border = ir_texture_border(texture, sampler);
+
+   bool compressed = false;
+#ifdef IR_ENABLE_BC
+   compressed = texture.format & IR_FORMAT_BC;
+#endif
+   unsigned long long dx[2] = {
+      (compressed ? (unsigned long long)(ix[0] >> 2) : (unsigned long long)ix[0] * texture.sample_count) * texture.bytes,
+      (compressed ? (unsigned long long)(ix[1] >> 2) : (unsigned long long)ix[1] * texture.sample_count) * texture.bytes};
+   /* Keep addresses as integers until a valid tap is selected: border rows
+    * need not name allocated storage, and must never be dereferenced. */
+   unsigned long long base = level.address + (unsigned long long)(unsigned)layer * level.layer_stride;
+   unsigned long long rows[2] = {
+      base + (unsigned long long)(compressed ? iy[0] >> 2 : iy[0]) * level.stride,
+      base + (unsigned long long)(compressed ? iy[1] >> 2 : iy[1]) * level.stride};
+#pragma unroll
+   for (unsigned row = 0; row < 2; row++) {
+      if (row == 1 && one_d)
+         break;
+#pragma unroll
+      for (unsigned col = 0; col < 2; col++) {
+         float4 value = border;
+         if (vx[col] && vy[row])
+            value = ir_texture_decode(texture, (const unsigned char *)(rows[row] + dx[col]), ix[col], iy[row]);
+         if (shadow && sampler.compare) {
+            float result = ir_shadow_compare(reference, value.x, sampler.compare_func);
+            value = make_float4(result, result, result, result);
+         }
+         taps[2 * row + col] = value;
+      }
+   }
 }
 
 /* Robust fetches replace stored components with zero before format completion
@@ -554,13 +654,13 @@ ir_sample_plane(const ir_texture &texture, const ir_sampler &sampler,
    }
    int x = (int)floorf(u), y = (int)floorf(v);
    float wx = u - floorf(u), wy = v - floorf(v);
-   float4 a0 = ir_texture_fetch<Traits>(texture, sampler, level, true, x, y, layer, shadow, reference);
-   float4 a1 = ir_texture_fetch<Traits>(texture, sampler, level, true, x + 1, y, layer, shadow, reference);
+   float4 taps[4];
+   ir_texture_fetch_quad<Traits>(texture, sampler, level, x, y, layer, shadow, reference, taps);
+   float4 a0 = taps[0], a1 = taps[1];
    float4 a = unorm8 ? ir_texture_mix_unorm8(a0, a1, wx) : ir_texture_mix(a0, a1, wx);
    if (Traits::dimension(texture) == 1)
       return a;
-   float4 b0 = ir_texture_fetch<Traits>(texture, sampler, level, true, x, y + 1, layer, shadow, reference);
-   float4 b1 = ir_texture_fetch<Traits>(texture, sampler, level, true, x + 1, y + 1, layer, shadow, reference);
+   float4 b0 = taps[2], b1 = taps[3];
    float4 b = unorm8 ? ir_texture_mix_unorm8(b0, b1, wx) : ir_texture_mix(b0, b1, wx);
    return unorm8 ? ir_texture_mix_unorm8(a, b, wy) : ir_texture_mix(a, b, wy);
 }
