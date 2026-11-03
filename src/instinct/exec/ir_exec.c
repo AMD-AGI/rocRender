@@ -1568,7 +1568,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                           ? POLY_TESS_PARTITIONING_FRACTIONAL_EVEN
                           : POLY_TESS_PARTITIONING_INTEGER;
                   c.tess_points = tes->info.tess.point_mode;
-                  c.tess_ccw = tes->info.tess.ccw;
+                  c.tess_ccw = tes->info.tess.ccw ^ d->tess_flip_winding;
                   memcpy(c.tess_outer, d->tess_outer, sizeof(c.tess_outer));
                   memcpy(c.tess_inner, d->tess_inner, sizeof(c.tess_inner));
                   c.vs_output = ir_scratch_alloc(

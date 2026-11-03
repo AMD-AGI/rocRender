@@ -360,8 +360,37 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
-   enum mesa_prim mode = ivk_topology(cmd->vk.dynamic_graphics_state.ia.primitive_topology);
-   unsigned primitives = u_decomposed_prims_for_vertices(mode, count);
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   enum mesa_prim mode = ivk_topology(dyn->ia.primitive_topology);
+   unsigned patch_vertices = program->tes ? dyn->ts.patch_control_points : 0;
+   unsigned tess_width = 0;
+   if (program->tes) {
+      if (mode != MESA_PRIM_PATCHES || !patch_vertices || patch_vertices > 32) {
+         ir_program_release(program);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      tess_width = program->tes->nir->info.tess.point_mode ? 1 :
+         program->tes->nir->info.tess._primitive_mode == TESS_PRIMITIVE_ISOLINES ? 2 : 3;
+      enum mesa_prim input = tess_width == 1 ? MESA_PRIM_POINTS :
+                            tess_width == 2 ? MESA_PRIM_LINES : MESA_PRIM_TRIANGLES;
+      if (program->gs && input != program->gs->nir->info.gs.input_primitive) {
+         ir_program_release(program);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      /* The legacy executor assembles bounded batches on the device, reading
+       * live indirect arguments/count after preceding commands complete. */
+      if (indirect)
+         count = IR_INDIRECT_BATCH * patch_vertices;
+   }
+   unsigned primitives = program->tes ? count / patch_vertices :
+                         u_decomposed_prims_for_vertices(mode, count);
+   if (program->tes && primitives > UINT32_MAX / 24576) {
+      ir_program_release(program);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
    if (!primitives && !indirect) {
       ir_program_release(program);
       return;
@@ -377,30 +406,60 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
    }};
    if (indirect) {
       draw.d.arguments = *indirect;
-      draw.d.device_indirect = true;
+      draw.d.device_indirect = !program->tes;
       draw.d.draw_id_offset = sizeof(struct ir_descriptor_root);
+      if (program->tes) {
+         struct ir_indirect args = {
+            .address = indirect->argument_address, .bytes = indirect->argument_size,
+            .count_address = indirect->count_address, .stride = indirect->stride,
+            .draw_count = indirect->max_draw_count,
+            .draw_id_offset = draw.d.draw_id_offset,
+         };
+         draw.d.indirect = ir_command_stream_alloc(cmd->stream, &args, sizeof(args));
+      }
    }
    draw.d.vertex_state = ivk_draw_vertex_state(cmd, indexed, count, first, base_vertex, base_instance);
    ivk_draw_raster_state(cmd, &draw.d);
    draw.d.state.vertex_count = count;
    draw.d.state.triangle_count = primitives;
+   draw.d.tess_input = patch_vertices;
+   draw.d.tess_flip_winding = program->tes &&
+      dyn->ts.domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT;
+   unsigned gs_primitives = primitives;
+   if (program->tes) {
+      draw.d.state.vertex_count = primitives * 8192;
+      draw.d.state.triangle_count = primitives * (24576 / tess_width);
+      gs_primitives = draw.d.state.triangle_count;
+   }
    if (program->gs) {
       unsigned vertices = MAX2(program->gs->nir->info.gs.vertices_out, 1);
       unsigned invocations = program->gs->nir->info.gs.invocations;
-      if (primitives > UINT32_MAX / vertices / invocations) {
+      if (!invocations || gs_primitives > UINT32_MAX / vertices / invocations) {
          ir_program_release(program);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
-      draw.d.state.vertex_count = primitives * vertices * invocations;
+      draw.d.state.vertex_count = gs_primitives * vertices * invocations;
       draw.d.state.triangle_count = draw.d.state.vertex_count;
    }
    draw.d.state.primitive_kind = mode == MESA_PRIM_POINTS ? IR_PRIMITIVE_POINT :
                                 mode < MESA_PRIM_TRIANGLES || mode == MESA_PRIM_LINES_ADJACENCY ||
                                 mode == MESA_PRIM_LINE_STRIP_ADJACENCY ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
+   if (program->tes)
+      draw.d.state.primitive_kind = tess_width == 1 ? IR_PRIMITIVE_POINT :
+                                    tess_width == 2 ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
    if (program->gs)
       draw.d.state.primitive_kind = program->gs->nir->info.gs.output_primitive == MESA_PRIM_POINTS ? IR_PRIMITIVE_POINT :
                                     program->gs->nir->info.gs.output_primitive == MESA_PRIM_LINE_STRIP ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
+   /* The executor gives every instance its own primitive range in one 32-bit
+    * epoch. Report capacity exhaustion instead of aborting at submission. */
+   if ((uint64_t)instances * draw.d.state.triangle_count > UINT32_MAX) {
+      ir_program_release(program);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+   if (program->tes && draw.d.state.primitive_kind == IR_PRIMITIVE_POINT)
+      draw.d.state.primitive_size = 1;
    bool implicit = mode == MESA_PRIM_POINTS || mode == MESA_PRIM_LINES || mode == MESA_PRIM_TRIANGLES;
    if (!implicit && !program->gs && !program->tes && !indirect) {
       draw.d.indices = ir_command_stream_alloc(cmd->stream, NULL, primitives * 3 * sizeof(uint32_t));

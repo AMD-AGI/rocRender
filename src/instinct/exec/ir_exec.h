@@ -207,6 +207,8 @@ struct ir_cmd_draw {
    bool device_indirect;
    uint32_t draw_id_offset;
    unsigned tess_input;
+   /** Flip domain winding relative to the shader's declared orientation. */
+   bool tess_flip_winding;
    float tess_outer[4], tess_inner[2];
    unsigned read_start, read_end;
    struct ir_resource_use color_resources[IR_MAX_RENDER_TARGETS], depth_resource;

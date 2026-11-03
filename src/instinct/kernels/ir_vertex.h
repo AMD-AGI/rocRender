@@ -13,6 +13,8 @@ struct ir_indirect {
    unsigned draw, instance, start, end, scan, primitive, ready, done;
    unsigned scanning, primitive_id, tess_generated_base;
    unsigned stipple_phase;
+   /* Optional frontend draw/first-vertex root words; zero leaves GL untouched. */
+   unsigned draw_id_offset;
 };
 
 struct ir_device_draw {

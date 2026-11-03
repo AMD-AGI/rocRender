@@ -14,6 +14,7 @@ static const nir_shader_compiler_options ivk_nir_options = {
    .float_mul_add32 = nir_float_muladd_support_has_ffma,
    .float_mul_add64 = nir_float_muladd_support_has_ffma,
    .lower_uniforms_to_ubo = true,
+   .support_indirect_outputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL),
    /* Each enumerated physical device is a singleton device group. */
    .lower_device_index_to_zero = true,
    .lower_fdph = true,
@@ -323,6 +324,10 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
             }
          }
       }
+      /* Match GL's linked form: tessellation levels are vec4/vec2 variables,
+       * so dynamically indexed compact-array components lower correctly. */
+      if (nir->info.stage == MESA_SHADER_TESS_CTRL || nir->info.stage == MESA_SHADER_TESS_EVAL)
+         nir_lower_tess_level_array_vars_to_vec(nir);
       ivk_nir_lower_descriptors(nir, &infos[i]);
       /* Explicit pointer phis may introduce bounded-address vector locals.
        * Materialize SSA, then collapse small address-only selections. */
@@ -344,8 +349,15 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
       /* The core's native half conversion is RTE. Reuse Mesa's bit-exact RTZ
        * lowering instead of silently rounding an explicitly truncated cast. */
       nir_lower_fp16_casts(nir, nir_lower_fp16_rtz);
-      if (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_GEOMETRY) {
-         nir_lower_io_vars_to_temporaries(nir, nir_shader_get_entrypoint(nir), nir_var_shader_out);
+      if (nir->info.stage == MESA_SHADER_VERTEX ||
+          nir->info.stage == MESA_SHADER_GEOMETRY ||
+          nir->info.stage == MESA_SHADER_TESS_EVAL ||
+          nir->info.stage == MESA_SHADER_TESS_CTRL) {
+         /* TCS outputs are patch-shared memory, not invocation-local temps.
+          * Keep their derefs (including compact tessellation levels) for the
+          * shared NIR IO/poly lowering, but split aggregate copies below. */
+         if (nir->info.stage != MESA_SHADER_TESS_CTRL)
+            nir_lower_io_vars_to_temporaries(nir, nir_shader_get_entrypoint(nir), nir_var_shader_out);
          /* IO temporaries introduce whole-array/struct copies. The shared
           * emitter expects copy_deref to have scalar/vector leaves. */
          nir_split_var_copies(nir);

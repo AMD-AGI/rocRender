@@ -590,6 +590,15 @@ ir_indirect_kernel(unsigned char *arena, unsigned char *scratch,
          continue;
       }
       cmd.instance = args.instance;
+      if (args.draw_id_offset) {
+         const ir_ubo_table *ubos = (const ir_ubo_table *)(arena + cmd.ubos[0]);
+         if (args.draw_id_offset <= ubos->sizes[0] &&
+             ubos->sizes[0] - args.draw_id_offset >= 8) {
+            unsigned *root = (unsigned *)(ubos->buffers[0] + args.draw_id_offset);
+            root[0] = args.draw;
+            root[1] = state.index_size ? (unsigned)state.base_vertex : state.start;
+         }
+      }
       if (cmd.tess_patches && !args.scan && !args.ready)
          args.tess_generated_base = 0;
       cmd.gs_primitive_base = cmd.tess_patches ? args.tess_generated_base : args.primitive_id;

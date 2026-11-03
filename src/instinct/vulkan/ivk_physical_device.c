@@ -140,6 +140,14 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxMultiDrawCount = 2048,
       .maxVertexAttribDivisor = UINT32_MAX,
       .supportsNonZeroFirstInstance = true,
+      .maxTessellationGenerationLevel = 64,
+      .maxTessellationPatchSize = 32,
+      .maxTessellationControlPerVertexInputComponents = 128,
+      .maxTessellationControlPerVertexOutputComponents = 128,
+      .maxTessellationControlPerPatchOutputComponents = 120,
+      .maxTessellationControlTotalOutputComponents = 32 * 128 + 120,
+      .maxTessellationEvaluationInputComponents = 128,
+      .maxTessellationEvaluationOutputComponents = 128,
       .maxGeometryShaderInvocations = 32,
       .maxGeometryInputComponents = 128,
       .maxGeometryOutputComponents = 128,
@@ -339,6 +347,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.multiview = true;
       pdev->vk.supported_extensions.KHR_multiview = true;
       pdev->vk.supported_features.geometryShader = true;
+      pdev->vk.supported_features.tessellationShader = true;
+      pdev->vk.supported_features.shaderTessellationAndGeometryPointSize = true;
       pdev->vk.supported_features.imageCubeArray = true;
       pdev->vk.supported_features.fragmentStoresAndAtomics = true;
       pdev->vk.supported_features.vertexPipelineStoresAndAtomics = true;
@@ -375,6 +385,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.extendedDynamicState = true;
       pdev->vk.supported_extensions.EXT_extended_dynamic_state2 = true;
       pdev->vk.supported_features.extendedDynamicState2 = true;
+      pdev->vk.supported_features.extendedDynamicState2PatchControlPoints = true;
+      pdev->vk.supported_features.extendedDynamicState3TessellationDomainOrigin = true;
       pdev->vk.supported_extensions.EXT_extended_dynamic_state3 = true;
       pdev->vk.supported_features.extendedDynamicState3PolygonMode = true;
       pdev->vk.supported_features.extendedDynamicState3RasterizationSamples = true;
