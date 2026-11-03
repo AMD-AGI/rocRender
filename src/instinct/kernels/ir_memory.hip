@@ -1,9 +1,9 @@
-/* Keep branch-specific scratch addresses behind a device call boundary.
- * HIP compilation can otherwise merge copies from mutually exclusive shader
- * branches using an address initialized only in the other branch.
+/* Accesses are emitted unconditionally on a clamped address, so no
+ * branch-specific scratch address exists to be merged (see 751b3c53);
+ * inlining is therefore safe.
  */
 template <typename T>
-static __device__ __attribute__((noinline)) T
+static __device__ __attribute__((always_inline)) T
 ir_scratch_load(const unsigned *scratch, unsigned offset)
 {
    T value;
@@ -12,7 +12,7 @@ ir_scratch_load(const unsigned *scratch, unsigned offset)
 }
 
 template <typename T>
-static __device__ __attribute__((noinline)) void
+static __device__ __attribute__((always_inline)) void
 ir_scratch_store(unsigned *scratch, unsigned offset, T value)
 {
    __builtin_memcpy((unsigned char *)scratch + offset, &value, sizeof(value));

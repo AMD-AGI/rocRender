@@ -33,6 +33,7 @@ struct ir_nir_emitter {
    bool derivatives;
    bool null_descriptors;
    nir_shader *nir;
+   unsigned scratch_pad;
    struct ir_nir_resources resources;
    unsigned texture_mask, sampler_mask;
    bool generic;
@@ -1072,8 +1073,8 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          return;
       }
       ir_nir_source(y, sizeof(y), in->src[load ? 0 : 1], 0, 'u');
-      /* Test each component separately and before adding its displacement, so
-       * a wrapped or out-of-bounds index cannot access another invocation.
+      /* Out-of-range or misaligned accesses go to a private pad slot
+       * unconditionally, so no access sits behind a guarded branch; loads return 0.
        */
       ir_nir_printf(e, "{ unsigned offset = %s;\n", y);
       for (unsigned c = 0; c < count; c++) {
@@ -1086,16 +1087,19 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                             bits == 8 ? "unsigned char" : "unsigned";
          unsigned alignment_mask = bits < 32 ? bytes - 1 : 3;
          if (load)
-            ir_nir_printf(e, "s%u[%u] = 0; if (!(offset & %uu) && offset <= %u) "
-                             "s%u[%u] = ir_scratch_load<%s>(scratch, offset + %u);\n",
-                          id, c, alignment_mask, e->nir->scratch_size - displacement - bytes,
-                          id, c, type, displacement);
+            ir_nir_printf(e, "{ bool ok_ = !(offset & %uu) && offset <= %uu; "
+                             "unsigned o_ = ok_ ? offset + %uu : %uu; "
+                             "%s r_ = ir_scratch_load<%s>(scratch, o_); "
+                             "s%u[%u] = ok_ ? r_ : 0; }\n",
+                          alignment_mask, e->nir->scratch_size - displacement - bytes,
+                          displacement, e->scratch_pad, type, type, id, c);
          else if (nir_intrinsic_write_mask(in) & (1u << c)) {
             ir_nir_source(x, sizeof(x), in->src[0], c, 'u');
-            ir_nir_printf(e, "if (!(offset & %uu) && offset <= %u) "
-                             "ir_scratch_store<%s>(scratch, offset + %u, %s);\n",
+            ir_nir_printf(e, "{ bool ok_ = !(offset & %uu) && offset <= %uu; "
+                             "unsigned o_ = ok_ ? offset + %uu : %uu; "
+                             "ir_scratch_store<%s>(scratch, o_, %s); }\n",
                           alignment_mask, e->nir->scratch_size - displacement - bytes,
-                          type, displacement, x);
+                          displacement, e->scratch_pad, type, x);
          }
       }
       ir_nir_printf(e, "}\n");
@@ -2735,9 +2739,10 @@ ir_nir_emit_with_null_descriptors(const struct nir_shader *shader, const char *n
        : e.nir->info.stage == MESA_SHADER_FRAGMENT
            ? ", struct ir_sample_info sample = {}, const struct ir_fragment_interp *interp = nullptr"
            : ", struct ir_sample_info sample = {}");
+   /* Add an 8-byte sink at an 8-byte-aligned offset for invalid accesses. */
+   e.scratch_pad = ((DIV_ROUND_UP(e.nir->scratch_size, 4) + 1u) & ~1u) * 4;
    if (e.nir->scratch_size)
-      ir_nir_printf(&e, "unsigned scratch[%u];\n",
-                    DIV_ROUND_UP(e.nir->scratch_size, 4));
+      ir_nir_printf(&e, "unsigned scratch[%u];\n", e.scratch_pad / 4 + 2);
    if (e.nir->info.stage == MESA_SHADER_COMPUTE)
       ir_nir_printf(&e, "extern __shared__ unsigned char ir_shared[];\n"
                        "ir_shader_buffer shared = {0, %u, 0};\n"
