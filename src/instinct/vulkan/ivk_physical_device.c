@@ -356,6 +356,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.fragmentStoresAndAtomics = true;
       pdev->vk.supported_features.vertexPipelineStoresAndAtomics = true;
       pdev->vk.supported_features.depthClamp = true;
+      pdev->vk.supported_features.depthBounds = true;
       pdev->vk.supported_features.dualSrcBlend = true;
       pdev->vk.supported_features.logicOp = true;
       pdev->vk.supported_features.shaderClipDistance = true;

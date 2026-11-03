@@ -68,6 +68,15 @@ ir_fragment_depth(float z, const ir_raster_state &state,
    return ir_quantize_depth(z, state.depth_format);
 }
 
+#if IR_DEPTH_BOUNDS
+static __device__ bool
+ir_depth_bounds_pass(float stored_z, const ir_raster_state &state)
+{
+   return stored_z >= state.depth_bounds_min && stored_z <= state.depth_bounds_max;
+}
+
+#endif
+
 __device__ void
 ir_store_depth(unsigned char *p, unsigned fmt, float z)
 {
@@ -506,6 +515,9 @@ ir_fast_fill(ir_fast_tri &f, const ir_primitive *primitives, const ir_epoch_comm
    bool reject = has_depth && !state.early_fragment_tests && !state.writes_memory &&
                  !state.depth_output && !(state.per_sample && state.multisample) &&
                  !state.depth_clamp &&
+#if IR_DEPTH_BOUNDS
+                 !(state.clip_plane_enable & IR_DEPTH_BOUNDS_ENABLE) &&
+#endif
                  (!stencil_test || (!stencil.fail_op && !stencil.zfail_op)) &&
                  (!state.depth_test || state.depth_func == 1 || state.depth_func == 3);
    if (reject) {
@@ -876,10 +888,17 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             draw_live = false;
       }
 
+#if IR_DEPTH_BOUNDS
+      const bool depth_bounds = (state.clip_plane_enable & IR_DEPTH_BOUNDS_ENABLE) != 0;
+#endif
       bool early_reject = depth_ptr && !state.early_fragment_tests && !state.writes_memory &&
                           !state.depth_output && !(state.per_sample && state.multisample);
       bool late_tests = state.writes_memory || state.needs_quads || state.depth_output ||
-                        state.alpha_enable || (stencil_ptr && state.stencil_enable);
+                        state.alpha_enable || (stencil_ptr && state.stencil_enable)
+#if IR_DEPTH_BOUNDS
+                        || depth_bounds
+#endif
+                        ;
       for (unsigned k = 0; k < primitive.count; k++) {
          /* Only stippled line segments change interpolation coordinates.
           * Keep the ordinary setup record immutable instead of copying it
@@ -1036,6 +1055,14 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                for (unsigned sample = 0; sample < samples; sample++) {
                   if (!(coverage & (1u << sample)))
                      continue;
+#if IR_DEPTH_BOUNDS
+                  /* Bounds compare the stored sample, before any z/s update. */
+                  if (depth_bounds && depth_ptr &&
+                      !ir_depth_bounds_pass(dst_z[sample * blockDim.x], state)) {
+                     coverage &= ~(1u << sample);
+                     continue;
+                  }
+#endif
                   float2 pos = samples > 1 && state.multisample ?
                      ir_sample_position(sample, samples, state) : make_float2(.5f, .5f);
                   float3 b = ir_pixel_barycentric(tri, state, kind, x + pos.x, y + pos.y);
@@ -1078,6 +1105,13 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                   for (unsigned sample = 0; sample < samples; sample++) {
                      if (!(coverage & (1u << sample)))
                         continue;
+#if IR_DEPTH_BOUNDS
+                     if (depth_bounds &&
+                         !ir_depth_bounds_pass(dst_z[sample * blockDim.x], state)) {
+                        coverage &= ~(1u << sample);
+                        continue;
+                     }
+#endif
                      float sz_value;
                      if (samples > 1 && state.multisample) {
                         float2 pos = ir_sample_position(sample, samples, state);
@@ -1116,6 +1150,9 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             float z = ir_fragment_depth(frag_z, state, viewport);
             if (samples == 1 && !state.early_fragment_tests && !state.writes_memory && state.needs_quads && depth && state.depth_format && state.depth_test &&
                 !state.depth_output && !state.stencil_enable &&
+#if IR_DEPTH_BOUNDS
+                !depth_bounds &&
+#endif
                 ir_quad_depth_reject(z, dst_z[0], covered, state.depth_func))
                continue;
             if (samples == 1 && !state.early_fragment_tests && !late_tests && depth_ptr &&
@@ -1194,6 +1231,11 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             for (unsigned sample = 0; sample < samples; sample++) {
                if (!(coverage & (1u << sample)))
                   continue;
+#if IR_DEPTH_BOUNDS
+               if (!state.early_fragment_tests && depth_bounds && depth_ptr &&
+                   !ir_depth_bounds_pass(dst_z[sample * blockDim.x], state))
+                  continue;
+#endif
                if (samples > 1 && state.multisample) {
                   float2 pos = ir_sample_position(sample, samples, state);
                   float3 b = ir_pixel_barycentric(tri, state, kind, x + pos.x, y + pos.y);

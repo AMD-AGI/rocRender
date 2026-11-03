@@ -211,11 +211,15 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
           dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY),
       .depth_test = dyn->ds.depth.test_enable, .depth_write = dyn->ds.depth.write_enable,
       .depth_func = dyn->ds.depth.compare_op,
+      .depth_bounds_min = dyn->ds.depth.bounds_test.min,
+      .depth_bounds_max = dyn->ds.depth.bounds_test.max,
       .logicop_enable = dyn->cb.logic_op_enable ? 1u | IR_LOGICOP_DISABLE_SRGB : 0,
       .logicop_func = ivk_logic_op(dyn->cb.logic_op),
    };
    assert(state->cull_distance_start + state->cull_distance_count <= 8);
    state->clip_plane_enable = BITFIELD_MASK(producer->nir->info.clip_distance_array_size);
+   if (dyn->ds.depth.bounds_test.enable)
+      state->clip_plane_enable |= IR_DEPTH_BOUNDS_ENABLE;
    if (fs->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DUAL_SRC_BLEND))
       state->color_outputs |= 1u;
    state->active_inputs[0] = fs->nir->info.inputs_read;

@@ -41,6 +41,9 @@ struct ir_stencil_state {
 /* Vulkan policy bit in logicop_enable; GL retains boolean 0/1 semantics. */
 #define IR_LOGICOP_DISABLE_SRGB 2u
 
+/* Stored-depth bounds test enable in clip_plane_enable; GL leaves it clear. */
+#define IR_DEPTH_BOUNDS_ENABLE (1u << 8)
+
 /* Color target state; shared verbatim with runtime-compiled HIP. */
 struct ir_color_state {
    unsigned long long address;
@@ -83,6 +86,7 @@ struct ir_raster_state {
    unsigned offset_float;
    unsigned flatshade_first, clip_halfz, scissor_enable, depth_output;
    unsigned depth_clip_near, depth_clip_far, depth_clamp;
+   /* Bits 0-7 are user clip planes; bit 8 enables depth bounds. */
    unsigned clip_plane_enable, clip_distance_slot;
    unsigned cull_distance_start, cull_distance_count;
    /* IR_BLEND_* equations and IR_BLENDFACTOR_* factors, RGB then alpha. */
@@ -120,6 +124,7 @@ struct ir_raster_state {
    unsigned needs_quads, writes_memory, early_fragment_tests;
    unsigned active_inputs[2];
    unsigned interpolation[IR_RASTER_SLOTS];
+   float depth_bounds_min, depth_bounds_max;
 };
 
 /* Fixed slots preserve primitive/fan order without atomics or compaction. */
