@@ -1401,12 +1401,33 @@ ir_epoch_storage(struct ir_frame *frame, struct ir_epoch *epoch, size_t *scratch
       sizeof(struct ir_frame_plane));
 }
 
-static void
+/* Old soft scratch target at draw boundaries; mid-draw splits only where the
+ * old code would abort (32-bit primitive overflow) or where a single draw's own
+ * instances exceed the budget. Clears do not count as other draws. */
+static bool
+ir_epoch_instance_fits(const struct ir_epoch *epoch, bool first_in_draw,
+                       bool only_this_draw, unsigned command_count, size_t scratch,
+                       size_t instance_scratch, const struct ir_cmd_draw *d)
+{
+   if (d->state.triangle_count > UINT_MAX - epoch->primitives)
+      return false;
+   if (!command_count)
+      return true;
+   if (first_in_draw && !only_this_draw) /* Old draw-boundary post-check. */
+      return scratch <= IR_EPOCH_SCRATCH_BUDGET;
+   if (only_this_draw) /* Single draw exceeding budget. */
+      return instance_scratch <= IR_EPOCH_SCRATCH_BUDGET -
+                                MIN2(scratch, IR_EPOCH_SCRATCH_BUDGET) ||
+             scratch == 0;
+   return true; /* Later draw: never split mid-draw. */
+}
+
+static bool
 ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                   struct util_dynarray *variants)
 {
    unsigned total = util_dynarray_num_elements(&frame->stream.commands, struct ir_cmd);
-   for (unsigned first = 0; first < total;) {
+   for (unsigned first = 0, first_instance = 0; first < total;) {
       struct ir_cmd *head = util_dynarray_element(&frame->stream.commands, struct ir_cmd, first);
       struct ir_cmd_draw *target = (head->type == IR_CMD_DRAW) ? &head->d : NULL;
       if (!target && head->type == IR_CMD_CLEAR && first + 1 < total) {
@@ -1469,7 +1490,8 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
       struct util_dynarray tess_work = UTIL_DYNARRAY_INIT;
       struct util_dynarray setup_work = UTIL_DYNARRAY_INIT;
       size_t scratch = 0;
-      unsigned end = first;
+      unsigned end = first, resume_instance = 0;
+      bool instance_oom = false, epoch_has_other_draw = false;
       for (; end < total; end++) {
          /* Attachment reads must complete before later draws or clears can
           * overwrite those targets, even when the framebuffer is unchanged. */
@@ -1484,25 +1506,19 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
             struct ir_cmd_draw *d = &cmd->d;
             if (d->device_indirect)
                break;
-            /* Bound per-frame scratch: later draws start a new epoch, which
-             * reuses the same storage. */
-            if (end != first && scratch > IR_EPOCH_SCRATCH_BUDGET)
-               break;
             if ((end != first && (target->stream_output || d->stream_output)) ||
                 !ir_epoch_target_equal(target, d) ||
                 (end != first && ir_epoch_dependency(frame, target, d)))
                break;
-            epoch->line_stipple |= d->state.line_stipple_factor &&
-                                   (d->state.primitive_kind == IR_PRIMITIVE_LINE ||
-                                    d->state.fill_front == IR_POLYGON_MODE_LINE || d->state.fill_back == IR_POLYGON_MODE_LINE);
             /* Chunked tessellation GS commands own an epoch; output and setup
              * storage can then be reused without disturbing neighboring draws.
              */
             if (end != first && d->program->tes)
                break;
-            for (unsigned instance = 0; instance < d->instances; instance++) {
-               if (d->state.triangle_count > UINT_MAX - epoch->primitives)
-                  ir_reject("epoch primitive count");
+            unsigned start_instance = end == first ? first_instance : 0;
+            for (unsigned instance = start_instance; instance < d->instances; instance++) {
+               /* Candidate allocations only advance a temporary cursor. */
+               size_t instance_end = scratch;
                unsigned index = util_dynarray_num_elements(&commands, struct ir_epoch_command);
                unsigned gs_output_per_primitive = d->program->gs ?
                   MAX2(d->program->gs->nir->info.gs.vertices_out, 1) *
@@ -1518,10 +1534,8 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                           : 3;
                   output_capacity = 8192;
                   primitive_capacity = 24576 / width;
-                  epoch->tess_patch_group = true;
                }
                if (d->program->tes && d->program->gs) {
-                  epoch->tess_patch_group = true;
                   output_capacity = MIN2(output_capacity,
                      MAX2(1u, IR_BIN_BATCH / gs_output_per_primitive) *
                      gs_output_per_primitive);
@@ -1537,7 +1551,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                    .stream_output_result =
                        d->stream_output
                            ? ir_scratch_alloc(
-                                 &scratch,
+                                 &instance_end,
                                  sizeof(struct ir_stream_output_reservation))
                            : 0,
                    .ubos = {d->ubos[0], d->ubos[1], d->ubos[2], d->ubos[3],
@@ -1568,12 +1582,12 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                c.state.output_mask = d->program->gs || d->program->tes ? UINT64_MAX :
                   d->program->vs->resources.output_slots;
                c.state.output_stride = util_bitcount64(c.state.output_mask);
-               c.output = ir_scratch_alloc(&scratch,
+               c.output = ir_scratch_alloc(&instance_end,
                   (size_t)output_capacity * c.state.output_stride * 16);
                if (d->program->tes) {
                   c.tess_evaluation =
                       c.gs_vertices
-                          ? ir_scratch_alloc(&scratch,
+                          ? ir_scratch_alloc(&instance_end,
                                              (size_t)8192 * IR_MAX_SLOTS * 16)
                           : c.output;
                   nir_shader *tes = d->program->tes->nir,
@@ -1582,7 +1596,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                   c.tess_patches = d->input_primitives;
                   if (d->restart || d->indirect)
                      c.tess_patch_map = ir_scratch_alloc(
-                         &scratch,
+                         &instance_end,
                          ((size_t)c.tess_patches + 1) * sizeof(unsigned));
                   c.tess_input = d->tess_input;
                   c.tess_output =
@@ -1615,22 +1629,22 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                   memcpy(c.tess_outer, d->tess_outer, sizeof(c.tess_outer));
                   memcpy(c.tess_inner, d->tess_inner, sizeof(c.tess_inner));
                   c.vs_output = ir_scratch_alloc(
-                      &scratch, (size_t)d->input_vertices * IR_MAX_SLOTS * 16);
+                      &instance_end, (size_t)d->input_vertices * IR_MAX_SLOTS * 16);
                   c.tess_vs = ir_scratch_alloc(
-                      &scratch, (size_t)d->input_vertices *
+                      &instance_end, (size_t)d->input_vertices *
                                     util_bitcount64(c.vs_outputs) * 16);
                   c.tess_control = ir_scratch_alloc(
-                      &scratch, (size_t)c.tess_patches * c.tess_stride * 4);
+                      &instance_end, (size_t)c.tess_patches * c.tess_stride * 4);
                   c.tess_vertex_offsets =
-                      ir_scratch_alloc(&scratch, ((size_t)c.tess_patches + 1) *
+                      ir_scratch_alloc(&instance_end, ((size_t)c.tess_patches + 1) *
                                                      sizeof(unsigned));
                   c.tess_counts =
-                      ir_scratch_alloc(&scratch, (size_t)c.tess_patches * 4);
+                      ir_scratch_alloc(&instance_end, (size_t)c.tess_patches * 4);
                   c.tess_allocs =
-                      ir_scratch_alloc(&scratch, (size_t)c.tess_patches * 4);
-                  c.tess_coords = ir_scratch_alloc(&scratch, (size_t)8192 * 8);
+                      ir_scratch_alloc(&instance_end, (size_t)c.tess_patches * 4);
+                  c.tess_coords = ir_scratch_alloc(&instance_end, (size_t)8192 * 8);
                   c.tess_indices =
-                      ir_scratch_alloc(&scratch, (size_t)24576 * 4);
+                      ir_scratch_alloc(&instance_end, (size_t)24576 * 4);
                   if (c.gs_vertices) {
                      unsigned width = c.tess_points        ? 1
                                       : c.tess_domain == 2 ? 2
@@ -1638,31 +1652,24 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                      c.gs_primitives = c.tess_patches * (24576 / width);
                      c.tess_patch_group = true;
                      c.continuation = ir_scratch_alloc(
-                         &scratch, sizeof(struct ir_epoch_continuation));
+                         &instance_end, sizeof(struct ir_epoch_continuation));
                      unsigned input_capacity =
                          c.count / (c.gs_vertices * c.gs_invocations);
                      c.continuation_chunks =
                          c.tess_patches *
                          DIV_ROUND_UP(24576 / width, input_capacity);
                      c.continuation_first = epoch->continuation_chunks;
-                     epoch->continuation_chunks += c.continuation_chunks;
                   } else {
                      c.tess_patch_group = true;
                      c.continuation = ir_scratch_alloc(
-                         &scratch, sizeof(struct ir_epoch_continuation));
+                         &instance_end, sizeof(struct ir_epoch_continuation));
                      c.continuation_first = epoch->continuation_chunks;
                      c.continuation_chunks = c.tess_patches;
-                     epoch->continuation_chunks += c.continuation_chunks;
                   }
                   if (!c.gs_vertices && c.stream_output) {
                      c.generated =
-                         ir_scratch_alloc(&scratch, (size_t)c.count * 4);
+                         ir_scratch_alloc(&instance_end, (size_t)c.count * 4);
                   }
-                  for (unsigned patch = 0;
-                       patch < (c.tess_patch_group ? 1u : c.tess_patches);
-                       patch++)
-                     util_dynarray_append(
-                         &tess_work, ((struct ir_epoch_work){index, patch}));
                }
                /* A clipped convex triangle gains at most one vertex per plane.
                 * Native points/lines retain one setup record, regardless of clipping.
@@ -1673,44 +1680,70 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                if (c.state.primitive_kind == IR_PRIMITIVE_TRIANGLE &&
                    (c.state.fill_front != IR_POLYGON_MODE_FILL || c.state.fill_back != IR_POLYGON_MODE_FILL))
                   c.triangle_capacity += 2; /* Boundary has n edges, fan has n-2 triangles. */
-               c.triangle_offset = ir_scratch_alloc(&scratch,
+               c.triangle_offset = ir_scratch_alloc(&instance_end,
                   (size_t)c.count * c.triangle_capacity * sizeof(struct ir_setup_triangle));
                if (d->restart && !d->program->tes) {
-                  epoch->restart = true;
-                  c.restart = ir_scratch_alloc(&scratch,
+                  c.restart = ir_scratch_alloc(&instance_end,
                      sizeof(unsigned) * (1 + (size_t)(c.gs_vertices ? c.gs_primitives : c.count) *
                                           3));
                }
                if (c.gs_vertices) {
-                  c.gs_indices = ir_scratch_alloc(&scratch, (size_t)c.count * 3 * sizeof(uint32_t));
-                  c.gs_streams = ir_scratch_alloc(&scratch, (size_t)c.count * sizeof(unsigned));
+                  c.gs_indices = ir_scratch_alloc(&instance_end, (size_t)c.count * 3 * sizeof(uint32_t));
+                  c.gs_streams = ir_scratch_alloc(&instance_end, (size_t)c.count * sizeof(unsigned));
                   if (c.stream_output)
-                     c.generated = ir_scratch_alloc(&scratch, (size_t)c.count * sizeof(unsigned));
+                     c.generated = ir_scratch_alloc(&instance_end, (size_t)c.count * sizeof(unsigned));
                   if (!c.tess_patches)
                      c.vs_output =
-                         ir_scratch_alloc(&scratch, (size_t)d->input_vertices *
+                         ir_scratch_alloc(&instance_end, (size_t)d->input_vertices *
                                                         IR_MAX_SLOTS * 16);
-                  ir_epoch_work_append(
-                      &geometry_work, index,
-                      (c.continuation ? c.count / c.gs_vertices
-                                      : c.gs_primitives * c.gs_invocations));
                }
                if (d->indirect) {
-                  epoch->indirect = c.indirect = d->indirect;
-                  c.fetch = ir_scratch_alloc(&scratch,
+                  c.indirect = d->indirect;
+                  c.fetch = ir_scratch_alloc(&instance_end,
                                              (size_t)IR_INDIRECT_BATCH *
                                                  (c.tess_patches  ? c.tess_input
                                                   : c.gs_vertices ? c.gs_inputs
                                                                   : 3) *
                                                  sizeof(unsigned));
                   if (!c.gs_vertices && !c.tess_patches)
-                     c.generated = ir_scratch_alloc(&scratch, IR_INDIRECT_BATCH * 2 * sizeof(unsigned));
+                     c.generated = ir_scratch_alloc(&instance_end, IR_INDIRECT_BATCH * 2 * sizeof(unsigned));
                }
+               if (!ir_epoch_instance_fits(epoch, instance == start_instance,
+                                           !epoch_has_other_draw, index, scratch,
+                                           instance_end - scratch, d)) {
+                  resume_instance = instance;
+                  /* A single instance cannot be split: this is honest OOM. */
+                  instance_oom = index == 0;
+                  goto epoch_complete;
+               }
+               scratch = instance_end;
+               epoch->line_stipple |= d->state.line_stipple_factor &&
+                  (d->state.primitive_kind == IR_PRIMITIVE_LINE ||
+                   d->state.fill_front == IR_POLYGON_MODE_LINE ||
+                   d->state.fill_back == IR_POLYGON_MODE_LINE);
+               epoch->tess_patch_group |= c.tess_patch_group;
+               epoch->continuation_chunks += c.continuation_chunks;
+               epoch->restart |= d->restart && !d->program->tes;
+               if (c.indirect)
+                  epoch->indirect = c.indirect;
+               if (d->program->tes)
+                  for (unsigned patch = 0;
+                       patch < (c.tess_patch_group ? 1u : c.tess_patches);
+                       patch++)
+                     util_dynarray_append(
+                         &tess_work, ((struct ir_epoch_work){index, patch}));
+               if (c.gs_vertices)
+                  ir_epoch_work_append(
+                      &geometry_work, index,
+                      (c.continuation ? c.count / c.gs_vertices
+                                      : c.gs_primitives * c.gs_invocations));
                epoch->primitives += c.count;
                ir_epoch_append_command(&commands, &c);
                ir_epoch_work_append(&vertex_work, index, d->input_vertices);
                ir_epoch_work_append(&setup_work, index, c.count);
             }
+            if (start_instance < d->instances)
+               epoch_has_other_draw = true;
             if (d->program->tes) {
                end++;
                break;
@@ -1741,25 +1774,33 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
             }
          }
       }
-      epoch->commands = ir_frame_derived_alloc(frame, commands.data, commands.size);
-      epoch->command_count = util_dynarray_num_elements(&commands, struct ir_epoch_command);
-      epoch->vertex_groups = util_dynarray_num_elements(&vertex_work, struct ir_epoch_work);
-      epoch->geometry_groups = util_dynarray_num_elements(&geometry_work, struct ir_epoch_work);
-      epoch->setup_groups = util_dynarray_num_elements(&setup_work, struct ir_epoch_work);
-      epoch->vertex_work = ir_frame_derived_alloc(frame, vertex_work.data, vertex_work.size);
-      epoch->geometry_work = ir_frame_derived_alloc(frame, geometry_work.data, geometry_work.size);
-      epoch->tess_groups =
-          util_dynarray_num_elements(&tess_work, struct ir_epoch_work);
-      epoch->tess_work = ir_frame_derived_alloc(frame, tess_work.data, tess_work.size);
-      epoch->setup_work = ir_frame_derived_alloc(frame, setup_work.data, setup_work.size);
-      ir_epoch_storage(frame, epoch, &scratch);
+epoch_complete:
+      if (!instance_oom) {
+         epoch->commands = ir_frame_derived_alloc(frame, commands.data, commands.size);
+         epoch->command_count = util_dynarray_num_elements(&commands, struct ir_epoch_command);
+         epoch->vertex_groups = util_dynarray_num_elements(&vertex_work, struct ir_epoch_work);
+         epoch->geometry_groups = util_dynarray_num_elements(&geometry_work, struct ir_epoch_work);
+         epoch->setup_groups = util_dynarray_num_elements(&setup_work, struct ir_epoch_work);
+         epoch->vertex_work = ir_frame_derived_alloc(frame, vertex_work.data, vertex_work.size);
+         epoch->geometry_work = ir_frame_derived_alloc(frame, geometry_work.data, geometry_work.size);
+         epoch->tess_groups =
+             util_dynarray_num_elements(&tess_work, struct ir_epoch_work);
+         epoch->tess_work = ir_frame_derived_alloc(frame, tess_work.data, tess_work.size);
+         epoch->setup_work = ir_frame_derived_alloc(frame, setup_work.data, setup_work.size);
+         ir_epoch_storage(frame, epoch, &scratch);
+      }
       util_dynarray_fini(&commands);
       util_dynarray_fini(&vertex_work);
       util_dynarray_fini(&geometry_work);
       util_dynarray_fini(&tess_work);
       util_dynarray_fini(&setup_work);
+      if (instance_oom)
+         return false;
+      assert(end > first || resume_instance > first_instance);
       first = end;
+      first_instance = resume_instance;
    }
+   return true;
 }
 
 static bool
@@ -2336,7 +2377,10 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
       if (ctx->screen->generic_debug)
          ir_generic_count(ctx->screen, frame);
       if (ir_hip_device_reset(ctx->screen->hip)) goto device_lost;
-      ir_prepare_epochs(frame, &epochs, &variants);
+      if (!ir_prepare_epochs(frame, &epochs, &variants)) {
+         ctx->out_of_memory = true;
+         goto device_lost;
+      }
       if (plane && (util_dynarray_num_elements(&epochs, struct ir_epoch) != 1 ||
                     util_dynarray_element(&epochs, struct ir_epoch, 0)->clear))
          ir_reject("batch eligibility/executor mismatch");

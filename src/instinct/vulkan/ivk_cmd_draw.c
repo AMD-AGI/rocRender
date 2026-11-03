@@ -515,13 +515,6 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
    if (program->gs)
       draw.d.state.primitive_kind = program->gs->nir->info.gs.output_primitive == MESA_PRIM_POINTS ? IR_PRIMITIVE_POINT :
                                     program->gs->nir->info.gs.output_primitive == MESA_PRIM_LINE_STRIP ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
-   /* The executor gives every instance its own primitive range in one 32-bit
-    * epoch. Report capacity exhaustion instead of aborting at submission. */
-   if ((uint64_t)instances * draw.d.state.triangle_count > UINT32_MAX) {
-      ir_program_release(program);
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
    if (program->tes && draw.d.state.primitive_kind == IR_PRIMITIVE_POINT)
       draw.d.state.primitive_size = 1;
    bool implicit = mode == MESA_PRIM_POINTS || mode == MESA_PRIM_LINES || mode == MESA_PRIM_TRIANGLES;
