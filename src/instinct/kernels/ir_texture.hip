@@ -117,8 +117,25 @@ ir_texture_decode(const ir_texture &texture, const unsigned char *p, int x, int 
       unsigned offset = texture.format & IR_TEXTURE_STENCIL_OFFSET;
       return make_float4(__uint_as_float(p[offset]), 0.f, 0.f, __uint_as_float(1u));
    }
-   if (texture.format & IR_TEXTURE_BUFFER)
+   if (texture.format & IR_TEXTURE_BUFFER) {
+      unsigned bytes = texture.format & 7u;
+      unsigned components = (texture.format >> 4) & 7u;
+      if ((texture.format & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_FLOAT && components == 4) {
+         /* Vector loads need stronger alignment than the byte codec. Preserve
+          * arbitrary texel alignment and storage permutations in the fallback. */
+         if (bytes == 4 && !((unsigned long long)p & 15u))
+            return ir_plain_order(*(const float4 *)p, texture.format);
+         if (bytes == 2 && !((unsigned long long)p & 7u)) {
+            unsigned long long raw = *(const unsigned long long *)p;
+            return ir_plain_order(make_float4(
+               ir_plain_channel_decode((unsigned)raw & 0xffffu, texture.format),
+               ir_plain_channel_decode((unsigned)(raw >> 16) & 0xffffu, texture.format),
+               ir_plain_channel_decode((unsigned)(raw >> 32) & 0xffffu, texture.format),
+               ir_plain_channel_decode((unsigned)(raw >> 48), texture.format)), texture.format);
+         }
+      }
       return ir_plain_decode(p, texture.format);
+   }
    if (texture.format >= IR_FORMAT_R11G11B10F && texture.format <= IR_FORMAT_PACKED_LAST)
       return ir_packed_decode(texture.bytes == 1 ? *p : texture.bytes == 2 ? *(const unsigned short *)p : *(const unsigned *)p, texture.format);
    if (texture.format >= IR_TEXTURE_B5G6R5 &&
