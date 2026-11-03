@@ -358,6 +358,8 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.textureCompressionBC = true;
       pdev->vk.supported_features.samplerAnisotropy = true;
       pdev->vk.supported_features.multiview = true;
+      pdev->vk.supported_features.multiviewGeometryShader = true;
+      pdev->vk.supported_features.multiviewTessellationShader = true;
       pdev->vk.supported_extensions.KHR_multiview = true;
       pdev->vk.supported_features.geometryShader = true;
       pdev->vk.supported_features.tessellationShader = true;

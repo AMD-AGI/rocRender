@@ -538,24 +538,34 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
    }
    struct {
       struct ir_descriptor_root descriptors;
-      uint32_t draw_id, first_vertex;
+      uint32_t draw_id, first_vertex, view_index;
    } root = {.descriptors = cmd->descriptors[0].root, .draw_id = draw_id,
              .first_vertex = indexed ? base_vertex : first};
-   ir_offset root_offset = ir_command_stream_alloc(cmd->stream, &root, sizeof(root));
-   struct ir_ubo_table ubos = {0};
-   ubos.sizes[0] = sizeof(root);
-   ir_offset uniform_offset = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
-   ir_command_stream_relocate(cmd->stream, uniform_offset, root_offset);
-   for (unsigned i = 0; i < IVK_MAX_SETS; i++)
-      if (push_offsets[i])
-         ir_command_stream_relocate(cmd->stream, root_offset + offsetof(struct ir_descriptor_root, sets) + i * 8,
-                                    push_offsets[i]);
-   for (unsigned i = 0; i < IR_NUM_STAGES; i++)
-      if (stages[i])
-         draw.d.ubos[i] = uniform_offset;
    uint32_t views = cmd->rendering.view_mask;
    do {
       unsigned view = views ? u_bit_scan(&views) : 0;
+      /* Each replay owns its root, including indirect continuations which copy
+       * the root and update only draw_id/first_vertex on the device. */
+      root.view_index = view;
+      ir_offset root_offset = ir_command_stream_alloc(cmd->stream, &root, sizeof(root));
+      struct ir_ubo_table ubos = {0};
+      ubos.sizes[0] = sizeof(root);
+      ir_offset uniform_offset = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
+      ir_command_stream_relocate(cmd->stream, uniform_offset, root_offset);
+      for (unsigned i = 0; i < IVK_MAX_SETS; i++)
+         if (push_offsets[i])
+            ir_command_stream_relocate(cmd->stream, root_offset + offsetof(struct ir_descriptor_root, sets) + i * 8,
+                                       push_offsets[i]);
+      for (unsigned i = 0; i < IR_NUM_STAGES; i++)
+         if (stages[i])
+            draw.d.ubos[i] = uniform_offset;
+      /* Tessellation's legacy continuation mutates its cursor while executing.
+       * A later view must start at the first indirect draw, not the prior view's
+       * completed cursor. Keep continuation storage private to each replay. */
+      if (draw.d.indirect) {
+         struct ir_indirect args = *(const struct ir_indirect *)ir_command_stream_map(cmd->stream, draw.d.indirect);
+         draw.d.indirect = ir_command_stream_alloc(cmd->stream, &args, sizeof(args));
+      }
       draw.d.state.view_index = view;
       draw.d.state.multiview = cmd->rendering.view_mask != 0;
       struct ir_vertex_state vertex = *(const struct ir_vertex_state *)ir_command_stream_map(cmd->stream, draw.d.vertex_state);

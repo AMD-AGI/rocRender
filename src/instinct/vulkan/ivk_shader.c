@@ -293,6 +293,9 @@ ivk_lower_draw_id(nir_builder *b, nir_intrinsic_instr *in, void *data)
    switch (in->intrinsic) {
    case nir_intrinsic_load_draw_id: offset = sizeof(struct ir_descriptor_root); break;
    case nir_intrinsic_load_first_vertex: offset = sizeof(struct ir_descriptor_root) + 4; break;
+   /* Poly producers have no vertex draw IDs. Keep ViewIndex in the Vulkan
+    * root UBO so VS, TCS, TES, GS and FS all observe the same replayed view. */
+   case nir_intrinsic_load_view_index: offset = sizeof(struct ir_descriptor_root) + 8; break;
    default: return false;
    }
    b->cursor = nir_before_instr(&in->instr);
