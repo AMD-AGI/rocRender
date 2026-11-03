@@ -1125,21 +1125,17 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                        e->generic ? "ins.imm[0]" : ir_generic_number(nir_intrinsic_base(in)),
                        e->generic ? "ins.imm[1]" : ir_generic_number((in->def.bit_size / 8) * nir_intrinsic_component(in)));
       unsigned bytes = in->def.bit_size / 8;
-      ir_nir_printf(e, "unsigned char fallback[%u] = {}; const unsigned char *ptr;\n"
-                       "if (ubos && binding < IR_MAX_CONST_BUFFERS && ubos[binding] && "
-                       "offset + %uull <= ((const ir_ubo_table*)ubos)->sizes[binding]) "
-                       "ptr = ubos[binding] + offset; else {\n", n * bytes, n * bytes);
-      for (unsigned c = 0; c < n; c++)
+      /* Keep global loads separate from the zero result. Merging a global
+       * UBO pointer with a private fallback array produces flat private loads
+       * after inlining. Avoid that address-space join on gfx950. Check each scalar
+       * directly so partially in-bounds vectors retain their valid components.
+       */
+      for (unsigned c = 0; c < n; c++) {
+         ir_nir_printf(e, "s%u[%u] = 0;\n", id, c);
          ir_nir_printf(e, "if (ubos && binding < IR_MAX_CONST_BUFFERS && ubos[binding] && "
                           "offset + %uull <= ((const ir_ubo_table*)ubos)->sizes[binding]) "
-                          "__builtin_memcpy(fallback + %u, ubos[binding] + offset + %u, %u);\n",
-                       (c + 1) * bytes, c * bytes, c * bytes, bytes);
-      ir_nir_printf(e, "ptr = fallback; }\n");
-      for (unsigned c = 0; c < n; c++) {
-         if (bytes < 4)
-            ir_nir_printf(e, "s%u[%u] = 0;\n", id, c);
-         ir_nir_printf(e, "__builtin_memcpy(&s%u[%u], ptr + %u, %u);\n",
-                       id, c, c * bytes, bytes);
+                          "__builtin_memcpy(&s%u[%u], ubos[binding] + offset + %u, %u);\n",
+                       (c + 1) * bytes, id, c, c * bytes, bytes);
       }
       ir_nir_printf(e, "}\n");
       return;
