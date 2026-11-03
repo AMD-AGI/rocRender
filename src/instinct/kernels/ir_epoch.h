@@ -51,6 +51,9 @@ struct ir_epoch_command {
    float tess_outer[4], tess_inner[2];
    unsigned long long continuation;
    unsigned continuation_chunks, continuation_first, tess_patch_group;
+   /* Nonzero only on CPU-driven, multi-chunk draws. All instance commands
+    * share this reusable window/output arena; inputs and TCS remain private. */
+   unsigned long long tess_batch;
    unsigned indirect;
    /* Derived GPU-driven draws retain all instances in one command. */
    unsigned device_draw, instance_vertices, instance_primitives, input_vertex_count;
@@ -65,6 +68,62 @@ struct ir_epoch_command {
 struct ir_epoch_continuation {
    unsigned chunk, primitive_base, primitives, active, patch, patch_chunk;
 };
+
+#define IR_TESS_WINDOW 4096
+/* Small draws keep the legacy per-patch path to avoid a host sync and retain
+ * graph eligibility. Above this all-instance threshold, launches dominate. */
+#define IR_TESS_BATCH_MIN_PATCHES 64
+
+/* Elements are consecutive (instance command, per-instance patch) pairs.
+ * Bases address the bounded chunk arena, not the original patch-stride heap. */
+struct ir_tess_element {
+   unsigned command, patch, points, indices, point_base, index_base;
+};
+
+struct ir_tess_chunk {
+   unsigned first, end, points, indices, primitive_base, primitives;
+};
+
+struct ir_tess_batch {
+   unsigned command_first, command_count, patches;
+   unsigned element_count, chunk_count, current;
+   unsigned long long window_first;
+   unsigned long long elements, chunks;
+};
+
+/* Chunks split only at element boundaries, except a single oversized GS
+ * element, whose primitive_base/primitives retain the existing sub-chunks. */
+#ifdef __cplusplus
+static __device__ const ir_tess_element *
+ir_tess_primitive_element(const unsigned char *scratch,
+                          const ir_epoch_command &cmd, unsigned primitive,
+                          unsigned *local)
+{
+   const ir_tess_batch &batch = *(const ir_tess_batch *)(scratch + cmd.tess_batch);
+   const ir_tess_chunk &chunk =
+       ((const ir_tess_chunk *)(scratch + batch.chunks))[batch.current];
+   const ir_tess_element *elements =
+       (const ir_tess_element *)(scratch + batch.elements);
+   unsigned width = cmd.tess_points ? 1 : cmd.tess_domain == 2 ? 2 : 3;
+   if (primitive >= chunk.primitives)
+      return nullptr;
+   unsigned index = (primitive + chunk.primitive_base) * width;
+   /* Upper bound over monotone index ends also skips culled (zero-size)
+    * elements. Avoid a linear scan per setup primitive/GS invocation. */
+   unsigned first = chunk.first, end = chunk.end;
+   while (first < end) {
+      unsigned mid = first + (end - first) / 2;
+      if (elements[mid].index_base + elements[mid].indices <= index)
+         first = mid + 1;
+      else
+         end = mid;
+   }
+   if (first == chunk.end)
+      return nullptr;
+   *local = (index - elements[first].index_base) / width;
+   return elements + first;
+}
+#endif
 
 struct ir_epoch_work {
    unsigned command, first;

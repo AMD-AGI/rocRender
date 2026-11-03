@@ -594,6 +594,12 @@ ir_stream_output_reserve(const unsigned char *arena, unsigned char *scratch,
             unsigned stream = complete ? ((const unsigned *)(scratch + cmd.gs_streams))[t] : 0;
             ordinal[t] = complete ? primitives[stream]++ : ~0u;
          }
+      } else if (cmd.tess_batch) {
+         const ir_epoch_continuation &next =
+             *(const ir_epoch_continuation *)(scratch + cmd.continuation);
+         unsigned *ordinal = (unsigned *)(scratch + cmd.generated);
+         for (unsigned t = 0; t < cmd.count; t++)
+            ordinal[t] = t < next.primitives ? primitives[0]++ : ~0u;
       } else if (cmd.tess_patches) {
          unsigned width = cmd.tess_points ? 1 : cmd.tess_domain == 2 ? 2 : 3;
          unsigned per_patch = 24576 / width;
@@ -716,7 +722,7 @@ ir_setup_kernel(const ir_frame_plane *planes)
                  ->patch
            : 0;
    ir_raster_state state = cmd.state;
-   if (cmd.tess_patch_map &&
+   if (!cmd.tess_batch && cmd.tess_patch_map &&
        tess_patch >= ((const unsigned *)(scratch + cmd.tess_patch_map))[0]) {
       unsigned t = job.first + threadIdx.x;
       if (t < cmd.count) {
@@ -729,6 +735,13 @@ ir_setup_kernel(const ir_frame_plane *planes)
       return;
    }
    unsigned t = job.first + threadIdx.x;
+   unsigned tess_local = 0;
+   const ir_tess_element *tess_element = nullptr;
+   if (cmd.tess_batch && !cmd.gs_vertices) {
+      tess_element = ir_tess_primitive_element(scratch, cmd, t, &tess_local);
+      if (tess_element)
+         tess_patch = tess_element->patch;
+   }
    if (t < cmd.count && cmd.tess_patches && !cmd.gs_vertices) {
       primitives[cmd.first + t].command = job.command;
       primitives[cmd.first + t].count = 0;
@@ -737,7 +750,10 @@ ir_setup_kernel(const ir_frame_plane *planes)
       primitives[cmd.first + t].ids[0] = primitives[cmd.first + t].ids[1] =
          primitives[cmd.first + t].ids[2] = ~0u;
    }
-   if (cmd.tess_patches && !cmd.gs_vertices) {
+   if (cmd.tess_batch && !cmd.gs_vertices) {
+      if (!tess_element)
+         return;
+   } else if (cmd.tess_patches && !cmd.gs_vertices) {
       unsigned width = cmd.tess_points ? 1 : cmd.tess_domain == 2 ? 2 : 3;
       unsigned per_patch = 24576 / width;
       unsigned patch = cmd.tess_patch_group ? tess_patch : t / per_patch;
@@ -752,7 +768,14 @@ ir_setup_kernel(const ir_frame_plane *planes)
    ir_primitive &primitive = primitives[cmd.first + t];
    primitive.triangles = cmd.triangle_capacity ? (ir_setup_triangle *)
       (scratch + cmd.triangle_offset + (size_t)t * cmd.triangle_capacity * sizeof(ir_setup_triangle)) : nullptr;
-   primitive.command = job.command;
+   primitive.command = tess_element ? tess_element->command : job.command;
+   if (cmd.tess_batch && cmd.gs_vertices) {
+      unsigned local;
+      const ir_tess_element *element = ir_tess_primitive_element(
+          scratch, cmd, t / (cmd.gs_vertices * cmd.gs_invocations), &local);
+      if (element)
+         primitive.command = element->command;
+   }
    primitive.raster_kind = state.primitive_kind;
    primitive.polygon_stipple_reset = 0;
    primitive.count = 0;
@@ -790,7 +813,8 @@ ir_setup_kernel(const ir_frame_plane *planes)
       unsigned per_patch = 24576 / width;
       unsigned patch = cmd.tess_patch_group ? tess_patch : t / per_patch;
       /* Tessellation primitives retain their input patch's PrimitiveID. */
-      primitive.primitive_id = patch + cmd.tess_patch_base;
+      primitive.primitive_id = patch + (tess_element ?
+         commands[tess_element->command].tess_patch_base : cmd.tess_patch_base);
    } else if (cmd.indirect && !cmd.gs_vertices) {
       primitive.primitive_id = ((const unsigned *)(scratch + cmd.generated))[t * 2 + 1];
    }
@@ -842,7 +866,7 @@ ir_setup_kernel(const ir_frame_plane *planes)
       if (cmd.tess_patches && !cmd.gs_vertices) {
          const unsigned *offsets =
              (const unsigned *)(scratch + cmd.tess_vertex_offsets);
-         id = cmd.tess_patch_group ? id % 8192 : offsets[id / 8192] + id % 8192;
+         id = cmd.tess_batch ? id : cmd.tess_patch_group ? id % 8192 : offsets[id / 8192] + id % 8192;
       }
       id += instance_vertex_base;
       if (id >= state.vertex_count) {

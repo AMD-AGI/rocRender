@@ -1,5 +1,6 @@
 # Import Mesa's shared topology implementation and ABI types for HIPRTC.
-# Only OpenCL spelling is adapted; upstream notices are retained verbatim.
+# OpenCL spelling and the Instinct count-only statistic are adapted;
+# upstream sources and notices remain unchanged.
 import pathlib
 import re
 import subprocess
@@ -15,6 +16,37 @@ cl = cl.replace('static inline', 'static __device__ inline')
 cl = cl.replace('(uint3)(', 'make_uint3(')
 cl = cl.replace('static int\nloop_end', 'static __device__ int\nloop_end')
 cl = cl.replace('return NULL;', 'return nullptr;')
+# Mesa's COUNT mode skips allocation, hence its statistic is normally zero.
+# Record the same domain count at each allocation site without materializing
+# any topology. This uses the existing statistic pointer, not an ABI change.
+def adapt_once(old, new):
+    global cl
+    assert cl.count(old) == 1, old
+    cl = cl.replace(old, new)
+
+for count, allocation in [
+    ('num_points', '      global struct poly_tess_point *points =\n'
+                   '         poly_heap_alloc_points(p, patch, num_points);'),
+    ('NumPoints', '      ctx.Point = poly_heap_alloc_points(p, patch, NumPoints);'),
+]:
+    old = '   if (mode != POLY_TESS_MODE_COUNT) {\n' + allocation
+    # NumPoints appears once for triangles and once for quads.
+    assert cl.count(old) == (2 if count == 'NumPoints' else 1)
+    cl = cl.replace(old,
+        '   if (mode == POLY_TESS_MODE_COUNT && p->statistic)\n'
+        '      atomic_fetch_add((volatile atomic_uint *)p->statistic, ' + count + ');\n'
+        + old)
+adapt_once('            p->counts[patch] = 3;\n            return;',
+           '            p->counts[patch] = 3;\n'
+           '            if (p->statistic)\n'
+           '               atomic_fetch_add((volatile atomic_uint *)p->statistic, 3);\n'
+           '            return;')
+adapt_once('         /* Just do minimum tess factor */\n         if (!p->points_mode) {',
+           '         /* Just do minimum tess factor */\n'
+           '         if (mode == POLY_TESS_MODE_COUNT && p->statistic)\n'
+           '            atomic_fetch_add((volatile atomic_uint *)p->statistic, 4);\n'
+           '         if (!p->points_mode) {')
+
 cl = cl.replace('global uint32_t *indices = poly_draw(',
                 'global uint32_t *indices = (uint32_t *)poly_draw(')
 

@@ -116,31 +116,45 @@ ir_geometry_kernel(const unsigned char *arena, unsigned char *scratch,
    unsigned input_indices[6];
    const float4 *input;
    unsigned primitive_id = cmd.device_draw ? local : primitive;
+   const ir_epoch_command *element_cmd = &cmd;
    if (cmd.tess_patches) {
       unsigned width = cmd.tess_points ? 1 : cmd.tess_domain == 2 ? 2 : 3;
       unsigned per_patch = 24576 / width;
       unsigned patch = primitive / per_patch;
-      if (cmd.tess_patch_group && patch !=
+      unsigned local = primitive % per_patch;
+      if (cmd.tess_batch) {
+         const ir_epoch_continuation &next =
+             *(const ir_epoch_continuation *)(scratch + cmd.continuation);
+         unsigned p = invocation / cmd.gs_invocations;
+         if (p >= next.primitives)
+            return;
+         const ir_tess_element *element =
+             ir_tess_primitive_element(scratch, cmd, p, &local);
+         if (!element)
+            return;
+         patch = element->patch;
+         element_cmd = commands + element->command;
+      }
+      if (!cmd.tess_batch && cmd.tess_patch_group && patch !=
           ((const ir_epoch_continuation *)(scratch + cmd.continuation))->patch)
          return;
-      unsigned local = primitive % per_patch;
-      if (cmd.tess_patch_map &&
-          patch >= ((const unsigned *)(scratch + cmd.tess_patch_map))[0])
+      if (element_cmd->tess_patch_map &&
+          patch >= ((const unsigned *)(scratch + element_cmd->tess_patch_map))[0])
          return;
-      const unsigned *counts = (const unsigned *)(scratch + cmd.tess_counts);
-      if (patch >= cmd.tess_patches || local >= counts[patch] / width)
+      const unsigned *counts = (const unsigned *)(scratch + element_cmd->tess_counts);
+      if (patch >= element_cmd->tess_patches || local >= counts[patch] / width)
          return;
-      primitive_id = patch + cmd.tess_patch_base;
+      primitive_id = patch + element_cmd->tess_patch_base;
       const unsigned *topology = (const unsigned *)(scratch + cmd.tess_indices);
       for (unsigned i = 0; i < cmd.gs_inputs; i++) {
          unsigned index =
-             (cmd.tess_patch_group ? local : primitive) * width + i;
+             (cmd.tess_batch ? primitive : cmd.tess_patch_group ? local : primitive) * width + i;
          if (!cmd.tess_ccw && width == 3 && i)
             index = i == 1 ? index + 1 : index - 1;
          unsigned raw = topology[index];
          const unsigned *offsets =
              (const unsigned *)(scratch + cmd.tess_vertex_offsets);
-         input_indices[i] = cmd.tess_patch_group
+         input_indices[i] = cmd.tess_batch ? raw : cmd.tess_patch_group
                                 ? raw % 8192
                                 : offsets[raw / 8192] + raw % 8192;
       }
@@ -169,6 +183,13 @@ ir_geometry_kernel(const unsigned char *arena, unsigned char *scratch,
       (const ir_shader_resources *)(arena + cmd.resources[3]) : nullptr;
    float4 output[IR_RASTER_SLOTS] = {};
    ir_draw_id ids = {};
+   if (cmd.tess_batch) {
+      const ir_vertex_state &state =
+          *(const ir_vertex_state *)(arena + element_cmd->vertex_state);
+      ids.instance = element_cmd->instance;
+      ids.base_instance = state.base_instance;
+      ids.view_index = state.view_index;
+   }
    if (!ir_run_gs(cmd.gs, input, output, ubos, resources, ids, false, emitted,
                   indices, streams, primitive_id + (cmd.tess_patches ? 0 : cmd.gs_primitive_base), invocation_id,
                   cmd.state.flatshade_first, input_indices))
