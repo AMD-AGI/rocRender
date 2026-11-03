@@ -658,15 +658,17 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       }
       if (load) {
          for (unsigned c = 0; c < n; c++)
-            ir_nir_printf(e, "s%u[%u] = ir_buffer_load%s(buffer, offset + %u);\n", id, c,
-                          bits == 64 ? "64" : bits == 16 ? "16" : bits == 8 ? "8" : "", (bits / 8) * c);
+            ir_nir_printf(e, "s%u[%u] = ir_buffer_load%s%s(buffer, offset + %u);\n", id, c,
+                          bits == 64 ? "64" : bits == 16 ? "16" : bits == 8 ? "8" : "",
+                          shared_op ? "" : "<true>", (bits / 8) * c);
       } else if (store) {
          for (unsigned c = 0; c < in->num_components; c++) {
             if (!(nir_intrinsic_write_mask(in) & (1u << c)))
                continue;
             ir_nir_source(y, sizeof(y), in->src[0], c, 'u');
-            ir_nir_printf(e, "if (!(helper || demoted)) ir_buffer_store%s(buffer, offset + %u, %s);\n",
-                          bits == 64 ? "64" : bits == 16 ? "16" : bits == 8 ? "8" : "", (bits / 8) * c, y);
+            ir_nir_printf(e, "if (!(helper || demoted)) ir_buffer_store%s%s(buffer, offset + %u, %s);\n",
+                          bits == 64 ? "64" : bits == 16 ? "16" : bits == 8 ? "8" : "",
+                          shared_op ? "" : "<true>", (bits / 8) * c, y);
          }
       } else {
          bool signed_op, swap;
@@ -707,8 +709,9 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
           * vector-type padding or stronger alignment than NIR guarantees.
           */
          ir_nir_printf(e, "{ unsigned value[%u]; "
-                          "const unsigned *ptr = (const unsigned *)"
-                          "__builtin_assume_aligned((const void *)%s, %u); "
+                          "const unsigned __attribute__((address_space(1))) *ptr = "
+                          "(const unsigned __attribute__((address_space(1))) *)"
+                          "__builtin_assume_aligned((const void __attribute__((address_space(1))) *)%s, %u); "
                           "__builtin_memcpy(value, ptr, %u);\n",
                        n, x, nir_intrinsic_align(in), n * 4);
          for (unsigned c = 0; c < n; c++)
@@ -726,20 +729,20 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                                bits == 16 ? "unsigned short" : "unsigned char";
             if (global_store) {
                ir_nir_source(y, sizeof(y), in->src[0], c, 'u');
-               ir_nir_printf(e, "*(volatile %s*)((unsigned char*)%s + %u) = %s;\n",
+               ir_nir_printf(e, "*(volatile %s __attribute__((address_space(1)))*)((unsigned char __attribute__((address_space(1)))*)%s + %u) = %s;\n",
                              type, x, c * (bits / 8), y);
             } else {
-               ir_nir_printf(e, "s%u[%u] = *(const volatile %s*)((const unsigned char*)%s + %u);\n",
+               ir_nir_printf(e, "s%u[%u] = *(const volatile %s __attribute__((address_space(1)))*)((const unsigned char __attribute__((address_space(1)))*)%s + %u);\n",
                              id, c, type, x, c * (bits / 8));
             }
          } else if (global_store) {
             ir_nir_source(y, sizeof(y), in->src[0], c, 'u');
-            ir_nir_printf(e, "{ %s value = %s; __builtin_memcpy((unsigned char*)%s + %s, &value, %u); }\n",
+            ir_nir_printf(e, "{ %s value = %s; __builtin_memcpy((unsigned char __attribute__((address_space(1)))*)%s + %s, &value, %u); }\n",
                           bits == 64 ? "unsigned long long" : "unsigned", y, x, e->generic ? "ins.imm[1]" : ir_generic_number(c * (bits / 8)), bits / 8);
          } else {
             if (bits < 32)
                ir_nir_printf(e, "s%u[%u] = 0;\n", id, c);
-            ir_nir_printf(e, "__builtin_memcpy(&s%u[%u], (const unsigned char*)%s + %s, %u);\n",
+            ir_nir_printf(e, "__builtin_memcpy(&s%u[%u], (const unsigned char __attribute__((address_space(1)))*)%s + %s, %u);\n",
                           id, c, x, e->generic ? "ins.imm[1]" : ir_generic_number(c * (bits / 8)), bits / 8);
          }
       }
@@ -1103,7 +1106,7 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          if (load)
             ir_nir_printf(e, "{ bool ok_ = !(offset & %uu) && offset <= %uu; "
                              "unsigned o_ = ok_ ? offset + %uu : %uu; "
-                             "%s r_ = ir_scratch_load<%s>(scratch, o_); "
+                             "%s r_ = ir_scratch_load<%s>((const unsigned __attribute__((address_space(5))) *)scratch, o_);"
                              "s%u[%u] = ok_ ? r_ : 0; }\n",
                           alignment_mask, e->nir->scratch_size - displacement - bytes,
                           displacement, e->scratch_pad, type, type, id, c);
@@ -1111,7 +1114,7 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
             ir_nir_source(x, sizeof(x), in->src[0], c, 'u');
             ir_nir_printf(e, "{ bool ok_ = !(offset & %uu) && offset <= %uu; "
                              "unsigned o_ = ok_ ? offset + %uu : %uu; "
-                             "ir_scratch_store<%s>(scratch, o_, %s); }\n",
+                             "ir_scratch_store<%s>((unsigned __attribute__((address_space(5))) *)scratch, o_, %s); }\n",
                           alignment_mask, e->nir->scratch_size - displacement - bytes,
                           displacement, e->scratch_pad, type, x);
          }
