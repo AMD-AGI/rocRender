@@ -6,6 +6,7 @@
 #include "nir.h"
 #include "nir_serialize.h"
 #include "nir_builder.h"
+#include "nir_xfb_info.h"
 #include "vk_graphics_state.h"
 #include "util/blob.h"
 #include "util/u_math.h"
@@ -77,6 +78,8 @@ ivk_shader_serialize(struct vk_device *device, const struct vk_shader *vk_shader
    blob_write_uint32(blob, shader->vk.stage);
    blob_write_bytes(blob, shader->block, sizeof(shader->block));
    /* Lowered NIR regenerates exactly the same source/hipRTC disk-cache key.
+    * nir_serialize also retains xfb_info; ivk_compile_core reconstructs the
+    * core stream-output declarations from it on cache hits.
     * The runtime validates the enclosing UUID/checksum before deserializing.
     */
    nir_serialize(blob, shader->core->nir, false);
@@ -113,10 +116,39 @@ ivk_compile_core(struct ivk_device *device, nir_shader *nir,
       vk_shader_free(&device->vk, alloc, &shader->vk);
       return VK_ERROR_FEATURE_NOT_PRESENT;
    }
+   /* Gather before core lowering; NIR serialization retains xfb_info. */
+   if (!nir->xfb_info && (nir->info.stage == MESA_SHADER_VERTEX ||
+       nir->info.stage == MESA_SHADER_TESS_EVAL || nir->info.stage == MESA_SHADER_GEOMETRY))
+      nir_shader_gather_xfb_info(nir);
    shader->core = ir_shader_create(device->exec, nir);
    if (!shader->core) {
       vk_shader_free(&device->vk, alloc, &shader->vk);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   const nir_xfb_info *xfb = nir->xfb_info;
+   if (xfb) {
+      if (xfb->output_count > IR_STREAM_OUTPUT_MAX_DECLS) {
+         ivk_shader_destroy(&device->vk, &shader->vk, alloc);
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
+      struct ir_stream_output_info *so = &shader->core->stream_output;
+      so->num_outputs = xfb->output_count;
+      for (unsigned b = 0; b < 4; b++)
+         so->stride[b] = xfb->buffers[b].stride / 4;
+      for (unsigned i = 0; i < xfb->output_count; i++) {
+         const nir_xfb_output_info *o = &xfb->outputs[i];
+         if (o->data_is_16bit || o->location >= IR_MAX_SLOTS) {
+            ivk_shader_destroy(&device->vk, &shader->vk, alloc);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+         }
+         /* The core uses semantic locations, not Gallium register indices. */
+         shader->core->output_slot[o->location] = o->location;
+         so->output[i] = (struct ir_stream_output_decl){
+            .slot = o->location, .component = o->component_offset,
+            .components = util_bitcount(o->component_mask), .buffer = o->buffer,
+            .offset = o->offset / 4, .stream = xfb->buffer_to_stream[o->buffer],
+         };
+      }
    }
    char *error = NULL;
    if (!ir_shader_compile(shader->core, &error)) {
@@ -355,6 +387,9 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
        * so dynamically indexed compact-array components lower correctly. */
       if (nir->info.stage == MESA_SHADER_TESS_CTRL || nir->info.stage == MESA_SHADER_TESS_EVAL)
          nir_lower_tess_level_array_vars_to_vec(nir);
+      if (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_TESS_EVAL ||
+          nir->info.stage == MESA_SHADER_GEOMETRY)
+         nir_shader_gather_xfb_info(nir);
       ivk_nir_lower_descriptors(nir, &infos[i]);
       /* Explicit pointer phis may introduce bounded-address vector locals.
        * Materialize SSA, then collapse small address-only selections. */

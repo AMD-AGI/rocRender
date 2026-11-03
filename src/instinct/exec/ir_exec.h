@@ -164,6 +164,9 @@ struct ir_draw_arguments {
    ir_address argument_address, count_address;
    uint64_t argument_size;
    uint32_t stride, max_draw_count;
+   /* Zero preserves ordinary indirect arguments. Otherwise address is a
+    * 32-bit byte counter, decoded on device instead of an argument array. */
+   uint32_t byte_count_stride, byte_count_offset;
 };
 
 struct ir_resource_use {
@@ -329,6 +332,9 @@ struct ir_query_command {
    uint32_t statistics_mask, result_flags;
    ir_address counter, result, availability;
    uint32_t count, stride;
+   /* Zero defaults: 16-byte source records, value at 0, availability at 8.
+    * second_offset == 0 means a single result value. */
+   uint32_t source_stride, value_offset, second_offset, availability_offset;
    bool wait;
 };
 

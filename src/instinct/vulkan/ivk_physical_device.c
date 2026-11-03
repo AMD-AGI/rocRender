@@ -42,6 +42,16 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
     */
    struct vk_properties *p = &pdev->vk.properties;
    *p = (struct vk_properties){
+      .maxTransformFeedbackStreams = IR_GS_MAX_STREAMS,
+      .maxTransformFeedbackBuffers = 4,
+      .maxTransformFeedbackBufferSize = UINT32_MAX,
+      .maxTransformFeedbackStreamDataSize = 512,
+      .maxTransformFeedbackBufferDataSize = 512,
+      .maxTransformFeedbackBufferDataStride = 2048,
+      .transformFeedbackQueries = true,
+      .transformFeedbackStreamsLinesTriangles = false,
+      .transformFeedbackRasterizationStreamSelect = false,
+      .transformFeedbackDraw = true,
       .apiVersion = IVK_API_VERSION,
       .driverVersion = vk_get_driver_version(),
       .vendorID = 0x1002,
@@ -352,6 +362,13 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.geometryShader = true;
       pdev->vk.supported_features.tessellationShader = true;
       pdev->vk.supported_features.shaderTessellationAndGeometryPointSize = true;
+      pdev->vk.supported_extensions.EXT_transform_feedback = true;
+      pdev->vk.supported_features.transformFeedback = true;
+      pdev->vk.supported_features.geometryStreams = true;
+      pdev->vk.supported_extensions.EXT_primitives_generated_query = true;
+      pdev->vk.supported_features.primitivesGeneratedQuery = true;
+      pdev->vk.supported_features.primitivesGeneratedQueryWithRasterizerDiscard = true;
+      pdev->vk.supported_features.primitivesGeneratedQueryWithNonZeroStreams = true;
       pdev->vk.supported_features.imageCubeArray = true;
       pdev->vk.supported_features.fragmentStoresAndAtomics = true;
       pdev->vk.supported_features.vertexPipelineStoresAndAtomics = true;

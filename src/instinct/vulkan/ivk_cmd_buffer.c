@@ -26,6 +26,19 @@ ivk_cmd_buffer_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
       vk_free(&pool->alloc, cmd);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
+   struct ivk_device *device = container_of(pool->base.device, struct ivk_device, vk);
+   void *counter_address = NULL;
+   /* One graphics queue submits whole recordings on one HIP stream, so
+    * simultaneous-use submissions cannot interleave these counters. Revisit
+    * per-submission storage if another graphics queue is exposed. */
+   cmd->xfb_counter_host = ir_hip_alloc_coherent(device->hip, 64, &counter_address);
+   if (!cmd->xfb_counter_host) {
+      ir_command_stream_destroy(cmd->stream);
+      vk_command_buffer_finish(&cmd->vk);
+      vk_free(&pool->alloc, cmd);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+   cmd->xfb_counters = (uintptr_t)counter_address;
    *out = &cmd->vk;
    return VK_SUCCESS;
 }
@@ -74,6 +87,11 @@ ivk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd, VkCommandBufferResetFlags
    memset(cmd->vertex_buffers, 0, sizeof(cmd->vertex_buffers));
    cmd->index_address = cmd->index_size = 0;
    cmd->occlusion_counter = 0;
+   cmd->xfb_active = false;
+   memset(cmd->xfb_buffers, 0, sizeof(cmd->xfb_buffers));
+   memset(cmd->xfb_written, 0, sizeof(cmd->xfb_written));
+   memset(cmd->xfb_needed, 0, sizeof(cmd->xfb_needed));
+   memset(cmd->generated_queries, 0, sizeof(cmd->generated_queries));
    cmd->standard_samples = 0;
    cmd->rendering_active = false;
    vk_dynamic_graphics_state_clear(&cmd->vk.dynamic_graphics_state);
@@ -86,6 +104,8 @@ ivk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
    struct ivk_cmd_buffer *cmd = container_of(vk_cmd, struct ivk_cmd_buffer, vk);
    struct vk_command_pool *pool = vk_cmd->pool;
    ivk_cmd_buffer_reap(vk_cmd);
+   struct ivk_device *device = container_of(cmd->vk.base.device, struct ivk_device, vk);
+   ir_hip_free_pinned_complete(device->hip, cmd->xfb_counter_host);
    ir_command_stream_destroy(cmd->stream);
    ivk_cmd_buffer_free_push(cmd);
    vk_command_buffer_finish(vk_cmd);

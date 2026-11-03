@@ -27,6 +27,13 @@ struct ivk_cmd_buffer {
       uint64_t size;
    } vertex_buffers[IR_VERTEX_MAX_ELEMENTS];
    ir_address occlusion_counter;
+   /* Persistent coherent allocation: four XFB offsets, then four PGQ lanes. */
+   void *xfb_counter_host;
+   ir_address xfb_counters;
+   struct { ir_address address; uint64_t size; } xfb_buffers[4];
+   bool xfb_active;
+   ir_address xfb_written[IR_GS_MAX_STREAMS], xfb_needed[IR_GS_MAX_STREAMS];
+   ir_address generated_queries[IR_GS_MAX_STREAMS];
    ir_address index_address;
    uint64_t index_size;
    VkIndexType index_type;

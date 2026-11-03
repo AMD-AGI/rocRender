@@ -15,6 +15,7 @@ struct ir_indirect {
    unsigned stipple_phase;
    /* Optional frontend draw/first-vertex root words; zero leaves GL untouched. */
    unsigned draw_id_offset;
+   unsigned byte_count_stride, byte_count_offset, byte_count_instances, byte_count_first_instance;
 };
 
 struct ir_device_draw {

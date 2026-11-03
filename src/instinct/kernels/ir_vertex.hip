@@ -350,7 +350,9 @@ ir_device_draw_decode(const unsigned char *arena, unsigned long long address,
                        unsigned long long bytes, unsigned long long count_address,
                        unsigned stride, unsigned maximum, unsigned vertex_state,
                        unsigned gs_vertices, unsigned gs_invocations, unsigned prototype,
-                       ir_device_draw *draws, unsigned *error)
+                       ir_device_draw *draws, unsigned *error,
+                       unsigned byte_stride, unsigned byte_offset,
+                       unsigned instances, unsigned first_instance)
 {
    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
    if (i >= maximum)
@@ -361,12 +363,19 @@ ir_device_draw_decode(const unsigned char *arena, unsigned long long address,
       const ir_vertex_state &state = *(const ir_vertex_state *)(arena + vertex_state);
       unsigned words = state.index_size ? 5 : 4;
       unsigned long long offset = (unsigned long long)i * stride;
-      if (offset > bytes || words * 4 > bytes - offset) {
+      if (!byte_stride && (offset > bytes || words * 4 > bytes - offset)) {
          atomicOr(error, IR_RASTER_ERROR_INDEX);
       } else {
          unsigned params[5] = {};
-         for (unsigned w = 0; w < words; w++)
-            params[w] = ir_vertex_load((const unsigned char *)address + offset + w * 4, 4);
+         if (byte_stride) {
+            unsigned counter = ir_vertex_load((const unsigned char *)address, 4);
+            params[0] = (counter > byte_offset ? counter - byte_offset : 0) / byte_stride;
+            params[1] = instances;
+            params[3] = first_instance;
+         } else {
+            for (unsigned w = 0; w < words; w++)
+               params[w] = ir_vertex_load((const unsigned char *)address + offset + w * 4, 4);
+         }
          draw.count = params[0]; draw.instances = params[1]; draw.first = params[2];
          draw.base_vertex = state.index_size ? (int)params[3] : 0;
          draw.first_instance = params[words - 1];
@@ -568,14 +577,21 @@ ir_indirect_kernel(unsigned char *arena, unsigned char *scratch,
       unsigned words = state.index_size ? 5 : 4;
       unsigned stride = args.stride ? args.stride : words * 4;
       unsigned long long offset = args.offset + (unsigned long long)args.draw * stride;
-      if (offset > args.bytes || words * 4 > args.bytes - offset) {
+      if (!args.byte_count_stride && (offset > args.bytes || words * 4 > args.bytes - offset)) {
          atomicOr(error, IR_RASTER_ERROR_INDEX);
          args.done = 1;
          return;
       }
       unsigned params[5] = {};
-      for (unsigned i = 0; i < words; i++)
-         params[i] = ir_vertex_load((const unsigned char *)args.address + offset + i * 4, 4);
+      if (args.byte_count_stride) {
+         unsigned counter = ir_vertex_load((const unsigned char *)args.address, 4);
+         params[0] = (counter > args.byte_count_offset ? counter - args.byte_count_offset : 0) / args.byte_count_stride;
+         params[1] = args.byte_count_instances;
+         params[3] = args.byte_count_first_instance;
+      } else {
+         for (unsigned i = 0; i < words; i++)
+            params[i] = ir_vertex_load((const unsigned char *)args.address + offset + i * 4, 4);
+      }
       if (params[0] > 0xffffffffu - params[2]) {
          atomicOr(error, IR_RASTER_ERROR_INDEX);
          args.done = 1;

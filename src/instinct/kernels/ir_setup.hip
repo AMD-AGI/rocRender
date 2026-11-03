@@ -644,6 +644,10 @@ ir_stream_output_reserve(const unsigned char *arena, unsigned char *scratch,
       bool overflow = false;
       for (unsigned stream = 0; stream < IR_GS_MAX_STREAMS; stream++) {
          reservation.primitives[stream] = written[stream];
+         if (so.query_written[stream])
+            *(unsigned long long *)so.query_written[stream] += written[stream];
+         if (so.query_needed[stream])
+            *(unsigned long long *)so.query_needed[stream] += primitives[stream];
          if (so.written)
             ((unsigned long long *)so.written)[stream] += written[stream];
          if ((captured_streams & (1u << stream)) && written[stream] < primitives[stream]) {

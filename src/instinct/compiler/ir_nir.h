@@ -43,7 +43,7 @@ struct ir_nir_resources {
 struct ir_stream_output_info {
    unsigned num_outputs;
    unsigned stride[4];
-   struct ir_stream_output_decl output[64];
+   struct ir_stream_output_decl output[IR_STREAM_OUTPUT_MAX_DECLS];
 };
 struct ir_shader {
    atomic_uint refs;

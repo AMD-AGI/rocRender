@@ -2227,8 +2227,12 @@ ir_device_draw_submit(struct ir_exec_context *ctx, struct ir_frame *frame,
       unsigned gv = d->program->gs ? d->program->gs->nir->info.gs.vertices_out : 0;
       unsigned gi = d->program->gs ? d->program->gs->nir->info.gs.invocations : 0;
       void *out = (uint8_t *)decoded + (size_t)base * sizeof(struct ir_device_draw);
+      unsigned byte_stride = d->arguments.byte_count_stride;
+      unsigned byte_offset = d->arguments.byte_count_offset;
+      unsigned instances = d->arguments.instance_count, first_instance = d->arguments.first_instance;
       void *args[] = {&frame->device, &address, &bytes, &count_address, &stride,
-                     &maximum, &pull_offset, &gv, &gi, &i, &out, &frame->device};
+                     &maximum, &pull_offset, &gv, &gi, &i, &out, &frame->device,
+                     &byte_stride, &byte_offset, &instances, &first_instance};
       if (!ir_profile_launch(frame, frame->module, "ir_device_draw_decode", DIV_ROUND_UP(maximum, 256),
                              1, 1, 256, 1, 1, 0, args))
          return false;
@@ -2259,7 +2263,8 @@ ir_submit_query(struct ir_hip *hip, const struct ir_query_command *query)
    }
    case IR_QUERY_COPY_RESULTS:
       return ir_hip_query_copy(hip, query->counter, query->result, query->count,
-                               query->stride, query->result_flags);
+                               query->stride, query->result_flags, query->source_stride,
+                               query->value_offset, query->second_offset, query->availability_offset);
    default:
       return false;
    }

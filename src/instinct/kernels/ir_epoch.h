@@ -4,6 +4,7 @@
 #define IR_GS_MAX_VERTICES 256
 #define IR_GS_MAX_INVOCATIONS 32
 #define IR_GS_MAX_STREAMS 4
+#define IR_STREAM_OUTPUT_MAX_DECLS 128
 #define IR_QUERY_COUNTERS 14
 #define IR_QUERY_GENERATED 1
 #define IR_QUERY_WRITTEN 5
@@ -21,8 +22,9 @@ struct ir_stream_output_decl {
 
 struct ir_stream_output {
    unsigned long long buffer[4], offset[4], written, overflow, overflow_any;
+   unsigned long long query_written[4], query_needed[4];
    unsigned size[4], stride[4], buffer_stream[4], num_outputs;
-   struct ir_stream_output_decl output[64];
+   struct ir_stream_output_decl output[IR_STREAM_OUTPUT_MAX_DECLS];
 };
 
 struct ir_stream_output_reservation {

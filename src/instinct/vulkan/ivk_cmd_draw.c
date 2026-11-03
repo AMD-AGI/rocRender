@@ -390,6 +390,13 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
+   /* Active XFB cannot use multiview (VUID-None-02373), so its mutable
+    * legacy continuation belongs to a single view, just as in GL. */
+   bool legacy_indirect = indirect && (program->tes || cmd->xfb_active);
+   if (legacy_indirect && !program->tes) {
+      count = IR_INDIRECT_BATCH * (program->gs ? program->gs->nir->info.gs.vertices_in : 3);
+      instances = 1;
+   }
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    enum mesa_prim mode = ivk_topology(dyn->ia.primitive_topology);
    unsigned patch_vertices = program->tes ? dyn->ts.patch_control_points : 0;
@@ -436,20 +443,47 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
    }};
    if (indirect) {
       draw.d.arguments = *indirect;
-      draw.d.device_indirect = !program->tes;
+      draw.d.device_indirect = !legacy_indirect;
       draw.d.draw_id_offset = sizeof(struct ir_descriptor_root);
-      if (program->tes) {
+      if (legacy_indirect) {
          struct ir_indirect args = {
             .address = indirect->argument_address, .bytes = indirect->argument_size,
             .count_address = indirect->count_address, .stride = indirect->stride,
             .draw_count = indirect->max_draw_count,
             .draw_id_offset = draw.d.draw_id_offset,
+            .byte_count_stride = indirect->byte_count_stride,
+            .byte_count_offset = indirect->byte_count_offset,
+            .byte_count_instances = indirect->instance_count,
+            .byte_count_first_instance = indirect->first_instance,
          };
          draw.d.indirect = ir_command_stream_alloc(cmd->stream, &args, sizeof(args));
       }
    }
    draw.d.vertex_state = ivk_draw_vertex_state(cmd, indexed, count, first, base_vertex, base_instance);
    ivk_draw_raster_state(cmd, &draw.d);
+   for (unsigned stream = 0; stream < IR_GS_MAX_STREAMS; stream++)
+      if (cmd->generated_queries[stream])
+         draw.d.state.generated_primitives = cmd->xfb_counters + 32;
+   if (cmd->xfb_active) {
+      const struct ir_shader *last = program->gs ? program->gs : program->tes ? program->tes : program->vs;
+      const struct ir_stream_output_info *info = &last->stream_output;
+      struct ir_stream_output so = {.num_outputs = info->num_outputs};
+      memcpy(so.query_written, cmd->xfb_written, sizeof(so.query_written));
+      memcpy(so.query_needed, cmd->xfb_needed, sizeof(so.query_needed));
+      for (unsigned b = 0; b < 4; b++) {
+         so.buffer[b] = cmd->xfb_buffers[b].address;
+         so.size[b] = cmd->xfb_buffers[b].size;
+         so.offset[b] = cmd->xfb_counters + b * 8;
+         so.stride[b] = so.buffer[b] ? info->stride[b] * 4 : 0;
+      }
+      for (unsigned i = 0; i < so.num_outputs; i++) {
+         so.output[i] = info->output[i];
+         so.output[i].slot = last->output_slot[info->output[i].slot];
+         so.output[i].offset *= 4;
+         so.buffer_stream[so.output[i].buffer] = so.output[i].stream;
+      }
+      draw.d.stream_output = ir_command_stream_alloc(cmd->stream, &so, sizeof(so));
+   }
    draw.d.state.vertex_count = count;
    draw.d.state.triangle_count = primitives;
    draw.d.tess_input = patch_vertices;
@@ -598,4 +632,77 @@ ivk_record_indirect(struct ivk_cmd_buffer *cmd, VkBuffer buffer, VkDeviceSize of
       .stride = stride ? stride : indexed ? 20 : 16, .max_draw_count = count,
    };
    ivk_record_draw(cmd, indexed, 0, 1, 0, 0, 0, 0, &draw);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer, uint32_t firstBinding,
+                                       uint32_t bindingCount, const VkBuffer *pBuffers,
+                                       const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   for (unsigned i = 0; i < bindingCount; i++) {
+      VK_FROM_HANDLE(ivk_buffer, buffer, pBuffers[i]);
+      unsigned b = firstBinding + i;
+      cmd->xfb_buffers[b].address = buffer ? buffer->vk.device_address + pOffsets[i] : 0;
+      cmd->xfb_buffers[b].size = buffer ? MIN2(buffer->vk.size - pOffsets[i],
+         pSizes && pSizes[i] != VK_WHOLE_SIZE ? pSizes[i] : buffer->vk.size - pOffsets[i]) : 0;
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
+                                 uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
+                                 const VkDeviceSize *pCounterBufferOffsets)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   /* Initialize all buffers on the device timeline, including unlisted and
+    * null counters. A command buffer can be submitted repeatedly. */
+   struct ir_cmd zero = {.type = IR_CMD_FILL, .fill = {.dst = cmd->xfb_counters, .size = 32}};
+   if (!ir_command_stream_record(cmd->stream, &zero))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   for (unsigned i = 0; i < counterBufferCount; i++) {
+      VK_FROM_HANDLE(ivk_buffer, buffer, pCounterBuffers ? pCounterBuffers[i] : VK_NULL_HANDLE);
+      if (!buffer) continue;
+      struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
+         .src = buffer->vk.device_address + (pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0),
+         .dst = cmd->xfb_counters + (firstCounterBuffer + i) * 8ull, .size = 4}};
+      if (!ir_command_stream_record(cmd->stream, &copy))
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   cmd->xfb_active = true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
+                               uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
+                               const VkDeviceSize *pCounterBufferOffsets)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   for (unsigned i = 0; i < counterBufferCount; i++) {
+      VK_FROM_HANDLE(ivk_buffer, buffer, pCounterBuffers ? pCounterBuffers[i] : VK_NULL_HANDLE);
+      if (!buffer) continue;
+      struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
+         .dst = buffer->vk.device_address + (pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0),
+         .src = cmd->xfb_counters + (firstCounterBuffer + i) * 8ull, .size = 4}};
+      if (!ir_command_stream_record(cmd->stream, &copy))
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   cmd->xfb_active = false;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer, uint32_t instanceCount,
+                               uint32_t firstInstance, VkBuffer counterBuffer,
+                               VkDeviceSize counterBufferOffset, uint32_t counterOffset,
+                               uint32_t vertexStride)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(ivk_buffer, buffer, counterBuffer);
+   const struct ir_draw_arguments arguments = {
+      .type = IR_DRAW_INDIRECT, .argument_address = buffer->vk.device_address + counterBufferOffset,
+      .argument_size = 4, .max_draw_count = 1, .instance_count = instanceCount,
+      .first_instance = firstInstance, .byte_count_offset = counterOffset,
+      .byte_count_stride = vertexStride,
+   };
+   ivk_record_draw(cmd, false, 0, 1, 0, 0, 0, 0, &arguments);
 }

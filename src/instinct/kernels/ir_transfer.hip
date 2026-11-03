@@ -11,21 +11,28 @@ ir_query_timestamp(unsigned long long address)
 
 extern "C" __global__ void
 ir_query_copy(unsigned long long src, unsigned long long dst, unsigned count,
-               unsigned stride, unsigned flags)
+               unsigned stride, unsigned flags, unsigned source_stride,
+               unsigned value_offset, unsigned second_offset, unsigned availability_offset)
 {
    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
-      const volatile unsigned long long *query = (const volatile unsigned long long *)(src + i * 16ull);
+      const volatile unsigned long long *query = (const volatile unsigned long long *)(src + i * (unsigned long long)source_stride);
       if (flags & 8u)
-         while (!query[1]) __builtin_amdgcn_s_sleep(1);
-      unsigned long long available = query[1];
+         while (!query[availability_offset / 8]) __builtin_amdgcn_s_sleep(1);
+      unsigned long long available = query[availability_offset / 8];
       if (flags & 1u) {
          unsigned long long *output = (unsigned long long *)(dst + i * (unsigned long long)stride);
-         if (available || (flags & 2u)) output[0] = query[0];
-         if (flags & 4u) output[1] = available;
+         if (available || (flags & 2u)) {
+            output[0] = query[value_offset / 8];
+            if (second_offset) output[1] = query[second_offset / 8];
+         }
+         if (flags & 4u) output[second_offset ? 2 : 1] = available;
       } else {
          unsigned *output = (unsigned *)(dst + i * (unsigned long long)stride);
-         if (available || (flags & 2u)) output[0] = query[0];
-         if (flags & 4u) output[1] = available;
+         if (available || (flags & 2u)) {
+            output[0] = query[value_offset / 8];
+            if (second_offset) output[1] = query[second_offset / 8];
+         }
+         if (flags & 4u) output[second_offset ? 2 : 1] = available;
       }
    }
 }
