@@ -708,15 +708,25 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          /* Copy exactly the requested components, including vec3, without
           * vector-type padding or stronger alignment than NIR guarantees.
           */
-         /* ROCm 7.2 EarlyCSE crashes on assume_aligned with an AS1
-          * pointer. State the same alignment fact on the integer address.
+         /* A direct vector load avoids SROA splitting an align-8 memcpy
+          * into pairs. Use a vector typedef with exactly NIR's alignment;
+          * ordinary uint4 would incorrectly promise sixteen-byte alignment.
+          * vec3 stays a byte-exact memcpy (vector types have padded size).
           */
-         ir_nir_printf(e, "{ unsigned value[%u]; "
-                          "__builtin_assume((%s & %uull) == 0); "
-                          "const unsigned __attribute__((address_space(1))) *ptr = "
-                          "(const unsigned __attribute__((address_space(1))) *)%s; "
-                          "__builtin_memcpy(value, ptr, %u);\n",
-                       n, x, nir_intrinsic_align(in) - 1, x, n * 4);
+         if (n == 2 || n == 4) {
+            ir_nir_printf(e, "{ typedef unsigned global_vector "
+                             "__attribute__((ext_vector_type(%u), aligned(%u), may_alias)); "
+                             "global_vector value = *(const global_vector "
+                             "__attribute__((address_space(1))) *)%s;\n",
+                          n, nir_intrinsic_align(in), x);
+         } else {
+            /* ROCm 7.2 EarlyCSE crashes on assume_aligned with AS1. */
+            ir_nir_printf(e, "{ unsigned value[%u]; "
+                             "__builtin_assume((%s & %uull) == 0); "
+                             "__builtin_memcpy(value, (const unsigned "
+                             "__attribute__((address_space(1))) *)%s, %u);\n",
+                          n, x, nir_intrinsic_align(in) - 1, x, n * 4);
+         }
          for (unsigned c = 0; c < n; c++)
             ir_nir_printf(e, "s%u[%u] = value[%u];\n", id, c, c);
          ir_nir_printf(e, "}\n");
