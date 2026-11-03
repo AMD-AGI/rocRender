@@ -734,6 +734,14 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       }
       if (global_store && e->nir->info.stage == MESA_SHADER_FRAGMENT)
          ir_nir_printf(e, "if (!(helper || demoted)) {\n");
+      bool uniform_readonly = global_load && !e->generic &&
+         e->nir->info.stage != MESA_SHADER_TESS_CTRL &&
+         e->nir->info.stage != MESA_SHADER_TESS_EVAL &&
+         !nir_src_is_divergent(&in->src[0]) &&
+         !(nir_intrinsic_access(in) & (ACCESS_VOLATILE | ACCESS_COHERENT)) &&
+         (in->intrinsic == nir_intrinsic_load_global_constant ||
+          (nir_intrinsic_access(in) & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
+          (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
       for (unsigned c = 0; c < (global_store ? in->num_components : n); c++) {
          if (global_store && !(nir_intrinsic_write_mask(in) & (1u << c)))
             continue;
@@ -752,6 +760,10 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
             ir_nir_source(y, sizeof(y), in->src[0], c, 'u');
             ir_nir_printf(e, "{ %s value = %s; __builtin_memcpy((unsigned char __attribute__((address_space(1)))*)%s + %s, &value, %u); }\n",
                           bits == 64 ? "unsigned long long" : "unsigned", y, x, e->generic ? "ins.imm[1]" : ir_generic_number(c * (bits / 8)), bits / 8);
+         } else if (uniform_readonly) {
+            ir_nir_printf(e, "s%u[%u] = ir_uniform_load<%s>(%s + %uull);\n", id, c,
+                          bits == 64 ? "unsigned long long" : bits == 32 ? "unsigned" :
+                          bits == 16 ? "unsigned short" : "unsigned char", x, c * (bits / 8));
          } else {
             if (bits < 32)
                ir_nir_printf(e, "s%u[%u] = 0;\n", id, c);
@@ -1155,6 +1167,37 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                        e->generic ? "ins.imm[0]" : ir_generic_number(nir_intrinsic_base(in)),
                        e->generic ? "ins.imm[1]" : ir_generic_number((in->def.bit_size / 8) * nir_intrinsic_component(in)));
       unsigned bytes = in->def.bit_size / 8;
+      /* The interpreter's synthetic sources have no divergence information.
+       * Poly tessellation also skips divergence analysis below. Neither may
+       * use readfirstlane, even when the synthetic SSA appears uniform.
+       */
+      bool uniform = !e->generic &&
+                     e->nir->info.stage != MESA_SHADER_TESS_CTRL &&
+                     e->nir->info.stage != MESA_SHADER_TESS_EVAL &&
+                     !nir_src_is_divergent(&in->src[0]) &&
+                     !nir_src_is_divergent(&in->src[1]);
+      if (uniform) {
+         ir_nir_printf(e, "binding = __builtin_amdgcn_readfirstlane(binding); "
+                          "offset = ir_uniform_u64(offset);\n"
+                          "unsigned long long table = ir_uniform_u64((unsigned long long)ubos);\n"
+                          "unsigned long long base = 0; unsigned size = 0;\n"
+                          "if (table && binding < IR_MAX_CONST_BUFFERS) {\n"
+                          "base = ir_uniform_load<unsigned long long>(table + "
+                          "binding * sizeof(void*));\n"
+                          "if (base) size = ir_uniform_load<unsigned>(table + "
+                          "__builtin_offsetof(ir_ubo_table, sizes) + binding * sizeof(unsigned));\n"
+                          "}\n");
+         for (unsigned c = 0; c < n; c++) {
+            ir_nir_printf(e, "s%u[%u] = 0;\n", id, c);
+            ir_nir_printf(e, "if (base && offset + %uull <= size) "
+                             "s%u[%u] = ir_uniform_load<%s>(base + offset + %u);\n",
+                          (c + 1) * bytes, id, c,
+                          bytes == 8 ? "unsigned long long" : bytes == 4 ? "unsigned" :
+                          bytes == 2 ? "unsigned short" : "unsigned char", c * bytes);
+         }
+         ir_nir_printf(e, "}\n");
+         return;
+      }
       /* Keep global loads separate from the zero result. Merging a global
        * UBO pointer with a private fallback array produces flat private loads
        * after inlining. Avoid that address-space join on gfx950. Check each scalar

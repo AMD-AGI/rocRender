@@ -30,6 +30,29 @@ ir_scratch_store(unsigned __attribute__((address_space(5))) *scratch, unsigned o
    __builtin_memcpy((unsigned char __attribute__((address_space(5))) *)scratch + offset, &value, sizeof(value));
 }
 
+/* Only call for addresses proven subgroup-uniform by NIR. Keep both halves
+ * in SGPRs and preserve byte alignment through memcpy; casting to T* would
+ * incorrectly promise alignment for byte-addressed UBO/global loads.
+ */
+static __device__ __attribute__((always_inline)) unsigned long long
+ir_uniform_u64(unsigned long long value)
+{
+   unsigned lo = __builtin_amdgcn_readfirstlane((unsigned)value);
+   unsigned hi = __builtin_amdgcn_readfirstlane((unsigned)(value >> 32));
+   return (unsigned long long)lo | ((unsigned long long)hi << 32);
+}
+
+template <typename T>
+static __device__ __attribute__((always_inline)) T
+ir_uniform_load(unsigned long long address)
+{
+   address = ir_uniform_u64(address);
+   T value;
+   __builtin_memcpy(&value,
+      (const __attribute__((address_space(4))) unsigned char *)address, sizeof(value));
+   return value;
+}
+
 /* Bounded shader-buffer accesses, also used for compute shared memory. */
 template <bool Global = false>
 static __device__ unsigned
