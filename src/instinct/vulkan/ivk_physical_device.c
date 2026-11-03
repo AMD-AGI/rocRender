@@ -249,8 +249,8 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxSubgroupSize = 64,
       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
       .maxComputeWorkgroupSubgroups = pdev->info.max_threads / 64,
-      .maxMemoryAllocationSize = pdev->info.memory_size,
-      .maxBufferSize = pdev->info.memory_size,
+      .maxMemoryAllocationSize = pdev->info.memory_size - IR_HIP_MEMORY_RESERVE_FLOOR,
+      .maxBufferSize = pdev->info.memory_size - IR_HIP_MEMORY_RESERVE_FLOOR,
       .maxTimelineSemaphoreValueDifference = UINT64_MAX,
       .robustStorageBufferAccessSizeAlignment = 1,
       .robustUniformBufferAccessSizeAlignment = 1,
@@ -625,9 +625,11 @@ ivk_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
 {
    VK_FROM_HANDLE(ivk_physical_device, pdev, physicalDevice);
    uint64_t host_size = ivk_host_heap_size();
+   /* Heap size is stable even before owners exist. Only the budget reflects
+    * the dynamic per-kernel scratch reserve, beyond this fixed floor. */
    pProperties->memoryProperties = (VkPhysicalDeviceMemoryProperties){
       .memoryHeapCount = 2,
-      .memoryHeaps[0] = {.size = pdev->info.memory_size, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT},
+      .memoryHeaps[0] = {.size = pdev->info.memory_size - IR_HIP_MEMORY_RESERVE_FLOOR, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT},
       .memoryHeaps[1] = {.size = host_size},
       .memoryTypeCount = 2,
       .memoryTypes[0] = {.propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, .heapIndex = 0},
@@ -644,8 +646,9 @@ ivk_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
       memset(budget->heapUsage, 0, sizeof(budget->heapUsage));
       uint64_t available = pdev->info.memory_size, total = pdev->info.memory_size;
       ir_hip_get_memory_info(pdev->info.ordinal, &available, &total);
-      budget->heapBudget[0] = MIN2(total, pdev->info.memory_size);
       budget->heapUsage[0] = total - MIN2(total, available);
+      uint64_t reserve = ir_hip_memory_reserve(pdev->info.ordinal);
+      budget->heapBudget[0] = budget->heapUsage[0] + available - MIN2(available, reserve);
       available = host_size;
       os_get_available_system_memory(&available);
       budget->heapBudget[1] = host_size;

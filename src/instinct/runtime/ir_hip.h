@@ -42,6 +42,8 @@ struct ir_hip_device_info {
 };
 bool ir_hip_enumerate_devices(uint32_t *count);
 bool ir_hip_get_device_info(int ordinal, struct ir_hip_device_info *info);
+#define IR_HIP_MEMORY_RESERVE_FLOOR (UINT64_C(1) << 30)
+uint64_t ir_hip_memory_reserve(int ordinal);
 bool ir_hip_get_memory_info(int ordinal, uint64_t *free_bytes, uint64_t *total_bytes);
 size_t ir_hip_raster_budget(struct ir_hip *hip, size_t reusable);
 void ir_hip_raster_account(struct ir_hip *hip, size_t bytes, bool allocate);

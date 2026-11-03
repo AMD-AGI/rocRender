@@ -10,6 +10,7 @@ ivk_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pInfo,
                    const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMemory)
 {
    VK_FROM_HANDLE(ivk_device, device, _device);
+   struct ivk_physical_device *pdev = container_of(device->vk.physical, struct ivk_physical_device, vk);
    *pMemory = VK_NULL_HANDLE;
    uint64_t available = 0;
    if (pInfo->memoryTypeIndex == 1 && os_get_available_system_memory(&available) &&
@@ -17,11 +18,21 @@ ivk_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pInfo,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    if (pInfo->allocationSize > device->vk.physical->properties.maxMemoryAllocationSize)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   const VkImportMemoryFdInfoKHR *import = vk_find_struct_const(pInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+   /* Imported storage already exists; host allocations do not consume this
+    * device-local allowance. Both plain and exported new storage must leave
+    * the current runtime scratch reserve intact.
+    */
+   if (pInfo->memoryTypeIndex == 0 && !(import && import->handleType)) {
+      uint64_t total, reserve = ir_hip_memory_reserve(pdev->info.ordinal);
+      if (!ir_hip_get_memory_info(pdev->info.ordinal, &available, &total) ||
+          pInfo->allocationSize > available - MIN2(available, reserve))
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
    struct ivk_device_memory *memory = vk_device_memory_create(&device->vk, pInfo,
                                                              pAllocator, sizeof(*memory));
    if (!memory)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   const VkImportMemoryFdInfoKHR *import = vk_find_struct_const(pInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
    if (import && import->handleType) {
       if (import->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT || pInfo->memoryTypeIndex != 0)
          goto invalid_import;

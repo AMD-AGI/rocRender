@@ -21,6 +21,7 @@
 #include "ir_bc_source.h"
 #include "ir_exec.h"
 #include "util/disk_cache.h"
+#include "util/u_debug.h"
 #include "util/macros.h"
 #include "util/os_file.h"
 #include "util/os_misc.h"
@@ -48,6 +49,7 @@
 #endif
 #include <glob.h>
 #include <limits.h>
+#include <inttypes.h>
 #include <link.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -62,6 +64,9 @@
 #define IR_HIP_STREAM_NON_BLOCKING 1
 #define IR_HIP_EVENT_DISABLE_TIMING 2
 #define IR_HIP_ERROR_NOT_READY     600
+#define IR_HIP_FUNC_LOCAL_SIZE_BYTES 3
+#define IR_HIP_MAX_THREADS_PER_CU 57
+#define IR_HIP_CU_COUNT 63
 
 #define IR_HIP_CLEAR_BLOCK_SIZE 256
 #define IR_HIP_CLEAR_MAX_BLOCKS 65535
@@ -100,6 +105,7 @@ struct ir_hip {
    atomic_bool reset;
    atomic_uint_fast64_t timestamp_last;
    atomic_uint_fast64_t raster_bytes;
+   uint64_t max_kernel_scratch, scratch_lanes;
    struct disk_cache *cache;
    char device_lib_option[PATH_MAX];
    char compiler_path[PATH_MAX];
@@ -150,6 +156,8 @@ struct ir_hip {
                  void *);
    int (*module_load)(void **, const void *);
    int (*module_function)(void **, void *, const char *);
+   int (*module_function_count)(unsigned *, void *);
+   int (*function_attribute)(int *, int, void *);
    int (*module_occupancy)(int *, void *, int, size_t);
    int (*module_unload)(void *);
    int (*launch)(void *, unsigned, unsigned, unsigned, unsigned, unsigned,
@@ -834,6 +842,29 @@ ir_hip_get_memory_info(int ordinal, uint64_t *free_bytes, uint64_t *total_bytes)
    return success;
 }
 
+/* ROCr lazily grows scratch backing per HSA queue, sized for hardware resident
+ * waves even when a kernel's register occupancy is lower. Keep the owner's
+ * maximum until retirement; existing frontend allocations are never revoked.
+ */
+uint64_t
+ir_hip_memory_reserve(int ordinal)
+{
+   uint64_t scratch = 0, streams = 0;
+   void *runtime = ir_hip_open_runtime();
+   void *runtime_id = runtime ? dlsym(runtime, "hipGetDevice") : NULL;
+   simple_mtx_lock(&ir_hip_registry_mutex);
+   for (struct ir_hip *owner = ir_hip_registry; owner; owner = owner->registry_next) {
+      if (owner->runtime_id != runtime_id || owner->device != ordinal)
+         continue;
+      scratch = MAX2(scratch, owner->max_kernel_scratch);
+      streams += owner->stream != NULL;
+   }
+   simple_mtx_unlock(&ir_hip_registry_mutex);
+   if (runtime)
+      dlclose(runtime);
+   return IR_HIP_MEMORY_RESERVE_FLOOR + scratch * streams;
+}
+
 /* Bounded scratch allowance for resident ordered raster ranges. Leave most
  * currently free memory to frontend resources and other queue owners. */
 size_t
@@ -842,6 +873,7 @@ ir_hip_raster_budget(struct ir_hip *hip, size_t reusable)
    uint64_t available, total;
    if (!ir_hip_get_memory_info(hip->device, &available, &total))
       return (size_t)1 << 30;
+   available -= MIN2(available, ir_hip_memory_reserve(hip->device));
    uint64_t retained = 0;
    simple_mtx_lock(&ir_hip_registry_mutex);
    for (struct ir_hip *owner = ir_hip_registry; owner; owner = owner->registry_next)
@@ -867,6 +899,7 @@ ir_hip_create_internal(int ordinal, float priority)
 {
    int (*get_device)(int *);
    int (*get_name)(char *, int, int);
+   int (*get_attribute)(int *, int, int);
    int (*primary_retain)(void **, int);
    int (*context_current)(void **);
    int (*stream_create)(void **, unsigned);
@@ -957,6 +990,9 @@ ir_hip_create_internal(int ordinal, float priority)
    IR_HIP_LOAD(hip->runtime, priority_range, "hipDeviceGetStreamPriorityRange");
    IR_HIP_LOAD(hip->runtime, hip->module_load, "hipModuleLoadData");
    IR_HIP_LOAD(hip->runtime, hip->module_function, "hipModuleGetFunction");
+   IR_HIP_LOAD(hip->runtime, hip->module_function_count, "hipModuleGetFunctionCount");
+   IR_HIP_LOAD(hip->runtime, hip->function_attribute, "hipFuncGetAttribute");
+   IR_HIP_LOAD(hip->runtime, get_attribute, "hipDeviceGetAttribute");
    *(void **)(&hip->module_occupancy) =
       dlsym(hip->runtime, "hipModuleOccupancyMaxActiveBlocksPerMultiprocessor");
 
@@ -966,6 +1002,13 @@ ir_hip_create_internal(int ordinal, float priority)
        !ir_hip_ok(hip, get_name(device_name, sizeof(device_name), hip->device),
                   "hipDeviceGetName"))
       goto fail;
+   int threads = 0, cus = 0;
+   if (!ir_hip_ok(hip, get_attribute(&threads, IR_HIP_MAX_THREADS_PER_CU, hip->device),
+                  "hipDeviceGetAttribute(max threads per CU)") ||
+       !ir_hip_ok(hip, get_attribute(&cus, IR_HIP_CU_COUNT, hip->device),
+                  "hipDeviceGetAttribute(CU count)") || threads < 64 || cus <= 0)
+      goto fail;
+   hip->scratch_lanes = (uint64_t)64 * (threads / 64) * cus;
    void *current = NULL;
    if (!ir_hip_ok(hip, context_current(&current), "hipCtxGetCurrent") ||
        !ir_hip_ok(hip, primary_retain(&hip->primary_context, hip->device), "hipDevicePrimaryCtxRetain"))
@@ -1208,6 +1251,74 @@ out:
    return ok;
 }
 
+/* All modules come from driver-generated source: each exported kernel has a
+ * __global__ declaration returning void. Inspect once at load (including cache
+ * hits), before pipeline creation returns, not on the per-launch hot path.
+ * Count-check the walk so a new declaration spelling cannot under-reserve.
+ */
+static bool
+ir_hip_module_scratch(struct ir_hip *hip, void *module, const char *source)
+{
+   unsigned expected = 0, found = 0;
+   uint64_t scratch = 0;
+   if (!ir_hip_ok(hip, hip->module_function_count(&expected, module),
+                  "hipModuleGetFunctionCount(scratch)"))
+      goto fail;
+   bool debug = debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false);
+   const char *tess = strstr(source, "#define IR_TESSELLATION 0") ?
+                      strstr(source, "#if IR_TESSELLATION") : NULL;
+   const char *tess_end = tess ? strstr(tess, "#endif") : NULL;
+   const char *decl = source;
+   while ((decl = strstr(decl, "__global__"))) {
+      const char *name = strstr(decl + strlen("__global__"), "void");
+      if (!name)
+         goto fail;
+      /* These two generated vertex helpers are omitted by the compiler when
+       * tessellation is disabled. Do not count declarations in that #if arm.
+       */
+      if (tess && tess_end && decl > tess && decl < tess_end) {
+         decl = tess_end;
+         continue;
+      }
+      name += strlen("void");
+      while (isspace((unsigned char)*name)) name++;
+      size_t len = 0;
+      while (isalnum((unsigned char)name[len]) || name[len] == '_') len++;
+      char entry[256];
+      if (!len || len >= sizeof(entry))
+         goto fail;
+      memcpy(entry, name, len);
+      entry[len] = 0;
+      decl = name + len;
+      while (isspace((unsigned char)*decl)) decl++;
+      if (*decl != '(')
+         goto fail;
+      void *function = NULL;
+      int local = 0;
+      if (!ir_hip_ok(hip, hip->module_function(&function, module, entry),
+                     "hipModuleGetFunction(scratch)") ||
+          !ir_hip_ok(hip, hip->function_attribute(&local, IR_HIP_FUNC_LOCAL_SIZE_BYTES, function),
+                     "hipFuncGetAttribute(local size)") || local < 0)
+         goto fail;
+      scratch = MAX2(scratch, (uint64_t)local * hip->scratch_lanes);
+      found++;
+      if (debug)
+         fprintf(stderr, "instinct scratch: %s local=%d scratch=%" PRIu64 "\n",
+                 entry, local, (uint64_t)local * hip->scratch_lanes);
+   }
+   if (found != expected)
+      goto fail;
+   simple_mtx_lock(&ir_hip_registry_mutex);
+   hip->max_kernel_scratch = MAX2(hip->max_kernel_scratch, scratch);
+   simple_mtx_unlock(&ir_hip_registry_mutex);
+   return true;
+fail:
+   fprintf(stderr, "instinct: scratch metadata admission failed (kernels %u/%u)\n",
+           found, expected);
+   assert(!"scratch metadata admission failed");
+   return false;
+}
+
 static struct ir_hip_module *
 ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error, bool low_priority, const atomic_bool *cancel)
 {
@@ -1256,6 +1367,10 @@ ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error, 
       goto fail;
    if (hip->cache) disk_cache_put(hip->cache, key, code, bytes, NULL);
 loaded:
+   if (!ir_hip_module_scratch(hip, module->module, source)) {
+      ir_hip_ok(hip, hip->module_unload(module->module), "hipModuleUnload(scratch admission)");
+      goto fail;
+   }
    free(code);
    free(log);
    module->hip = hip;
