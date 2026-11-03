@@ -708,12 +708,15 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          /* Copy exactly the requested components, including vec3, without
           * vector-type padding or stronger alignment than NIR guarantees.
           */
+         /* ROCm 7.2 EarlyCSE crashes on assume_aligned with an AS1
+          * pointer. State the same alignment fact on the integer address.
+          */
          ir_nir_printf(e, "{ unsigned value[%u]; "
+                          "__builtin_assume((%s & %uull) == 0); "
                           "const unsigned __attribute__((address_space(1))) *ptr = "
-                          "(const unsigned __attribute__((address_space(1))) *)"
-                          "__builtin_assume_aligned((const void __attribute__((address_space(1))) *)%s, %u); "
+                          "(const unsigned __attribute__((address_space(1))) *)%s; "
                           "__builtin_memcpy(value, ptr, %u);\n",
-                       n, x, nir_intrinsic_align(in), n * 4);
+                       n, x, nir_intrinsic_align(in) - 1, x, n * 4);
          for (unsigned c = 0; c < n; c++)
             ir_nir_printf(e, "s%u[%u] = value[%u];\n", id, c, c);
          ir_nir_printf(e, "}\n");
