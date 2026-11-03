@@ -962,6 +962,154 @@ ivk_rt_optimize(nir_shader *nir)
    } while (progress);
 }
 
+static bool
+ivk_rt_is_shader_call(nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+   return op == nir_intrinsic_trace_ray || op == nir_intrinsic_execute_callable;
+}
+
+/* Move only locals which may survive a suspension into the scratch mode.
+ * Reachability, rather than dominance alone, also covers calls in loops and
+ * accesses on different branches.  Deref escapes always require a frame.
+ */
+static void
+ivk_rt_select_frame_vars(nir_shader *nir, unsigned *frame_vars,
+                         unsigned *local_vars)
+{
+   nir_lower_global_vars_to_local(nir);
+   nir_remove_dead_variables(nir, nir_var_function_temp | nir_var_shader_temp, NULL);
+   /* Any globals still used by multiple functions cannot be stage locals. */
+   nir_foreach_variable_with_modes(var, nir, nir_var_shader_temp)
+      (*frame_vars)++;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance);
+      nir_index_instrs(impl);
+      void *mem_ctx = ralloc_context(NULL);
+      unsigned n = impl->num_blocks + 1;
+      bool *to_call = rzalloc_array(mem_ctx, bool, n);
+      bool *from_call = rzalloc_array(mem_ctx, bool, n);
+      nir_block **work = ralloc_array(mem_ctx, nir_block *, n);
+      unsigned *first_call = ralloc_array(mem_ctx, unsigned, n);
+      unsigned *last_call = rzalloc_array(mem_ctx, unsigned, n);
+      unsigned head = 0, tail = 0;
+      nir_foreach_block(block, impl) {
+         first_call[block->index] = UINT_MAX;
+         nir_foreach_instr(instr, block) {
+            if (!ivk_rt_is_shader_call(instr))
+               continue;
+            first_call[block->index] = MIN2(first_call[block->index], instr->index);
+            last_call[block->index] = instr->index;
+            if (!to_call[block->index]) {
+               to_call[block->index] = true;
+               work[tail++] = block;
+            }
+         }
+      }
+      /* Reverse reachability: blocks from which a call can be reached. */
+      while (head < tail) {
+         nir_block *block = work[head++];
+         nir_foreach_pred(pred, block) {
+            if (!to_call[pred->index]) {
+               to_call[pred->index] = true;
+               work[tail++] = pred;
+            }
+         }
+      }
+      head = tail = 0;
+      nir_foreach_block(block, impl) {
+         if (first_call[block->index] != UINT_MAX) {
+            from_call[block->index] = true;
+            work[tail++] = block;
+         }
+      }
+      /* Forward reachability: blocks reachable from a call. */
+      while (head < tail) {
+         nir_block *block = work[head++];
+         for (unsigned i = 0; i < 2; i++) {
+            nir_block *succ = block->successors[i];
+            if (succ && !from_call[succ->index]) {
+               from_call[succ->index] = true;
+               work[tail++] = succ;
+            }
+         }
+      }
+
+      struct hash_table *vars = _mesa_pointer_hash_table_create(mem_ctx);
+      nir_foreach_variable_in_list(var, &impl->locals) {
+         /* Bits: access before a call, access after a call, escaping deref. */
+         unsigned *flags = rzalloc(mem_ctx, unsigned);
+         _mesa_hash_table_insert(vars, var, flags);
+      }
+      bool *before = rzalloc_array(mem_ctx, bool, n);
+      bool *after = rzalloc_array(mem_ctx, bool, n);
+      nir_foreach_block(block, impl) {
+         for (unsigned i = 0; i < 2; i++) {
+            nir_block *succ = block->successors[i];
+            before[block->index] |= succ && to_call[succ->index];
+         }
+         nir_foreach_pred(pred, block)
+            after[block->index] |= from_call[pred->index];
+      }
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            nir_variable *var = nir_deref_instr_get_variable(deref);
+            if (!var || var->data.mode != nir_var_function_temp)
+               continue;
+            unsigned *flags = _mesa_hash_table_search(vars, var)->data;
+            nir_foreach_use_including_if(src, &deref->def) {
+               if (nir_src_is_if(src)) {
+                  *flags |= 4;
+                  continue;
+               }
+               nir_instr *use = nir_src_use_instr(src);
+               bool plain = false;
+               if (use->type == nir_instr_type_deref) {
+                  nir_deref_instr *child = nir_instr_as_deref(use);
+                  plain = src == &child->parent &&
+                          child->deref_type != nir_deref_type_cast;
+               } else if (use->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(use);
+                  nir_intrinsic_op op = intr->intrinsic;
+                  plain = ((op == nir_intrinsic_load_deref ||
+                            op == nir_intrinsic_store_deref) && src == &intr->src[0]) ||
+                          (op == nir_intrinsic_copy_deref &&
+                           (src == &intr->src[0] || src == &intr->src[1]));
+               }
+               if (!plain)
+                  *flags |= 4;
+               nir_block *ub = use->block;
+               /* A successor/predecessor path also catches loop backedges;
+                * otherwise calls in this block must respect instruction order.
+                */
+               *flags |= (before[ub->index] || (first_call[ub->index] != UINT_MAX &&
+                                              use->index < last_call[ub->index])) ? 1 : 0;
+               *flags |= (after[ub->index] || use->index > first_call[ub->index]) ? 2 : 0;
+            }
+         }
+      }
+      nir_foreach_variable_in_list_safe(var, &impl->locals) {
+         unsigned flags = *(unsigned *)_mesa_hash_table_search(vars, var)->data;
+         if ((flags & 4) || (flags & 3) == 3) {
+            exec_node_remove(&var->node);
+            var->data.mode = nir_var_shader_temp;
+            nir_shader_add_variable(nir, var);
+            (*frame_vars)++;
+         } else {
+            (*local_vars)++;
+         }
+      }
+      ralloc_free(mem_ctx);
+   }
+   nir_fixup_deref_modes(nir);
+}
+
 static VkResult
 ivk_rt_compile_stage(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
                      const VkPipelineShaderStageCreateInfo *info, struct ivk_rt_stage *stage)
@@ -996,9 +1144,19 @@ ivk_rt_compile_stage(struct ivk_device *device, struct ivk_rt_pipeline *pipeline
          has_calls |= op == nir_intrinsic_trace_ray || op == nir_intrinsic_execute_callable;
       }
    }
-   /* Only suspended stages need private locals in the continuation stack.
-    * Other stages get disjoint local storage when they are inlined. */
-   nir_variable_mode temps = has_calls ? nir_var_function_temp | nir_var_shader_temp : 0;
+   unsigned frame_vars = 0, local_vars = 0;
+   if (has_calls) {
+      nir_lower_vars_to_ssa(nir);
+      ivk_rt_select_frame_vars(nir, &frame_vars, &local_vars);
+   } else {
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_variable_in_list(var, &impl->locals)
+            local_vars++;
+      }
+   }
+   /* Only temps live across a shader call need continuation frame storage.
+    * The others remain ordinary locals of the inlined stage. */
+   nir_variable_mode temps = has_calls ? nir_var_shader_temp : 0;
    nir_lower_vars_to_explicit_types(nir, temps | nir_var_shader_call_data | nir_var_ray_hit_attrib, glsl_get_natural_size_align_bytes);
    ivk_lower_ray_tracing_derefs(nir);
    nir_lower_explicit_io(nir, temps | nir_var_shader_temp, nir_address_format_32bit_offset);
@@ -1009,6 +1167,10 @@ ivk_rt_compile_stage(struct ivk_device *device, struct ivk_rt_pipeline *pipeline
       nir_lower_shader_calls(nir, &calls, &stage->resumes, &stage->resume_count, nir);
    }
    stage->stack_size = nir->scratch_size;
+   if (getenv("IVK_RT_STACK_INFO"))
+      fprintf(stderr, "IVK_RT_STAGE stage=%s stack_size=%u frame_vars=%u local_vars=%u\n",
+              _mesa_shader_stage_to_string(nir->info.stage), stage->stack_size,
+              frame_vars, local_vars);
    struct blob blob;
    blob_init(&blob);
    nir_serialize(&blob, nir, true);
