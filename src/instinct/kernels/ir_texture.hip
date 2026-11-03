@@ -78,7 +78,7 @@ ir_texture_float(unsigned format)
            (format & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_FLOAT);
 }
 
-static __device__ float4
+static __device__ __attribute__((always_inline)) float4
 ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
                 int x, int y, unsigned layer, unsigned sample = 0)
 {
@@ -344,7 +344,7 @@ ir_cube_fetch(const ir_texture &texture, const ir_sampler &sampler,
    return ir_cube_tap(texture, sampler, level, x, y, face, shadow, reference);
 }
 
-static __device__ float4
+static __device__ __attribute__((always_inline)) float4
 ir_texture_fetch(const ir_texture &texture, const ir_sampler &sampler,
                  const ir_texture_level &level, bool linear, int x, int y,
                  int layer, bool shadow, float reference, bool gather = false)
@@ -481,7 +481,7 @@ ir_texture_mix_unorm8(float4 a, float4 b, float w)
    return make_float4(v[0], v[1], v[2], v[3]);
 }
 
-static __device__ float4
+static __device__ __attribute__((always_inline)) float4
 ir_sample_plane(const ir_texture &texture, const ir_sampler &sampler,
                 unsigned lod, bool linear, float s, float t, int layer,
                 bool shadow, float reference, int offset_s = 0, int offset_t = 0)
@@ -529,7 +529,7 @@ ir_sample_plane(const ir_texture &texture, const ir_sampler &sampler,
 }
 
 /* 3D filtering reuses the bilinear plane filter, including border taps. */
-static __device__ float4
+static __device__ __attribute__((always_inline)) float4
 ir_sample_level(const ir_texture &texture, const ir_sampler &sampler,
                 unsigned lod, bool linear, float s, float t, float layer_coord,
                 bool shadow, float reference, int offset_s = 0, int offset_t = 0, int offset_r = 0)

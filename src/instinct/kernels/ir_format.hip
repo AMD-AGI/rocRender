@@ -141,7 +141,7 @@ ir_pack_color(float4 c, unsigned format)
    return r | (g << 8) | (b << 16) | (a << 24);
 }
 
-static __device__ float4 ir_unpack_color(unsigned packed, unsigned format);
+static __device__ __attribute__((always_inline)) float4 ir_unpack_color(unsigned packed, unsigned format);
 
 static __device__ float4
 ir_packed_decode(unsigned value, unsigned format)
@@ -242,7 +242,7 @@ ir_linear_to_srgb(float value)
           1.055f * powf(value, 1.f / 2.4f) - 0.055f;
 }
 
-static __device__ float4
+static __device__ __attribute__((always_inline)) float4
 ir_srgb_decode(float4 value)
 {
    return make_float4(ir_srgb_to_linear(value.x), ir_srgb_to_linear(value.y),
@@ -314,7 +314,7 @@ ir_plain_mask(unsigned mask, unsigned format)
       (mask & 10u) | ((mask & 1u) << 2) | ((mask & 4u) >> 2) : mask;
 }
 
-static __device__ float4
+static __device__ __attribute__((always_inline)) float4
 ir_plain_decode(const unsigned char *p, unsigned format)
 {
    unsigned bytes = format & 7u, components = (format >> 4) & 7u;
@@ -339,7 +339,7 @@ ir_integer_clamp(unsigned value, unsigned bits, bool sign)
    return min(value, (1u << bits) - 1u);
 }
 
-static __device__ float4
+static __device__ __attribute__((always_inline)) float4
 ir_unpack_color(unsigned packed, unsigned format)
 {
    if (format == IR_COLOR_B5G6R5)
