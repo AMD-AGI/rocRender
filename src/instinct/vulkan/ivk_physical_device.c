@@ -450,12 +450,14 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.shaderStorageImageArrayDynamicIndexing = true;
       pdev->vk.supported_features.shaderUniformTexelBufferArrayDynamicIndexing = true;
       pdev->vk.supported_features.shaderStorageTexelBufferArrayDynamicIndexing = true;
+      pdev->vk.supported_features.shaderInputAttachmentArrayDynamicIndexing = true;
       pdev->vk.supported_features.shaderUniformBufferArrayNonUniformIndexing = true;
       pdev->vk.supported_features.shaderSampledImageArrayNonUniformIndexing = true;
       pdev->vk.supported_features.shaderStorageBufferArrayNonUniformIndexing = true;
       pdev->vk.supported_features.shaderStorageImageArrayNonUniformIndexing = true;
       pdev->vk.supported_features.shaderUniformTexelBufferArrayNonUniformIndexing = true;
       pdev->vk.supported_features.shaderStorageTexelBufferArrayNonUniformIndexing = true;
+      pdev->vk.supported_features.shaderInputAttachmentArrayNonUniformIndexing = true;
       pdev->vk.supported_features.descriptorBindingUniformBufferUpdateAfterBind = true;
       pdev->vk.supported_features.descriptorBindingSampledImageUpdateAfterBind = true;
       pdev->vk.supported_features.descriptorBindingStorageImageUpdateAfterBind = true;
