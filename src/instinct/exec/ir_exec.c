@@ -335,6 +335,37 @@ ir_frame_graph_discard(struct ir_frame *frame)
    frame->graph_seen = false;
 }
 
+/* Only idle or completed frames may give up cached allocation and graph
+ * storage; in-flight, recorded and pending frames are untouched. */
+static void
+ir_reclaim_completed_frames(struct ir_exec_context *ctx, struct ir_frame *active)
+{
+   struct ir_hip *hip = ctx->screen->hip;
+   for (struct ir_exec_context *owner = *ir_hip_context_list(hip); owner; owner = owner->next) {
+      for (unsigned i = 0; i < ARRAY_SIZE(owner->frames); i++) {
+         struct ir_frame *frame = &owner->frames[i];
+         if (frame == active || frame->recorded ||
+             (frame->fence ? !ir_hip_event_ready(frame->fence->event) :
+                             ir_command_stream_pending(&frame->stream)))
+            continue;
+         if (frame->fence)
+            ir_frame_recycle(ctx->screen, frame);
+         ir_frame_graph_discard(frame);
+         ir_hip_free(hip, frame->device);
+         ir_hip_free_pinned(hip, frame->host);
+         ir_hip_free(hip, frame->scratch);
+         frame->device = frame->host = frame->scratch = NULL;
+         frame->capacity = frame->scratch_capacity = 0;
+         util_dynarray_foreach(&frame->indirect_allocations, struct ir_indirect_allocation, allocation) {
+            ir_hip_free(hip, allocation->pointer);
+            if (allocation->raster && allocation->pointer)
+               ir_hip_raster_account(hip, allocation->size, false);
+            *allocation = (struct ir_indirect_allocation){0};
+         }
+      }
+   }
+}
+
 /* Kernel arguments copied by capture must match exactly. Device arena contents
  * (uniforms, vertices and immutable commands) are freshly uploaded on each run.
  */
@@ -1851,6 +1882,12 @@ ir_device_draw_alloc(struct ir_exec_context *ctx, struct ir_frame *frame, size_t
    allocation->raster = false;
    allocation->size = MAX2(bytes, 256);
    allocation->pointer = ir_hip_alloc(ctx->screen->hip, allocation->size);
+   if (!allocation->pointer && ctx->submission.context_owned &&
+       !ir_hip_device_reset(ctx->screen->hip)) {
+      ir_frame_graph_discard(frame);
+      ir_reclaim_completed_frames(ctx, frame);
+      allocation->pointer = ir_hip_alloc(ctx->screen->hip, allocation->size);
+   }
    return allocation->pointer;
 }
 
@@ -2306,16 +2343,53 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
          frame->capacity = MAX2(upload_capacity * 2, 4096);
          frame->host = ir_hip_alloc_pinned(hip, frame->capacity);
          frame->device = ir_hip_alloc(hip, frame->capacity);
-         if (!frame->host || !frame->device)
+         if ((!frame->host || !frame->device) && ctx->submission.context_owned) {
+            ir_reclaim_completed_frames(ctx, frame);
+            if (!frame->host)
+               frame->host = ir_hip_alloc_pinned(hip, frame->capacity);
+            if (!frame->device)
+               frame->device = ir_hip_alloc(hip, frame->capacity);
+         }
+         if (!frame->host || !frame->device) {
+            if (ctx->submission.context_owned) {
+               frame->capacity = 0;
+               ctx->out_of_memory = !ir_hip_device_reset(hip);
+            }
             IR_SUBMIT_FAIL("frame upload allocation");
+         }
       }
       if (frame->scratch_capacity < frame->scratch_bytes) {
          ir_frame_graph_discard(frame);
          ir_hip_free(hip, frame->scratch);
          frame->scratch_capacity = frame->scratch_bytes;
          frame->scratch = ir_hip_alloc(hip, frame->scratch_capacity);
-         if (!frame->scratch)
+         if (!frame->scratch && ctx->submission.context_owned) {
+            ir_reclaim_completed_frames(ctx, frame);
+            frame->scratch = ir_hip_alloc(hip, frame->scratch_capacity);
+            if (!frame->scratch && !ir_hip_device_reset(hip)) {
+               /* Repack only bin offsets; preparation appends immutable tables. */
+               size_t scratch_bytes = 256;
+               util_dynarray_foreach(&epochs, struct ir_epoch, epoch) {
+                  if (!epoch->target || epoch->device_draw_count)
+                     continue;
+                  size_t scratch = epoch->primitive_offset +
+                     (size_t)epoch->primitives * sizeof(struct ir_primitive);
+                  epoch->bin_ranges = 1;
+                  for (unsigned i = 0; i < ARRAY_SIZE(epoch->bin_offsets); i++)
+                     epoch->bin_offsets[i] = ir_scratch_alloc(&scratch, epoch->bin_strides[i]);
+                  scratch_bytes = MAX2(scratch_bytes, scratch);
+               }
+               frame->scratch_bytes = frame->scratch_capacity = scratch_bytes;
+               frame->scratch = ir_hip_alloc(hip, frame->scratch_capacity);
+            }
+         }
+         if (!frame->scratch) {
+            if (ctx->submission.context_owned) {
+               frame->scratch_capacity = 0;
+               ctx->out_of_memory = !ir_hip_device_reset(hip);
+            }
             IR_SUBMIT_FAIL("frame scratch allocation");
+         }
       }
       /* Immutable descriptors are uploaded with the frame, before graph
        * capture. Separate primitive batches share bin storage, but not descriptor

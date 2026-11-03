@@ -139,6 +139,10 @@ struct ir_hip {
    unsigned char uuid[16];
    int (*mem_alloc)(void **, size_t);
    int (*mem_free)(void *);
+#ifndef NDEBUG
+   atomic_uint_fast64_t debug_alloc_bytes;
+   int (*mem_size)(void *, size_t *);
+#endif
    int (*host_alloc)(void **, size_t, unsigned);
    int (*host_free)(void *);
    int (*copy)(void *, const void *, size_t, int, void *);
@@ -884,6 +888,9 @@ ir_hip_create_internal(int ordinal, float priority)
    atomic_init(&hip->reset, false);
    atomic_init(&hip->timestamp_last, 0);
    atomic_init(&hip->raster_bytes, 0);
+#ifndef NDEBUG
+   atomic_init(&hip->debug_alloc_bytes, 0);
+#endif
    hip->timestamp_fd = -1;
 
    hip->runtime = ir_hip_open_runtime();
@@ -893,6 +900,9 @@ ir_hip_create_internal(int ordinal, float priority)
    IR_HIP_LOAD(hip->runtime, hip->set_device, "hipSetDevice");
    IR_HIP_LOAD(hip->runtime, hip->mem_alloc, "hipMalloc");
    IR_HIP_LOAD(hip->runtime, hip->mem_free, "hipFree");
+#ifndef NDEBUG
+   IR_HIP_LOAD(hip->runtime, hip->mem_size, "hipMemPtrGetInfo");
+#endif
    IR_HIP_LOAD(hip->runtime, hip->host_alloc, "hipHostMalloc");
    IR_HIP_LOAD(hip->runtime, hip->host_free, "hipHostFree");
    hip->host_device_pointer = dlsym(hip->runtime, "hipHostGetDevicePointer");
@@ -1472,10 +1482,20 @@ void *
 ir_hip_alloc(struct ir_hip *hip, size_t bytes)
 {
    void *ptr = NULL;
-
+#ifndef NDEBUG
+   /* Assertion builds only: cap live device bytes to test allocation failure. */
+   const char *limit = getenv("INSTINCT_DEBUG_ALLOC_LIMIT");
+   if (limit && atomic_load(&hip->debug_alloc_bytes) + bytes > strtoull(limit, NULL, 0))
+      return NULL;
+#endif
    if (!ir_hip_select_device(hip) || !bytes ||
        !ir_hip_ok(hip, hip->mem_alloc(&ptr, bytes), "hipMalloc"))
       return NULL;
+#ifndef NDEBUG
+   size_t allocated = bytes;
+   hip->mem_size(ptr, &allocated);
+   atomic_fetch_add(&hip->debug_alloc_bytes, allocated);
+#endif
    return ptr;
 }
 
@@ -1508,8 +1528,16 @@ ir_hip_free(struct ir_hip *hip, void *ptr)
       ir_hip_retire_allocation(hip, ptr, false);
       return;
    }
+#ifndef NDEBUG
+   size_t allocated = 0;
+   hip->mem_size(ptr, &allocated);
+#endif
    if (!ir_hip_ok(hip, hip->mem_free(ptr), "hipFree"))
       ir_hip_retire_allocation(hip, ptr, false);
+#ifndef NDEBUG
+   else
+      atomic_fetch_sub(&hip->debug_alloc_bytes, allocated);
+#endif
 }
 
 static bool
