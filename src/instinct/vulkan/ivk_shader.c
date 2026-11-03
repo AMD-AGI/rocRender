@@ -120,7 +120,8 @@ ivk_compile_core(struct ivk_device *device, nir_shader *nir,
    if (!nir->xfb_info && (nir->info.stage == MESA_SHADER_VERTEX ||
        nir->info.stage == MESA_SHADER_TESS_EVAL || nir->info.stage == MESA_SHADER_GEOMETRY))
       nir_shader_gather_xfb_info(nir);
-   shader->core = ir_shader_create(device->exec, nir);
+   shader->core = ir_shader_create_with_null_descriptors(device->exec, nir,
+                                                         device->vk.enabled_features.nullDescriptor);
    if (!shader->core) {
       vk_shader_free(&device->vk, alloc, &shader->vk);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -486,6 +487,7 @@ ivk_hash_state(struct vk_physical_device *device, const struct vk_graphics_pipel
                 const struct vk_features *features, VkShaderStageFlags stages, blake3_hash out)
 {
    memset(out, 0, BLAKE3_OUT_LEN);
+   out[1] = features->nullDescriptor;
    if (stages & VK_SHADER_STAGE_FRAGMENT_BIT)
       out[0] = state && state->ms && state->ms->sample_shading_enable &&
                state->ms->min_sample_shading > 0;

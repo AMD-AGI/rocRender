@@ -31,6 +31,7 @@ struct ir_nir_emitter {
    char *error;
    bool failed;
    bool derivatives;
+   bool null_descriptors;
    nir_shader *nir;
    struct ir_nir_resources resources;
    unsigned texture_mask, sampler_mask;
@@ -1785,8 +1786,13 @@ ir_nir_emit_bindless_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
       ir_nir_printf(e, "const ir_sampler &sampler = *(const ir_sampler *)(%s);\n", address);
    }
    e->resources.textures = UINT32_MAX;
+   /* Null handling is below derivative shuffles: even null lanes must supply
+    * their coordinates to quad neighbours with valid nonuniform descriptors.
+    */
    if (levels) {
-      ir_nir_printf(e, "s%u[0] = texture.last_level + 1u;\n", tex->def.index);
+      ir_nir_printf(e, "s%u[0] = %stexture.last_level + 1u%s;\n", tex->def.index,
+                    e->null_descriptors ? "texture.levels[0].address ? " : "",
+                    e->null_descriptors ? " : 0u" : "");
    } else if (size) {
       char level[160] = "0";
       if (lod >= 0)
@@ -1847,27 +1853,31 @@ ir_nir_emit_bindless_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
          snprintf(level, sizeof(level), "lod");
       }
       if (query) {
-         ir_nir_printf(e, "float2 result = ir_texture_query_lod(texture, sampler, lod);\n"
+         ir_nir_printf(e, "float2 result = %sir_texture_query_lod(texture, sampler, lod)%s;\n"
                           "s%u[0] = __float_as_uint(result.x); s%u[1] = __float_as_uint(result.y); }\n",
+                       e->null_descriptors ? "texture.levels[0].address ? " : "",
+                       e->null_descriptors ? " : make_float2(0.f, 0.f)" : "",
                        tex->def.index, tex->def.index);
          return;
       }
       char shader_bias[160] = "0";
       if (bias >= 0)
          ir_nir_source(shader_bias, sizeof(shader_bias), tex->src[bias].src, 0, 'f');
+      const char *null_guard = e->null_descriptors ? "texture.levels[0].address ? " : "";
+      const char *null_zero = e->null_descriptors ? " : make_float4(0.f, 0.f, 0.f, 0.f)" : "";
       if (fetch)
-         ir_nir_printf(e, "float4 texel = ir_texel_fetch_2d(texture, (%s)+(%s), (%s)+(%s), (%s)+(%s), %s);\n",
-                       position[0], offsets[0], dimension == 1 ? "0" : position[1], offsets[1], layer,
-                       dimension == 3 ? offsets[2] : "0", level);
+         ir_nir_printf(e, "float4 texel = %sir_texel_fetch_2d(texture, (%s)+(%s), (%s)+(%s), (%s)+(%s), %s)%s;\n",
+                       null_guard, position[0], offsets[0], dimension == 1 ? "0" : position[1], offsets[1], layer,
+                       dimension == 3 ? offsets[2] : "0", level, null_zero);
       else if (gather)
-         ir_nir_printf(e, "float4 texel = ir_texture_gather_dynamic(texture, sampler, %s, %s, %s, %s, %s, %u, make_int2(%s,%s));\n",
-                       position[0], position[1], layer, tex->is_shadow ? "true" : "false",
-                       reference, tex->component, offsets[0], offsets[1]);
+         ir_nir_printf(e, "float4 texel = %sir_texture_gather_dynamic(texture, sampler, %s, %s, %s, %s, %s, %u, make_int2(%s,%s))%s;\n",
+                       null_guard, position[0], position[1], layer, tex->is_shadow ? "true" : "false",
+                       reference, tex->component, offsets[0], offsets[1], null_zero);
       else if (bias >= 0)
-         ir_nir_printf(e, "float4 texel = ir_sample_2d(texture, sampler, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);\n",
-                       position[0], dimension == 1 ? "0.5f" : position[1], layer, level,
+         ir_nir_printf(e, "float4 texel = %sir_sample_2d(texture, sampler, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)%s;\n",
+                       null_guard, position[0], dimension == 1 ? "0.5f" : position[1], layer, level,
                        tex->is_shadow ? "true" : "false", tex->is_shadow && tex->is_new_style_shadow ? "true" : "false",
-                       reference, offsets[0], offsets[1], offsets[2], shader_bias);
+                       reference, offsets[0], offsets[1], offsets[2], shader_bias, null_zero);
       else if (tex->op == nir_texop_txd && dimension == 2 && !cube) {
          char gradient[4][160];
          ir_nir_source(gradient[0], sizeof(gradient[0]), tex->src[dx].src, 0, 'f');
@@ -1887,16 +1897,16 @@ ir_nir_emit_bindless_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
          else
             ir_nir_printf(e, "float tap_dx_s = %s, tap_dx_t = %s, tap_dy_s = %s, tap_dy_t = %s;\n",
                           gradient[0], gradient[1], gradient[2], gradient[3]);
-         ir_nir_printf(e, "float4 texel = ir_sample_2d_grad(texture, sampler, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s%s);\n",
-                       position[0], position[1], layer, gradient[0], gradient[1], gradient[2], gradient[3],
+         ir_nir_printf(e, "float4 texel = %sir_sample_2d_grad(texture, sampler, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s%s)%s;\n",
+                       null_guard, position[0], position[1], layer, gradient[0], gradient[1], gradient[2], gradient[3],
                        tex->is_shadow ? "true" : "false", tex->is_shadow && tex->is_new_style_shadow ? "true" : "false",
                        reference, offsets[0], offsets[1],
-                       ", tap_dx_s, tap_dx_t, tap_dy_s, tap_dy_t");
+                       ", tap_dx_s, tap_dx_t, tap_dy_s, tap_dy_t", null_zero);
       } else
-         ir_nir_printf(e, "float4 texel = ir_sample_2d(texture, sampler, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);\n",
-                       position[0], dimension == 1 ? "0.5f" : position[1], layer, level,
+         ir_nir_printf(e, "float4 texel = %sir_sample_2d(texture, sampler, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)%s;\n",
+                       null_guard, position[0], dimension == 1 ? "0.5f" : position[1], layer, level,
                        tex->is_shadow ? "true" : "false", tex->is_shadow && tex->is_new_style_shadow ? "true" : "false",
-                       reference, offsets[0], offsets[1], offsets[2]);
+                       reference, offsets[0], offsets[1], offsets[2], null_zero);
       for (unsigned c = 0; c < tex->def.num_components; c++)
          ir_nir_printf(e, "s%u[%u] = __float_as_uint(texel.%c);\n", tex->def.index, c, "xyzw"[c]);
    }
@@ -2409,11 +2419,19 @@ char *
 ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
             struct ir_nir_resources *resources, struct ir_generic_shader **generic, char **error)
 {
+   return ir_nir_emit_with_null_descriptors(shader, name, resources, generic, false, error);
+}
+
+char *
+ir_nir_emit_with_null_descriptors(const struct nir_shader *shader, const char *name,
+            struct ir_nir_resources *resources, struct ir_generic_shader **generic,
+            bool enabled, char **error)
+{
    if (resources)
       *resources = (struct ir_nir_resources){0};
    if (error)
       *error = NULL;
-   struct ir_nir_emitter e = { .generic_output = generic };
+   struct ir_nir_emitter e = { .generic_output = generic, .null_descriptors = enabled };
    if (generic)
       *generic = NULL;
    nir_shader_compiler_options options = shader && shader->options ? *shader->options : (nir_shader_compiler_options){0};

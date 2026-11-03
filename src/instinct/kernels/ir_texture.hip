@@ -397,6 +397,16 @@ ir_texture_zero(const ir_texture &texture)
 {
    if (!texture.levels[0].address)
       return make_float4(0.f, 0.f, 0.f, 0.f);
+#ifdef IR_ENABLE_BC
+   /* A zero compressed block is not a zero texel (BC1 RGBA, for example,
+    * decodes opaque black). Complete the format's channels, not its encoding.
+    */
+   if (texture.format & IR_FORMAT_BC) {
+      unsigned type = texture.format & IR_FORMAT_BC_TYPE;
+      bool alpha = type == 1 || type == 2 || type == 3 || type == 10;
+      return ir_texture_swizzle(texture, make_float4(0.f, 0.f, 0.f, alpha ? 0.f : 1.f));
+   }
+#endif
    return ir_texture_swizzle(texture, ir_image_load(texture, nullptr));
 }
 

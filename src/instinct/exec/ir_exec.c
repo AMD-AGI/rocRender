@@ -223,7 +223,8 @@ ir_shader_emit_execute(void *data, void *gdata, int index)
        : shader->nir->info.stage == MESA_SHADER_TESS_CTRL ? "ir_tcs"
        : shader->nir->info.stage == MESA_SHADER_TESS_EVAL ? "ir_tes"
                                                           : "ir_cs";
-   shader->source = ir_nir_emit(shader->nir, name, &shader->resources, &shader->emit_error);
+   shader->source = ir_nir_emit_with_null_descriptors(shader->nir, name, &shader->resources,
+                                                    NULL, shader->null_descriptors, &shader->emit_error);
    if (shader->source) {
       unsigned char digest[BLAKE3_OUT_LEN];
       char hex[BLAKE3_HEX_LEN];
@@ -231,8 +232,8 @@ ir_shader_emit_execute(void *data, void *gdata, int index)
       _mesa_blake3_format(hex, digest);
       snprintf(shader->name, sizeof(shader->name), "%s_%s", name, hex);
       free(shader->source);
-      shader->source = ir_nir_emit_with_generic(shader->nir, shader->name, &shader->resources,
-                                   &shader->generic, &shader->emit_error);
+      shader->source = ir_nir_emit_with_null_descriptors(shader->nir, shader->name, &shader->resources,
+                                   &shader->generic, shader->null_descriptors, &shader->emit_error);
    }
    atomic_store_explicit(&shader->emitted, true, memory_order_release);
 }
@@ -3771,9 +3772,16 @@ ir_exec_device_check_completed(struct ir_exec_device *screen)
 }
 struct ir_shader *ir_shader_create(struct ir_exec_device *device, struct nir_shader *nir)
 {
+   return ir_shader_create_with_null_descriptors(device, nir, false);
+}
+
+struct ir_shader *ir_shader_create_with_null_descriptors(struct ir_exec_device *device,
+                                                        struct nir_shader *nir, bool enabled)
+{
    struct ir_shader *shader = calloc(1, sizeof(*shader));
    if (!shader) { ralloc_free(nir); return NULL; }
    shader->nir = nir;
+   shader->null_descriptors = enabled;
    atomic_init(&shader->refs, 1);
    atomic_init(&shader->emitted, false);
    util_queue_fence_init(&shader->emit_fence);

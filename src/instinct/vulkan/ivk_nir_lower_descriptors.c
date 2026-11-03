@@ -172,6 +172,7 @@ ivk_lower_bounded_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
       nir_def *offset = nir_iadd_imm(b, in->src[1].ssa, i * bytes);
       nir_def *valid = nir_iand(b, nir_uge(b, in->src[2].ssa, offset),
                                 nir_uge(b, nir_isub(b, in->src[2].ssa, offset), nir_imm_int(b, bytes)));
+      valid = nir_iand(b, valid, nir_uge(b, offset, in->src[1].ssa));
       nir_push_if(b, valid);
       nir_def *address = nir_iadd(b, in->src[0].ssa, nir_u2u64(b, offset));
       nir_def *value = nir_load_global_constant(b, 1, in->def.bit_size, address,
