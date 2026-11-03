@@ -15,6 +15,9 @@
 #include "nir_serialize.h"
 #include "util/blob.h"
 
+/* Bound traversal parking so long shading chains cannot stall parked lanes. */
+#define IVK_RT_PARK_MAX 8
+
 static bool
 ivk_lower_ray_tracing_derefs(nir_shader *shader)
 {
@@ -1294,10 +1297,37 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
       nir_store_var(&b, compiler.next_pc, nir_imm_int(&b, pipeline->stages[group->recursive_index].pc), 1);
       nir_pop_if(&b, NULL);
    }
+   bool park_traversal = !getenv("IVK_RT_NO_PARK");
+   nir_variable *park_wait = NULL;
+   if (park_traversal) {
+      park_wait = nir_local_variable_create(nir_shader_get_entrypoint(b.shader),
+                                           glsl_uint_type(), "traversal park wait");
+      nir_store_var(&b, park_wait, nir_imm_int(&b, 0), 1);
+   }
    nir_push_loop(&b);
    nir_def *current_pc = nir_load_var(&b, compiler.next_pc);
+   nir_def *run_trav = NULL;
+   if (park_traversal) {
+      /* Park traversal lanes until all live lanes are ready, or the bounded
+       * wait expires. Other lanes keep running their own stages meanwhile.
+       * The vote uses the active lanes, excluding lanes which already broke.
+       */
+      nir_def *wants_trav = nir_ieq_imm(&b, current_pc, compiler.traversal_pc);
+      nir_def *all_ready = nir_vote_all(&b, 1, wants_trav);
+      nir_def *wait_ct = nir_load_var(&b, park_wait);
+      run_trav = nir_iand(&b, wants_trav,
+                         nir_ior(&b, all_ready, nir_uge_imm(&b, wait_ct, IVK_RT_PARK_MAX)));
+      nir_def *park = nir_iand(&b, wants_trav, nir_inot(&b, run_trav));
+      nir_push_if(&b, park);
+      nir_store_var(&b, park_wait, nir_iadd_imm(&b, wait_ct, 1), 1);
+      nir_pop_if(&b, NULL);
+      /* A parked lane retains next_pc and executes none of the dispatch body. */
+      nir_push_if(&b, nir_inot(&b, park));
+      nir_store_var(&b, park_wait, nir_imm_int(&b, 0), 1);
+   }
    nir_store_var(&b, compiler.next_pc, nir_imm_int(&b, 0), 1);
-   nir_push_if(&b, nir_ieq_imm(&b, current_pc, compiler.traversal_pc));
+   nir_push_if(&b, park_traversal ? run_trav :
+               nir_ieq_imm(&b, current_pc, compiler.traversal_pc));
    ivk_rt_traverse(&b, &compiler);
    nir_pop_if(&b, NULL);
    for (uint32_t i = 0; i < pipeline->stage_count; i++) {
@@ -1320,6 +1350,8 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
    nir_store_var(&b, compiler.state.stack_ptr, nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, compiler.return_sp), depth)), 1);
    nir_store_var(&b, compiler.state.shader_call_data_offset, nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, compiler.return_payload), depth)), 1);
    nir_pop_if(&b, NULL);
+   if (park_traversal)
+      nir_pop_if(&b, NULL);
    nir_pop_loop(&b, NULL);
    nir_lower_continue_constructs(b.shader);
    nir_lower_returns(b.shader);
