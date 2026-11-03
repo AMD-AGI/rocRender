@@ -38,6 +38,9 @@ struct ir_stencil_state {
    unsigned value_mask, write_mask, ref;
 };
 
+/* Vulkan policy bit in logicop_enable; GL retains boolean 0/1 semantics. */
+#define IR_LOGICOP_DISABLE_SRGB 2u
+
 /* Color target state; shared verbatim with runtime-compiled HIP. */
 struct ir_color_state {
    unsigned long long address;
@@ -83,6 +86,7 @@ struct ir_raster_state {
    unsigned clip_plane_enable, clip_distance_slot;
    unsigned cull_distance_start, cull_distance_count;
    /* IR_BLEND_* equations and IR_BLENDFACTOR_* factors, RGB then alpha. */
+   /* Bit 0 enables logic ops; bit 1 bypasses them for sRGB (Vulkan only). */
    unsigned logicop_enable, logicop_func; /* IR_LOGICOP_* */
    float blend_color[4];
    unsigned stencil_bytes, stencil_enable;

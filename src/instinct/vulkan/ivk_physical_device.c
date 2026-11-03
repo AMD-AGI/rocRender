@@ -161,6 +161,9 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .maxFragmentInputComponents = 128,
       .maxFragmentOutputAttachments = 8,
       .maxFragmentDualSrcAttachments = 1,
+      .maxClipDistances = 8,
+      .maxCullDistances = 8,
+      .maxCombinedClipAndCullDistances = 8,
       .maxFragmentCombinedOutputResources = 128,
       .maxDrawIndexedIndexValue = UINT32_MAX,
       .maxDrawIndirectCount = 65535,
@@ -353,6 +356,14 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.fragmentStoresAndAtomics = true;
       pdev->vk.supported_features.vertexPipelineStoresAndAtomics = true;
       pdev->vk.supported_features.depthClamp = true;
+      pdev->vk.supported_features.dualSrcBlend = true;
+      pdev->vk.supported_features.logicOp = true;
+      pdev->vk.supported_features.shaderClipDistance = true;
+      pdev->vk.supported_features.shaderCullDistance = true;
+      pdev->vk.supported_extensions.EXT_depth_clip_enable = true;
+      pdev->vk.supported_features.depthClipEnable = true;
+      pdev->vk.supported_extensions.EXT_depth_clip_control = true;
+      pdev->vk.supported_features.depthClipControl = true;
       pdev->vk.supported_features.multiViewport = true;
       pdev->vk.supported_features.shaderOutputLayer = true;
       pdev->vk.supported_features.shaderOutputViewportIndex = true;
@@ -387,6 +398,10 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.extendedDynamicState2 = true;
       pdev->vk.supported_features.extendedDynamicState2PatchControlPoints = true;
       pdev->vk.supported_features.extendedDynamicState3TessellationDomainOrigin = true;
+      pdev->vk.supported_features.extendedDynamicState2LogicOp = true;
+      pdev->vk.supported_features.extendedDynamicState3LogicOpEnable = true;
+      pdev->vk.supported_features.extendedDynamicState3DepthClipEnable = true;
+      pdev->vk.supported_features.extendedDynamicState3DepthClipNegativeOneToOne = true;
       pdev->vk.supported_extensions.EXT_extended_dynamic_state3 = true;
       pdev->vk.supported_features.extendedDynamicState3PolygonMode = true;
       pdev->vk.supported_features.extendedDynamicState3RasterizationSamples = true;

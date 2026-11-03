@@ -15,6 +15,7 @@ static const nir_shader_compiler_options ivk_nir_options = {
    .float_mul_add64 = nir_float_muladd_support_has_ffma,
    .lower_uniforms_to_ubo = true,
    .support_indirect_outputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL),
+   .io_options = nir_io_use_frag_result_dual_src_blend,
    /* Each enumerated physical device is a singleton device group. */
    .lower_device_index_to_zero = true,
    .lower_fdph = true,
@@ -135,6 +136,32 @@ ivk_compile_core(struct ivk_device *device, nir_shader *nir,
    }
    *out = &shader->vk;
    return VK_SUCCESS;
+}
+
+static void
+ivk_lower_clip_cull_io(nir_shader *nir)
+{
+   /* Common Vulkan preprocessing has already merged the scalar arrays into
+    * compact CLIP_DIST slots. Resolve their indirect addressing before the
+    * vec4 conversion; unrelated shader IO must retain its existing codegen. */
+   struct set *vars = _mesa_pointer_set_create(NULL);
+   nir_foreach_variable_with_modes(var, nir, nir_var_shader_in | nir_var_shader_out) {
+      if (var->data.compact &&
+          (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
+           var->data.location == VARYING_SLOT_CLIP_DIST1))
+         _mesa_set_add(vars, var);
+   }
+   /* The pass skips compact TCS outputs when indirect outputs are supported.
+    * These distances still need scalar index lowering before vec4 packing;
+    * override that policy only for this variable set, then restore it. */
+   const nir_shader_compiler_options *options = nir->options;
+   nir_shader_compiler_options clip_options = *options;
+   clip_options.support_indirect_outputs &= ~BITFIELD_BIT(nir->info.stage);
+   nir->options = &clip_options;
+   nir_lower_indirect_var_derefs_to_if_else_trees(nir, vars);
+   nir->options = options;
+   _mesa_set_destroy(vars, NULL);
+   nir_lower_clip_cull_distance_to_vec4s(nir);
 }
 
 static bool
@@ -349,6 +376,7 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
       /* The core's native half conversion is RTE. Reuse Mesa's bit-exact RTZ
        * lowering instead of silently rounding an explicitly truncated cast. */
       nir_lower_fp16_casts(nir, nir_lower_fp16_rtz);
+      ivk_lower_clip_cull_io(nir);
       if (nir->info.stage == MESA_SHADER_VERTEX ||
           nir->info.stage == MESA_SHADER_GEOMETRY ||
           nir->info.stage == MESA_SHADER_TESS_EVAL ||

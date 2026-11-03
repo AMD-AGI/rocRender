@@ -277,13 +277,21 @@ ir_stencil_op(unsigned old, unsigned op, const ir_stencil_state &state)
    return (old & ~state.write_mask) | (value & state.write_mask);
 }
 
+static __device__ bool
+ir_target_logicop_enabled(const ir_raster_state &state, const ir_color_state &target)
+{
+   return state.logicop_enable &&
+          !((state.logicop_enable & IR_LOGICOP_DISABLE_SRGB) && target.srgb);
+}
+
 static __device__ ir_color_value
 ir_color_write(float4 source, float4 secondary, ir_color_value dest, const ir_color_state &target,
                const ir_raster_state &state)
 {
+   const bool logicop = ir_target_logicop_enabled(state, target);
    if (target.format == IR_FORMAT_RGB10A2UI) {
       unsigned value = ir_packed_encode(source, target.format);
-      if (state.logicop_enable)
+      if (logicop)
          value = ir_logicop(value, dest.words[0], state.logicop_func);
       unsigned mask = ir_packed_mask(target.mask, target.format);
       dest.words[0] = (dest.words[0] & ~mask) | (value & mask);
@@ -291,13 +299,13 @@ ir_color_write(float4 source, float4 secondary, ir_color_value dest, const ir_co
    }
    bool floating = (target.format & IR_TEXTURE_BUFFER) &&
                    (target.format & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_FLOAT;
-   if (target.blend_enable && (!state.logicop_enable || floating ||
+   if (target.blend_enable && (!logicop || floating ||
                                target.format == IR_FORMAT_R11G11B10F))
       source = ir_blend_color(source, secondary, ir_color_decode(dest, target), target,
                               state.blend_color);
    if (target.format == IR_FORMAT_R11G11B10F || target.format == IR_FORMAT_RGB10A2 || IR_FORMAT_IS_PACKED16(target.format) || target.format == IR_FORMAT_ALPHA8) {
       unsigned value = ir_packed_encode(source, target.format);
-      if (state.logicop_enable && (target.format == IR_FORMAT_RGB10A2 || IR_FORMAT_IS_PACKED16(target.format)))
+      if (logicop && (target.format == IR_FORMAT_RGB10A2 || IR_FORMAT_IS_PACKED16(target.format)))
          value = ir_logicop(value, dest.words[0], state.logicop_func);
       unsigned mask = ir_packed_mask(target.mask, target.format);
       dest.words[0] = (dest.words[0] & ~mask) | (value & mask);
@@ -311,7 +319,7 @@ ir_color_write(float4 source, float4 secondary, ir_color_value dest, const ir_co
          unsigned word = c * bytes / 4, shift = (c * bytes % 4) * 8;
          unsigned mask = bits == 32 ? ~0u : (1u << bits) - 1u;
          unsigned value = ir_plain_channel_encode(channels[c], target.format);
-         if (state.logicop_enable && !floating)
+         if (logicop && !floating)
             value = ir_logicop(value, dest.words[word] >> shift, state.logicop_func);
          dest.words[word] = (dest.words[word] & ~(mask << shift)) | ((value & mask) << shift);
       }
@@ -319,7 +327,7 @@ ir_color_write(float4 source, float4 secondary, ir_color_value dest, const ir_co
       if (target.srgb)
          source = ir_srgb_encode(source);
       unsigned value = ir_pack_color(source, target.format);
-      if (state.logicop_enable)
+      if (logicop)
          value = ir_logicop(value, dest.words[0], state.logicop_func);
       unsigned mask = ir_color_write_mask(target.mask, target.format);
       dest.words[0] = (dest.words[0] & ~mask) | (value & mask);

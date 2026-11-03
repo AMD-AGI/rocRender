@@ -32,6 +32,20 @@ ivk_blend_factor(VkBlendFactor factor)
 }
 
 static unsigned
+ivk_logic_op(VkLogicOp op)
+{
+   static const unsigned ops[] = {
+      IR_LOGICOP_CLEAR, IR_LOGICOP_AND, IR_LOGICOP_AND_REVERSE,
+      IR_LOGICOP_COPY, IR_LOGICOP_AND_INVERTED, IR_LOGICOP_NOOP,
+      IR_LOGICOP_XOR, IR_LOGICOP_OR, IR_LOGICOP_NOR, IR_LOGICOP_EQUIV,
+      IR_LOGICOP_INVERT, IR_LOGICOP_OR_REVERSE, IR_LOGICOP_COPY_INVERTED,
+      IR_LOGICOP_OR_INVERTED, IR_LOGICOP_NAND, IR_LOGICOP_SET,
+   };
+   assert(op < ARRAY_SIZE(ops));
+   return ops[op];
+}
+
+static unsigned
 ivk_advanced_blend(VkBlendOp op)
 {
    switch (op) {
@@ -197,8 +211,13 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
           dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY),
       .depth_test = dyn->ds.depth.test_enable, .depth_write = dyn->ds.depth.write_enable,
       .depth_func = dyn->ds.depth.compare_op,
+      .logicop_enable = dyn->cb.logic_op_enable ? 1u | IR_LOGICOP_DISABLE_SRGB : 0,
+      .logicop_func = ivk_logic_op(dyn->cb.logic_op),
    };
+   assert(state->cull_distance_start + state->cull_distance_count <= 8);
    state->clip_plane_enable = BITFIELD_MASK(producer->nir->info.clip_distance_array_size);
+   if (fs->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DUAL_SRC_BLEND))
+      state->color_outputs |= 1u;
    state->active_inputs[0] = fs->nir->info.inputs_read;
    state->active_inputs[1] = fs->nir->info.inputs_read >> 32;
    if (fs->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH))
@@ -229,15 +248,18 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
       VK_FROM_HANDLE(ivk_image_view, view,
          cmd->rendering_active ? cmd->attachments[rt].imageView : VK_NULL_HANDLE);
       const struct vk_color_blend_attachment_state *blend = &dyn->cb.attachments[rt];
+      const VkFormat format = view ? view->vk.view_format : cmd->inherited_formats[rt];
       struct ir_color_state *color = &state->cbufs[rt];
       *color = (struct ir_color_state){
          .address = attachment->view.address, .stride = attachment->view.row_stride,
          .layer_stride = attachment->view.layer_stride, .layers = attachment->view.layers,
          .format = attachment->view.format, .bytes = attachment->view.element_bytes,
-         .srgb = vk_format_is_srgb(view ? view->vk.view_format : cmd->inherited_formats[rt]),
+         .srgb = vk_format_is_srgb(format),
          .mask = dyn->cb.color_write_enables & (1u << rt) ? blend->write_mask : 0,
-         .blend_enable = blend->blend_enable && !IR_TEXTURE_IS_INTEGER(attachment->view.format),
-         .advanced_blend = blend->blend_enable ? ivk_advanced_blend(blend->color_blend_op) : 0,
+         .blend_enable = blend->blend_enable && !dyn->cb.logic_op_enable &&
+                         !IR_TEXTURE_IS_INTEGER(attachment->view.format),
+         .advanced_blend = blend->blend_enable && !dyn->cb.logic_op_enable ?
+                           ivk_advanced_blend(blend->color_blend_op) : 0,
          .advanced_blend_clamp = blend->clamp_results,
          .blend_func = {blend->color_blend_op, blend->alpha_blend_op},
          .blend_src = {ivk_blend_factor(blend->src_color_blend_factor), ivk_blend_factor(blend->src_alpha_blend_factor)},
@@ -318,6 +340,10 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
          .maxx = cmd->rendering_active ? MIN2(sc->offset.x + sc->extent.width, state->width) : sc->offset.x + sc->extent.width,
          .maxy = cmd->rendering_active ? MIN2(sc->offset.y + sc->extent.height, state->height) : sc->offset.y + sc->extent.height,
       };
+      if (dyn->vp.depth_clip_negative_one_to_one) {
+         viewports[i].scale[2] *= 0.5f;
+         viewports[i].translate[2] += viewports[i].scale[2];
+      }
    }
    memcpy(state->viewport_scale, viewports[0].scale, sizeof(state->viewport_scale));
    memcpy(state->viewport_translate, viewports[0].translate, sizeof(state->viewport_translate));
