@@ -26,19 +26,6 @@ ivk_cmd_buffer_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
       vk_free(&pool->alloc, cmd);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
-   struct ivk_device *device = container_of(pool->base.device, struct ivk_device, vk);
-   void *counter_address = NULL;
-   /* One graphics queue submits whole recordings on one HIP stream, so
-    * simultaneous-use submissions cannot interleave these counters. Revisit
-    * per-submission storage if another graphics queue is exposed. */
-   cmd->xfb_counter_host = ir_hip_alloc_coherent(device->hip, 64, &counter_address);
-   if (!cmd->xfb_counter_host) {
-      ir_command_stream_destroy(cmd->stream);
-      vk_command_buffer_finish(&cmd->vk);
-      vk_free(&pool->alloc, cmd);
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   }
-   cmd->xfb_counters = (uintptr_t)counter_address;
    *out = &cmd->vk;
    return VK_SUCCESS;
 }
