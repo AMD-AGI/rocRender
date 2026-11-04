@@ -16,6 +16,12 @@
 nir_def *
 ivk_mul_vec3_mat(nir_builder *b, nir_def *vec, nir_def *matrix[], bool translation)
 {
+   /* Traversal and object-ray queries must agree bit-for-bit on the
+    * object-space ray. Leaving the products contractable lets the backend fuse
+    * them differently per call site and per surrounding code, moving hit
+    * distances by a few ULP between otherwise identical traversals. */
+   nir_fp_math_control saved_fp = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
    nir_def *result_components[3] = {
       nir_channel(b, matrix[0], 3),
       nir_channel(b, matrix[1], 3),
@@ -28,6 +34,7 @@ ivk_mul_vec3_mat(nir_builder *b, nir_def *vec, nir_def *matrix[], bool translati
          result_components[i] = (translation || j) ? nir_fadd(b, result_components[i], v) : v;
       }
    }
+   b->fp_math_ctrl = saved_fp;
    return nir_vec(b, result_components, 3);
 }
 
