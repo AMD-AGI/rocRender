@@ -2337,8 +2337,13 @@ ir_device_draw_submit(struct ir_exec_context *ctx, struct ir_frame *frame,
    unsigned count = 0, gs_vertices = 0, gs_invocations = 0;
    for (unsigned i = 0; i < recorded_count; i++) {
       if (recorded[i].d.arguments.max_draw_count > UINT_MAX - count ||
-          recorded[i].d.program->tes || recorded[i].d.restart)
+          recorded[i].d.program->tes || recorded[i].d.restart) {
+         fprintf(stderr, "instinct: device_draw_submit: %s (draw=%u, count=%u, max_draw_count=%u)\n",
+                 recorded[i].d.arguments.max_draw_count > UINT_MAX - count ? "count overflow" :
+                 recorded[i].d.program->tes ? "tessellation evaluation unsupported" : "restart unsupported",
+                 i, count, recorded[i].d.arguments.max_draw_count);
          return false;
+      }
       count += recorded[i].d.arguments.max_draw_count;
       if (recorded[i].d.program->gs) {
          gs_vertices = MAX2(gs_vertices, recorded[i].d.program->gs->nir->info.gs.vertices_out);
@@ -2349,6 +2354,7 @@ ir_device_draw_submit(struct ir_exec_context *ctx, struct ir_frame *frame,
       return true;
    void *decoded = ir_device_draw_alloc(ctx, frame, (size_t)count * sizeof(struct ir_device_draw));
    if (!decoded) {
+      fprintf(stderr, "instinct: device_draw_submit: decode allocation failed (count=%u)\n", count);
       ctx->out_of_memory = !ir_hip_device_reset(hip);
       return false;
    }
@@ -2369,12 +2375,83 @@ ir_device_draw_submit(struct ir_exec_context *ctx, struct ir_frame *frame,
                      &maximum, &pull_offset, &gv, &gi, &i, &out, &frame->device,
                      &byte_stride, &byte_offset, &instances, &first_instance};
       if (!ir_profile_launch(frame, frame->module, "ir_device_draw_decode", DIV_ROUND_UP(maximum, 256),
-                             1, 1, 256, 1, 1, 0, args))
+                             1, 1, 256, 1, 1, 0, args)) {
+         fprintf(stderr, "instinct: device_draw_submit: decode launch failed (draw=%u, max_draw_count=%u)\n",
+                 i, maximum);
          return false;
+      }
       base += maximum;
    }
    return ir_device_draw_range(ctx, frame, recorded, recorded_count, variants,
                                 decoded, count, gs_vertices, gs_invocations);
+}
+
+/* Failure-only command context; HIP errors and guards supply the reason. */
+static void
+ir_transfer_fail(const struct ir_frame *frame, const struct ir_cmd *cmd, unsigned draw_count)
+{
+   switch (cmd->type) {
+   case IR_CMD_DRAW:
+      fprintf(stderr, "instinct: transfer failed: draw src=0x%" PRIx64 " size=%" PRIu64
+              " count_address=0x%" PRIx64 " stride=%u max_draw_count=%u recorded_count=%u\n",
+              cmd->d.arguments.argument_address, cmd->d.arguments.argument_size,
+              cmd->d.arguments.count_address, cmd->d.arguments.stride,
+              cmd->d.arguments.max_draw_count, draw_count);
+      break;
+   case IR_CMD_COPY: {
+      const struct ir_copy *c = &cmd->copy;
+      uint64_t src = c->src_offset ? (uintptr_t)frame->device + c->src_offset : c->src;
+      fprintf(stderr, "instinct: transfer failed: %s dst=0x%" PRIx64 " src=0x%" PRIx64
+              " size=%" PRIu64 " rows=%u layers=%u element_bytes=%u src_stride=%u dst_stride=%u"
+              " src_row_stride=%" PRIu64 " dst_row_stride=%" PRIu64
+              " src_layer_stride=%" PRIu64 " dst_layer_stride=%" PRIu64 " byte_mask=0x%x\n",
+              c->rows ? "copy_rows" : c->element_bytes ? "copy_elements" : "copy",
+              c->dst, src, c->size, c->rows, c->layers, c->element_bytes, c->src_stride, c->dst_stride,
+              c->src_row_stride, c->dst_row_stride, c->src_layer_stride, c->dst_layer_stride, c->byte_mask);
+      break;
+   }
+   case IR_CMD_TIMESTAMP:
+      fprintf(stderr, "instinct: transfer failed: timestamp dst=0x%" PRIx64 "\n", cmd->query.counter);
+      break;
+   case IR_CMD_QUERY:
+      fprintf(stderr, "instinct: transfer failed: query op=%u src=0x%" PRIx64 " dst=0x%" PRIx64
+              " availability=0x%" PRIx64 " count=%u stride=%u source_stride=%u flags=0x%x\n",
+              cmd->query.op, cmd->query.counter, cmd->query.result, cmd->query.availability,
+              cmd->query.count, cmd->query.stride, cmd->query.source_stride, cmd->query.result_flags);
+      break;
+   case IR_CMD_RESOLVE: {
+      const struct ir_image_copy *r = &cmd->resolve.region;
+      fprintf(stderr, "instinct: transfer failed: resolve dst=0x%" PRIx64 " src=0x%" PRIx64
+              " extent=%ux%ux%u src_row_stride=%" PRIu64 " dst_row_stride=%" PRIu64
+              " src_layer_stride=%" PRIu64 " dst_layer_stride=%" PRIu64 " samples=%u mode=%u aspects=0x%x\n",
+              r->dst.address, r->src.address, r->extent[0], r->extent[1], r->extent[2],
+              r->src.row_stride, r->dst.row_stride, r->src.layer_stride, r->dst.layer_stride,
+              r->src.samples, cmd->resolve.mode, cmd->resolve.aspects);
+      break;
+   }
+   case IR_CMD_BLIT: {
+      const struct ir_cmd_blit *b = &cmd->blit;
+      fprintf(stderr, "instinct: transfer failed: blit dst=0x%" PRIx64 " src=0x%" PRIx64
+              " layers=%u src_layer=%u dst_layer=%u src_row_stride=%" PRIu64 " dst_row_stride=%" PRIu64
+              " src_layer_stride=%" PRIu64 " dst_layer_stride=%" PRIu64
+              " src_offsets=(%d,%d,%d)-(%d,%d,%d) dst_offsets=(%d,%d,%d)-(%d,%d,%d) linear=%u\n",
+              b->dst.address, b->src.address, b->layer_count, b->src_layer, b->dst_layer,
+              b->src.row_stride, b->dst.row_stride, b->src.layer_stride, b->dst.layer_stride,
+              b->src_offset[0][0], b->src_offset[0][1], b->src_offset[0][2],
+              b->src_offset[1][0], b->src_offset[1][1], b->src_offset[1][2],
+              b->dst_offset[0][0], b->dst_offset[0][1], b->dst_offset[0][2],
+              b->dst_offset[1][0], b->dst_offset[1][1], b->dst_offset[1][2], b->linear);
+      break;
+   }
+   case IR_CMD_FILL:
+      fprintf(stderr, "instinct: transfer failed: fill dst=0x%" PRIx64 " size=%" PRIu64 " value=0x%x\n",
+              cmd->fill.dst, cmd->fill.size, cmd->fill.value);
+      break;
+   default:
+      fprintf(stderr, "instinct: transfer failed: wait_value address=0x%" PRIx64
+              " bits=%u value=0x%" PRIx64 "\n", cmd->value.address, cmd->value.bits, cmd->value.value);
+      break;
+   }
 }
 
 /* A ready aggregate module and its immutable canonical variant ordering. */
@@ -2401,6 +2478,7 @@ ir_submit_query(struct ir_hip *hip, const struct ir_query_command *query)
                                query->stride, query->result_flags, query->source_stride,
                                query->value_offset, query->second_offset, query->availability_offset);
    default:
+      fprintf(stderr, "instinct: submit_query: invalid operation (op=%u)\n", query->op);
       return false;
    }
 }
@@ -2659,8 +2737,11 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                } else {
                   success = ir_hip_wait_value(hip, cmd->value.address, cmd->value.value, cmd->value.bits);
                }
-               if (!success)
+               if (!success) {
+                  if (!atomic_load_explicit(&ctx->screen->submission_failure_reported, memory_order_relaxed))
+                     ir_transfer_fail(frame, cmd, epoch->device_draw_count);
                   IR_SUBMIT_FAIL("transfer submission");
+               }
                if (frame->stream.profile.enabled)
                   frame->stream.profile.launches++;
                continue;
