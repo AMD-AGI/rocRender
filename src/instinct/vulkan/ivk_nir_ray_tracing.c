@@ -121,6 +121,11 @@ ivk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tm
       nir_def *min_x_is_not_nan =
          nir_inot(b, nir_fneu(b, min_x, min_x)); /* NaN != NaN -> true */
 
+      /* The slab test must stay conservative: a contracted (bound - origin) *
+       * inv_dir can shrink the interval and miss boxes a grazing ray's
+       * triangle still hits. Evaluate it exactly, like the triangle test. */
+      nir_fp_math_control saved_fp = b->fp_math_ctrl;
+      b->fp_math_ctrl = nir_fp_exact;
       nir_def *bound0 = nir_fmul(b, nir_fsub(b, node_coords[0], origin), inv_dir);
       nir_def *bound1 = nir_fmul(b, nir_fsub(b, node_coords[1], origin), inv_dir);
 
@@ -135,6 +140,7 @@ ivk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tm
                   nir_fmin(b, nir_fmax(b, nir_channel(b, bound0, 0), nir_channel(b, bound1, 0)),
                            nir_fmax(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1))),
                   nir_fmax(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2)));
+      b->fp_math_ctrl = saved_fp;
 
       nir_push_if(b,
                   nir_iand(b, min_x_is_not_nan,
