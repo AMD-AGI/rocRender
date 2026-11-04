@@ -1514,11 +1514,11 @@ extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
 ir_raster_depth_active_kernel(const ir_frame_plane *planes)
 {
    const ir_frame_plane &p = planes[blockIdx.z];
-   /* The host launches one block per framebuffer tile; the active list can
-    * contain no more than that many tiles, so each block handles at most one. */
-   if (blockIdx.x >= *p.active_tile_count)
-      return;
-   unsigned tile = p.active_tiles[blockIdx.x];
-   ir_raster_depth_execute(planes + blockIdx.z, tile % p.bins.tiles_x, tile / p.bins.tiles_x);
+   unsigned count = *p.active_tile_count;
+   for (unsigned i = blockIdx.x; i < count; i += gridDim.x) {
+      unsigned tile = p.active_tiles[i];
+      ir_raster_depth_execute(planes + blockIdx.z, tile % p.bins.tiles_x, tile / p.bins.tiles_x);
+      __syncthreads();
+   }
 }
 #endif

@@ -125,6 +125,7 @@ struct ir_hip {
    atomic_uint_fast64_t timestamp_last;
    atomic_uint_fast64_t raster_bytes;
    uint64_t max_kernel_scratch, scratch_lanes;
+   unsigned compute_units;
    struct disk_cache *cache;
    char device_lib_option[PATH_MAX];
    char compiler_path[PATH_MAX];
@@ -1017,6 +1018,12 @@ ir_hip_memory_reserve(int ordinal)
    return IR_HIP_MEMORY_RESERVE_FLOOR + scratch * streams;
 }
 
+unsigned
+ir_hip_compute_units(struct ir_hip *hip)
+{
+   return hip->compute_units;
+}
+
 bool
 ir_hip_owner_memory_info(struct ir_hip *hip, uint64_t *free_bytes,
                          uint64_t *reserve_bytes)
@@ -1173,6 +1180,7 @@ ir_hip_create_internal(int ordinal, float priority)
        !ir_hip_ok(hip, get_attribute(&cus, IR_HIP_CU_COUNT, hip->device),
                   "hipDeviceGetAttribute(CU count)") || threads < 64 || cus <= 0)
       goto fail;
+   hip->compute_units = cus;
    hip->scratch_lanes = (uint64_t)64 * (threads / 64) * cus;
    void *current = NULL;
    if (!ir_hip_ok(hip, context_current(&current), "hipCtxGetCurrent") ||

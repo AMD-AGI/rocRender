@@ -2452,6 +2452,9 @@ split:
               ir_device_draw_arena_bytes(ctx), arena_budget, frame_slots);
    }
    void *setup_args[] = {&device_plane};
+   /* Active raster blocks already stride over the compact tile list. Avoid
+    * issuing a framebuffer-sized grid whose mostly empty blocks only exit. */
+   unsigned raster_grid = MIN2(tiles, MAX2(ir_hip_compute_units(hip) * 8, 1));
    struct ir_frame_plane *planes = calloc(ranges, sizeof(*planes));
    if (!planes) {
       ctx->out_of_memory = true;
@@ -2493,7 +2496,7 @@ split:
                ir_profile_launch(frame, frame->module, "ir_bin_active_tiles", DIV_ROUND_UP(tiles, 256), 1, 1,
                                  256, 1, 1, 0, setup_args) &&
                ir_profile_launch(frame, frame->module, depth_only ? "ir_raster_depth_active_kernel" :
-                                 bins->tile_height <= 4 ? "ir_raster_active_small_kernel" : "ir_raster_active_kernel", tiles, 1, 1,
+                                 bins->tile_height <= 4 ? "ir_raster_active_small_kernel" : "ir_raster_active_kernel", raster_grid, 1, 1,
                                  16 * bins->tile_height, 1, 1,
                                  ir_raster_tile_bytes(bins->tile_words, bins->tile_height), setup_args);
          }

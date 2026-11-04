@@ -48,6 +48,7 @@ uint64_t ir_hip_memory_reserve(int ordinal);
 bool ir_hip_get_memory_info(int ordinal, uint64_t *free_bytes, uint64_t *total_bytes);
 bool ir_hip_owner_memory_info(struct ir_hip *hip, uint64_t *free_bytes,
                               uint64_t *reserve_bytes);
+unsigned ir_hip_compute_units(struct ir_hip *hip);
 size_t ir_hip_raster_budget(struct ir_hip *hip, size_t reusable);
 void ir_hip_raster_account(struct ir_hip *hip, size_t bytes, bool allocate);
 
