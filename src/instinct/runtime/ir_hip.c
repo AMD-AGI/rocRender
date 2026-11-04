@@ -2062,6 +2062,23 @@ ir_hip_copy2d_d2h_async(struct ir_hip *hip, void *dst, size_t dst_pitch,
                         height, IR_HIP_MEMCPY_D2H);
 }
 
+bool
+ir_hip_copy2d_d2d_async(struct ir_hip *hip, void *dst, size_t dst_pitch,
+                  const void *src, size_t src_pitch, size_t width_bytes,
+                  size_t height)
+{
+   if (!width_bytes || !height)
+      return true;
+   /* Retain the existing 1D transfer for complete contiguous slices. */
+   if (dst_pitch == width_bytes && src_pitch == width_bytes) {
+      if (height > SIZE_MAX / width_bytes)
+         return false;
+      return ir_hip_copy_d2d_async(hip, dst, src, width_bytes * height);
+   }
+   return ir_hip_copy2d(hip, dst, dst_pitch, src, src_pitch, width_bytes,
+                        height, IR_HIP_MEMCPY_D2D);
+}
+
 static bool
 ir_hip_clear_layout(struct ir_hip_clear_record *res, uint64_t *end)
 {

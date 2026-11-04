@@ -125,6 +125,11 @@ ir_hip_copy2d_d2h_async(struct ir_hip *hip, void *dst, size_t dst_pitch,
                   const void *src, size_t src_pitch, size_t width_bytes,
                   size_t height);
 
+bool
+ir_hip_copy2d_d2d_async(struct ir_hip *hip, void *dst, size_t dst_pitch,
+                  const void *src, size_t src_pitch, size_t width_bytes,
+                  size_t height);
+
 /* Compilation jobs retain the runtime binding independently of the screen. */
 void ir_hip_reference(struct ir_hip *hip);
 void ir_hip_release(struct ir_hip *hip);

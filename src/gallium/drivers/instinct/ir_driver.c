@@ -1654,23 +1654,35 @@ ir_resource_copy_region(struct pipe_context *pipe, struct pipe_resource *dst,
    if (bpp != ir_bytes_per_element(dst))
       ir_reject("incompatible resource copy");
 
+   /* Resource pitches are bytes; compressed copy coordinates and extents
+    * are texels, so convert to storage blocks before forming row addresses.
+    * ir_resource_offset consumes storage element coordinates.
+    */
+   unsigned sx = src_box->x, sy = src_box->y, dx = dstx, dy = dsty;
+   unsigned rows = src_box->height, columns = src_box->width;
+   if (src->target != PIPE_BUFFER) {
+      sx /= util_format_get_blockwidth(src->format);
+      sy /= util_format_get_blockheight(src->format);
+      columns = util_format_get_nblocksx(src->format, src_box->width);
+      rows = util_format_get_nblocksy(src->format, src_box->height);
+   }
+   if (dst->target != PIPE_BUFFER) {
+      dx /= util_format_get_blockwidth(dst->format);
+      dy /= util_format_get_blockheight(dst->format);
+   }
+   size_t row_bytes = (size_t)columns * bpp * samples;
    for (int z = 0; z < src_box->depth; z++) {
-      for (int y = 0; y < src_box->height; y++) {
-         size_t soff = ir_resource_offset(sres, src_level, src_box->x,
-                                          src_box->y + y, src_box->z + z);
-         size_t doff = ir_resource_offset(dres, dst_level, dstx, dsty + y,
-                                          dstz + z);
-
-         if (!ir_hip_copy_d2d_async(ir_device(pipe),
-                                    (uint8_t *)dres->device + doff,
-                                    (uint8_t *)sres->device + soff,
-                                    (size_t)src_box->width * bpp * samples))
-            {
-               if (ir_context_device_lost(ir_context(pipe))) goto device_lost_locked;
-               ir_reject("device copy");
-            }
+      size_t soff = ir_resource_offset(sres, src_level, sx, sy, src_box->z + z);
+      size_t doff = ir_resource_offset(dres, dst_level, dx, dy, dstz + z);
+      if (!ir_hip_copy2d_d2d_async(ir_device(pipe),
+                                  (uint8_t *)dres->device + doff, dres->stride[dst_level],
+                                  (uint8_t *)sres->device + soff, sres->stride[src_level],
+                                  row_bytes, rows)) {
+         if (ir_context_device_lost(ir_context(pipe))) goto device_lost_locked;
+         ir_reject("device copy");
       }
    }
+
 device_lost_locked:
    simple_mtx_unlock(screen->submit_mutex);
 }
