@@ -331,6 +331,20 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
       if (!state->offset_float && dyn->rs.depth_bias.representation != VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT)
          state->offset_units /= state->depth_format == IR_RASTER_DEPTH_Z16 ? 65535.0f : 16777215.0f;
    }
+   bool color_writes = false;
+   for (unsigned rt = 0; rt < state->nr_cbufs; rt++)
+      color_writes |= state->cbufs[rt].address && state->cbufs[rt].mask;
+   state->depth_only = fs->resources.depth_elidable && !color_writes &&
+      cmd->rendering.depth_attachment && draw->depth && state->depth_format &&
+      state->sample_count == 1 && !state->per_sample && !state->alpha_to_coverage &&
+      state->depth_test && (state->depth_func == IR_FUNC_NEVER ||
+         state->depth_func == IR_FUNC_LESS || state->depth_func == IR_FUNC_LEQUAL ||
+         state->depth_func == IR_FUNC_GREATER || state->depth_func == IR_FUNC_GEQUAL ||
+         state->depth_func == IR_FUNC_ALWAYS) &&
+      !state->stencil_enable && !dyn->ds.depth.bounds_test.enable && !state->occlusion &&
+      !state->alpha_enable && !state->polygon_stipple_enable && !state->line_stipple_factor &&
+      state->fill_front == IR_POLYGON_MODE_FILL && state->fill_back == IR_POLYGON_MODE_FILL &&
+      dyn->rs.conservative_mode == VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
    memcpy(state->blend_color, dyn->cb.blend_constants, sizeof(state->blend_color));
    struct ir_viewport_state viewports[IR_MAX_VIEWPORTS] = {0};
    for (unsigned i = 0; i < dyn->vp.viewport_count; i++) {
@@ -515,6 +529,7 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
    if (program->gs)
       draw.d.state.primitive_kind = program->gs->nir->info.gs.output_primitive == MESA_PRIM_POINTS ? IR_PRIMITIVE_POINT :
                                     program->gs->nir->info.gs.output_primitive == MESA_PRIM_LINE_STRIP ? IR_PRIMITIVE_LINE : IR_PRIMITIVE_TRIANGLE;
+   draw.d.state.depth_only &= draw.d.state.primitive_kind == IR_PRIMITIVE_TRIANGLE;
    if (program->tes && draw.d.state.primitive_kind == IR_PRIMITIVE_POINT)
       draw.d.state.primitive_size = 1;
    bool implicit = mode == MESA_PRIM_POINTS || mode == MESA_PRIM_LINES || mode == MESA_PRIM_TRIANGLES;

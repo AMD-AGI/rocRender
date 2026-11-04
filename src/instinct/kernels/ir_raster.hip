@@ -68,6 +68,13 @@ ir_fragment_depth(float z, const ir_raster_state &state,
    return ir_quantize_depth(z, state.depth_format);
 }
 
+static __device__ __forceinline__ float
+ir_triangle_depth(const ir_setup_triangle &tri, float3 bary)
+{
+   return tri.sz[0] + bary.y * (tri.sz[1] - tri.sz[0]) +
+      bary.z * (tri.sz[2] - tri.sz[0]) + tri.depth_bias;
+}
+
 #if IR_DEPTH_BOUNDS
 static __device__ bool
 ir_depth_bounds_pass(float stored_z, const ir_raster_state &state)
@@ -1150,8 +1157,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
             float fx = x + invocation_pos.x, fy = y + invocation_pos.y;
             float3 bary = ir_pixel_barycentric(tri, state, kind, fx, fy);
             float b0 = bary.x, b1 = bary.y, b2 = bary.z;
-            float frag_z = sz[0] + b1 * (sz[1] - sz[0]) + b2 * (sz[2] - sz[0]) +
-                           tri.depth_bias;
+            float frag_z = ir_triangle_depth(tri, bary);
             float z = ir_fragment_depth(frag_z, state, viewport);
             if (samples == 1 && !state.early_fragment_tests && !state.writes_memory && state.needs_quads && depth && state.depth_format && state.depth_test &&
                 !state.depth_output && !state.stencil_enable &&
@@ -1407,4 +1413,108 @@ extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
 ir_raster_active_kernel(const ir_frame_plane *planes)
 {
    ir_raster_active_execute<IR_RASTER_MAX_THREADS>(planes);
+}
+
+/* Single-sample depth-only raster keeps each pixel resident in a register.
+ * Each wave owns a 16x4 strip and independently merges the stable fine and
+ * large lists. No shader dispatch, color storage or fragment redistribution.
+ */
+static __device__ __forceinline__ void
+ir_raster_depth_execute(const ir_frame_plane *planes, unsigned tile_x, unsigned tile_y)
+{
+   const ir_frame_plane &p = *planes;
+   const ir_raster_state &target = p.state;
+   if (tile_x >= p.bins.tiles_x || tile_y >= p.bins.tiles_y)
+      return;
+   if (!ir_state_valid(target)) {
+      atomicOr(p.error, IR_RASTER_ERROR_STATE);
+      return;
+   }
+   if (*p.error || !p.depth || p.layer >= target.depth_layers)
+      return;
+   unsigned x = tile_x * 16 + threadIdx.x % 16;
+   unsigned y = tile_y * p.bins.tile_height + threadIdx.x / 16;
+   bool live = x < target.width && y < target.height;
+   unsigned char *ptr = live ? p.depth + (size_t)p.layer * target.depth_layer_stride +
+      (size_t)y * target.depth_stride + (size_t)x * ir_depth_bytes(target.depth_format) : nullptr;
+   float depth = ptr ? ir_load_depth(ptr, target.depth_format) : 1.f;
+   bool dirty = false;
+   unsigned lane = threadIdx.x & 63u;
+   unsigned row = (threadIdx.x & ~63u) / 16;
+   unsigned rows = min(4u, p.bins.tile_height - min(row, p.bins.tile_height));
+   for (unsigned range = 0; range < max(p.raster_ranges, 1u); range++) {
+      const ir_frame_plane &r = planes[range];
+      const ir_bins &bins = r.bins;
+      unsigned tile = tile_y * bins.tiles_x + tile_x;
+      unsigned regions = bins.regions_x * bins.regions_y;
+      unsigned long long at = bins.tiles[tile], end = bins.tiles[tile + 1];
+      unsigned long long large = bins.offsets[regions * bins.chunks];
+      unsigned long long large_end = bins.offsets[(regions + 1) * bins.chunks];
+      while (at < end || large < large_end) {
+         unsigned b = large < large_end ? bins.coarse[large] : ~0u;
+         unsigned long long index = at + lane;
+         unsigned candidate = index < end ? bins.fine[index] : ~0u;
+         unsigned long long fine = __ballot(candidate < b);
+         bool take = candidate < b;
+         if (fine) {
+            at += __popcll(fine);
+         } else {
+            candidate = b;
+            take = lane == 0;
+            large++;
+         }
+         unsigned long long pending = __ballot(take &&
+            ir_raster_candidate(bins, r.primitives, r.commands, candidate, p.layer,
+               tile_x * 16, tile_y * bins.tile_height + row, rows, tile_x, tile_y));
+         while (pending) {
+            unsigned source = __ffsll(pending) - 1;
+            pending &= pending - 1;
+            unsigned id = __shfl(candidate, source);
+            const ir_primitive &primitive = r.primitives[id];
+            const ir_epoch_command &cmd = r.commands[primitive.command];
+            const ir_raster_state &state = cmd.state;
+            if (!state.depth_write || state.depth_func == IR_FUNC_NEVER || !(state.sample_mask & 1u))
+               continue;
+            const ir_viewport_state &viewport =
+               ((const ir_viewport_state *)(r.arena + cmd.viewports))[primitive.viewport];
+            bool draw_live = live && (!state.scissor_enable ||
+               (x >= viewport.minx && y >= viewport.miny && x < viewport.maxx && y < viewport.maxy));
+            for (unsigned k = 0; k < primitive.count; k++) {
+               const ir_setup_triangle &tri = primitive.triangles[k];
+               bool covered = draw_live &&
+                  ir_sample_covered(tri, IR_PRIMITIVE_TRIANGLE, x * 256 + 128, y * 256 + 128);
+               if (!__ballot(covered))
+                  continue;
+               if (covered) {
+                  float3 bary = ir_pixel_barycentric(tri, state, IR_PRIMITIVE_TRIANGLE, x + .5f, y + .5f);
+                  float z = ir_fragment_depth(ir_triangle_depth(tri, bary), state, viewport);
+                  if (ir_depth_compare(z, depth, state.depth_func)) {
+                     depth = z;
+                     dirty = true;
+                  }
+               }
+            }
+         }
+      }
+   }
+   if (dirty)
+      ir_store_depth(ptr, target.depth_format, depth);
+}
+
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
+ir_raster_depth_kernel(const ir_frame_plane *planes)
+{
+   ir_raster_depth_execute(planes + blockIdx.z, blockIdx.x, blockIdx.y);
+}
+
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
+ir_raster_depth_active_kernel(const ir_frame_plane *planes)
+{
+   const ir_frame_plane &p = planes[blockIdx.z];
+   /* The host launches one block per framebuffer tile; the active list can
+    * contain no more than that many tiles, so each block handles at most one. */
+   if (blockIdx.x >= *p.active_tile_count)
+      return;
+   unsigned tile = p.active_tiles[blockIdx.x];
+   ir_raster_depth_execute(planes + blockIdx.z, tile % p.bins.tiles_x, tile / p.bins.tiles_x);
 }

@@ -333,7 +333,7 @@ struct ir_epoch {
    bool tess_patch_group, tess_batched;
    size_t tess_batch_offset;
    struct ir_tess_batch tess_batch;
-   bool restart, line_stipple;
+   bool restart, line_stipple, depth_only;
    unsigned indirect;
    size_t primitive_offset, bin_offsets[7], bin_strides[7];
    unsigned bin_ranges;
@@ -1468,7 +1468,8 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
       struct ir_cmd_draw *target = (head->type == IR_CMD_DRAW) ? &head->d : NULL;
       if (!target && head->type == IR_CMD_CLEAR && first + 1 < total) {
          struct ir_cmd *next = util_dynarray_element(&frame->stream.commands, struct ir_cmd, first + 1);
-         if ((next->type == IR_CMD_DRAW) && !next->d.device_indirect && ir_epoch_clear_compatible(frame, head, &next->d) &&
+         if ((next->type == IR_CMD_DRAW) && !next->d.state.depth_only &&
+             !next->d.device_indirect && ir_epoch_clear_compatible(frame, head, &next->d) &&
              !ir_epoch_dependency(frame, &next->d, &next->d))
             target = &next->d;
       }
@@ -1534,7 +1535,8 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
          if (end != first && ir_epoch_dependency(frame, target, target))
             break;
          struct ir_cmd *cmd = util_dynarray_element(&frame->stream.commands, struct ir_cmd, end);
-         if (cmd->type == IR_CMD_DISPATCH || cmd->type == IR_CMD_BARRIER ||
+         if ((target->state.depth_only && cmd->type == IR_CMD_CLEAR) ||
+             cmd->type == IR_CMD_DISPATCH || cmd->type == IR_CMD_BARRIER ||
              cmd->type == IR_CMD_COPY || cmd->type == IR_CMD_FILL || cmd->type == IR_CMD_WAIT_VALUE || cmd->type == IR_CMD_BLIT || cmd->type == IR_CMD_RESOLVE ||
              cmd->type == IR_CMD_TIMESTAMP || cmd->type == IR_CMD_QUERY)
             break;
@@ -1542,7 +1544,8 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
             struct ir_cmd_draw *d = &cmd->d;
             if (d->device_indirect)
                break;
-            if ((end != first && (target->stream_output || d->stream_output)) ||
+            if (target->state.depth_only != d->state.depth_only ||
+                (end != first && (target->stream_output || d->stream_output)) ||
                 !ir_epoch_target_equal(target, d) ||
                 (end != first && ir_epoch_dependency(frame, target, d)))
                break;
@@ -1882,6 +1885,9 @@ epoch_complete:
             util_dynarray_foreach(&commands, struct ir_epoch_command, command)
                command->tess_batch = epoch->tess_batch_offset;
          }
+         epoch->depth_only = commands.size != 0;
+         util_dynarray_foreach(&commands, struct ir_epoch_command, command)
+            epoch->depth_only &= !command->clear && command->state.depth_only;
          epoch->commands = ir_frame_derived_alloc(frame, commands.data, commands.size);
          epoch->command_count = util_dynarray_num_elements(&commands, struct ir_epoch_command);
          epoch->vertex_groups = util_dynarray_num_elements(&vertex_work, struct ir_epoch_work);
@@ -1909,6 +1915,14 @@ epoch_complete:
    return true;
 }
 
+static atomic_uint_fast64_t ir_depth_fast_launches;
+static void
+ir_depth_fast_report(void)
+{
+   fprintf(stderr, "instinct: depth fast-path launches=%" PRIuFAST64 "\n",
+           atomic_load_explicit(&ir_depth_fast_launches, memory_order_relaxed));
+}
+
 static bool
 ir_profile_launch(struct ir_frame *frame, struct ir_hip_module *module,
                   const char *name, unsigned gx, unsigned gy, unsigned gz,
@@ -1916,6 +1930,12 @@ ir_profile_launch(struct ir_frame *frame, struct ir_hip_module *module,
                   void **args)
 {
    bool ok = ir_hip_launch(module, name, gx, gy, gz, bx, by, bz, shared_bytes, args);
+   if (ok && (!strcmp(name, "ir_raster_depth_kernel") ||
+              !strcmp(name, "ir_raster_depth_active_kernel")) &&
+       getenv("INSTINCT_DEBUG_DEPTH_FASTPATH")) {
+      if (!atomic_fetch_add_explicit(&ir_depth_fast_launches, 1, memory_order_relaxed))
+         atexit(ir_depth_fast_report);
+   }
    if (ok && frame->stream.profile.enabled)
       frame->stream.profile.launches++;
    return ok;
@@ -2137,9 +2157,11 @@ ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
       ctx->out_of_memory = true;
       return false;
    }
+   bool depth_only = true;
    unsigned triangle_capacity = 1;
    for (unsigned i = 0; i < recorded_count; i++) {
       const struct ir_cmd_draw *d = &recorded[i].d;
+      depth_only &= d->state.depth_only;
       triangle_capacity = MAX2(triangle_capacity, d->state.primitive_kind == IR_PRIMITIVE_TRIANGLE ?
          5 + !!d->state.depth_clip_near + !!d->state.depth_clip_far +
          util_bitcount(d->state.clip_plane_enable & 0xffu) : 1);
@@ -2358,8 +2380,8 @@ split:
             ir_hip_fill_buffer(hip, (uintptr_t)plane.active_tile_count, 0, 4) &&
             ir_profile_launch(frame, frame->module, "ir_bin_active_tiles", DIV_ROUND_UP(tiles, 256), 1, 1,
                               256, 1, 1, 0, setup_args) &&
-            ir_profile_launch(frame, frame->module, bins->tile_height <= 4 ?
-                              "ir_raster_active_small_kernel" : "ir_raster_active_kernel", tiles, 1, 1,
+            ir_profile_launch(frame, frame->module, depth_only ? "ir_raster_depth_active_kernel" :
+                              bins->tile_height <= 4 ? "ir_raster_active_small_kernel" : "ir_raster_active_kernel", tiles, 1, 1,
                               16 * bins->tile_height, 1, 1,
                               ir_raster_tile_bytes(bins->tile_words, bins->tile_height), setup_args);
       }
@@ -2997,7 +3019,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                               continue;
                            }
                            if (!ir_profile_launch(
-                                   frame, frame->module, "ir_raster_kernel",
+                                   frame, frame->module, epoch->depth_only ? "ir_raster_depth_kernel" : "ir_raster_kernel",
                                    bins.tiles_x, bins.tiles_y,
                                    target->state.layers, 16 * bins.tile_height, 1,
                                    1,
@@ -3111,7 +3133,7 @@ ir_batch_eligible(struct ir_exec_context *ctx, struct ir_bins *shape)
       if ((cmd->type == IR_CMD_DRAW)) {
          if (!target)
             target = &cmd->d;
-         if (cmd->d.program->gs || cmd->d.indirect || cmd->d.stream_output ||
+         if (cmd->d.state.depth_only || cmd->d.program->gs || cmd->d.indirect || cmd->d.stream_output ||
              cmd->d.state.layers != 1 ||
              !ir_epoch_target_equal(target, &cmd->d) ||
              ir_epoch_dependency(frame, target, &cmd->d) ||

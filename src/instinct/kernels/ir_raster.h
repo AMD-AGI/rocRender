@@ -82,6 +82,8 @@ struct ir_raster_state {
    unsigned depth_format, depth_func;
    struct ir_color_state cbufs[IR_MAX_RENDER_TARGETS];
    unsigned depth_test, depth_write, cull_face, front_ccw;
+   /* Every command in a depth raster launch must carry this proof. */
+   unsigned depth_only;
    float offset_units, offset_scale, offset_clamp;
    unsigned offset_float;
    unsigned flatshade_first, clip_halfz, scissor_enable, depth_output;
