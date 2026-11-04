@@ -692,6 +692,11 @@ ir_nir_address_is_global_recurse(nir_def *addr, nir_def **path, unsigned depth, 
       default:
          return false;
       }
+   case nir_instr_type_undef:
+      /* An undefined pointer is never validly dereferenced, so it is neutral
+       * when joined with other sources (phi/bcsel): it adopts their class.
+       * On its own it establishes no root, so a lone undef stays flat. */
+      return true;
    case nir_instr_type_phi: {
       nir_phi_instr *phi = nir_instr_as_phi(instr);
       nir_foreach_phi_src(src, phi) {
