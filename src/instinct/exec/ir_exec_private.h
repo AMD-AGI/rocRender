@@ -24,6 +24,7 @@
 struct ir_module_job {
    struct util_queue_fence fence;
    atomic_bool done;
+   unsigned waiters; /* Protected by compile_mutex. */
    struct ir_hip *hip;
    struct ir_exec_device *screen;
    char *source, *error;

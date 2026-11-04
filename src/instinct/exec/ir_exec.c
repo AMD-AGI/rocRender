@@ -841,7 +841,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
       if (!memcmp(entry->key, key, BLAKE3_OUT_LEN))
          job = entry;
       /* Signalled is needed too: execute publishes before queue signals fence. */
-      if (done && util_queue_fence_is_signalled(&entry->fence) && entry->age < oldest) {
+      if (done && util_queue_fence_is_signalled(&entry->fence) && !entry->waiters && entry->age < oldest) {
          oldest = entry->age;
          victim = i;
       }
@@ -865,7 +865,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
          uint64_t age = UINT64_MAX;
          for (unsigned i = 0; i < IR_MODULE_CACHE_ENTRIES; i++) {
             struct ir_module_job *entry = screen->modules[i];
-            if (entry && !evict[i] && entry->age < age &&
+            if (entry && !evict[i] && !entry->waiters && entry->age < age &&
                 atomic_load_explicit(&entry->done, memory_order_acquire) &&
                 util_queue_fence_is_signalled(&entry->fence)) {
                next = i;
@@ -919,8 +919,17 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
             fprintf(stderr, "instinct compile: demand %s\n",
                     atomic_load_explicit(&job->done, memory_order_acquire) ? "ready" : "wait");
          /* Non-admitted shaders retain exact specialized demand compilation. */
-         if (wait)
-            util_queue_fence_wait(&job->fence);
+         if (wait) {
+            if (!atomic_load_explicit(&job->done, memory_order_acquire)) {
+               job->waiters++;
+               mtx_unlock(&screen->compile_mutex);
+               util_queue_fence_wait(&job->fence);
+               mtx_lock(&screen->compile_mutex);
+               job->waiters--;
+            } else {
+               util_queue_fence_wait(&job->fence);
+            }
+         }
          atomic_load_explicit(&job->done, memory_order_acquire);
          module = job->module;
          if (!module) {
