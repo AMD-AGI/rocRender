@@ -4,6 +4,7 @@
 #include "ivk_private.h"
 #include "vk_pipeline.h"
 #include "util/mesa-blake3.h"
+#include "util/u_queue.h"
 struct ivk_ray_tracing_group_handle { uint32_t index, ahit, recursive; };
 struct ivk_ray_tracing_group {
    struct ivk_ray_tracing_group_handle handle;
@@ -18,8 +19,10 @@ struct ivk_rt_stage {
 struct ivk_rt_pipeline {
    struct vk_pipeline vk;
    struct ivk_shader *shader;
-   struct ivk_shader *wave2_shader;
-   simple_mtx_t variant_mutex;
+   _Atomic(struct ivk_shader *) wave2_shader;
+   struct util_queue_fence variant_fence;
+   struct util_queue *variant_queue;
+   struct ivk_device *device;
    VkAllocationCallbacks allocator;
    uint32_t simd_count;
    struct vk_pipeline_layout *layout;

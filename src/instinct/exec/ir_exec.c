@@ -1057,6 +1057,12 @@ ir_compile_destroy(struct ir_exec_device *screen)
 {
    if (!atomic_load(&screen->generic_used))
       atomic_store(&screen->generic_cancel, true);
+   /* Background jobs may wait for emission and module compilation. Drain
+    * them while both dependency queues and the module cache are still alive. */
+   if (util_queue_is_initialized(&screen->generic_queue)) {
+      util_queue_finish(&screen->generic_queue);
+      util_queue_destroy(&screen->generic_queue);
+   }
    if (util_queue_is_initialized(&screen->shader_queue)) {
       util_queue_finish(&screen->shader_queue);
       util_queue_destroy(&screen->shader_queue);
@@ -1068,10 +1074,6 @@ ir_compile_destroy(struct ir_exec_device *screen)
    for (unsigned i = 0; i < IR_MODULE_CACHE_ENTRIES; i++)
       if (screen->modules[i])
          ir_module_job_destroy(screen->modules[i]);
-   if (util_queue_is_initialized(&screen->generic_queue)) {
-      util_queue_finish(&screen->generic_queue);
-      util_queue_destroy(&screen->generic_queue);
-   }
    ir_hip_module_destroy_complete(screen->generic_module);
    u_cnd_monotonic_destroy(&screen->completion);
    mtx_destroy(&screen->completion_mutex);
@@ -3294,7 +3296,8 @@ ir_exec_device_init(struct ir_exec_device *screen, struct ir_hip *hip)
    screen->generic_draw_trigger = debug_get_bool_option("INSTINCT_GENERIC_DRAW_TRIGGER", false);
    screen->generic_debug = debug_get_bool_option("INSTINCT_GENERIC_DEBUG", false);
    util_queue_init(&screen->generic_queue, "ir_generic", 1, 1,
-                   screen->generic_low_priority ? UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY : 0, NULL);
+                   UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+                   (screen->generic_low_priority ? UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY : 0), NULL);
    char *error = NULL;
    screen->blend_source = ir_nir_blend_source(&error);
    if (!screen->blend_source)
@@ -4294,4 +4297,10 @@ ir_submission_submit(struct ir_submission *submission,
    if (signal) *signal = submission->event;
    return !(count || wait_count || signal) || submission->event != NULL ||
           ir_submission_fail(submission->device, "completion event recording");
+}
+
+struct util_queue *
+ir_exec_device_background_queue(struct ir_exec_device *device)
+{
+   return &device->generic_queue;
 }

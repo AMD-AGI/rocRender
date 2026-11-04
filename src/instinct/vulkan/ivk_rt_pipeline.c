@@ -1375,15 +1375,45 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
    return result;
 }
 
+/* Compilation assigns PCs and SBT handles. Keep the worker's metadata
+ * private because shader-group queries may read the published pipeline. */
+static void
+ivk_rt_compile_wave2(void *data, void *global_data, int thread_index)
+{
+   struct ivk_rt_pipeline *pipeline = data;
+   struct ivk_device *device = pipeline->device;
+   struct ivk_rt_pipeline variant = {
+      .vk = pipeline->vk, .layout = pipeline->layout,
+      .stage_count = pipeline->stage_count, .group_count = pipeline->group_count,
+      .recursion_depth = pipeline->recursion_depth, .simd_count = pipeline->simd_count,
+   };
+   variant.stages = calloc(MAX2(variant.stage_count, 1), sizeof(*variant.stages));
+   variant.groups = calloc(MAX2(variant.group_count, 1), sizeof(*variant.groups));
+   if (variant.stages && variant.groups) {
+      memcpy(variant.stages, pipeline->stages, variant.stage_count * sizeof(*variant.stages));
+      memcpy(variant.groups, pipeline->groups, variant.group_count * sizeof(*variant.groups));
+      struct ivk_shader *candidate = NULL;
+      if (ivk_rt_compile(device, &variant, &pipeline->allocator, true, &candidate) == VK_SUCCESS)
+         atomic_store_explicit(&pipeline->wave2_shader, candidate, memory_order_release);
+      else if (candidate)
+         vk_shader_destroy(&device->vk, &candidate->vk, &pipeline->allocator);
+   }
+   free(variant.stages);
+   free(variant.groups);
+}
+
 static void
 ivk_rt_destroy(struct vk_device *device, struct vk_pipeline *base, const VkAllocationCallbacks *alloc)
 {
    struct ivk_rt_pipeline *pipeline = container_of(base, struct ivk_rt_pipeline, vk);
+   if (pipeline->variant_queue)
+      util_queue_drop_job(pipeline->variant_queue, &pipeline->variant_fence);
+   util_queue_fence_destroy(&pipeline->variant_fence);
    if (pipeline->shader)
       vk_shader_destroy(device, &pipeline->shader->vk, alloc);
-   if (pipeline->wave2_shader)
-      vk_shader_destroy(device, &pipeline->wave2_shader->vk, &pipeline->allocator);
-   simple_mtx_destroy(&pipeline->variant_mutex);
+   struct ivk_shader *wave2 = atomic_load_explicit(&pipeline->wave2_shader, memory_order_acquire);
+   if (wave2)
+      vk_shader_destroy(device, &wave2->vk, &pipeline->allocator);
    for (uint32_t i = 0; pipeline->stages && i < pipeline->stage_count; i++)
       if (pipeline->stages[i].canonical == i)
          ralloc_free(pipeline->stages[i].nir);
@@ -1416,7 +1446,9 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
       struct ivk_rt_pipeline *pipeline = vk_pipeline_zalloc(&device->vk, &ivk_rt_ops,
          VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, vk_rt_pipeline_create_flags(info), alloc, sizeof(*pipeline));
       if (!pipeline) { result = VK_ERROR_OUT_OF_HOST_MEMORY; break; }
-      simple_mtx_init(&pipeline->variant_mutex, mtx_plain);
+      atomic_init(&pipeline->wave2_shader, NULL);
+      util_queue_fence_init(&pipeline->variant_fence);
+      pipeline->device = device;
       pipeline->allocator = alloc ? *alloc : device->vk.alloc;
       struct ivk_physical_device *physical = container_of(device->vk.physical, struct ivk_physical_device, vk);
       pipeline->simd_count = physical->info.simd_count;
@@ -1524,9 +1556,15 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
       }
       if (error == VK_SUCCESS && !(pipeline->vk.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR))
          error = ivk_rt_compile(device, pipeline, alloc, false, &pipeline->shader);
-      if (error == VK_SUCCESS)
+      if (error == VK_SUCCESS) {
+         struct util_queue *queue = ir_exec_device_background_queue(device->exec);
+         if (pipeline->shader && pipeline->simd_count && util_queue_is_initialized(queue)) {
+            pipeline->variant_queue = queue;
+            util_queue_add_job(queue, pipeline, &pipeline->variant_fence,
+                               ivk_rt_compile_wave2, NULL, sizeof(*pipeline));
+         }
          pipelines[n] = vk_pipeline_to_handle(&pipeline->vk);
-      else {
+      } else {
          ivk_rt_destroy(&device->vk, &pipeline->vk, alloc);
          result = error;
          if (vk_rt_pipeline_create_flags(info) & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR)
@@ -1564,60 +1602,24 @@ ivk_CmdSetRayTracingPipelineStackSizeKHR(VkCommandBuffer buffer, uint32_t size)
    /* The compiled private stack already covers the pipeline's declared depth. */
 }
 
-/* Vulkan externally synchronizes pipeline destruction against recording.
- * Different command buffers may nevertheless request the lazy variant at
- * once. Publish and inspect it only under the pipeline mutex. */
+/* Acquire pairs with the worker's release publication; recording never waits
+ * for compilation and pipeline destruction is externally synchronized. */
 static void
 ivk_rt_record_adaptive(struct ivk_cmd_buffer *cmd,
                        const VkTraceRaysIndirectCommand2KHR *trace, uint64_t indirect)
 {
    struct ivk_rt_pipeline *pipeline = cmd->rt_pipeline;
-   struct ivk_device *device = container_of(cmd->vk.base.device, struct ivk_device, vk);
    uint64_t xy = (uint64_t)trace->width * trace->height;
    uint64_t threshold = ((uint64_t)pipeline->simd_count * 2 - 1) * 64 + 1;
    bool large = pipeline->simd_count && xy && trace->depth > (threshold - 1) / xy;
-   /* Indirect counts can live in host-visible application memory. Reading
-    * them in thousands of inactive blocks is not a cheap empty launch.
-    * Preserve the original single uncapped dispatch for indirect tracing. */
-   if (indirect || !pipeline->simd_count || !large) {
-      ivk_record_rt_dispatch(cmd, pipeline->shader, trace, indirect);
-      return;
+   struct ivk_shader *shader = pipeline->shader;
+   if (!indirect && large) {
+      struct ivk_shader *wave2 = atomic_load_explicit(&pipeline->wave2_shader,
+                                                    memory_order_acquire);
+      if (wave2)
+         shader = wave2;
    }
-   simple_mtx_lock(&pipeline->variant_mutex);
-   VkResult result = VK_SUCCESS;
-   if (!pipeline->wave2_shader) {
-      /* Compilation assigns PCs and SBT handles. Keep these writes private:
-       * shader-group queries may read the original pipeline concurrently. */
-      struct ivk_rt_pipeline variant = {
-         .vk = pipeline->vk, .layout = pipeline->layout,
-         .stage_count = pipeline->stage_count, .group_count = pipeline->group_count,
-         .recursion_depth = pipeline->recursion_depth, .simd_count = pipeline->simd_count,
-      };
-      variant.stages = calloc(MAX2(variant.stage_count, 1), sizeof(*variant.stages));
-      variant.groups = calloc(MAX2(variant.group_count, 1), sizeof(*variant.groups));
-      if (!variant.stages || !variant.groups) {
-         result = VK_ERROR_OUT_OF_HOST_MEMORY;
-      } else {
-         memcpy(variant.stages, pipeline->stages, variant.stage_count * sizeof(*variant.stages));
-         memcpy(variant.groups, pipeline->groups, variant.group_count * sizeof(*variant.groups));
-         struct ivk_shader *candidate = NULL;
-         result = ivk_rt_compile(device, &variant, &pipeline->allocator, true,
-                                 &candidate);
-         if (result == VK_SUCCESS)
-            pipeline->wave2_shader = candidate;
-         else if (candidate)
-            vk_shader_destroy(&device->vk, &candidate->vk, &pipeline->allocator);
-      }
-      free(variant.stages);
-      free(variant.groups);
-   }
-   struct ivk_shader *wave2_shader = pipeline->wave2_shader;
-   simple_mtx_unlock(&pipeline->variant_mutex);
-   if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd->vk, result);
-      return;
-   }
-   ivk_record_rt_dispatch(cmd, wave2_shader, trace, 0);
+   ivk_record_rt_dispatch(cmd, shader, trace, indirect);
 }
 
 VKAPI_ATTR void VKAPI_CALL

@@ -409,6 +409,10 @@ struct ir_cmd {
 struct ir_exec_device *ir_exec_device_create(struct ir_hip *hip);
 /* Enable raw block-compressed sampled codecs before compiling any shaders. */
 void ir_exec_device_enable_bc(struct ir_exec_device *device);
+/* Background jobs may emit shaders and synchronously request modules. They
+ * must not run on the emission or module queues they wait on. */
+struct util_queue;
+struct util_queue *ir_exec_device_background_queue(struct ir_exec_device *device);
 void ir_exec_device_destroy(struct ir_exec_device *device);
 struct ir_command_stream *ir_command_stream_create(void);
 void ir_command_stream_destroy(struct ir_command_stream *stream);
