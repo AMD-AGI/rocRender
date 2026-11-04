@@ -131,7 +131,11 @@ ivk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image, VkImageLay
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(ivk_image, image, _image);
    uint8_t value[16] = {0};
-   util_format_pack_rgba(vk_format_to_pipe_format(image->vk.format), value, pColor->uint32, 1);
+   /* 64-bit integer clears take each component from a uint32 pair. */
+   if (image->vk.format == VK_FORMAT_R64_UINT || image->vk.format == VK_FORMAT_R64_SINT)
+      memcpy(value, pColor->uint32, 8);
+   else
+      util_format_pack_rgba(vk_format_to_pipe_format(image->vk.format), value, pColor->uint32, 1);
    for (unsigned i = 0; i < rangeCount; i++) {
       const VkImageSubresourceRange *r = &pRanges[i];
       unsigned levels = vk_image_subresource_level_count(&image->vk, r);

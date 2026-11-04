@@ -84,12 +84,15 @@ ir_buffer_store(const ir_shader_buffer &buffer, unsigned long long offset, unsig
       p[i] = value >> (8 * i);
 }
 
-static __device__ unsigned *
+/* Atomics need a naturally aligned, wholly in-bounds scalar of type T. */
+template <typename T = unsigned>
+static __device__ T *
 ir_buffer_atomic_pointer(const ir_shader_buffer &buffer, unsigned long long offset)
 {
-   if (!buffer.address || ((buffer.address + offset) & 3) || (offset > buffer.size || 4 > buffer.size - offset))
+   if (!buffer.address || ((buffer.address + offset) & (sizeof(T) - 1)) ||
+       (offset > buffer.size || sizeof(T) > buffer.size - offset))
       return nullptr;
-   return (unsigned *)(buffer.address + offset);
+   return (T *)(buffer.address + offset);
 }
 
 /* Wide data keeps the same byte-addressed descriptor and volatile semantics.

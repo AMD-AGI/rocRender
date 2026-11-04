@@ -71,6 +71,9 @@ enum ir_texture_format {
 #define IR_FORMAT_BGR10A2UI 0x4000cu
 #define IR_FORMAT_ABGR4444 0x4000du
 #define IR_FORMAT_PACKED_LAST IR_FORMAT_ABGR4444
+/* Single-channel 64-bit integer storage images: raw texels, no codec. */
+#define IR_FORMAT_R64UI 0x40010u
+#define IR_FORMAT_R64I 0x40011u
 /* BC blocks remain raw memory. Low bits select BC1RGB/RGBA,BC2/3,BC4/5
  * unsigned/signed,BC6 unsigned/signed,BC7; sRGB lives in the view descriptor. */
 #define IR_FORMAT_BC 0x100000u
@@ -85,7 +88,8 @@ enum ir_texture_format {
 
 #define IR_TEXTURE_IS_INTEGER(format) \
    (((format) & IR_TEXTURE_STENCIL) || (format) == IR_FORMAT_RGB10A2UI || \
-    (format) == IR_FORMAT_BGR10A2UI || (((format) & IR_TEXTURE_BUFFER) && \
+    (format) == IR_FORMAT_BGR10A2UI || (format) == IR_FORMAT_R64UI || \
+    (format) == IR_FORMAT_R64I || (((format) & IR_TEXTURE_BUFFER) && \
     (((format) & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_UINT || \
      ((format) & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_SINT)))
 

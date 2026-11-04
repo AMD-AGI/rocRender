@@ -202,16 +202,42 @@ ir_image_pointer(const ir_texture &image, int x, int y, int z, int sample)
       ((unsigned long long)x * image.sample_count + sample) * image.bytes;
 }
 
+template <typename T = unsigned>
 static __device__ bool
 ir_image_atomic_valid(const ir_texture &image, const unsigned char *ptr,
                       bool exchange)
 {
+   if (!ptr || ((unsigned long long)ptr & (sizeof(T) - 1)) || image.bytes != sizeof(T))
+      return false;
+   if (sizeof(T) == 8)
+      return image.format == IR_FORMAT_R64UI || image.format == IR_FORMAT_R64I;
    /* Float exchange is a bit-preserving 32-bit exchange, not float arithmetic.
     * Other image atomic operations retain integer-only format admission. */
-   return ptr && !((unsigned long long)ptr & 3u) && image.bytes == 4 &&
-      (image.format == (IR_TEXTURE_BUFFER | IR_TEXTURE_BUFFER_UINT | 0x14u) ||
-       image.format == (IR_TEXTURE_BUFFER | IR_TEXTURE_BUFFER_SINT | 0x14u) ||
-       (exchange && image.format == (IR_TEXTURE_BUFFER | IR_TEXTURE_BUFFER_FLOAT | 0x14u)));
+   return image.format == (IR_TEXTURE_BUFFER | IR_TEXTURE_BUFFER_UINT | 0x14u) ||
+          image.format == (IR_TEXTURE_BUFFER | IR_TEXTURE_BUFFER_SINT | 0x14u) ||
+          (exchange && image.format == (IR_TEXTURE_BUFFER | IR_TEXTURE_BUFFER_FLOAT | 0x14u));
+}
+
+/* 64-bit images hold one raw R64 texel; loads complete as (r, 0, 0, 1).
+ * Invalid texels and non-R64 views read zero and ignore stores. */
+static __device__ bool
+ir_image_valid64(const ir_texture &image, const unsigned char *ptr)
+{
+   return ptr && !((unsigned long long)ptr & 7u) && image.bytes == 8 &&
+      (image.format == IR_FORMAT_R64UI || image.format == IR_FORMAT_R64I);
+}
+
+static __device__ unsigned long long
+ir_image_load64(const ir_texture &image, const unsigned char *ptr)
+{
+   return ir_image_valid64(image, ptr) ? *(const volatile unsigned long long *)ptr : 0ull;
+}
+
+static __device__ void
+ir_image_store64(const ir_texture &image, unsigned char *ptr, unsigned long long value)
+{
+   if (ir_image_valid64(image, ptr))
+      *(volatile unsigned long long *)ptr = value;
 }
 
 /* Snapshot through volatile bytes so coherent loads cannot be hoisted across

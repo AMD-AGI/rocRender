@@ -498,6 +498,15 @@ ir_nir_atomic_function(struct ir_nir_emitter *e, nir_atomic_op op, bool *sign, b
    }
 }
 
+/* HIP pointee type for an integer/float atomic of the given width. */
+static const char *
+ir_nir_atomic_type(unsigned bits, bool sign, bool float_atomic)
+{
+   if (bits == 64)
+      return sign ? "long long" : "unsigned long long";
+   return float_atomic ? "float" : sign ? "int" : "unsigned";
+}
+
 static bool
 ir_nir_emit_image(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
 {
@@ -520,14 +529,14 @@ ir_nir_emit_image(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
    /* Image side effects are suppressed for helper/demoted invocations. */
    enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
    unsigned bits = store ? in->src[3].ssa->bit_size : in->def.bit_size;
-   if (bits != 32 ||
+   if ((bits != 32 && !(bits == 64 && !size && !samples)) ||
        (!store && (in->def.num_components > 4 || (atomic && in->def.num_components != 1))) ||
        (store && in->src[3].ssa->num_components != 4) ||
        (dim != GLSL_SAMPLER_DIM_1D && dim != GLSL_SAMPLER_DIM_2D &&
         dim != GLSL_SAMPLER_DIM_3D && dim != GLSL_SAMPLER_DIM_RECT &&
         dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_CUBE &&
         dim != GLSL_SAMPLER_DIM_MS)) {
-      ir_nir_fail(e, "images require supported dimensions/32-bit data");
+      ir_nir_fail(e, "images require supported dimensions/32- or 64-bit data");
       return true;
    }
    char v[4][128], index[128];
@@ -578,15 +587,25 @@ ir_nir_emit_image(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          bool sign, swap;
          const char *fn = ir_nir_atomic_function(e, nir_intrinsic_atomic_op(in), &sign, &swap);
          if (!fn) return true;
+         const char *type = ir_nir_atomic_type(bits, sign, false);
          ir_nir_source(v[0], sizeof(v[0]), in->src[3], 0, sign ? 'i' : 'u');
-         ir_nir_printf(e, "s%u[0] = !(helper || demoted) && ir_image_atomic_valid(image, ptr, %s) ? %s((%s*)ptr, %s", id,
-                       nir_intrinsic_atomic_op(in) == nir_atomic_op_xchg ? "true" : "false",
-                       fn, sign ? "int" : "unsigned", v[0]);
+         ir_nir_printf(e, "s%u[0] = !(helper || demoted) && ir_image_atomic_valid<%s>(image, ptr, %s) ? %s((%s*)ptr, %s", id,
+                       type, nir_intrinsic_atomic_op(in) == nir_atomic_op_xchg ? "true" : "false",
+                       fn, type, v[0]);
          if (swap) {
             ir_nir_source(v[0], sizeof(v[0]), in->src[4], 0, 'u');
             ir_nir_printf(e, ", %s", v[0]);
          }
          ir_nir_printf(e, ") : 0u;\n");
+      } else if (bits == 64 && store) {
+         ir_nir_source(v[0], sizeof(v[0]), in->src[3], 0, 'u');
+         ir_nir_printf(e, "if (!(helper || demoted)) ir_image_store64(image, ptr, %s);\n", v[0]);
+      } else if (bits == 64) {
+         /* Like ir_image_load: null descriptors read all-zero, others (r,0,0,1). */
+         for (unsigned c = 0; c < in->def.num_components; c++)
+            ir_nir_printf(e, "s%u[%u] = %s;\n", id, c,
+                          c == 0 ? "ir_image_load64(image, ptr)" :
+                          c == 3 ? "(image.levels[0].address ? 1ull : 0ull)" : "0ull");
       } else if (store) {
          for (unsigned c = 0; c < 4; c++)
             ir_nir_source(v[c], sizeof(v[c]), in->src[3], c, 'f');
@@ -799,7 +818,8 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
           (buffer_op && e->nir->info.stage != MESA_SHADER_COMPUTE &&
            e->nir->info.stage != MESA_SHADER_FRAGMENT &&
            e->nir->info.stage != MESA_SHADER_VERTEX) ||
-          (bits != 32 && !((load || store) && (bits == 8 || bits == 16 || bits == 64))) ||
+          (bits != 32 && !((load || store) && (bits == 8 || bits == 16 || bits == 64)) &&
+           !(!load && !store && bits == 64 && nir_intrinsic_atomic_op(in) != nir_atomic_op_fadd)) ||
           (!load && !store && n != 1) ||
           (buffer_op && nir_intrinsic_offset_shift(in)) ||
           (global_atomic && (in->src[0].ssa->bit_size != 64 || in->src[0].ssa->num_components != 1))) {
@@ -808,7 +828,7 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       }
       ir_nir_source(x, sizeof(x), in->src[global_atomic ? 0 : first + !shared_op], 0, 'u');
       if (global_atomic) {
-         ir_nir_printf(e, "{ unsigned *ptr = (unsigned*)%s;\n", x);
+         ir_nir_printf(e, "{ unsigned long long address = %s;\n", x);
       } else if (shared_op) {
          ir_nir_printf(e, "{ const ir_shader_buffer &buffer = shared; "
                           "unsigned long long offset = (unsigned long long)%s + %s;\n",
@@ -841,12 +861,16 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          if (!fn) return;
          unsigned value = shared_op || global_atomic ? 1 : 2;
          bool float_atomic = nir_intrinsic_atomic_op(in) == nir_atomic_op_fadd;
+         const char *type = ir_nir_atomic_type(bits, signed_op, float_atomic);
+         /* Global addresses are already device pointers; descriptors are
+          * bounds/alignment checked for the full scalar width. */
          ir_nir_source(y, sizeof(y), in->src[value], 0, float_atomic ? 'f' : signed_op ? 'i' : 'u');
-         if (!global_atomic)
-            ir_nir_printf(e, "unsigned *ptr = ir_buffer_atomic_pointer(buffer, offset); ");
-         ir_nir_printf(e, "s%u[0] = !(helper || demoted) && ptr ? %s%s((%s *)ptr, %s", id,
-                       float_atomic ? "__float_as_uint(" : "", fn,
-                       float_atomic ? "float" : signed_op ? "int" : "unsigned", y);
+         if (global_atomic)
+            ir_nir_printf(e, "%s *ptr = (%s *)address; ", type, type);
+         else
+            ir_nir_printf(e, "%s *ptr = ir_buffer_atomic_pointer<%s>(buffer, offset); ", type, type);
+         ir_nir_printf(e, "s%u[0] = !(helper || demoted) && ptr ? %s%s(ptr, %s", id,
+                       float_atomic ? "__float_as_uint(" : "", fn, y);
          if (swap) {
             ir_nir_source(y, sizeof(y), in->src[value + 1], 0, 'u');
             ir_nir_printf(e, ", %s", y);
@@ -3020,7 +3044,7 @@ ir_nir_emit_with_null_descriptors(const struct nir_shader *shader, const char *n
    if (e.nir->scratch_size)
       ir_nir_printf(&e, "unsigned scratch[%u];\n", e.scratch_pad / 4 + 2);
    if (e.nir->info.stage == MESA_SHADER_COMPUTE)
-      ir_nir_printf(&e, "extern __shared__ unsigned char ir_shared[];\n"
+      ir_nir_printf(&e, "extern __shared__ __attribute__((aligned(16))) unsigned char ir_shared[];\n"
                        "ir_shader_buffer shared = {0, %u, 0};\n"
                        "shared.address = (unsigned long long)ir_shared;\n",
                     e.resources.shared_size);
@@ -3876,7 +3900,7 @@ ir_nir_generic_source(char **error)
                  "float4 *emitted=nullptr, unsigned *indices=nullptr, unsigned *streams=nullptr, "
                  "unsigned primitive_id=0, unsigned invocation_id=0, bool flatshade_first=false, const unsigned *input_indices=nullptr, uint3 group_id={}, uint3 group_count={}, const poly_tess_params *tess_params=nullptr, const poly_vertex_params *vertex_params=nullptr, unsigned patch_id=0, unsigned tess_patch_base=0, unsigned tess_index=0) {\n"
                  "const ir_generic_shader *shader = (const ir_generic_shader*)resources->generic_shader;\n"
-                 "extern __shared__ unsigned char ir_shared[];\n"
+                 "extern __shared__ __attribute__((aligned(16))) unsigned char ir_shared[];\n"
                  "ir_shader_buffer shared={0,shader->reserved,0};\n"
                  "shared.address=(unsigned long long)ir_shared;\n"
                  "unsigned regs[IR_GENERIC_REGISTERS] = {}; bool demoted = false;\n"

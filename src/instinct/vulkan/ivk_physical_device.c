@@ -580,6 +580,12 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.shaderStorageImageReadWithoutFormat = true;
       pdev->vk.supported_features.shaderStorageImageWriteWithoutFormat = true;
       pdev->vk.supported_features.shaderInt64 = true;
+      /* 64-bit buffer/shared/image atomics lower to native gfx950 _x2 ops. */
+      pdev->vk.supported_extensions.KHR_shader_atomic_int64 = true;
+      pdev->vk.supported_features.shaderBufferInt64Atomics = true;
+      pdev->vk.supported_features.shaderSharedInt64Atomics = true;
+      pdev->vk.supported_extensions.EXT_shader_image_atomic_int64 = true;
+      pdev->vk.supported_features.shaderImageInt64Atomics = true;
       pdev->vk.supported_features.shaderInt16 = true;
       pdev->vk.supported_features.shaderInt8 = true;
       pdev->vk.supported_features.shaderFloat16 = true;
@@ -690,9 +696,11 @@ ivk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat
                                       VkFormatProperties2 *pProperties)
 {
    VkFormatFeatureFlags2 features = ivk_format_features(format);
+   /* R64 texels are raw storage words with no fetch/vertex codec. */
+   bool r64 = format == VK_FORMAT_R64_UINT || format == VK_FORMAT_R64_SINT;
    /* Texel fetch only needs a decode codec, not image-store support. Packed16
     * and reordered plain colors decode logical channels in buffer views too. */
-   bool texel_fetch = ivk_format_to_ir(format) != UINT32_MAX &&
+   bool texel_fetch = !r64 && ivk_format_to_ir(format) != UINT32_MAX &&
                       !vk_format_is_depth_or_stencil(format) &&
                       !vk_format_is_compressed(format) && !vk_format_is_srgb(format) &&
                       vk_format_get_plane_count(format) == 1;
@@ -701,9 +709,9 @@ ivk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat
       buffer |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
                 VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
                 VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
-   if (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT)
+   if (features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT)
       buffer |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
-   if (ivk_format_to_ir(format) != UINT32_MAX && !vk_format_is_depth_or_stencil(format) &&
+   if (!r64 && ivk_format_to_ir(format) != UINT32_MAX && !vk_format_is_depth_or_stencil(format) &&
        !vk_format_is_compressed(format) && !vk_format_is_srgb(format) &&
        format != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)
       buffer |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;

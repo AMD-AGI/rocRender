@@ -56,6 +56,8 @@ ivk_format_to_ir(VkFormat format)
    case VK_FORMAT_D32_SFLOAT:
    case VK_FORMAT_D32_SFLOAT_S8_UINT: return IR_TEXTURE_Z32F;
    case VK_FORMAT_S8_UINT: return IR_TEXTURE_STENCIL;
+   case VK_FORMAT_R64_UINT: return IR_FORMAT_R64UI;
+   case VK_FORMAT_R64_SINT: return IR_FORMAT_R64I;
    default: break;
    }
    const struct util_format_description *desc = vk_format_description(format);
@@ -113,6 +115,12 @@ ivk_format_features(VkFormat format)
       return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
              VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
              VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+   /* R64 integer images are raw storage/atomic texels without codecs. */
+   if (ir_format == IR_FORMAT_R64UI || ir_format == IR_FORMAT_R64I)
+      return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+             VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT |
+             VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+             VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
    /* RGB9E5 has a shared-exponent decoder, but no device store codec. */
    if (ir_format == IR_FORMAT_RGB9E5)
       return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
@@ -197,10 +205,11 @@ VkSampleCountFlags
 ivk_image_sample_counts(VkFormat format, VkImageType type, VkImageTiling tiling,
                         VkImageUsageFlags usage, VkImageCreateFlags flags)
 {
-   /* RGB9E5 is sampled/transfer-only; its optional multisample transfer
-    * paths have not been validated. Required format support is single-sample. */
+   /* RGB9E5 is sampled/transfer-only and R64 is storage/transfer-only; their
+    * optional multisample paths are not validated. Required support is 1x. */
    if (vk_format_is_compressed(format) || vk_format_get_plane_count(format) > 1 ||
        format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
+       format == VK_FORMAT_R64_UINT || format == VK_FORMAT_R64_SINT ||
        type != VK_IMAGE_TYPE_2D || tiling != VK_IMAGE_TILING_OPTIMAL ||
        (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ||
        (usage & VK_IMAGE_USAGE_STORAGE_BIT))
