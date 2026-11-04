@@ -162,7 +162,7 @@ ir_texture_decode(const ir_texture &texture, const unsigned char *p, int x, int 
    unsigned packed = p[0] | ((unsigned)p[1] << 8) |
                      ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
    float4 value = ir_unpack_color(packed, texture.format);
-   return texture.srgb ? ir_srgb_decode(value) : value;
+   return texture.srgb ? ir_srgb8_decode(packed, texture.format, value.w) : value;
 }
 
 

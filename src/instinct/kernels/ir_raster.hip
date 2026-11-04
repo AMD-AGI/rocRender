@@ -162,11 +162,13 @@ ir_blend_factor(unsigned factor, unsigned c, const float src[4],
 }
 
 __device__ float4
-ir_blend_color(float4 source, float4 secondary, float4 dest, const ir_color_state &target,
+ir_blend_color(float4 source, float4 secondary, ir_color_value raw_dest, const ir_color_state &target,
                const float constant[4])
 {
+   float4 dest = ir_color_decode(raw_dest, target);
    if (target.srgb)
-      dest = ir_srgb_decode(dest);
+      dest = target.format <= IR_TEXTURE_BGRX8 ?
+         ir_srgb8_decode(raw_dest.words[0], target.format, dest.w) : ir_srgb_decode(dest);
    float src[4] = {source.x, source.y, source.z, source.w};
    float dst[4] = {dest.x, dest.y, dest.z, dest.w};
    float src1[4] = {secondary.x, secondary.y, secondary.z, secondary.w};
@@ -310,7 +312,7 @@ ir_color_write(float4 source, float4 secondary, ir_color_value dest, const ir_co
                    (target.format & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_FLOAT;
    if (target.blend_enable && (!logicop || floating ||
                                target.format == IR_FORMAT_R11G11B10F))
-      source = ir_blend_color(source, secondary, ir_color_decode(dest, target), target,
+      source = ir_blend_color(source, secondary, dest, target,
                               state.blend_color);
    if (target.format == IR_FORMAT_R11G11B10F || (target.format == IR_FORMAT_RGB10A2 || target.format == IR_FORMAT_BGR10A2) || IR_FORMAT_IS_PACKED16(target.format) || target.format == IR_FORMAT_ALPHA8) {
       unsigned value = ir_packed_encode(source, target.format);
