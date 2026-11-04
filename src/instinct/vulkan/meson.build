@@ -9,11 +9,16 @@ ivk_entrypoints = custom_target(
   depend_files : vk_entrypoints_gen_depend_files,
 )
 
+ivk_bvh_encode_args = []
+if not with_mesa_ndebug
+  ivk_bvh_encode_args += '-DIVK_BVH_DEBUG_DEPTH=1'
+endif
+
 ivk_bvh_encoder = custom_target(
   'ivk_bvh_encode.spv.h', input : 'ivk_bvh_encode.comp',
   output : 'ivk_bvh_encode.spv.h',
   command : [prog_glslang, '-V', '--target-env', 'spirv1.5', '-x',
-             '-I' + dir_source_root + '/src', '-o', '@OUTPUT@', '@INPUT@'],
+             '-I' + dir_source_root + '/src', '-o', '@OUTPUT@', '@INPUT@'] + ivk_bvh_encode_args,
   depend_files : files('ivk_acceleration_structure.h'),
 )
 

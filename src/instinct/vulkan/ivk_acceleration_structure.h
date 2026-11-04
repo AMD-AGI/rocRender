@@ -98,6 +98,9 @@ struct ivk_accel_struct_serialization_header {
 
 #define IVK_MAX_TLAS_DEPTH 64
 #define IVK_MAX_BLAS_DEPTH 64
+/* Encode guarantees per-hierarchy depth < IVK_MAX_*_DEPTH; any traversal
+ * stack design must keep at least this many entries. */
+#define IVK_BVH_STACK_ENTRIES (IVK_MAX_TLAS_DEPTH + IVK_MAX_BLAS_DEPTH)
 #define IVK_RAY_HIT_ATTRIBS_SIZE 32
 #define IVK_RAY_TRACING_GROUP_HANDLE_SIZE 32
 

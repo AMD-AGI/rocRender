@@ -172,7 +172,7 @@ init_ray_query_traversal_vars(void *ctx, nir_shader *shader, unsigned array_leng
       rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_stack_base"));
    result.stack_ptr = rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_stack_ptr"));
    result.stack = rq_variable_create(ctx, shader, array_length,
-                                     glsl_array_type(glsl_uint_type(), IVK_MAX_TLAS_DEPTH + IVK_MAX_BLAS_DEPTH, 0), VAR_NAME("_stack"));
+                                     glsl_array_type(glsl_uint_type(), IVK_BVH_STACK_ENTRIES, 0), VAR_NAME("_stack"));
    return result;
 }
 

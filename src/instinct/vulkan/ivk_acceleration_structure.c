@@ -34,6 +34,15 @@ ivk_get_as_size(VkDevice device, const struct vk_acceleration_structure_build_st
    return sizeof(struct ivk_bvh_header) + util_align_npot(nodes, IVK_BVH_NODE_PREFETCH_SIZE);
 }
 
+/* Per internal node: depth, leaf count, parent and gathered slot.
+ * Per leaf: encoded child ID and its already-expanded bounds. */
+static VkDeviceSize
+ivk_get_encode_scratch_size(VkDevice device, const struct vk_acceleration_structure_build_state *state)
+{
+   return (uint64_t)(MAX2(state->leaf_node_count, 2) - 1) * 16 +
+          (uint64_t)state->leaf_node_count * 28;
+}
+
 static void
 ivk_write_buffer_cp(VkCommandBuffer buffer, VkDeviceAddress address, void *data, uint32_t size)
 {
@@ -76,8 +85,8 @@ ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_devi
    VkPipeline pipeline;
    VkPipelineLayout layout;
    struct encode_args {
-      uint64_t src, dst, header;
-      uint32_t leaf_count, geometry_type, size;
+      uint64_t src, dst, header, scratch;
+      uint32_t leaf_count, geometry_type, size, phase;
    } push;
    VkResult result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_DRIVER_OFFSET,
       encode_spv, sizeof(encode_spv), sizeof(push), args, 0, &pipeline, false);
@@ -95,17 +104,25 @@ ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_devi
       push.src = state->build_info->scratchData.deviceAddress + state->scratch.ir_offset;
       push.dst = vk_acceleration_structure_get_va(dst);
       push.header = state->build_info->scratchData.deviceAddress + state->scratch.header_offset;
+      push.scratch = push.header + sizeof(struct vk_ir_header);
+      push.phase = 0;
       push.leaf_count = state->leaf_node_count;
       push.geometry_type = vk_get_as_geometry_type(state->build_info);
       push.size = ivk_get_as_size(vk_device_to_handle(device), state);
       device->dispatch_table.CmdPushConstants(buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
       ivk_CmdDispatchBase(buffer, 0, 0, 0, DIV_ROUND_UP(MAX2(push.leaf_count, 1), 64), 1, 1);
+      /* Native commands execute in order on the HIP stream. The guard sees
+       * all encoded nodes, and completes before any subsequent AS use. */
+      push.phase = 1;
+      device->dispatch_table.CmdPushConstants(buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+      ivk_CmdDispatchBase(buffer, 0, 0, 0, 1, 1, 1);
    }
 }
 
 static const struct vk_acceleration_structure_build_ops ivk_as_ops = {
    .get_build_config = ivk_get_build_config,
    .get_as_size = ivk_get_as_size,
+   .get_encode_scratch_size = ivk_get_encode_scratch_size,
    .encode = ivk_encode,
 };
 
@@ -175,7 +192,8 @@ ivk_as_scratch_size(struct ivk_device *device,
    radix_sort_vk_get_memory_requirements(device->radix_sort, leaves, &requirements);
    uint64_t internal = MAX2(leaves, 2) - 1;
    return sizeof(struct vk_ir_header) + 2 * requirements.keyvals_size +
-      MAX2(requirements.internal_size, internal * sizeof(struct lbvh_node_info)) +
+      MAX3(requirements.internal_size, internal * sizeof(struct lbvh_node_info),
+           internal * 16 + leaves * 28) +
       leaves * leaf_size + internal * sizeof(struct vk_ir_box_node);
 }
 
