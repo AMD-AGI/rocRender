@@ -674,6 +674,16 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
    nir_def *dir = nir_load_var(b, state->dir);
    nir_def *miss_index = nir_load_var(b, state->miss_index);
    ivk_ray_traversal_state_init(b->impl, &state->traversal);
+   /* Define the private traversal array once per kernel invocation. LLVM
+    * may speculate its loads through the flattened dispatch CFG; undefined
+    * slots can otherwise poison even traversals that never pop empty slots.
+    * Later traversals need only reset their logical stack pointer. */
+   nir_cursor traversal_cursor = b->cursor;
+   b->cursor = nir_before_impl(b->impl);
+   for (unsigned i = 0; i < IVK_BVH_STACK_ENTRIES; i++)
+      nir_store_deref(b, nir_build_deref_array_imm(b, nir_build_deref_var(b, state->traversal.stack), i),
+                      nir_imm_int(b, IVK_BVH_INVALID_NODE), 1);
+   b->cursor = traversal_cursor;
    nir_store_var(b, state->traversal.bvh_base, accel_struct, 0x1);
    nir_store_var(b, state->traversal.origin, origin, 0x7);
    nir_store_var(b, state->traversal.dir, dir, 0x7);
