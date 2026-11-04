@@ -91,12 +91,17 @@ void main()
          original[v] = vec3(triangle.coords[v][0], triangle.coords[v][1], triangle.coords[v][2]);
          magnitude = max(magnitude, max(max(abs(original[v].x), abs(original[v].y)), abs(original[v].z)));
       }
-      /* Each clip point is a + t*(b-a), with float t: subtraction,
-       * division and interpolation each contribute a few ulps of
-       * max(|a|,|b|). Eight epsilons cover both parallel-plane clips.
-       * Intersecting the padded interval with the full triangle AABB is
-       * safe; exact slab intervals tile that AABB on the split axis. */
-      float pad = 8.0 * 1.1920928955078125e-7 * magnitude;
+      /* Containment bound. M = magnitude bounds every vertex component and
+       * every edge component |b-a| (edges lie inside the triangle AABB).
+       * One clip point a + t*(b-a): t carries two subtractions and a
+       * division (Vulkan allows 2.5 ulp), at most 4.5 eps relative, i.e.
+       * 4.5 eps*M absolute; rounding (b-a), the product and the sum adds
+       * 3 eps*M: 7.5 eps*M per clip. The second clip interpolates already
+       * perturbed points (convex, no amplification): at most 15 eps*M.
+       * 32 eps*M also covers the few-ulp acceptance margin of the triangle
+       * test outside the exact triangle. On the split axis the exact slab
+       * intervals tile the full AABB, so no padding is needed there. */
+      float pad = 32.0 * 1.1920928955078125e-7 * magnitude;
       float width = extent[axis] / float(k);
       for (uint j = 0; j < k; j++) {
          ivk_sbvh_proxy proxy;
