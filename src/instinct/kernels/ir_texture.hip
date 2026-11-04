@@ -136,6 +136,12 @@ ir_texture_decode(const ir_texture &texture, const unsigned char *p, int x, int 
       }
       return ir_plain_decode(p, texture.format);
    }
+   /* ROCm gfx950 codegen can drop the raw R/B copy on the RGB10A2UI
+    * branch of the dynamic packed codec. Specialize integer bit transport. */
+   if (texture.format == IR_FORMAT_RGB10A2UI)
+      return ir_packed_decode(*(const unsigned *)p, IR_FORMAT_RGB10A2UI);
+   if (texture.format == IR_FORMAT_BGR10A2UI)
+      return ir_packed_decode(*(const unsigned *)p, IR_FORMAT_BGR10A2UI);
    if (texture.format >= IR_FORMAT_R11G11B10F && texture.format <= IR_FORMAT_PACKED_LAST)
       return ir_packed_decode(texture.bytes == 1 ? *p : texture.bytes == 2 ? *(const unsigned short *)p : *(const unsigned *)p, texture.format);
    if (texture.format >= IR_TEXTURE_B5G6R5 &&
