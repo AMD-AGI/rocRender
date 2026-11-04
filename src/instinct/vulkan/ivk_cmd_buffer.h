@@ -37,8 +37,8 @@ struct ivk_cmd_buffer {
    } vertex_buffers[IR_VERTEX_MAX_ELEMENTS];
    ir_address occlusion_counter;
    struct ivk_query_slab *query_slabs;
-   /* Persistent coherent allocation: four XFB offsets, then four PGQ lanes. */
-   void *xfb_counter_host;
+   /* Persistent device allocation: four XFB offsets, then four PGQ lanes. */
+   void *xfb_counter_device;
    ir_address xfb_counters;
    struct { ir_address address; uint64_t size; } xfb_buffers[4];
    bool xfb_active;

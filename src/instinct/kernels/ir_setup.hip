@@ -882,8 +882,21 @@ ir_setup_kernel(const ir_frame_plane *planes)
    /* Mesa counts complete decomposed primitives, including triangles from
     * quads/polygons, independently of their original raster PrimitiveID.
     */
-   if (state.generated_primitives)
-      atomicAdd((unsigned long long *)state.generated_primitives + primitive.stream, 1ull);
+   /* Assembly can return early for absent or invalid primitives. Ballot only
+    * surviving lanes and group by the complete counter address, stream included.
+    * Each contribution is one, so popcount is the exact 64-bit wave sum. */
+   unsigned lane = threadIdx.x & 63u;
+   unsigned long long counters = __ballot(state.generated_primitives != 0);
+   unsigned long long address = state.generated_primitives ?
+      state.generated_primitives + primitive.stream * 8ull : 0;
+   while (counters) {
+      unsigned leader = __ffsll(counters) - 1;
+      unsigned long long key = __shfl(address, leader, 64);
+      unsigned long long group = __ballot((counters & (1ull << lane)) && address == key);
+      if (lane == leader)
+         atomicAdd((unsigned long long *)key, (unsigned long long)__popcll(group));
+      counters &= ~group;
+   }
    if (cmd.stream_output) {
       unsigned ordinal = (cmd.gs_vertices || cmd.tess_patches)
                              ? ((const unsigned *)(scratch + cmd.generated))[t]

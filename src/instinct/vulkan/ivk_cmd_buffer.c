@@ -33,17 +33,16 @@ ivk_cmd_buffer_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
 bool
 ivk_cmd_buffer_ensure_xfb_counters(struct ivk_cmd_buffer *cmd)
 {
-   if (cmd->xfb_counter_host)
+   if (cmd->xfb_counter_device)
       return true;
    struct ivk_device *device = container_of(cmd->vk.base.device, struct ivk_device, vk);
-   void *address = NULL;
-   /* One graphics queue orders all submissions using these counters. */
-   cmd->xfb_counter_host = ir_hip_alloc_coherent(device->hip, 64, &address);
-   if (!cmd->xfb_counter_host) {
+   /* One graphics queue orders all submissions using these device counters. */
+   cmd->xfb_counter_device = ir_hip_alloc(device->hip, 64);
+   if (!cmd->xfb_counter_device) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return false;
    }
-   cmd->xfb_counters = (uintptr_t)address;
+   cmd->xfb_counters = (uintptr_t)cmd->xfb_counter_device;
    return true;
 }
 
@@ -117,7 +116,7 @@ ivk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
       ir_hip_free(device->hip, slab->device);
       vk_free(&pool->alloc, slab);
    }
-   ir_hip_free_pinned_complete(device->hip, cmd->xfb_counter_host);
+   ir_hip_free(device->hip, cmd->xfb_counter_device);
    ir_command_stream_destroy(cmd->stream);
    ivk_cmd_buffer_free_push(cmd);
    vk_command_buffer_finish(vk_cmd);
