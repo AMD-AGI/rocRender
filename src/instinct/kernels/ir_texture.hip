@@ -6,9 +6,11 @@ template <unsigned Dim = 0, int Cube = -1, int Array = -1,
           int Shadow = -1, int ShadowScalar = -1, int Offsets = -1,
           int ShaderBias = -1>
 struct ir_texture_traits {
-   static __device__ unsigned dimension(const ir_texture &texture)
+   template <class Texture>
+   static __device__ unsigned dimension(const Texture &texture)
    { return Dim ? Dim : texture.dimension; }
-   static __device__ bool cube(const ir_texture &texture)
+   template <class Texture>
+   static __device__ bool cube(const Texture &texture)
    { return Cube < 0 ? texture.cube : Cube != 0; }
    static __device__ bool shadow(bool value)
    { return Shadow < 0 ? value : Shadow != 0; }
@@ -20,6 +22,16 @@ struct ir_texture_traits {
    { return ShaderBias == 0 ? 0.f : value; }
    static __device__ float layer(float value)
    { return Array == 0 && Dim != 3 && Cube == 0 ? 0.f : value; }
+};
+
+/* Immutable per-call state. Levels remain addressed lazily, after LOD and
+ * tap validity checks; only the small texture header is snapshotted. */
+struct ir_sample_texture {
+   const ir_texture_level *levels;
+   unsigned last_level, layers, dimension, sample_count;
+   unsigned format, bytes, cube, srgb;
+   unsigned swizzle[4];
+   bool unorm8;
 };
 
 /* Normalized coordinates are reduced before conversion to integer texels. */
@@ -104,8 +116,9 @@ ir_texture_float(unsigned format)
 
 /* Decode an already addressed texel (or BC block). Addressing is shared by
  * the bilinear footprint, while all format completion remains in one codec. */
+template <class Texture>
 static __device__ __attribute__((always_inline)) float4
-ir_texture_decode(const ir_texture &texture, const unsigned char *p, int x, int y)
+ir_texture_decode(const Texture &texture, const unsigned char *p, int x, int y)
 {
 #ifdef IR_ENABLE_BC
    if (texture.format & IR_FORMAT_BC) {
@@ -166,8 +179,9 @@ ir_texture_decode(const ir_texture &texture, const unsigned char *p, int x, int 
 }
 
 
+template <class Texture>
 static __device__ __attribute__((always_inline)) float4
-ir_texture_load(const ir_texture &texture, const ir_texture_level &level,
+ir_texture_load(const Texture &texture, const ir_texture_level &level,
                 int x, int y, unsigned layer, unsigned sample = 0)
 {
 #ifdef IR_ENABLE_BC
@@ -313,8 +327,9 @@ ir_image_store(const ir_texture &image, unsigned char *ptr, float4 value)
    }
 }
 
+template <class Texture>
 static __device__ float4
-ir_texture_swizzle(const ir_texture &texture, float4 value)
+ir_texture_swizzle(const Texture &texture, float4 value)
 {
    bool integer = IR_TEXTURE_IS_INTEGER(texture.format);
    float channels[6] = {value.x, value.y, value.z, value.w, 0.0f,
@@ -385,9 +400,9 @@ ir_cube_direction(float s, float t, unsigned face)
    }
 }
 
-template <class Traits = ir_texture_traits<>>
+template <class Traits = ir_texture_traits<>, class Texture = ir_texture>
 static __device__ float4
-ir_cube_tap(const ir_texture &texture, const ir_sampler &sampler,
+ir_cube_tap(const Texture &texture, const ir_sampler &sampler,
             const ir_texture_level &level, int x, int y, unsigned face,
             bool shadow, float reference)
 {
@@ -411,9 +426,9 @@ ir_cube_tap(const ir_texture &texture, const ir_sampler &sampler,
    return value;
 }
 
-template <class Traits = ir_texture_traits<>>
+template <class Traits = ir_texture_traits<>, class Texture = ir_texture>
 static __device__ float4
-ir_cube_fetch(const ir_texture &texture, const ir_sampler &sampler,
+ir_cube_fetch(const Texture &texture, const ir_sampler &sampler,
               const ir_texture_level &level, int x, int y, unsigned face,
               bool shadow, float reference)
 {
@@ -436,8 +451,9 @@ ir_cube_fetch(const ir_texture &texture, const ir_sampler &sampler,
 }
 
 /* Border conversion is independent of the tap coordinates. */
+template <class Texture>
 static __device__ __attribute__((always_inline)) float4
-ir_texture_border(const ir_texture &texture, const ir_sampler &sampler)
+ir_texture_border(const Texture &texture, const ir_sampler &sampler)
 {
    float border[4];
    for (unsigned c = 0; c < 4; c++) {
@@ -459,9 +475,9 @@ ir_texture_border(const ir_texture &texture, const ir_sampler &sampler)
    return make_float4(border[0], border[1], border[2], border[3]);
 }
 
-template <class Traits = ir_texture_traits<>>
+template <class Traits = ir_texture_traits<>, class Texture = ir_texture>
 static __device__ __attribute__((always_inline)) float4
-ir_texture_fetch(const ir_texture &texture, const ir_sampler &sampler,
+ir_texture_fetch(const Texture &texture, const ir_sampler &sampler,
                  const ir_texture_level &level, bool linear, int x, int y,
                  int layer, bool shadow, float reference, bool gather = false)
 {
@@ -492,9 +508,9 @@ ir_texture_fetch(const ir_texture &texture, const ir_sampler &sampler,
 
 /* The ordinary bilinear footprint wraps each axis once and shares row bases.
  * Seamless cube edges retain the original per-tap face/corner handling. */
-template <class Traits = ir_texture_traits<>>
+template <class Traits = ir_texture_traits<>, class Texture = ir_texture>
 static __device__ __attribute__((always_inline)) void
-ir_texture_fetch_quad(const ir_texture &texture, const ir_sampler &sampler,
+ir_texture_fetch_quad(const Texture &texture, const ir_sampler &sampler,
                       const ir_texture_level &level, int x, int y, int layer,
                       bool shadow, float reference, float4 (&taps)[4])
 {
@@ -628,9 +644,9 @@ ir_texture_mix(float4 a, float4 b, float w)
  * contract used by Mesa's packed sampler path. Keep floating, depth, sRGB
  * and comparison filtering in floating point. Each separable interpolation
  * rounds to nearest-even before the next axis, independent of shader use. */
-template <class Traits = ir_texture_traits<>>
+template <class Traits = ir_texture_traits<>, class Texture = ir_texture>
 static __device__ bool
-ir_texture_uses_unorm8_filter(const ir_texture &texture,
+ir_texture_unorm8_eligible(const Texture &texture,
                              const ir_sampler &sampler, bool shadow)
 {
    shadow = Traits::shadow(shadow);
@@ -648,6 +664,22 @@ ir_texture_uses_unorm8_filter(const ir_texture &texture,
         (texture.format & 15u) == 1 && ((texture.format >> 4) & 7u) <= 2));
 }
 
+template <class Traits = ir_texture_traits<>>
+static __device__ bool
+ir_texture_uses_unorm8_filter(const ir_texture &texture,
+                             const ir_sampler &sampler, bool shadow)
+{
+   return ir_texture_unorm8_eligible<Traits>(texture, sampler, shadow);
+}
+
+template <class Traits = ir_texture_traits<>>
+static __device__ bool
+ir_texture_uses_unorm8_filter(const ir_sample_texture &texture,
+                             const ir_sampler &sampler, bool shadow)
+{
+   return texture.unorm8;
+}
+
 static __device__ float4
 ir_texture_mix_unorm8(float4 a, float4 b, float w)
 {
@@ -663,9 +695,9 @@ ir_texture_mix_unorm8(float4 a, float4 b, float w)
    return make_float4(v[0], v[1], v[2], v[3]);
 }
 
-template <class Traits = ir_texture_traits<>>
+template <class Traits = ir_texture_traits<>, class Texture = ir_texture>
 static __device__ __attribute__((always_inline)) float4
-ir_sample_plane(const ir_texture &texture, const ir_sampler &sampler,
+ir_sample_plane(const Texture &texture, const ir_sampler &sampler,
                 unsigned lod, bool linear, float s, float t, int layer,
                 bool shadow, float reference, int offset_s = 0, int offset_t = 0)
 {
@@ -715,9 +747,9 @@ ir_sample_plane(const ir_texture &texture, const ir_sampler &sampler,
 }
 
 /* 3D filtering reuses the bilinear plane filter, including border taps. */
-template <class Traits = ir_texture_traits<>>
+template <class Traits = ir_texture_traits<>, class Texture = ir_texture>
 static __device__ __attribute__((always_inline)) float4
-ir_sample_level(const ir_texture &texture, const ir_sampler &sampler,
+ir_sample_level(const Texture &texture, const ir_sampler &sampler,
                 unsigned lod, bool linear, float s, float t, float layer_coord,
                 bool shadow, float reference, int offset_s = 0, int offset_t = 0, int offset_r = 0)
 {
@@ -794,7 +826,7 @@ ir_texture_lod_bias(const ir_sampler &sampler, float shader_bias)
 
 template <class Traits = ir_texture_traits<>>
 static __device__ float4
-ir_sample_2d(const ir_texture &texture, const ir_sampler &sampler,
+ir_sample_2d(const ir_texture &descriptor, const ir_sampler &sampler_descriptor,
              float s, float t, float layer_coord, float lod,
              bool shadow, bool shadow_scalar, float reference,
              int offset_s = 0, int offset_t = 0, int offset_r = 0,
@@ -807,6 +839,15 @@ ir_sample_2d(const ir_texture &texture, const ir_sampler &sampler,
    offset_r = Traits::offset(offset_r);
    shader_bias = Traits::bias(shader_bias);
    layer_coord = Traits::layer(layer_coord);
+   const ir_sampler sampler = sampler_descriptor;
+   ir_sample_texture texture = {
+      descriptor.levels, descriptor.last_level, descriptor.layers,
+      Traits::dimension(descriptor), descriptor.sample_count,
+      descriptor.format, descriptor.bytes, Traits::cube(descriptor), descriptor.srgb,
+      {descriptor.swizzle[0], descriptor.swizzle[1], descriptor.swizzle[2], descriptor.swizzle[3]},
+      false
+   };
+   texture.unorm8 = ir_texture_unorm8_eligible<Traits>(texture, sampler, shadow);
    if (shadow && texture.format != IR_TEXTURE_Z32F)
       reference = fminf(fmaxf(reference, 0.f), 1.f);
    bool linear = sampler.min_linear;
