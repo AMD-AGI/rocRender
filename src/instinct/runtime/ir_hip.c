@@ -33,6 +33,7 @@
 #include <spawn.h>
 #include <signal.h>
 #include <poll.h>
+#include <sched.h>
 #include <time.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
@@ -2497,6 +2498,7 @@ ir_hip_event_wait(struct ir_hip_event *event, uint64_t timeout_ns)
                        "hipEventSynchronize");
 
    start = (uint64_t)os_time_get_nano();
+   uint64_t backoff = 2000;
    for (;;) {
       int status = event->hip->event_query(event->event);
       uint64_t elapsed, delay;
@@ -2509,10 +2511,16 @@ ir_hip_event_wait(struct ir_hip_event *event, uint64_t timeout_ns)
       if (elapsed >= timeout_ns)
          return false;
 
-      /* Poll at most every 100 us. */
-      delay = timeout_ns - elapsed;
-      if (delay > 100000)
-         delay = 100000;
+      /* Short waits (readbacks, small submissions) dominate interactive
+       * frames: a fixed 100 us sleep added up to ~150 us of wake latency per
+       * fence. Poll without sleeping for the first 200 us, then back off
+       * exponentially to at most 100 us between polls. */
+      if (elapsed < 200000) {
+         sched_yield();
+         continue;
+      }
+      delay = MIN2(MIN2(backoff, timeout_ns - elapsed), 100000);
+      backoff = MIN2(backoff * 2, 100000);
       wait.tv_sec = 0;
       wait.tv_nsec = (long)delay;
       nanosleep(&wait, NULL);
