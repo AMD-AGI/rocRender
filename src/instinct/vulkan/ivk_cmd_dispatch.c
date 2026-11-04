@@ -227,16 +227,110 @@ ivk_dispatch_unaligned(struct ivk_cmd_buffer *cmd, uint32_t x, uint32_t y, uint3
    ivk_record_dispatch(cmd, base, grid, 0, limit);
 }
 
-void
-ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
-                       const VkTraceRaysIndirectCommand2KHR *trace, uint64_t indirect)
+/* Keep old allocations alive: an earlier command buffer may reference them.
+ * Queue families use different HIP streams and therefore separate scratch. */
+struct ivk_rt_ss_cache {
+   struct ivk_rt_ss_cache *next;
+   struct ivk_rt_pipeline *pipeline;
+   void *partial, *control;
+   uint32_t capacity, S, family;
+};
+static struct ivk_rt_ss_cache *ivk_rt_ss_caches;
+static simple_mtx_t ivk_rt_ss_mutex = SIMPLE_MTX_INITIALIZER;
+
+static ir_address
+ivk_rt_ss_repair_count(const struct ivk_rt_ss_cache *entry)
 {
-   if (!indirect && (!trace->width || !trace->height || !trace->depth))
-      return;
-   struct { struct ir_descriptor_root root; VkTraceRaysIndirectCommand2KHR trace; uint64_t indirect; } data = {
+   return (uintptr_t)entry->control + (uint64_t)entry->capacity * 8;
+}
+
+void
+ivk_rt_ss_release(struct ivk_rt_pipeline *pipeline)
+{
+   struct ivk_device *device = container_of(pipeline->vk.base.device, struct ivk_device, vk);
+   simple_mtx_lock(&ivk_rt_ss_mutex);
+   struct ivk_rt_ss_cache **link = &ivk_rt_ss_caches;
+   while (*link) {
+      struct ivk_rt_ss_cache *entry = *link;
+      if (entry->pipeline != pipeline) {
+         link = &entry->next;
+         continue;
+      }
+      *link = entry->next;
+      struct ir_hip *hip = device->queues[entry->family].hip;
+      ir_hip_free(hip, entry->partial);
+      ir_hip_free(hip, entry->control);
+      free(entry);
+   }
+   simple_mtx_unlock(&ivk_rt_ss_mutex);
+}
+
+static struct ivk_rt_ss_cache *
+ivk_rt_ss_cache_get(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipeline,
+                    uint32_t capacity, uint32_t S)
+{
+   struct ivk_device *device = container_of(cmd->vk.base.device, struct ivk_device, vk);
+   uint32_t family = cmd->vk.pool->queue_family_index;
+   struct ir_hip *hip = device->queues[family].hip;
+   simple_mtx_lock(&ivk_rt_ss_mutex);
+   uint64_t record_bytes = (uint64_t)S * capacity * 4;
+   if (pipeline->ss_words > SIZE_MAX / record_bytes) {
+      simple_mtx_unlock(&ivk_rt_ss_mutex);
+      return NULL;
+   }
+   struct ivk_rt_ss_cache *entry = ivk_rt_ss_caches;
+   while (entry && (entry->pipeline != pipeline || entry->family != family ||
+                    entry->capacity < capacity || entry->S < S ||
+                    !entry->partial || !entry->control))
+      entry = entry->next;
+   if (!entry) {
+      entry = calloc(1, sizeof(*entry));
+      if (entry) {
+         entry->pipeline = pipeline;
+         entry->capacity = capacity;
+         entry->S = S;
+         entry->family = family;
+         entry->partial = ir_hip_alloc(hip, (uint64_t)pipeline->ss_words * S * capacity * 4);
+         /* Two pixel lists and independent {count,1,1} dispatch triples.
+          * Every read follows an in-stream reset or a producing kernel; no
+          * GPU wait or allocation initialization belongs in the recorder. */
+         uint64_t control_size = (uint64_t)capacity * 8 + 24;
+         entry->control = ir_hip_alloc(hip, control_size);
+         /* ir_hip_free waits for completion too. Retain even incomplete
+          * allocations until pipeline destruction instead of freeing while
+          * recording when the second allocation fails. */
+         entry->next = ivk_rt_ss_caches;
+         ivk_rt_ss_caches = entry;
+         if (!entry->partial || !entry->control)
+            entry = NULL;
+      }
+   }
+   simple_mtx_unlock(&ivk_rt_ss_mutex);
+   return entry;
+}
+
+static void
+ivk_record_rt_launch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
+                     const VkTraceRaysIndirectCommand2KHR *trace, uint64_t indirect,
+                     const struct ivk_rt_ss_args *ss, uint64_t count, uint32_t S,
+                     uint32_t pixels)
+{
+   struct ivk_rt_dispatch_data {
+      struct ir_descriptor_root root;
+      VkTraceRaysIndirectCommand2KHR trace;
+      uint64_t indirect;
+      struct ivk_rt_ss_args ss;
+   } data = {
       .root = cmd->descriptors[2].root, .trace = *trace, .indirect = indirect,
    };
-   ir_offset root = ir_command_stream_alloc(cmd->stream, &data, sizeof(data));
+   static_assert(offsetof(struct ivk_rt_dispatch_data, ss) ==
+                 sizeof(struct ir_descriptor_root) + sizeof(VkTraceRaysIndirectCommand2KHR) + sizeof(uint64_t),
+                 "sample split dispatch ABI");
+   if (ss)
+      data.ss = *ss;
+   /* Preserve the legacy UBO byte-for-byte when split is disabled. */
+   uint32_t data_size = ss ? sizeof(data) : offsetof(struct ivk_rt_dispatch_data, ss);
+   ir_offset root = ir_command_stream_alloc(cmd->stream, &data, data_size);
    for (unsigned i = 0; i < IVK_MAX_SETS; i++) {
       struct ivk_descriptor_set *push = &cmd->descriptors[2].push[i];
       if (push->host && cmd->descriptors[2].sets[i] == push) {
@@ -246,26 +340,111 @@ ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
       }
    }
    struct ir_ubo_table ubos = {0};
-   ubos.sizes[0] = sizeof(data);
+   ubos.sizes[0] = data_size;
    ir_offset ubo_offset = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
    ir_command_stream_relocate(cmd->stream, ubo_offset, root);
    struct ir_compute_resources resources = {
-      .indirect_grid = {.address = indirect, .size = indirect ? 12 : 0},
-      .indirect_x_divisor = indirect ? shader->block[0] : 0,
+      .indirect_grid = {.address = count, .size = count ? 12 : 0},
+      .indirect_x_divisor = count ? shader->block[0] / S : 0,
    };
    ir_offset resource_offset = ir_command_stream_alloc(cmd->stream, &resources, sizeof(resources));
    struct ir_cmd dispatch = {
       .type = IR_CMD_DISPATCH,
       .cs = {.shader = shader->core, .ubos = ubo_offset, .resources = resource_offset, .native = true,
-             .descriptor_table = {.arena_offset = root, .size = sizeof(data)}},
+             .descriptor_table = {.arena_offset = root, .size = data_size}},
    };
    memcpy(dispatch.cs.block, shader->block, sizeof(shader->block));
-   dispatch.cs.grid[0] = indirect ? 4096 : DIV_ROUND_UP(trace->width, shader->block[0]);
-   dispatch.cs.grid[1] = indirect ? 1 : trace->height;
-   dispatch.cs.grid[2] = indirect ? 1 : trace->depth;
-   dispatch.cs.arguments.indirect_address = indirect;
+   dispatch.cs.grid[0] = count ? 4096 : pixels ? ((uint64_t)pixels + shader->block[0] - 1) / shader->block[0] :
+                         ((uint64_t)trace->width * S + shader->block[0] - 1) / shader->block[0];
+   dispatch.cs.grid[1] = count || pixels ? 1 : trace->height;
+   dispatch.cs.grid[2] = count || pixels ? 1 : trace->depth;
+   dispatch.cs.arguments.indirect_address = count;
    memcpy(dispatch.cs.arguments.block, dispatch.cs.block, sizeof(dispatch.cs.block));
    memcpy(dispatch.cs.arguments.grid, dispatch.cs.grid, sizeof(dispatch.cs.grid));
    if (!ir_command_stream_record(cmd->stream, &dispatch))
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+
+void
+ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipeline,
+                       const VkTraceRaysIndirectCommand2KHR *trace, uint64_t indirect)
+{
+   if (!indirect && (!trace->width || !trace->height || !trace->depth))
+      return;
+   uint64_t P = (uint64_t)trace->width * trace->height;
+   bool fits = indirect || (P <= (1u << 30) && P * trace->depth <= (1u << 30));
+   P = !indirect && fits ? P * trace->depth : 0;
+   struct ivk_device *device = container_of(cmd->vk.base.device, struct ivk_device, vk);
+   struct ivk_physical_device *physical = container_of(device->vk.physical, struct ivk_physical_device, vk);
+   uint32_t simd_count = physical->info.simd_count;
+   uint32_t S = 1;
+   /* The separate reducer uses a host-known flattened pixel grid. Keep
+    * indirect traces entirely legacy until that path is implemented. */
+   bool eligible = !indirect && simd_count && pipeline->ss_shader &&
+                   pipeline->ss_words && pipeline->ss_reduce_shader && pipeline->ss_repair_shader &&
+                   pipeline->ss_reduce_list_shader && pipeline->ss_fix_shader && fits;
+   if (eligible) {
+      /* Target 64 waves per SIMD, rounded down to a power-of-two split. */
+      uint64_t target = (uint64_t)64 * simd_count * 64;
+      while (S < 16 && P * (S * 2) <= target)
+         S *= 2;
+      /* Reserve at most 1/64 of device memory, bounded to 1 GiB. */
+      uint64_t partial_limit = MIN2(1ull << 30, physical->info.memory_size / 64);
+      while (S > 1 && (uint64_t)pipeline->ss_words * S * P * 4 > partial_limit)
+         S /= 2;
+   }
+   bool split = eligible && S > 1;
+   if (split && (pipeline->ss_shader->block[0] != 64 ||
+       ((uint64_t)trace->width * S + 63) / 64 > 65535 ||
+       trace->height > 65535 || trace->depth > 65535))
+      split = false;
+   /* Use the split kernel's effective W*S*H*D launch, not application P. */
+   uint64_t effective = P * (split ? S : 1);
+   bool wave2 = !indirect && simd_count && effective >= (uint64_t)2 * simd_count * 64;
+   struct ivk_shader *legacy = pipeline->shader;
+   if (!split && wave2) {
+      struct ivk_shader *variant = atomic_load_explicit(&pipeline->wave2_shader, memory_order_acquire);
+      if (variant)
+         legacy = variant;
+   }
+   if (!split) {
+      ivk_record_rt_launch(cmd, legacy, trace, indirect, NULL, indirect, 1, 0);
+      return;
+   }
+   struct ivk_rt_ss_cache *entry = ivk_rt_ss_cache_get(cmd, pipeline, P, S);
+   if (!entry) {
+      ivk_record_rt_launch(cmd, legacy, trace, indirect, NULL, indirect, 1, 0);
+      return;
+   }
+   ir_address repair_count = ivk_rt_ss_repair_count(entry);
+   ir_address fix_count = repair_count + 12;
+   /* Reset both independent counts in the recorded stream on every trace,
+    * independent of allocation age and command-buffer execution order. */
+   const uint32_t reset[6] = {0, 1, 1, 0, 1, 1};
+   ir_offset offset = ir_command_stream_alloc(cmd->stream, reset, sizeof(reset));
+   struct ir_cmd copy = {.type = IR_CMD_COPY,
+      .copy = {.src_offset = offset, .dst = repair_count, .size = sizeof(reset)}};
+   if (!offset || !ir_command_stream_record(cmd->stream, &copy)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   struct ivk_rt_ss_args args = {
+      .partial = (uintptr_t)entry->partial,
+      .fix_list = (uintptr_t)entry->control,
+      .fix_count = repair_count, .S = S, .capacity = entry->capacity,
+      .input_list = (uintptr_t)entry->control, .input_count = repair_count,
+   };
+   ivk_record_rt_launch(cmd, wave2 ? pipeline->ss_wave2_shader : pipeline->ss_shader,
+                        trace, 0, &args, 0, S, 0);
+   ivk_record_rt_launch(cmd, pipeline->ss_reduce_shader, trace, 0, &args, 0, 1, P);
+   /* Keep reduce1's input list/count immutable until repair and reduce2 have
+    * consumed it. Reduce2 emits leftovers into the other list, so completed
+    * pixels never execute their application post-loop side effects twice. */
+   ivk_record_rt_launch(cmd, pipeline->ss_repair_shader, trace, 0,
+                        &args, repair_count, S, 0);
+   args.fix_list = (uintptr_t)entry->control + (uint64_t)entry->capacity * 4;
+   args.fix_count = fix_count;
+   ivk_record_rt_launch(cmd, pipeline->ss_reduce_list_shader, trace, 0,
+                        &args, repair_count, 1, 0);
+   ivk_record_rt_launch(cmd, pipeline->ss_fix_shader, trace, 0, &args, fix_count, 1, 0);
 }

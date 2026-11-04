@@ -98,6 +98,34 @@ ivk_load_trace_ray_command_field(nir_builder *b, uint32_t command_offset,
    return value;
 }
 
+static nir_def *
+ivk_ss_arg(nir_builder *b, unsigned offset, unsigned bits)
+{
+   unsigned base = sizeof(struct ir_descriptor_root) +
+      sizeof(VkTraceRaysIndirectCommand2KHR) + sizeof(uint64_t);
+   return nir_load_ubo(b, 1, bits, nir_imm_int(b, 0), nir_imm_int(b, base + offset),
+                       .align_mul = bits / 8, .range = bits / 8);
+}
+
+static nir_def *
+ivk_ss_launch_id(nir_builder *b, unsigned mode)
+{
+   nir_def *id = nir_load_global_invocation_id(b, 32);
+   if (!mode)
+      return id;
+   nir_def *x = nir_channel(b, id, 0);
+   if (mode == 1)
+      return nir_vec3(b, nir_udiv(b, x, ivk_ss_arg(b, offsetof(struct ivk_rt_ss_args, S), 32)),
+                      nir_channel(b, id, 1), nir_channel(b, id, 2));
+   nir_def *list = ivk_ss_arg(b, mode == 5 ? offsetof(struct ivk_rt_ss_args, input_list) : offsetof(struct ivk_rt_ss_args, fix_list), 64);
+   if (mode == 4) x = nir_udiv(b, x, ivk_ss_arg(b, offsetof(struct ivk_rt_ss_args, S), 32));
+   nir_def *p = mode == 3 ? x : nir_load_global(b, 1, 32, nir_iadd(b, list, nir_imul_imm(b, nir_u2u64(b, x), 4)), .align_mul = 4);
+   nir_def *size = ivk_load_trace_ray_command_field(b, offsetof(VkTraceRaysIndirectCommand2KHR, width), 3, 32);
+   nir_def *w = nir_channel(b, size, 0), *h = nir_channel(b, size, 1);
+   nir_def *yz = nir_udiv(b, p, w);
+   return nir_vec3(b, nir_umod(b, p, w), nir_umod(b, yz, h), nir_udiv(b, yz, h));
+}
+
 struct ivk_sbt_entry {
    nir_def *value;
    nir_def *shader_record_ptr;
@@ -189,6 +217,8 @@ struct ivk_ray_tracing_pipeline_compiler {
    uint32_t current_resume;
    uint32_t current_frame;
    uint32_t traversal_pc;
+   nir_variable *ss_fresh[32];
+   unsigned ss_mode; /* 0: legacy, 1: split, 2: fix list */
 
 };
 
@@ -838,8 +868,23 @@ ivk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
       break;
    }
    /* Ray tracing system values */
+   case nir_intrinsic_load_reloc_const_intel: {
+      /* Private sample-split raw launch component, rematerializable by Mesa. */
+      unsigned component = nir_intrinsic_param_idx(intr);
+      if (component == 3) {
+         def = nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
+         if (nir_intrinsic_base(intr)) {
+            nir_def *list = ivk_ss_arg(b, offsetof(struct ivk_rt_ss_args, input_list), 64);
+            def = nir_load_global(b, 1, 32, nir_iadd(b, list, nir_imul_imm(b, nir_u2u64(b, def), 4)), .align_mul = 4);
+         }
+      } else {
+         assert(compiler->ss_mode == 1 || compiler->ss_mode == 4);
+         def = nir_channel(b, nir_load_global_invocation_id(b, 32), component);
+      }
+      break;
+   }
    case nir_intrinsic_load_ray_launch_id:
-      def = nir_load_global_invocation_id(b, 32);
+      def = ivk_ss_launch_id(b, compiler->ss_mode);
       break;
    case nir_intrinsic_load_ray_launch_size:
       def = ivk_load_trace_ray_command_field(
@@ -930,10 +975,20 @@ ivk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
       break;
    /* Ray tracing stack lowering */
    case nir_intrinsic_load_scratch: {
+      if (compiler->ss_mode && nir_src_is_const(intr->src[0]) && nir_src_as_uint(intr->src[0]) >= UINT32_MAX - 31) {
+         unsigned field = UINT32_MAX - nir_src_as_uint(intr->src[0]);
+         def = nir_load_var(b, compiler->ss_fresh[field]);
+         break;
+      }
       nir_src_rewrite(&intr->src[0], nir_iadd(b, nir_load_var(b, state->stack_ptr), intr->src[0].ssa));
       return true;
    }
    case nir_intrinsic_store_scratch: {
+      if (compiler->ss_mode && nir_src_is_const(intr->src[1]) && nir_src_as_uint(intr->src[1]) >= UINT32_MAX - 31) {
+         unsigned field = UINT32_MAX - nir_src_as_uint(intr->src[1]);
+         nir_store_var(b, compiler->ss_fresh[field], intr->src[0].ssa, 1);
+         break;
+      }
       nir_src_rewrite(&intr->src[1], nir_iadd(b, nir_load_var(b, state->stack_ptr), intr->src[1].ssa));
       return true;
    }
@@ -1145,6 +1200,14 @@ ivk_rt_compile_stage(struct ivk_device *device, struct ivk_rt_pipeline *pipeline
    nir_lower_var_copies(nir);
    nir_lower_global_vars_to_local(nir);
    ivk_rt_optimize(nir);
+   stage->ss_front = nir_shader_clone(nir, nir);
+   return VK_SUCCESS;
+}
+
+static VkResult
+ivk_rt_lower_stage(struct ivk_rt_stage *stage)
+{
+   nir_shader *nir = stage->nir;
    bool synchronous = nir->info.stage == MESA_SHADER_ANY_HIT || nir->info.stage == MESA_SHADER_INTERSECTION;
    if (synchronous || nir->info.stage == MESA_SHADER_CLOSEST_HIT)
       nir->scratch_size = IVK_RAY_HIT_ATTRIBS_SIZE;
@@ -1246,9 +1309,9 @@ ivk_rt_inline_stage(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *co
 }
 
 static VkResult
-ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
-               const VkAllocationCallbacks *alloc, bool wave2,
-               struct ivk_shader **out)
+ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
+                       const VkAllocationCallbacks *alloc, unsigned mode, bool wave2,
+                       struct ivk_shader **output)
 {
    const nir_shader_compiler_options *options = device->vk.shader_ops->get_nir_options(device->vk.physical, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options, wave2 ?
@@ -1256,8 +1319,12 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
    b.shader->info.workgroup_size[0] = 64;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.first_ubo_is_default_ubo = true;
-   struct ivk_ray_tracing_pipeline_compiler compiler = {.pipeline = pipeline, .flags = pipeline->vk.flags};
+   struct ivk_ray_tracing_pipeline_compiler compiler = {.pipeline = pipeline, .flags = pipeline->vk.flags, .ss_mode = mode};
    ivk_ray_tracing_state_init(b.shader, &compiler);
+   if (mode == 1 || mode == 4)
+      for (unsigned field = 0; field < 32; field++)
+         if (pipeline->ss_carry_fields & (1u << field))
+            compiler.ss_fresh[field] = nir_variable_create(b.shader, nir_var_shader_temp, glsl_uint_type(), "ss fresh payload write");
    compiler.functions = _mesa_pointer_hash_table_create(NULL);
    compiler.next_pc = nir_variable_create(b.shader, nir_var_shader_temp, glsl_uint_type(), "next stage");
    compiler.call_depth = nir_variable_create(b.shader, nir_var_shader_temp, glsl_uint_type(), "call depth");
@@ -1273,7 +1340,28 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
    compiler.return_payload = nir_variable_create(b.shader, nir_var_shader_temp, array, "return payload");
    nir_def *id = nir_load_global_invocation_id(&b, 32);
    nir_def *size = ivk_load_trace_ray_command_field(&b, offsetof(VkTraceRaysIndirectCommand2KHR, width), 3, 32);
-   nir_push_if(&b, nir_bany(&b, nir_uge(&b, id, size)));
+   nir_def *outside;
+   if (mode == 2 || mode == 4) {
+      nir_def *count = nir_load_global(&b, 1, 32,
+         ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, fix_count), 64), .align_mul = 4);
+      if (mode == 4) count = nir_imul(&b, count, ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, S), 32));
+      outside = nir_uge(&b, nir_channel(&b, id, 0), count);
+   } else if (mode == 1) {
+      nir_def *S = ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, S), 32);
+      nir_def *P = nir_imul(&b, nir_u2u64(&b, nir_channel(&b, size, 0)),
+         nir_imul(&b, nir_u2u64(&b, nir_channel(&b, size, 1)), nir_u2u64(&b, nir_channel(&b, size, 2))));
+      nir_def *capacity = ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, capacity), 32);
+      nir_push_if(&b, nir_ior(&b, nir_ult(&b, nir_u2u64(&b, capacity), P), nir_ieq_imm(&b, S, 0)));
+      nir_jump(&b, nir_jump_return);
+      nir_pop_if(&b, NULL);
+      nir_def *xlimit = nir_imul(&b, nir_u2u64(&b, nir_channel(&b, size, 0)), nir_u2u64(&b, S));
+      outside = nir_ior(&b, nir_uge(&b, nir_u2u64(&b, nir_channel(&b, id, 0)), xlimit),
+         nir_ior(&b, nir_uge(&b, nir_channel(&b, id, 1), nir_channel(&b, size, 1)),
+                      nir_uge(&b, nir_channel(&b, id, 2), nir_channel(&b, size, 2))));
+   } else {
+      outside = nir_bany(&b, nir_uge(&b, id, size));
+   }
+   nir_push_if(&b, outside);
    nir_jump(&b, nir_jump_return);
    nir_pop_if(&b, NULL);
    nir_store_var(&b, compiler.state.stack_ptr, nir_load_ray_tracing_stack_base_lvp(&b), 1);
@@ -1283,6 +1371,9 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
    nir_store_var(&b, compiler.state.shader_record_ptr, raygen.shader_record_ptr, 1);
    nir_store_var(&b, compiler.next_pc, nir_imm_int(&b, 0), 1);
    uint32_t pc = 1, max_frame = 0;
+   if (mode == 1 || mode == 4)
+      for (unsigned i = 0; i < pipeline->stage_count; i++)
+         pc = MAX2(pc, pipeline->stages[i].pc + 1);
    for (uint32_t i = 0; i < pipeline->stage_count; i++) {
       struct ivk_rt_stage *stage = pipeline->stages + i;
       if (stage->canonical != i) {
@@ -1290,7 +1381,8 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
          stage->resume_base = pipeline->stages[stage->canonical].resume_base;
          continue;
       }
-      stage->pc = pc++;
+      if (mode != 1 && mode != 4)
+         stage->pc = pc++;
       stage->resume_base = pc;
       pc += stage->resume_count;
       max_frame = MAX2(max_frame, stage->stack_size);
@@ -1380,8 +1472,147 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
    struct vk_shader_compile_info ci = {.nir = b.shader, .stage = MESA_SHADER_COMPUTE};
    struct vk_shader *shader = NULL;
    VkResult result = device->vk.shader_ops->compile(&device->vk, 1, &ci, NULL, &device->vk.enabled_features, alloc, &shader);
-   *out = shader ? container_of(shader, struct ivk_shader, vk) : NULL;
+   *output = shader ? container_of(shader, struct ivk_shader, vk) : NULL;
    _mesa_hash_table_destroy(compiler.functions, NULL);
+   return result;
+}
+
+static VkResult
+ivk_rt_compile_reduce(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
+                      const VkAllocationCallbacks *alloc, nir_shader *nir, bool list)
+{
+   nir_builder b = nir_builder_create(nir_shader_get_entrypoint(nir));
+   struct ivk_ray_tracing_pipeline_compiler compiler = {.pipeline = pipeline, .ss_mode = list ? 5 : 3};
+   ivk_ray_tracing_state_init(nir, &compiler);
+   b.cursor = nir_before_impl(b.impl);
+   nir_def *id = nir_load_global_invocation_id(&b, 32);
+   nir_def *size = ivk_load_trace_ray_command_field(&b, offsetof(VkTraceRaysIndirectCommand2KHR, width), 3, 32);
+   nir_def *P = nir_imul(&b, nir_u2u64(&b, nir_channel(&b, size, 0)), nir_imul(&b, nir_u2u64(&b, nir_channel(&b, size, 1)), nir_u2u64(&b, nir_channel(&b, size, 2))));
+   nir_def *capacity = ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, capacity), 32);
+   nir_def *limit = list ? nir_u2u64(&b, nir_load_global(&b, 1, 32, ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, input_count), 64), .align_mul = 4)) : P;
+   nir_push_if(&b, nir_ior(&b, nir_uge(&b, nir_u2u64(&b, nir_channel(&b, id, 0)), limit), nir_ult(&b, nir_u2u64(&b, capacity), P)));
+   nir_jump(&b, nir_jump_return);
+   nir_pop_if(&b, NULL);
+   struct ivk_sbt_entry raygen = ivk_load_sbt_entry(&b, NULL, offsetof(VkTraceRaysIndirectCommand2KHR, raygenShaderRecordAddress), 0);
+   nir_store_var(&b, compiler.state.shader_record_ptr, raygen.shader_record_ptr, 1);
+   nir_foreach_block(block, b.impl) nir_foreach_instr_safe(instr, block)
+      ivk_lower_ray_tracing_instr(&b, instr, &compiler);
+   nir->info.stage = MESA_SHADER_COMPUTE;
+   nir->info.workgroup_size[0] = 64;
+   nir->info.workgroup_size[1] = nir->info.workgroup_size[2] = 1;
+   nir_lower_returns(nir);
+   nir_lower_global_vars_to_local(nir);
+   ivk_rt_optimize(nir);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   struct vk_shader_compile_info ci = {.nir = nir, .stage = MESA_SHADER_COMPUTE};
+   struct vk_shader *shader = NULL;
+   VkResult result = device->vk.shader_ops->compile(&device->vk, 1, &ci, NULL, &device->vk.enabled_features, alloc, &shader);
+   struct ivk_shader **output = list ? &pipeline->ss_reduce_list_shader : &pipeline->ss_reduce_shader;
+   *output = shader ? container_of(shader, struct ivk_shader, vk) : NULL;
+   return result;
+}
+
+VkResult
+ivk_rt_compile_ss_fix(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
+                      const VkAllocationCallbacks *alloc)
+{
+   if (!pipeline->ss_enabled || pipeline->ss_fix_shader)
+      return VK_SUCCESS;
+   return ivk_rt_compile_variant(device, pipeline, alloc, 2, false, &pipeline->ss_fix_shader);
+}
+
+static VkResult
+ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
+               const VkAllocationCallbacks *alloc)
+{
+   VkResult result = ivk_rt_compile_variant(device, pipeline, alloc, 0, false, &pipeline->shader);
+   if (result != VK_SUCCESS)
+      return result;
+   unsigned rg = UINT_MAX;
+   for (unsigned i = 0; i < pipeline->stage_count; i++) {
+      if (pipeline->stages[i].nir->info.stage != MESA_SHADER_RAYGEN)
+         continue;
+      if (rg != UINT_MAX)
+         return VK_SUCCESS;
+      rg = i;
+   }
+   if (rg == UINT_MAX || !pipeline->stages[rg].ss_front)
+      return VK_SUCCESS;
+   nir_shader *split = nir_shader_clone(NULL, pipeline->stages[rg].ss_front);
+   unsigned words = 0;
+   nir_shader *reduce = NULL, *repair = NULL;
+   if (!ivk_rt_sample_split(pipeline, split, &words, &reduce, &repair)) {
+      ralloc_free(split);
+      return VK_SUCCESS;
+   }
+   struct ivk_rt_stage *legacy = pipeline->stages;
+   struct ivk_rt_stage *stages = calloc(pipeline->stage_count, sizeof(*stages));
+   if (!stages) {
+      ralloc_free(split); ralloc_free(reduce); ralloc_free(repair);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   memcpy(stages, legacy, pipeline->stage_count * sizeof(*stages));
+   for (unsigned i = 0; i < pipeline->stage_count; i++) {
+      if (i == rg || stages[i].canonical != i) continue;
+      stages[i].nir = nir_shader_clone(NULL, legacy[i].ss_front);
+      stages[i].resumes = NULL;
+      stages[i].resume_count = 0;
+      ivk_rt_ss_instrument(stages[i].nir, pipeline->ss_carry_fields);
+      result = ivk_rt_lower_stage(&stages[i]);
+      if (result != VK_SUCCESS) break;
+   }
+   stages[rg].nir = split;
+   stages[rg].resumes = NULL;
+   stages[rg].resume_count = 0;
+   if (result == VK_SUCCESS) result = ivk_rt_lower_stage(&stages[rg]);
+   pipeline->stages = stages;
+   if (result == VK_SUCCESS)
+      result = ivk_rt_compile_variant(device, pipeline, alloc, 1, false, &pipeline->ss_shader);
+   if (result == VK_SUCCESS)
+      result = ivk_rt_compile_variant(device, pipeline, alloc, 1, true, &pipeline->ss_wave2_shader);
+   ralloc_free(split);
+   stages[rg] = legacy[rg];
+   stages[rg].nir = repair;
+   stages[rg].resumes = NULL;
+   stages[rg].resume_count = 0;
+   if (result == VK_SUCCESS) result = ivk_rt_lower_stage(&stages[rg]);
+   if (result == VK_SUCCESS) result = ivk_rt_compile_variant(device, pipeline, alloc, 4, false, &pipeline->ss_repair_shader);
+   pipeline->stages = legacy;
+   ralloc_free(repair);
+   for (unsigned i = 0; i < pipeline->stage_count; i++)
+      if (i != rg && stages[i].canonical == i) ralloc_free(stages[i].nir);
+   free(stages);
+   /* Split and legacy continuation numbering can differ. Restore the legacy
+    * SBT mapping, then fixup is compiled from the untouched legacy stages. */
+   unsigned pc = 1;
+   for (unsigned i = 0; i < pipeline->stage_count; i++) {
+      struct ivk_rt_stage *s = legacy + i;
+      if (s->canonical != i) continue;
+      s->pc = pc++; s->resume_base = pc; pc += s->resume_count;
+   }
+   for (unsigned i = 0; i < pipeline->group_count; i++) {
+      struct ivk_ray_tracing_group *group = pipeline->groups + i;
+      group->handle.recursive = group->recursive_index == VK_SHADER_UNUSED_KHR ? 0 :
+         legacy[group->recursive_index].pc;
+   }
+   if (result == VK_SUCCESS) {
+      pipeline->ss_enabled = true;
+      pipeline->ss_words = words;
+      nir_shader *reduce_list = nir_shader_clone(NULL, reduce);
+      /* Private base marks the linear record index in the list variant. */
+      nir_foreach_block(block, nir_shader_get_entrypoint(reduce_list)) nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic && nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_reloc_const_intel && nir_intrinsic_param_idx(nir_instr_as_intrinsic(instr)) == 3)
+            nir_intrinsic_set_base(nir_instr_as_intrinsic(instr), 1);
+      }
+      result = ivk_rt_compile_reduce(device, pipeline, alloc, reduce, false);
+      if (result == VK_SUCCESS) result = ivk_rt_compile_reduce(device, pipeline, alloc, reduce_list, true);
+      else ralloc_free(reduce_list);
+      /* Stage 2: re-render only the tainted list with untouched legacy NIR. */
+      if (result == VK_SUCCESS)
+         result = ivk_rt_compile_ss_fix(device, pipeline, alloc);
+   } else {
+      ralloc_free(reduce);
+   }
    return result;
 }
 
@@ -1403,7 +1634,7 @@ ivk_rt_compile_wave2(void *data, void *global_data, int thread_index)
       memcpy(variant.stages, pipeline->stages, variant.stage_count * sizeof(*variant.stages));
       memcpy(variant.groups, pipeline->groups, variant.group_count * sizeof(*variant.groups));
       struct ivk_shader *candidate = NULL;
-      if (ivk_rt_compile(device, &variant, &pipeline->allocator, true, &candidate) == VK_SUCCESS)
+      if (ivk_rt_compile_variant(device, &variant, &pipeline->allocator, 0, true, &candidate) == VK_SUCCESS)
          atomic_store_explicit(&pipeline->wave2_shader, candidate, memory_order_release);
       else if (candidate)
          vk_shader_destroy(&device->vk, &candidate->vk, &pipeline->allocator);
@@ -1419,8 +1650,21 @@ ivk_rt_destroy(struct vk_device *device, struct vk_pipeline *base, const VkAlloc
    if (pipeline->variant_queue)
       util_queue_drop_job(pipeline->variant_queue, &pipeline->variant_fence);
    util_queue_fence_destroy(&pipeline->variant_fence);
+   ivk_rt_ss_release(pipeline);
    if (pipeline->shader)
       vk_shader_destroy(device, &pipeline->shader->vk, alloc);
+   if (pipeline->ss_shader)
+      vk_shader_destroy(device, &pipeline->ss_shader->vk, alloc);
+   if (pipeline->ss_fix_shader)
+      vk_shader_destroy(device, &pipeline->ss_fix_shader->vk, alloc);
+   if (pipeline->ss_reduce_shader)
+      vk_shader_destroy(device, &pipeline->ss_reduce_shader->vk, alloc);
+   if (pipeline->ss_repair_shader)
+      vk_shader_destroy(device, &pipeline->ss_repair_shader->vk, alloc);
+   if (pipeline->ss_reduce_list_shader)
+      vk_shader_destroy(device, &pipeline->ss_reduce_list_shader->vk, alloc);
+   if (pipeline->ss_wave2_shader)
+      vk_shader_destroy(device, &pipeline->ss_wave2_shader->vk, alloc);
    struct ivk_shader *wave2 = atomic_load_explicit(&pipeline->wave2_shader, memory_order_acquire);
    if (wave2)
       vk_shader_destroy(device, &wave2->vk, &pipeline->allocator);
@@ -1488,8 +1732,11 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
                break;
             }
          }
-         if (stage->canonical == i)
+         if (stage->canonical == i) {
             error = ivk_rt_compile_stage(device, pipeline, info->pStages + i, stage);
+            if (error == VK_SUCCESS)
+               error = ivk_rt_lower_stage(stage);
+         }
          /* Distinct SPIR-V modules can optimize to identical non-suspending
           * stages. Their SBT records still retain independent record data. */
          if (error == VK_SUCCESS && stage->canonical == i && !stage->resume_count) {
@@ -1533,6 +1780,7 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
                if (dst->canonical != stage_base + j)
                   continue;
                dst->nir = nir_shader_clone(NULL, src->nir);
+               dst->ss_front = src->ss_front ? nir_shader_clone(dst->nir, src->ss_front) : NULL;
                dst->stack_size = src->stack_size;
                dst->resume_count = src->resume_count;
                if (!dst->nir) { error = VK_ERROR_OUT_OF_HOST_MEMORY; break; }
@@ -1565,7 +1813,7 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
          }
       }
       if (error == VK_SUCCESS && !(pipeline->vk.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR))
-         error = ivk_rt_compile(device, pipeline, alloc, false, &pipeline->shader);
+         error = ivk_rt_compile(device, pipeline, alloc);
       if (error == VK_SUCCESS) {
          struct util_queue *queue = ir_exec_device_background_queue(device->exec);
          if (pipeline->shader && pipeline->simd_count && util_queue_is_initialized(queue)) {
@@ -1612,25 +1860,6 @@ ivk_CmdSetRayTracingPipelineStackSizeKHR(VkCommandBuffer buffer, uint32_t size)
    /* The compiled private stack already covers the pipeline's declared depth. */
 }
 
-/* Acquire pairs with the worker's release publication; recording never waits
- * for compilation and pipeline destruction is externally synchronized. */
-static void
-ivk_rt_record_adaptive(struct ivk_cmd_buffer *cmd,
-                       const VkTraceRaysIndirectCommand2KHR *trace, uint64_t indirect)
-{
-   struct ivk_rt_pipeline *pipeline = cmd->rt_pipeline;
-   uint64_t xy = (uint64_t)trace->width * trace->height;
-   uint64_t threshold = ((uint64_t)pipeline->simd_count * 2 - 1) * 64 + 1;
-   bool large = pipeline->simd_count && xy && trace->depth > (threshold - 1) / xy;
-   struct ivk_shader *shader = pipeline->shader;
-   if (!indirect && large) {
-      struct ivk_shader *wave2 = atomic_load_explicit(&pipeline->wave2_shader,
-                                                    memory_order_acquire);
-      if (wave2)
-         shader = wave2;
-   }
-   ivk_record_rt_dispatch(cmd, shader, trace, indirect);
-}
 
 VKAPI_ATTR void VKAPI_CALL
 ivk_CmdTraceRaysKHR(VkCommandBuffer buffer, const VkStridedDeviceAddressRegionKHR *raygen,
@@ -1645,7 +1874,7 @@ ivk_CmdTraceRaysKHR(VkCommandBuffer buffer, const VkStridedDeviceAddressRegionKH
       .callableShaderBindingTableAddress = callable->deviceAddress, .callableShaderBindingTableSize = callable->size, .callableShaderBindingTableStride = callable->stride,
       .width = width, .height = height, .depth = depth,
    };
-   ivk_rt_record_adaptive(cmd, &trace, 0);
+   ivk_record_rt_dispatch(cmd, cmd->rt_pipeline, &trace, 0);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1660,5 +1889,5 @@ ivk_CmdTraceRaysIndirectKHR(VkCommandBuffer buffer, const VkStridedDeviceAddress
       .hitShaderBindingTableAddress = hit->deviceAddress, .hitShaderBindingTableSize = hit->size, .hitShaderBindingTableStride = hit->stride,
       .callableShaderBindingTableAddress = callable->deviceAddress, .callableShaderBindingTableSize = callable->size, .callableShaderBindingTableStride = callable->stride,
    };
-   ivk_rt_record_adaptive(cmd, &trace, indirect);
+   ivk_record_rt_dispatch(cmd, cmd->rt_pipeline, &trace, indirect);
 }
