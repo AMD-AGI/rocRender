@@ -2738,12 +2738,6 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
          ir_submission_fail(ctx->screen, "epoch preparation allocation");
          goto device_lost;
       }
-      if (frame->scratch_bytes > IR_EPOCH_SCRATCH_BUDGET) {
-         fprintf(stderr, "instinct: epoch scratch needs %zu bytes, budget %zu\n",
-                 frame->scratch_bytes, IR_EPOCH_SCRATCH_BUDGET);
-         ctx->out_of_memory = true;
-         IR_SUBMIT_FAIL("epoch scratch budget");
-      }
       if (plane && (util_dynarray_num_elements(&epochs, struct ir_epoch) != 1 ||
                     util_dynarray_element(&epochs, struct ir_epoch, 0)->clear))
          ir_reject("batch eligibility/executor mismatch");
@@ -2771,44 +2765,49 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
          }
       }
       if (frame->scratch_capacity < frame->scratch_bytes) {
-         uint64_t available, reserve;
-         if (!ir_hip_owner_memory_info(hip, &available, &reserve) ||
-             frame->scratch_bytes > IR_EPOCH_SCRATCH_BUDGET ||
-             frame->scratch_bytes > available) {
-            fprintf(stderr, "instinct: epoch scratch needs %zu bytes, budget %zu\n",
-                    frame->scratch_bytes, IR_EPOCH_SCRATCH_BUDGET);
-            ctx->out_of_memory = true;
-            IR_SUBMIT_FAIL("epoch scratch budget");
-         }
          ir_frame_graph_discard(frame);
          ir_hip_free(hip, frame->scratch);
-         frame->scratch_capacity = frame->scratch_bytes;
-         frame->scratch = ir_hip_alloc(hip, frame->scratch_capacity);
-         if (!frame->scratch && ctx->submission.context_owned) {
-            ir_reclaim_completed_frames(ctx, frame);
-            frame->scratch = ir_hip_alloc(hip, frame->scratch_capacity);
-            if (!frame->scratch && !ir_hip_device_reset(hip)) {
-               /* Repack only bin offsets; preparation appends immutable tables. */
-               size_t scratch_bytes = 256;
-               util_dynarray_foreach(&epochs, struct ir_epoch, epoch) {
-                  if (!epoch->target || epoch->device_draw_count)
-                     continue;
-                  size_t scratch = epoch->primitive_offset +
-                     (size_t)epoch->primitives * sizeof(struct ir_primitive);
-                  epoch->bin_ranges = 1;
-                  for (unsigned i = 0; i < ARRAY_SIZE(epoch->bin_offsets); i++)
-                     epoch->bin_offsets[i] = ir_scratch_alloc(&scratch, epoch->bin_strides[i]);
-                  scratch_bytes = MAX2(scratch_bytes, scratch);
-               }
-               frame->scratch_bytes = frame->scratch_capacity = scratch_bytes;
+         frame->scratch = NULL;
+         uint64_t available = 0, reserve = 0;
+         bool have_memory = ir_hip_owner_memory_info(hip, &available, &reserve);
+         available -= MIN2(available, reserve);
+         bool repacked = false;
+         /* Static epochs may legitimately exceed the draw-boundary 4 GiB
+          * target. Shed parallel bin ranges only when free memory requires it. */
+         for (;;) {
+            frame->scratch_capacity = frame->scratch_bytes;
+            if (have_memory && frame->scratch_bytes <= available)
                frame->scratch = ir_hip_alloc(hip, frame->scratch_capacity);
+            if (!frame->scratch && ctx->submission.context_owned &&
+                !ir_hip_device_reset(hip)) {
+               ir_reclaim_completed_frames(ctx, frame);
+               have_memory = ir_hip_owner_memory_info(hip, &available, &reserve);
+               available -= MIN2(available, reserve);
+               if (have_memory && frame->scratch_bytes <= available)
+                  frame->scratch = ir_hip_alloc(hip, frame->scratch_capacity);
             }
+            if (frame->scratch || repacked || ir_hip_device_reset(hip))
+               break;
+            /* Repack only bin offsets; preparation appends immutable tables. */
+            size_t scratch_bytes = 256;
+            util_dynarray_foreach(&epochs, struct ir_epoch, epoch) {
+               if (!epoch->target || epoch->device_draw_count)
+                  continue;
+               size_t scratch = epoch->primitive_offset +
+                  (size_t)epoch->primitives * sizeof(struct ir_primitive);
+               epoch->bin_ranges = 1;
+               for (unsigned i = 0; i < ARRAY_SIZE(epoch->bin_offsets); i++)
+                  epoch->bin_offsets[i] = ir_scratch_alloc(&scratch, epoch->bin_strides[i]);
+               scratch_bytes = MAX2(scratch_bytes, scratch);
+            }
+            frame->scratch_bytes = scratch_bytes;
+            repacked = true;
          }
          if (!frame->scratch) {
-            if (ctx->submission.context_owned) {
-               frame->scratch_capacity = 0;
-               ctx->out_of_memory = !ir_hip_device_reset(hip);
-            }
+            fprintf(stderr, "instinct: epoch scratch needs %zu bytes, budget %" PRIu64 "\n",
+                    frame->scratch_bytes, available);
+            frame->scratch_capacity = 0;
+            ctx->out_of_memory = !ir_hip_device_reset(hip);
             IR_SUBMIT_FAIL("frame scratch allocation");
          }
       }
