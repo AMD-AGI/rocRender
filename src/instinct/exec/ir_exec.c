@@ -2387,8 +2387,11 @@ split:
             b->fine = (void *)((uint8_t *)storage[5] + i * sizes[5]);
             b->scan = (void *)((uint8_t *)storage[6] + i * sizes[6]);
          }
+         /* Bins depend only on primitive bounds (which carry each primitive's
+          * own layer), never on the plane layer: build them once per wave and
+          * rasterize every layer from the same lists. */
          success = ir_device_draw_upload(ctx, frame, device_plane, planes, wave * sizeof(*planes)) &&
-            ir_bins_build(frame, device_plane, planes, wave) &&
+            (layer || ir_bins_build(frame, device_plane, planes, wave)) &&
             ir_hip_fill_buffer(hip, (uintptr_t)plane.active_tile_count, 0, 4) &&
             ir_profile_launch(frame, frame->module, "ir_bin_active_tiles", DIV_ROUND_UP(tiles, 256), 1, 1,
                               256, 1, 1, 0, setup_args) &&
