@@ -1017,6 +1017,17 @@ ir_hip_memory_reserve(int ordinal)
    return IR_HIP_MEMORY_RESERVE_FLOOR + scratch * streams;
 }
 
+bool
+ir_hip_owner_memory_info(struct ir_hip *hip, uint64_t *free_bytes,
+                         uint64_t *reserve_bytes)
+{
+   uint64_t total;
+   if (!ir_hip_get_memory_info(hip->device, free_bytes, &total))
+      return false;
+   *reserve_bytes = ir_hip_memory_reserve(hip->device);
+   return true;
+}
+
 /* Bounded scratch allowance for resident ordered raster ranges. Leave most
  * currently free memory to frontend resources and other queue owners. */
 size_t

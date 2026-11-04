@@ -119,6 +119,10 @@ struct ir_exec_context {
    struct ir_exec_device *screen;
    struct ir_submission submission;
    struct ir_frame frames[3];
+   /* One stream-ordered large arena shared by device draws across frames.
+    * Slot zero is setup/output scratch, slots 1..7 are bin wave storage,
+    * and slot 8 is the tile-sized active list. */
+   struct ir_indirect_allocation device_draw_arena[9];
    unsigned current_frame;
    bool robust, profile_enabled, graph_enabled, submit_failed, out_of_memory;
    unsigned active_occlusion, active_primitive_queries;

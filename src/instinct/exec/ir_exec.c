@@ -2072,6 +2072,53 @@ ir_device_draw_alloc(struct ir_exec_context *ctx, struct ir_frame *frame, size_t
    return allocation->pointer;
 }
 
+/* Match the runtime allocation cache's power-of-two classes through 64 MiB. */
+static size_t
+ir_device_draw_allocation_bytes(size_t bytes)
+{
+   size_t capacity = 4096;
+   while (capacity < bytes && capacity < ((size_t)64 << 20))
+      capacity *= 2;
+   return MAX2(bytes, capacity);
+}
+
+static size_t
+ir_device_draw_arena_bytes(const struct ir_exec_context *ctx)
+{
+   size_t bytes = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->device_draw_arena); i++)
+      bytes += ctx->device_draw_arena[i].size;
+   return bytes;
+}
+
+/* All device draws use the same HIP stream, including descriptor uploads and
+ * fills. Reusing an unchanged arena is ordered without a host wait. Growth
+ * uses ir_hip_free's synchronize/retire path before replacing the buffer. */
+static void *
+ir_device_draw_arena_alloc(struct ir_exec_context *ctx, unsigned slot, size_t bytes)
+{
+   struct ir_hip *hip = ctx->screen->hip;
+   struct ir_indirect_allocation *a = &ctx->device_draw_arena[slot];
+   bytes = ir_device_draw_allocation_bytes(bytes);
+   if (a->pointer && a->size >= bytes)
+      return a->pointer;
+   if (a->pointer) {
+      ir_hip_free(hip, a->pointer);
+      ir_hip_raster_account(hip, a->size, false);
+   }
+   *a = (struct ir_indirect_allocation){0};
+   uint64_t available, reserve;
+   if (!ir_hip_owner_memory_info(hip, &available, &reserve) ||
+       bytes > available - MIN2(available, reserve))
+      return NULL;
+   a->pointer = ir_hip_alloc(hip, bytes);
+   if (a->pointer) {
+      a->size = bytes;
+      ir_hip_raster_account(hip, bytes, true);
+   }
+   return a->pointer;
+}
+
 static bool
 ir_device_draw_upload(struct ir_exec_context *ctx, struct ir_frame *frame,
                        void *destination, const void *data, size_t bytes)
@@ -2195,6 +2242,17 @@ ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
    for (unsigned i = 0; i < recorded_count; i++)
       prototypes[i].triangle_capacity = triangle_capacity;
    struct ir_epoch_command prototype = prototypes[0];
+   uint64_t available, reserve;
+   if (!ir_hip_owner_memory_info(hip, &available, &reserve)) {
+      free(prototypes);
+      ctx->out_of_memory = true;
+      return false;
+   }
+   available -= MIN2(available, reserve);
+   size_t arena_budget = CLAMP(available / 4 + ir_device_draw_arena_bytes(ctx),
+                              (size_t)256 << 20, (size_t)16 << 30);
+   size_t scratch_budget = MIN2(IR_EPOCH_SCRATCH_BUDGET, arena_budget / 2);
+   size_t bin_budget = arena_budget - scratch_budget;
    uint64_t output_offset = ir_scratch_alloc(&scratch_bytes, (gs_vertices ? primitive_capacity : vertex_capacity) * prototype.state.output_stride * 16);
    uint64_t vs_output = gs_vertices ? ir_scratch_alloc(&scratch_bytes, vertex_capacity * IR_MAX_SLOTS * 16) : 0;
    uint64_t gs_indices = gs_vertices ? ir_scratch_alloc(&scratch_bytes, primitive_capacity * 12) : 0;
@@ -2202,18 +2260,18 @@ ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
    /* VS and GS outputs remain resident for the complete draw set. Only
     * setup records and their clipped triangles are streamed in ordered windows. */
    size_t vs_bytes = scratch_bytes;
-   if (vs_bytes > IR_EPOCH_SCRATCH_BUDGET) {
+   size_t primitive_bytes = (size_t)prototype.triangle_capacity * sizeof(struct ir_setup_triangle) +
+                            sizeof(struct ir_primitive);
+   size_t minimum_scratch = vs_bytes + 510 + MIN2(primitive_capacity, IR_BIN_BATCH) * primitive_bytes;
+   if (minimum_scratch > scratch_budget) {
       if (count == 1)
-         fprintf(stderr, "instinct: device draw vertex outputs exceed scratch budget (vertices=%llu bytes=%zu)\n",
-                 (unsigned long long)vertex_capacity, vs_bytes);
+         fprintf(stderr, "instinct: device draw needs %zu bytes, budget %zu (vertices=%llu primitives=%llu)\n",
+                 minimum_scratch, scratch_budget, (unsigned long long)vertex_capacity,
+                 (unsigned long long)primitive_capacity);
       free(prototypes);
 split:
       frame->indirect_allocation_cursor = allocation_start;
       if (count == 1) {
-         fprintf(stderr, "instinct: device_draw_range: single draw exceeds the epoch scratch budget "
-                 "(scratch_bytes=%zu budget=%llu vertices=%llu primitives=%llu)\n",
-                 scratch_bytes, (unsigned long long)IR_EPOCH_SCRATCH_BUDGET,
-                 totals.vertices, totals.primitives);
          ctx->out_of_memory = true;
          return false;
       }
@@ -2229,12 +2287,8 @@ split:
                (uint8_t *)decoded + (size_t)first * sizeof(struct ir_device_draw),
                count - first, gs_vertices, gs_invocations);
    }
-   size_t primitive_bytes = (size_t)prototype.triangle_capacity * sizeof(struct ir_setup_triangle) +
-                            sizeof(struct ir_primitive);
-   /* Leave room for both aligned allocations. The raster-budget share limits
-    * setup residency without changing the existing bin-wave budget policy. */
-   size_t setup_budget = MIN2(IR_EPOCH_SCRATCH_BUDGET - vs_bytes,
-                             ir_hip_raster_budget(hip, 0));
+   /* Leave room for both aligned allocations within the arena scratch share. */
+   size_t setup_budget = scratch_budget - vs_bytes;
    size_t capacity = setup_budget > 510 ? (setup_budget - 510) / primitive_bytes : 0;
    unsigned pc = primitive_capacity;
    unsigned window_capacity = MIN2(pc, MIN2(MAX2(capacity, IR_BIN_BATCH),
@@ -2243,14 +2297,14 @@ split:
       window_capacity = window_capacity / IR_BIN_BATCH * IR_BIN_BATCH;
    /* GS draws that already fit retain the existing non-windowed path. Their
     * fixed emitted slots and indices stay resident even when setup is streamed. */
-   if (gs_vertices && vs_bytes <= IR_EPOCH_SCRATCH_BUDGET - 510 &&
-       primitive_capacity <= (IR_EPOCH_SCRATCH_BUDGET - vs_bytes - 510) / primitive_bytes)
+   if (gs_vertices && vs_bytes <= scratch_budget - 510 &&
+       primitive_capacity <= (scratch_budget - vs_bytes - 510) / primitive_bytes)
       window_capacity = pc;
    uint64_t triangle_offset = ir_scratch_alloc(&scratch_bytes, (size_t)window_capacity *
       prototype.triangle_capacity * sizeof(struct ir_setup_triangle));
    uint64_t primitive_offset = ir_scratch_alloc(&scratch_bytes,
       (size_t)window_capacity * sizeof(struct ir_primitive));
-   if (scratch_bytes > IR_EPOCH_SCRATCH_BUDGET) {
+   if (ir_device_draw_allocation_bytes(scratch_bytes) > scratch_budget) {
       free(prototypes);
       ctx->out_of_memory = true;
       return false;
@@ -2263,7 +2317,13 @@ split:
       ctx->out_of_memory = !ir_hip_device_reset(hip);
       return false;
    }
-   void *scratch = ir_device_draw_alloc(ctx, frame, scratch_bytes);
+   if (ctx->device_draw_arena[0].size > scratch_budget) {
+      struct ir_indirect_allocation *a = &ctx->device_draw_arena[0];
+      ir_hip_free(hip, a->pointer);
+      ir_hip_raster_account(hip, a->size, false);
+      *a = (struct ir_indirect_allocation){0};
+   }
+   void *scratch = ir_device_draw_arena_alloc(ctx, 0, scratch_bytes);
    void *commands = ir_device_draw_alloc(ctx, frame, (size_t)count * sizeof(prototype));
    void *pulls = ir_device_draw_alloc(ctx, frame, (size_t)count * sizeof(struct ir_vertex_state));
    void *roots = ir_device_draw_alloc(ctx, frame, (size_t)count * root_bytes);
@@ -2326,66 +2386,70 @@ split:
    /* Each layer below rebins and rasterizes its own wave of planes, so
     * layered draws batch ranges exactly like single-layer ones. */
    unsigned ranges = MIN2(DIV_ROUND_UP(window_capacity, IR_BIN_BATCH), IR_BIN_MAX_RANGES);
-   size_t reusable = 0;
-   unsigned storage_start = frame->indirect_allocation_cursor;
-   unsigned allocated_slots = util_dynarray_num_elements(
-      &frame->indirect_allocations, struct ir_indirect_allocation);
-   for (unsigned i = storage_start; i < MIN2(storage_start + ARRAY_SIZE(sizes), allocated_slots); i++) {
-      struct ir_indirect_allocation *a = util_dynarray_element(
-         &frame->indirect_allocations, struct ir_indirect_allocation, i);
-      if (a->raster && a->pointer)
-         reusable += a->size;
+   size_t active_bytes = ir_device_draw_allocation_bytes(tiles * sizeof(unsigned));
+   size_t budget = bin_budget - MIN2(bin_budget, active_bytes);
+   if (range_bytes > budget) {
+      fprintf(stderr, "instinct: device draw bins need %zu bytes, budget %zu\n", range_bytes, budget);
+      ctx->out_of_memory = true;
+      return false;
    }
-   size_t budget = ir_hip_raster_budget(hip, reusable);
    ranges = MIN2(ranges, MAX2(budget / range_bytes, 1));
-   if (debug_get_bool_option("INSTINCT_RANGE_DEBUG", false))
-      fprintf(stderr, "ir-ranges primitives=%u layers=%u tiles=%zu range_bytes=%zu budget=%zu ranges=%u waves=%u window=%u setup_blocks=%llu\n",
-              pc, draw->state.layers, tiles, range_bytes, budget, ranges,
-              DIV_ROUND_UP(pc, ranges * IR_BIN_BATCH), window_capacity,
-              (unsigned long long)sg * DIV_ROUND_UP(pc, window_capacity));
-   void *storage[ARRAY_SIZE(sizes)];
-   for (;;) {
-      bool allocated = true;
-      for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
-         storage[i] = ir_device_draw_alloc(ctx, frame, sizes[i] * ranges);
-         if (!storage[i]) {
-            allocated = false;
-            break;
-         }
-         struct ir_indirect_allocation *a = util_dynarray_element(
-            &frame->indirect_allocations, struct ir_indirect_allocation, storage_start + i);
-         if (!a->raster) {
-            ir_hip_raster_account(hip, a->size, true);
-            a->raster = true;
+   /* Account allocation-class rounding, and discard incompatible old maxima
+    * only when retaining them would exceed this draw's single arena share. */
+   size_t requested;
+   do {
+      requested = 0;
+      for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++)
+         requested += ir_device_draw_allocation_bytes(sizes[i] * ranges);
+      if (requested <= budget || ranges == 1)
+         break;
+      ranges--;
+   } while (true);
+   if (requested > budget) {
+      ctx->out_of_memory = true;
+      return false;
+   }
+   size_t retained_bins = MAX2(active_bytes, ctx->device_draw_arena[8].size);
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++)
+      retained_bins += MAX2(ctx->device_draw_arena[i + 1].size,
+                           ir_device_draw_allocation_bytes(sizes[i] * ranges));
+   if (retained_bins > bin_budget) {
+      for (unsigned i = 1; i < ARRAY_SIZE(ctx->device_draw_arena); i++) {
+         struct ir_indirect_allocation *a = &ctx->device_draw_arena[i];
+         size_t need = i == 8 ? active_bytes : ir_device_draw_allocation_bytes(sizes[i - 1] * ranges);
+         if (a->pointer && a->size > need) {
+            ir_hip_free(hip, a->pointer);
+            ir_hip_raster_account(hip, a->size, false);
+            *a = (struct ir_indirect_allocation){0};
          }
       }
-      if (allocated)
-         break;
-      if (ranges == 1 || ir_hip_device_reset(hip)) {
+   }
+   void *storage[ARRAY_SIZE(sizes)];
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
+      storage[i] = ir_device_draw_arena_alloc(ctx, i + 1, sizes[i] * ranges);
+      if (!storage[i]) {
          ctx->out_of_memory = !ir_hip_device_reset(hip);
          return false;
       }
-      /* No work has consumed these slots. Release a failed larger wave and
-       * retry the old split (or smaller under concurrent memory pressure). */
-      unsigned allocated_slots = util_dynarray_num_elements(
-         &frame->indirect_allocations, struct ir_indirect_allocation);
-      for (unsigned i = storage_start; i < MIN2(frame->indirect_allocation_cursor, allocated_slots); i++) {
-         struct ir_indirect_allocation *a = util_dynarray_element(
-            &frame->indirect_allocations, struct ir_indirect_allocation, i);
-         ir_hip_free(hip, a->pointer);
-         if (a->raster && a->pointer)
-            ir_hip_raster_account(hip, a->size, false);
-         *a = (struct ir_indirect_allocation){0};
-      }
-      frame->indirect_allocation_cursor = storage_start;
-      ranges = MIN2(MAX2(ranges / 2, 1), MAX2(((size_t)1 << 30) / range_bytes, 1));
    }
-   plane.active_tiles = ir_device_draw_alloc(ctx, frame, tiles * sizeof(unsigned));
+   plane.active_tiles = ir_device_draw_arena_alloc(ctx, 8, tiles * sizeof(unsigned));
    plane.active_tile_count = ir_device_draw_alloc(ctx, frame, sizeof(unsigned));
    void *device_plane = ir_device_draw_alloc(ctx, frame, ranges * sizeof(plane));
    if (!plane.active_tiles || !plane.active_tile_count || !device_plane) {
       ctx->out_of_memory = !ir_hip_device_reset(hip);
       return false;
+   }
+   if (debug_get_bool_option("INSTINCT_RANGE_DEBUG", false)) {
+      size_t frame_slots = 0;
+      for (unsigned f = 0; f < ARRAY_SIZE(ctx->frames); f++)
+         util_dynarray_foreach(&ctx->frames[f].indirect_allocations, struct ir_indirect_allocation, a)
+            if (a->pointer)
+               frame_slots += ir_device_draw_allocation_bytes(a->size);
+      fprintf(stderr, "ir-ranges primitives=%u layers=%u tiles=%zu range_bytes=%zu budget=%zu ranges=%u waves=%u window=%u setup_blocks=%llu arena_bytes=%zu arena_budget=%zu frame_slots=%zu\n",
+              pc, draw->state.layers, tiles, range_bytes, budget, ranges,
+              DIV_ROUND_UP(pc, ranges * IR_BIN_BATCH), window_capacity,
+              (unsigned long long)sg * DIV_ROUND_UP(pc, window_capacity),
+              ir_device_draw_arena_bytes(ctx), arena_budget, frame_slots);
    }
    void *setup_args[] = {&device_plane};
    struct ir_frame_plane *planes = calloc(ranges, sizeof(*planes));
@@ -2674,6 +2738,12 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
          ir_submission_fail(ctx->screen, "epoch preparation allocation");
          goto device_lost;
       }
+      if (frame->scratch_bytes > IR_EPOCH_SCRATCH_BUDGET) {
+         fprintf(stderr, "instinct: epoch scratch needs %zu bytes, budget %zu\n",
+                 frame->scratch_bytes, IR_EPOCH_SCRATCH_BUDGET);
+         ctx->out_of_memory = true;
+         IR_SUBMIT_FAIL("epoch scratch budget");
+      }
       if (plane && (util_dynarray_num_elements(&epochs, struct ir_epoch) != 1 ||
                     util_dynarray_element(&epochs, struct ir_epoch, 0)->clear))
          ir_reject("batch eligibility/executor mismatch");
@@ -2701,6 +2771,15 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
          }
       }
       if (frame->scratch_capacity < frame->scratch_bytes) {
+         uint64_t available, reserve;
+         if (!ir_hip_owner_memory_info(hip, &available, &reserve) ||
+             frame->scratch_bytes > IR_EPOCH_SCRATCH_BUDGET ||
+             frame->scratch_bytes > available) {
+            fprintf(stderr, "instinct: epoch scratch needs %zu bytes, budget %zu\n",
+                    frame->scratch_bytes, IR_EPOCH_SCRATCH_BUDGET);
+            ctx->out_of_memory = true;
+            IR_SUBMIT_FAIL("epoch scratch budget");
+         }
          ir_frame_graph_discard(frame);
          ir_hip_free(hip, frame->scratch);
          frame->scratch_capacity = frame->scratch_bytes;
@@ -3548,6 +3627,13 @@ ir_exec_context_finish(struct ir_exec_context *ctx)
       link = &(*link)->next;
    *link = ctx->next;
    ir_hip_event_destroy(ctx->submission.event);
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->device_draw_arena); i++) {
+      struct ir_indirect_allocation *a = &ctx->device_draw_arena[i];
+      if (a->pointer) {
+         ir_hip_free(ctx->screen->hip, a->pointer);
+         ir_hip_raster_account(ctx->screen->hip, a->size, false);
+      }
+   }
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->frames); i++) {
       struct ir_frame *frame = &ctx->frames[i];
       ir_frame_recycle(ctx->screen, frame);
