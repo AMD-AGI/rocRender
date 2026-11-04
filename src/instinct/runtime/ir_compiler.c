@@ -14,6 +14,7 @@
 #include <time.h>
 #include <sched.h>
 #include <sys/resource.h>
+#include "ir_compiler_options.h"
 
 #define SOURCE_LIMIT (64u * 1024u * 1024u)
 #define CODE_LIMIT (256u * 1024u * 1024u)
@@ -69,11 +70,11 @@ int main(int argc, char **argv)
        !realpath(actual.dli_fname, actual_path) || strcmp(expected_path, actual_path)) goto done;
    if (!dladdr((void *)compile, &actual) || !realpath(argv[1], expected_path) ||
        !realpath(actual.dli_fname, actual_path) || strcmp(expected_path, actual_path)) goto done;
-   const char *options[] = {"--gpu-architecture=gfx950", "-O3", "-nogpuinc", argv[2]};
+   const char *options[] = {IR_HIPRTC_OPTIONS(argv[2])};
    bool profile = getenv("INSTINCT_COMPILE_PROFILE") != NULL;
    struct timespec start, end;
    if (profile) clock_gettime(CLOCK_MONOTONIC, &start);
-   int result = compile(program, argv[2][0] ? 4 : 3, options);
+   int result = compile(program, IR_HIPRTC_OPTION_COUNT(argv[2]), options);
    if (profile) clock_gettime(CLOCK_MONOTONIC, &end);
    size_t bytes = 0;
    if (!log_size(program, &bytes) && bytes && bytes <= LOG_LIMIT) {

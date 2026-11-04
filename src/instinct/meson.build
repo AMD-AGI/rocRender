@@ -3,6 +3,9 @@
 inc_instinct = include_directories('compiler', 'kernels', 'exec', 'runtime')
 subdir('kernels')
 subdir('runtime')
+if get_option('build-tests')
+  subdir('kernels/tests')
+endif
 subdir('compiler')
 libinstinct_core = static_library(
   'instinct_core',
