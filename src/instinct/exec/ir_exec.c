@@ -2199,10 +2199,13 @@ ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
    uint64_t vs_output = gs_vertices ? ir_scratch_alloc(&scratch_bytes, vertex_capacity * IR_MAX_SLOTS * 16) : 0;
    uint64_t gs_indices = gs_vertices ? ir_scratch_alloc(&scratch_bytes, primitive_capacity * 12) : 0;
    uint64_t gs_streams = gs_vertices ? ir_scratch_alloc(&scratch_bytes, primitive_capacity * 4) : 0;
-   uint64_t triangle_offset = ir_scratch_alloc(&scratch_bytes, primitive_capacity *
-      prototype.triangle_capacity * sizeof(struct ir_setup_triangle));
-   uint64_t primitive_offset = ir_scratch_alloc(&scratch_bytes, primitive_capacity * sizeof(struct ir_primitive));
-   if (scratch_bytes > IR_EPOCH_SCRATCH_BUDGET) {
+   /* VS and GS outputs remain resident for the complete draw set. Only
+    * setup records and their clipped triangles are streamed in ordered windows. */
+   size_t vs_bytes = scratch_bytes;
+   if (vs_bytes > IR_EPOCH_SCRATCH_BUDGET) {
+      if (count == 1)
+         fprintf(stderr, "instinct: device draw vertex outputs exceed scratch budget (vertices=%llu bytes=%zu)\n",
+                 (unsigned long long)vertex_capacity, vs_bytes);
       free(prototypes);
 split:
       frame->indirect_allocation_cursor = allocation_start;
@@ -2226,6 +2229,32 @@ split:
                (uint8_t *)decoded + (size_t)first * sizeof(struct ir_device_draw),
                count - first, gs_vertices, gs_invocations);
    }
+   size_t primitive_bytes = (size_t)prototype.triangle_capacity * sizeof(struct ir_setup_triangle) +
+                            sizeof(struct ir_primitive);
+   /* Leave room for both aligned allocations. The raster-budget share limits
+    * setup residency without changing the existing bin-wave budget policy. */
+   size_t setup_budget = MIN2(IR_EPOCH_SCRATCH_BUDGET - vs_bytes,
+                             ir_hip_raster_budget(hip, 0));
+   size_t capacity = setup_budget > 510 ? (setup_budget - 510) / primitive_bytes : 0;
+   unsigned pc = primitive_capacity;
+   unsigned window_capacity = MIN2(pc, MIN2(MAX2(capacity, IR_BIN_BATCH),
+                                            IR_BIN_BATCH * IR_BIN_MAX_RANGES));
+   if (window_capacity >= IR_BIN_BATCH)
+      window_capacity = window_capacity / IR_BIN_BATCH * IR_BIN_BATCH;
+   /* GS draws that already fit retain the existing non-windowed path. Their
+    * fixed emitted slots and indices stay resident even when setup is streamed. */
+   if (gs_vertices && vs_bytes <= IR_EPOCH_SCRATCH_BUDGET - 510 &&
+       primitive_capacity <= (IR_EPOCH_SCRATCH_BUDGET - vs_bytes - 510) / primitive_bytes)
+      window_capacity = pc;
+   uint64_t triangle_offset = ir_scratch_alloc(&scratch_bytes, (size_t)window_capacity *
+      prototype.triangle_capacity * sizeof(struct ir_setup_triangle));
+   uint64_t primitive_offset = ir_scratch_alloc(&scratch_bytes,
+      (size_t)window_capacity * sizeof(struct ir_primitive));
+   if (scratch_bytes > IR_EPOCH_SCRATCH_BUDGET) {
+      free(prototypes);
+      ctx->out_of_memory = true;
+      return false;
+   }
    void *device_prototype = ir_device_draw_alloc(ctx, frame, recorded_count * sizeof(prototype));
    bool uploaded = device_prototype && ir_device_draw_upload(ctx, frame, device_prototype,
                                                             prototypes, recorded_count * sizeof(prototype));
@@ -2247,10 +2276,9 @@ split:
       return false;
    }
    void *primitives = (uint8_t *)scratch + primitive_offset;
-   unsigned pc = primitive_capacity;
-   void *init_args[] = {&vertex_work, &vg, &setup_work, &sg, &geometry_work, &gg, &primitives, &pc};
+   void *init_args[] = {&vertex_work, &vg, &setup_work, &sg, &geometry_work, &gg, &primitives, &window_capacity};
    if (!ir_profile_launch(frame, frame->module, "ir_device_draw_initialize",
-                          DIV_ROUND_UP(MAX3(vg, sg, pc), 256), 1, 1, 256, 1, 1, 0, init_args))
+                          DIV_ROUND_UP(MAX3(vg, sg, window_capacity), 256), 1, 1, 256, 1, 1, 0, init_args))
       return false;
    unsigned draw_id = draw->draw_id_offset;
    void *expand_args[] = {&frame->device, &decoded, &count, &device_prototype, &commands,
@@ -2281,7 +2309,7 @@ split:
    bins->tiles_y = DIV_ROUND_UP(draw->state.height, bins->tile_height);
    bins->regions_x = DIV_ROUND_UP(bins->tiles_x, 8);
    bins->regions_y = DIV_ROUND_UP(bins->tiles_y, 8);
-   bins->count = MIN2(pc, IR_BIN_BATCH); bins->chunks = DIV_ROUND_UP(bins->count, IR_BIN_CHUNK);
+   bins->count = MIN2(window_capacity, IR_BIN_BATCH); bins->chunks = DIV_ROUND_UP(bins->count, IR_BIN_CHUNK);
    size_t tiles = (size_t)bins->tiles_x * bins->tiles_y;
    size_t histogram = (bins->regions_x * bins->regions_y + 1) * bins->chunks;
    size_t sizes[] = {
@@ -2297,7 +2325,7 @@ split:
    }
    /* Each layer below rebins and rasterizes its own wave of planes, so
     * layered draws batch ranges exactly like single-layer ones. */
-   unsigned ranges = MIN2(DIV_ROUND_UP(pc, IR_BIN_BATCH), IR_BIN_MAX_RANGES);
+   unsigned ranges = MIN2(DIV_ROUND_UP(window_capacity, IR_BIN_BATCH), IR_BIN_MAX_RANGES);
    size_t reusable = 0;
    unsigned storage_start = frame->indirect_allocation_cursor;
    unsigned allocated_slots = util_dynarray_num_elements(
@@ -2311,9 +2339,10 @@ split:
    size_t budget = ir_hip_raster_budget(hip, reusable);
    ranges = MIN2(ranges, MAX2(budget / range_bytes, 1));
    if (debug_get_bool_option("INSTINCT_RANGE_DEBUG", false))
-      fprintf(stderr, "ir-ranges primitives=%u layers=%u tiles=%zu range_bytes=%zu budget=%zu ranges=%u waves=%u\n",
+      fprintf(stderr, "ir-ranges primitives=%u layers=%u tiles=%zu range_bytes=%zu budget=%zu ranges=%u waves=%u window=%u setup_blocks=%llu\n",
               pc, draw->state.layers, tiles, range_bytes, budget, ranges,
-              DIV_ROUND_UP(pc, ranges * IR_BIN_BATCH));
+              DIV_ROUND_UP(pc, ranges * IR_BIN_BATCH), window_capacity,
+              (unsigned long long)sg * DIV_ROUND_UP(pc, window_capacity));
    void *storage[ARRAY_SIZE(sizes)];
    for (;;) {
       bool allocated = true;
@@ -2359,47 +2388,53 @@ split:
       return false;
    }
    void *setup_args[] = {&device_plane};
-   if (!ir_device_draw_upload(ctx, frame, device_plane, &plane, sizeof(plane)) ||
-       !ir_profile_launch(frame, frame->module, "ir_setup_kernel", sg, 1, 1, 256, 1, 1, 0, setup_args))
-      return false;
    struct ir_frame_plane *planes = calloc(ranges, sizeof(*planes));
    if (!planes) {
       ctx->out_of_memory = true;
       return false;
    }
    bool success = true;
-   for (unsigned first = 0; first < pc && success; first += ranges * IR_BIN_BATCH) {
-      unsigned wave = MIN2(ranges, DIV_ROUND_UP(pc - first, IR_BIN_BATCH));
-      for (unsigned layer = 0; layer < draw->state.layers && success; layer++) {
-         for (unsigned i = 0; i < wave; i++) {
-            planes[i] = plane;
-            planes[i].layer = layer;
-            planes[i].raster_ranges = wave - i;
-            struct ir_bins *b = &planes[i].bins;
-            b->first = first + i * IR_BIN_BATCH;
-            b->count = MIN2(pc - b->first, IR_BIN_BATCH);
-            b->chunks = DIV_ROUND_UP(b->count, IR_BIN_CHUNK);
-            b->bounds = (void *)((uint8_t *)storage[0] + i * sizes[0]);
-            b->counts = (void *)((uint8_t *)storage[1] + i * sizes[1]);
-            b->offsets = (void *)((uint8_t *)storage[2] + i * sizes[2]);
-            b->tiles = (void *)((uint8_t *)storage[3] + i * sizes[3]);
-            b->coarse = (void *)((uint8_t *)storage[4] + i * sizes[4]);
-            b->fine = (void *)((uint8_t *)storage[5] + i * sizes[5]);
-            b->scan = (void *)((uint8_t *)storage[6] + i * sizes[6]);
+   for (unsigned w0 = 0; w0 < pc && success;) {
+      unsigned window_count = MIN2(pc - w0, window_capacity);
+      plane.window_first = w0;
+      plane.window_count = window_capacity < pc ? window_count : 0;
+      plane.window_triangles = (uintptr_t)scratch + triangle_offset;
+      success = ir_device_draw_upload(ctx, frame, device_plane, &plane, sizeof(plane)) &&
+         ir_profile_launch(frame, frame->module, "ir_setup_kernel", sg, 1, 1, 256, 1, 1, 0, setup_args);
+      for (unsigned first = 0; first < window_count && success; first += ranges * IR_BIN_BATCH) {
+         unsigned wave = MIN2(ranges, DIV_ROUND_UP(window_count - first, IR_BIN_BATCH));
+         for (unsigned layer = 0; layer < draw->state.layers && success; layer++) {
+            for (unsigned i = 0; i < wave; i++) {
+               planes[i] = plane;
+               planes[i].layer = layer;
+               planes[i].raster_ranges = wave - i;
+               struct ir_bins *b = &planes[i].bins;
+               b->first = first + i * IR_BIN_BATCH;
+               b->count = MIN2(window_count - b->first, IR_BIN_BATCH);
+               b->chunks = DIV_ROUND_UP(b->count, IR_BIN_CHUNK);
+               b->bounds = (void *)((uint8_t *)storage[0] + i * sizes[0]);
+               b->counts = (void *)((uint8_t *)storage[1] + i * sizes[1]);
+               b->offsets = (void *)((uint8_t *)storage[2] + i * sizes[2]);
+               b->tiles = (void *)((uint8_t *)storage[3] + i * sizes[3]);
+               b->coarse = (void *)((uint8_t *)storage[4] + i * sizes[4]);
+               b->fine = (void *)((uint8_t *)storage[5] + i * sizes[5]);
+               b->scan = (void *)((uint8_t *)storage[6] + i * sizes[6]);
+            }
+            /* Bins depend only on primitive bounds (which carry each primitive's
+             * own layer), never on the plane layer: build them once per wave and
+             * rasterize every layer from the same lists. */
+            success = ir_device_draw_upload(ctx, frame, device_plane, planes, wave * sizeof(*planes)) &&
+               (layer || ir_bins_build(frame, device_plane, planes, wave)) &&
+               ir_hip_fill_buffer(hip, (uintptr_t)plane.active_tile_count, 0, 4) &&
+               ir_profile_launch(frame, frame->module, "ir_bin_active_tiles", DIV_ROUND_UP(tiles, 256), 1, 1,
+                                 256, 1, 1, 0, setup_args) &&
+               ir_profile_launch(frame, frame->module, depth_only ? "ir_raster_depth_active_kernel" :
+                                 bins->tile_height <= 4 ? "ir_raster_active_small_kernel" : "ir_raster_active_kernel", tiles, 1, 1,
+                                 16 * bins->tile_height, 1, 1,
+                                 ir_raster_tile_bytes(bins->tile_words, bins->tile_height), setup_args);
          }
-         /* Bins depend only on primitive bounds (which carry each primitive's
-          * own layer), never on the plane layer: build them once per wave and
-          * rasterize every layer from the same lists. */
-         success = ir_device_draw_upload(ctx, frame, device_plane, planes, wave * sizeof(*planes)) &&
-            (layer || ir_bins_build(frame, device_plane, planes, wave)) &&
-            ir_hip_fill_buffer(hip, (uintptr_t)plane.active_tile_count, 0, 4) &&
-            ir_profile_launch(frame, frame->module, "ir_bin_active_tiles", DIV_ROUND_UP(tiles, 256), 1, 1,
-                              256, 1, 1, 0, setup_args) &&
-            ir_profile_launch(frame, frame->module, depth_only ? "ir_raster_depth_active_kernel" :
-                              bins->tile_height <= 4 ? "ir_raster_active_small_kernel" : "ir_raster_active_kernel", tiles, 1, 1,
-                              16 * bins->tile_height, 1, 1,
-                              ir_raster_tile_bytes(bins->tile_words, bins->tile_height), setup_args);
       }
+      w0 += window_count;
    }
    free(planes);
    return success;

@@ -716,6 +716,16 @@ ir_setup_kernel(const ir_frame_plane *planes)
    if (job.command == ~0u)
       return;
    const ir_epoch_command &cmd = commands[job.command];
+   unsigned t = job.first + threadIdx.x;
+   if (plane.window_count && t >= cmd.count)
+      return;
+   unsigned g = cmd.first + t;
+   /* Reject whole unrelated groups before reading setup inputs or storage.
+    * Keep t command-local for assembly/PrimitiveID; only storage is rebased. */
+   if (plane.window_count &&
+       (g < plane.window_first || g - plane.window_first >= plane.window_count))
+      return;
+   unsigned slot = plane.window_count ? g - plane.window_first : g;
    unsigned tess_patch =
        cmd.tess_patch_group
            ? ((const ir_epoch_continuation *)(scratch + cmd.continuation))
@@ -724,9 +734,8 @@ ir_setup_kernel(const ir_frame_plane *planes)
    ir_raster_state state = cmd.state;
    if (!cmd.tess_batch && cmd.tess_patch_map &&
        tess_patch >= ((const unsigned *)(scratch + cmd.tess_patch_map))[0]) {
-      unsigned t = job.first + threadIdx.x;
       if (t < cmd.count) {
-         ir_primitive &primitive = primitives[cmd.first + t];
+         ir_primitive &primitive = primitives[slot];
          primitive.command = job.command;
          primitive.count = primitive.layer = primitive.viewport = 0;
          primitive.stipple_length = primitive.stipple_phase = 0;
@@ -734,7 +743,6 @@ ir_setup_kernel(const ir_frame_plane *planes)
       }
       return;
    }
-   unsigned t = job.first + threadIdx.x;
    unsigned tess_local = 0;
    const ir_tess_element *tess_element = nullptr;
    if (cmd.tess_batch && !cmd.gs_vertices) {
@@ -743,12 +751,12 @@ ir_setup_kernel(const ir_frame_plane *planes)
          tess_patch = tess_element->patch;
    }
    if (t < cmd.count && cmd.tess_patches && !cmd.gs_vertices) {
-      primitives[cmd.first + t].command = job.command;
-      primitives[cmd.first + t].count = 0;
-      primitives[cmd.first + t].layer = 0;
-      primitives[cmd.first + t].stipple_length = primitives[cmd.first + t].stipple_phase = 0;
-      primitives[cmd.first + t].ids[0] = primitives[cmd.first + t].ids[1] =
-         primitives[cmd.first + t].ids[2] = ~0u;
+      primitives[slot].command = job.command;
+      primitives[slot].count = 0;
+      primitives[slot].layer = 0;
+      primitives[slot].stipple_length = primitives[slot].stipple_phase = 0;
+      primitives[slot].ids[0] = primitives[slot].ids[1] =
+         primitives[slot].ids[2] = ~0u;
    }
    if (cmd.tess_batch && !cmd.gs_vertices) {
       if (!tess_element)
@@ -765,9 +773,11 @@ ir_setup_kernel(const ir_frame_plane *planes)
    }
    if (t >= cmd.count)
       return;
-   ir_primitive &primitive = primitives[cmd.first + t];
+   ir_primitive &primitive = primitives[slot];
    primitive.triangles = cmd.triangle_capacity ? (ir_setup_triangle *)
-      (scratch + cmd.triangle_offset + (size_t)t * cmd.triangle_capacity * sizeof(ir_setup_triangle)) : nullptr;
+      (plane.window_count ?
+         plane.window_triangles + (size_t)slot * cmd.triangle_capacity * sizeof(ir_setup_triangle) :
+         (unsigned long long)(scratch + cmd.triangle_offset + (size_t)t * cmd.triangle_capacity * sizeof(ir_setup_triangle))) : nullptr;
    primitive.command = tess_element ? tess_element->command : job.command;
    if (cmd.tess_batch && cmd.gs_vertices) {
       unsigned local;

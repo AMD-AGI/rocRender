@@ -36,6 +36,9 @@ struct ir_frame_plane {
    unsigned layer;
    const struct ir_epoch_work *setup_work;
    unsigned setup_groups;
+   /* Zero count retains the full primitive table for static epochs. */
+   unsigned window_first, window_count;
+   unsigned long long window_triangles;
    unsigned raster_ranges;
    const unsigned *active_tiles, *active_tile_count;
 };
