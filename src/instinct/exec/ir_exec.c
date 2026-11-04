@@ -2295,8 +2295,9 @@ split:
       sizes[i] = align64(sizes[i], 256);
       range_bytes += sizes[i];
    }
-   unsigned ranges = draw->state.layers == 1 ?
-      MIN2(DIV_ROUND_UP(pc, IR_BIN_BATCH), IR_BIN_MAX_RANGES) : 1;
+   /* Each layer below rebins and rasterizes its own wave of planes, so
+    * layered draws batch ranges exactly like single-layer ones. */
+   unsigned ranges = MIN2(DIV_ROUND_UP(pc, IR_BIN_BATCH), IR_BIN_MAX_RANGES);
    size_t reusable = 0;
    unsigned storage_start = frame->indirect_allocation_cursor;
    unsigned allocated_slots = util_dynarray_num_elements(
