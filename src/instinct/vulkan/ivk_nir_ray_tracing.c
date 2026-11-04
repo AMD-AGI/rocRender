@@ -98,6 +98,13 @@ ivk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tm
 
    inv_dir = nir_bcsel(b, nir_feq_imm(b, dir, 0), nir_imm_float(b, FLT_MAX), inv_dir);
 
+   /* Box entry distances and triangle hit distances round differently, so a
+    * box can report an entry a few ULP beyond the committed hit of a triangle
+    * it contains. Cull against a slightly widened distance: this only visits
+    * more boxes, and triangles still compare against the exact tmax. The fmax
+    * keeps the bound no tighter than tmax even if a denormal tmax flushes. */
+   nir_def *cull_tmax = nir_fmax(b, nir_fmul_imm(b, ray_tmax, 1.0 + 0x1p-20), ray_tmax);
+
    for (int i = 0; i < 2; i++) {
       const uint32_t child_offset = offsetof(struct ivk_bvh_box_node, children[i]);
       const uint32_t coord_offsets[2] = {
@@ -152,7 +159,7 @@ ivk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tm
       nir_push_if(b,
                   nir_iand(b, min_x_is_not_nan,
                            nir_iand(b, nir_fge(b, tmax, nir_fmax(b, nir_imm_float(b, 0.0f), tmin)),
-                                    nir_flt(b, tmin, ray_tmax))));
+                                    nir_flt(b, tmin, cull_tmax))));
       {
          nir_def *new_child_indices[2] = {child_index, child_index};
          nir_store_var(b, child_indices, nir_vec(b, new_child_indices, 2), 1u << i);
