@@ -373,9 +373,15 @@ ir_plain_decode(const unsigned char *p, unsigned format)
    unsigned bytes = format & 7u, components = (format >> 4) & 7u;
    float value[4] = {0.f, 0.f, 0.f, IR_TEXTURE_IS_INTEGER(format) ? __uint_as_float(1u) : 1.f};
    for (unsigned c = 0; c < components; c++) {
+      const unsigned char *component = p + c * bytes;
       unsigned raw = 0;
-      for (unsigned b = 0; b < bytes; b++)
-         raw |= (unsigned)p[c * bytes + b] << (8 * b);
+      if (bytes == 4 && !((unsigned long long)component & 3u))
+         raw = *(const unsigned *)component;
+      else if (bytes == 2 && !((unsigned long long)component & 1u))
+         raw = *(const unsigned short *)component;
+      else
+         for (unsigned b = 0; b < bytes; b++)
+            raw |= (unsigned)component[b] << (8 * b);
       value[c] = ir_plain_channel_decode(raw, format);
    }
    return ir_plain_order(make_float4(value[0], value[1], value[2], value[3]), format);
