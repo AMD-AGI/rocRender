@@ -4,43 +4,6 @@ ir_bin_contains(const ir_bin_bounds &b, unsigned x, unsigned y)
    return x >= b.minx && x < b.maxx && y >= b.miny && y < b.maxy;
 }
 
-static __device__ bool
-ir_bin_region(const ir_bin_bounds &b, unsigned region, const ir_bins &bins)
-{
-   if (b.minx == b.maxx || b.miny == b.maxy)
-      return false;
-   unsigned x0 = b.minx / 8, y0 = b.miny / 8;
-   unsigned x1 = (b.maxx + 7) / 8, y1 = (b.maxy + 7) / 8;
-   bool large = (unsigned long long)(x1 - x0) * (y1 - y0) > IR_BIN_MAX_REGIONS;
-   if (region == bins.regions_x * bins.regions_y)
-      return large;
-   unsigned x = region % bins.regions_x, y = region / bins.regions_x;
-   return !large && x >= x0 && x < x1 && y >= y0 && y < y1;
-}
-
-/* Inclusive rank, shared by counting and stable scattering. */
-static __device__ unsigned
-ir_bin_rank(bool hit, unsigned *scan)
-{
-   unsigned thread = threadIdx.x;
-   unsigned lane = thread & 63;
-   unsigned wave = thread >> 6;
-   unsigned long long ballot = __ballot(hit);
-   unsigned rank = __popcll(ballot & (~0ull >> (63 - lane)));
-   /* Four wave totals occupy the tail of the existing scan storage. Every
-    * lane reads them before replacing that storage with its inclusive rank.
-    */
-   if (!lane)
-      scan[IR_BIN_CHUNK - 4 + wave] = __popcll(ballot);
-   __syncthreads();
-   for (unsigned previous = 0; previous < wave; previous++)
-      rank += scan[IR_BIN_CHUNK - 4 + previous];
-   __syncthreads();
-   scan[thread] = rank;
-   __syncthreads();
-   return rank;
-}
-
 extern "C" __global__ void
 ir_bin_bounds_kernel(const ir_frame_plane *planes)
 {
@@ -99,28 +62,102 @@ ir_bin_bounds_kernel(const ir_frame_plane *planes)
    bins.bounds[i] = b;
 }
 
-/* One contiguous primitive chunk per block, with ranks in input order. */
+/* The histogram remains region-major, including zero entries in empty regions. */
+extern "C" __global__ void
+ir_bin_count_clear_kernel(const ir_frame_plane *planes)
+{
+   const ir_frame_plane &plane = planes[blockIdx.z];
+   const ir_bins &bins = plane.bins;
+   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+   if (!*plane.error && i < (bins.regions_x * bins.regions_y + 1) * bins.chunks)
+      bins.counts[i] = 0;
+}
+
+/* A chunk emits only touched regions. Sorting (region, thread) makes the
+ * scatter stable independently of atomic arrival order in the count pass.
+ * Compact the pairs first so tiny primitives need only a small LDS sort.
+ */
 extern "C" __global__ void
 ir_bin_coarse_kernel(const ir_frame_plane *planes, bool scatter)
 {
    const ir_frame_plane &plane = planes[blockIdx.z];
    const ir_bins &bins = plane.bins;
-   const unsigned *error = plane.error;
-   if (blockIdx.x >= (bins.regions_x * bins.regions_y + 1) * bins.chunks)
+   if (blockIdx.x >= bins.chunks || *plane.error)
       return;
-   __shared__ unsigned scan[IR_BIN_CHUNK];
-   if (*error)
-      return;
-   unsigned chunk = blockIdx.x % bins.chunks;
-   unsigned region = blockIdx.x / bins.chunks;
-   unsigned i = chunk * IR_BIN_CHUNK + threadIdx.x;
-   bool hit = i < bins.count && ir_bin_region(bins.bounds[i], region, bins);
-   unsigned rank = ir_bin_rank(hit, scan);
+   __shared__ unsigned long long pairs[IR_BIN_CHUNK * IR_BIN_MAX_REGIONS];
+   __shared__ unsigned waves[4];
+   unsigned thread = threadIdx.x, i = blockIdx.x * IR_BIN_CHUNK + thread;
+   ir_bin_bounds b = i < bins.count ? bins.bounds[i] : ir_bin_bounds{};
+   unsigned x0 = b.minx / 8, y0 = b.miny / 8;
+   unsigned x1 = (b.maxx + 7) / 8, y1 = (b.maxy + 7) / 8;
+   bool large = (unsigned long long)(x1 - x0) * (y1 - y0) > IR_BIN_MAX_REGIONS;
+   unsigned entries = 0;
+   if (b.minx != b.maxx && b.miny != b.maxy)
+      entries = large ? 1 : (min(x1, bins.regions_x) - min(x0, bins.regions_x)) *
+                           (min(y1, bins.regions_y) - min(y0, bins.regions_y));
+   unsigned inclusive = entries, lane = thread & 63, wave = thread / 64;
    if (scatter) {
-      if (hit)
-         bins.coarse[bins.offsets[blockIdx.x] + rank - 1] = bins.first + i;
-   } else if (threadIdx.x == IR_BIN_CHUNK - 1) {
-      bins.counts[blockIdx.x] = rank;
+      for (unsigned step = 1; step < 64; step *= 2) {
+         unsigned other = __shfl_up(inclusive, step, 64);
+         if (lane >= step)
+            inclusive += other;
+      }
+      if (lane == 63)
+         waves[wave] = inclusive;
+      __syncthreads();
+   }
+   unsigned first = inclusive - entries, total = 0;
+   if (scatter) {
+      for (unsigned w = 0; w < 4; w++) {
+         if (w < wave)
+            first += waves[w];
+         total += waves[w];
+      }
+   }
+   unsigned width = min(x1, bins.regions_x) - min(x0, bins.regions_x);
+   for (unsigned j = 0; j < entries; j++) {
+      unsigned region = large ? bins.regions_x * bins.regions_y :
+         (y0 + j / width) * bins.regions_x + x0 + j % width;
+      if (scatter)
+         pairs[first + j] = ((unsigned long long)region << 8) | thread;
+      else
+         atomicAdd(&bins.counts[region * bins.chunks + blockIdx.x], 1u);
+   }
+   if (!scatter)
+      return;
+   unsigned length = 1;
+   while (length < total)
+      length *= 2;
+   for (unsigned j = total + thread; j < length; j += IR_BIN_CHUNK)
+      pairs[j] = ~0ull;
+   __syncthreads();
+   for (unsigned size = 2; size <= length; size *= 2) {
+      for (unsigned stride = size / 2; stride; stride /= 2) {
+         for (unsigned j = thread; j < length; j += IR_BIN_CHUNK) {
+            unsigned other = j ^ stride;
+            if (other > j) {
+               unsigned long long a = pairs[j], b = pairs[other];
+               bool ascending = !(j & size);
+               pairs[j] = ascending ? min(a, b) : max(a, b);
+               pairs[other] = ascending ? max(a, b) : min(a, b);
+            }
+         }
+         __syncthreads();
+      }
+   }
+   for (unsigned j = thread; j < total; j += IR_BIN_CHUNK) {
+      unsigned long long pair = pairs[j];
+      unsigned region = pair >> 8;
+      unsigned lo = 0, hi = j;
+      while (lo < hi) {
+         unsigned mid = lo + (hi - lo) / 2;
+         if ((pairs[mid] >> 8) < region)
+            lo = mid + 1;
+         else
+            hi = mid;
+      }
+      bins.coarse[bins.offsets[region * bins.chunks + blockIdx.x] + j - lo] =
+         bins.first + blockIdx.x * IR_BIN_CHUNK + (unsigned)(pair & 255);
    }
 }
 
@@ -220,40 +257,61 @@ ir_bin_prefix_add_kernel(const ir_frame_plane *planes, bool fine)
    }
 }
 
+/* Tile membership bitmaps encode input positions, not atomic arrival order.
+ * Each coarse entry is loaded once per chunk and emits only covered tiles.
+ */
 extern "C" __global__ void
 ir_bin_fine_kernel(const ir_frame_plane *planes, bool scatter)
 {
    const ir_frame_plane &plane = planes[blockIdx.z];
    const ir_bins &bins = plane.bins;
-   const unsigned *error = plane.error;
-   /* One block per 8x8-tile region: tiles only consult their region's
-    * coarse list, so empty regions finish without touching their tiles' lists
-    * beyond zero counts. */
-   if (blockIdx.x >= bins.regions_x * bins.regions_y)
+   if (blockIdx.x >= bins.regions_x * bins.regions_y || *plane.error)
       return;
-   __shared__ unsigned scan[IR_BIN_CHUNK];
-   if (*error)
-      return;
+   __shared__ unsigned long long hits[64][4];
+   __shared__ unsigned long long written[64];
+   unsigned thread = threadIdx.x, lane = thread & 63, wave = thread / 64;
    unsigned region = blockIdx.x;
+   unsigned rx = (region % bins.regions_x) * 8;
+   unsigned ry = (region / bins.regions_x) * 8;
    unsigned long long begin = bins.offsets[region * bins.chunks];
    unsigned long long end = bins.offsets[(region + 1) * bins.chunks];
-   unsigned rx = region % bins.regions_x, ry = region / bins.regions_x;
-   for (unsigned y = ry * 8; y < min(ry * 8 + 8, bins.tiles_y); y++) {
-      for (unsigned x = rx * 8; x < min(rx * 8 + 8, bins.tiles_x); x++) {
-         unsigned tile = y * bins.tiles_x + x;
-         unsigned long long written = 0;
-         for (unsigned long long base = begin; base < end; base += IR_BIN_CHUNK) {
-            unsigned long long at = base + threadIdx.x;
-            unsigned id = at < end ? bins.coarse[at] : bins.first;
-            bool hit = at < end && ir_bin_contains(bins.bounds[id - bins.first], x, y);
-            unsigned rank = ir_bin_rank(hit, scan);
-            if (scatter && hit)
-               bins.fine[bins.tiles[tile] + written + rank - 1] = id;
-            written += scan[IR_BIN_CHUNK - 1];
-            __syncthreads();
+   if (thread < 64)
+      written[thread] = 0;
+   __syncthreads();
+   for (unsigned long long base = begin; base < end; base += IR_BIN_CHUNK) {
+      hits[thread / 4][thread % 4] = 0;
+      __syncthreads();
+      unsigned long long at = base + thread;
+      unsigned id = at < end ? bins.coarse[at] : bins.first;
+      ir_bin_bounds b = at < end ? bins.bounds[id - bins.first] : ir_bin_bounds{};
+      unsigned x0 = max(b.minx, rx), y0 = max(b.miny, ry);
+      unsigned x1 = min(b.maxx, min(rx + 8, bins.tiles_x));
+      unsigned y1 = min(b.maxy, min(ry + 8, bins.tiles_y));
+      for (unsigned y = y0; y < y1; y++)
+         for (unsigned x = x0; x < x1; x++)
+            atomicOr(&hits[(y - ry) * 8 + x - rx][wave], 1ull << lane);
+      __syncthreads();
+      if (scatter) {
+         for (unsigned y = y0; y < y1; y++) {
+            for (unsigned x = x0; x < x1; x++) {
+               unsigned local = (y - ry) * 8 + x - rx;
+               unsigned rank = __popcll(hits[local][wave] & ((1ull << lane) - 1));
+               for (unsigned w = 0; w < wave; w++)
+                  rank += __popcll(hits[local][w]);
+               unsigned tile = y * bins.tiles_x + x;
+               bins.fine[bins.tiles[tile] + written[local] + rank] = id;
+            }
          }
-         if (!scatter && threadIdx.x == 0)
-            bins.tiles[tile] = written;
       }
+      __syncthreads();
+      if (thread < 64)
+         for (unsigned w = 0; w < 4; w++)
+            written[thread] += __popcll(hits[thread][w]);
+      __syncthreads();
+   }
+   if (!scatter && thread < 64) {
+      unsigned x = rx + thread % 8, y = ry + thread / 8;
+      if (x < bins.tiles_x && y < bins.tiles_y)
+         bins.tiles[y * bins.tiles_x + x] = written[thread];
    }
 }

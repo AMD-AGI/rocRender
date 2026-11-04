@@ -1952,12 +1952,15 @@ ir_bins_build(struct ir_frame *frame, void *device_planes,
    void *args[] = {&device_planes, &scatter};
    if (!ir_profile_launch(frame, frame->module, "ir_bin_bounds_kernel", chunks, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, bounds_args) ||
-       !ir_profile_launch(frame, frame->module, "ir_bin_coarse_kernel", histogram, 1, count,
+       !ir_profile_launch(frame, frame->module, "ir_bin_count_clear_kernel",
+                          DIV_ROUND_UP(histogram, IR_BIN_CHUNK), 1, count,
+                          IR_BIN_CHUNK, 1, 1, 0, bounds_args) ||
+       !ir_profile_launch(frame, frame->module, "ir_bin_coarse_kernel", chunks, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args) ||
        !ir_bins_prefix(frame, device_planes, count, histogram, false))
       return false;
    scatter = true;
-   if (!ir_profile_launch(frame, frame->module, "ir_bin_coarse_kernel", histogram, 1, count,
+   if (!ir_profile_launch(frame, frame->module, "ir_bin_coarse_kernel", chunks, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args))
       return false;
    scatter = false;
