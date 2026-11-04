@@ -1122,6 +1122,14 @@ ir_frame_depth_bounds(const struct ir_frame *frame)
    return false;
 }
 
+/* Compute preparation publishes these fields before returning the pipeline
+ * handle to the app, so they are stable by command recording time. */
+static bool
+ir_dispatch_prepared(const struct ir_cmd_dispatch *cs)
+{
+   return cs->shader->compute_indirect_kernel != NULL;
+}
+
 static void
 ir_frame_variants(struct ir_frame *frame, struct util_dynarray *variants,
                   unsigned char key[BLAKE3_OUT_LEN])
@@ -1131,6 +1139,8 @@ ir_frame_variants(struct ir_frame *frame, struct util_dynarray *variants,
          continue;
       struct ir_shader *shaders[5] = {0};
       if ((cmd->type == IR_CMD_DISPATCH)) {
+         if (ir_dispatch_prepared(&cmd->cs))
+            continue;
          shaders[0] = cmd->cs.shader;
       } else {
          shaders[0] = cmd->d.program->vs;
@@ -1190,6 +1200,8 @@ ir_frame_module(struct ir_exec_context *ctx, struct ir_frame *frame,
          util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, cmd) {
             if (cmd->type != IR_CMD_DISPATCH) continue;
             const struct ir_cmd_dispatch *cs = &cmd->cs;
+            if (ir_dispatch_prepared(cs))
+               continue;
             unsigned threads = cs->block[0] * cs->block[1] * cs->block[2];
             usable &= ir_hip_kernel_admitted(generic, "kernel_ir_generic_cs",
                                               threads, cs->shader->resources.shared_size);
@@ -2775,14 +2787,25 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
             }
             if (epoch->compute) {
                struct ir_cmd_dispatch *cs = &epoch->compute->cs;
-               char entry[sizeof(cs->shader->name) + 8];
-               snprintf(entry, sizeof(entry), "kernel_%s", frame->module == ir_generic_ready(ctx->screen) ? "ir_generic_cs" : cs->shader->name);
                void *args[] = {&frame->device, &cs->ubos, &cs->resources};
-               if (!ir_profile_launch(frame, frame->module, entry,
-                                      cs->grid[0], cs->grid[1], cs->grid[2],
-                                      cs->block[0], cs->block[1], cs->block[2],
-                                      cs->shader->resources.shared_size, args))
-                  IR_SUBMIT_FAIL("compute submission");
+               if (ir_dispatch_prepared(cs)) {
+                  /* The kernel retains its module; the command retains the shader
+                   * until frame recycle, keeping both alive through GPU completion. */
+                  if (!ir_hip_kernel_launch_on(hip, cs->shader->compute_indirect_kernel,
+                                               cs->grid, cs->block,
+                                               cs->shader->resources.shared_size, args))
+                     IR_SUBMIT_FAIL("compute submission");
+                  if (frame->stream.profile.enabled)
+                     frame->stream.profile.launches++;
+               } else {
+                  char entry[sizeof(cs->shader->name) + 8];
+                  snprintf(entry, sizeof(entry), "kernel_%s", frame->module == ir_generic_ready(ctx->screen) ? "ir_generic_cs" : cs->shader->name);
+                  if (!ir_profile_launch(frame, frame->module, entry,
+                                         cs->grid[0], cs->grid[1], cs->grid[2],
+                                         cs->block[0], cs->block[1], cs->block[2],
+                                         cs->shader->resources.shared_size, args))
+                     IR_SUBMIT_FAIL("compute submission");
+               }
                continue;
             }
             if (epoch->clear) {
