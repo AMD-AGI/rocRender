@@ -2042,6 +2042,20 @@ ir_device_draw_upload(struct ir_exec_context *ctx, struct ir_frame *frame,
 
 /* Read aggregate capacity totals only, never raw draw arguments. Ranges are
  * admitted before vertex/fragment side effects, then execute in draw order. */
+/* Failure-only diagnostics for a device-indirect draw range. The totals come
+ * from the device-side scan of the decoded indirect arguments. */
+static void
+ir_draw_range_fail(const char *reason, unsigned count, const struct ir_device_draw_status *totals)
+{
+   if (totals)
+      fprintf(stderr, "instinct: device_draw_range: %s (count=%u invalid=%u overflow=%u vertices=%llu "
+              "primitives=%llu vertex_groups=%llu setup_groups=%llu geometry_groups=%llu)\n",
+              reason, count, totals->invalid, totals->overflow, totals->vertices, totals->primitives,
+              totals->vertex_groups, totals->setup_groups, totals->geometry_groups);
+   else
+      fprintf(stderr, "instinct: device_draw_range: %s (count=%u)\n", reason, count);
+}
+
 static bool
 ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
                        const struct ir_cmd *recorded, unsigned recorded_count,
@@ -2055,9 +2069,11 @@ ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
    unsigned allocation_start = frame->indirect_allocation_cursor;
    unsigned metadata_start = util_dynarray_num_elements(&frame->indirect_metadata, void *);
    unsigned scan_count = DIV_ROUND_UP(count, 256);
+   size_t scratch_bytes = 0;
    void *blocks = ir_device_draw_alloc(ctx, frame, scan_count * sizeof(struct ir_device_draw_status));
    void *status = ir_device_draw_alloc(ctx, frame, sizeof(struct ir_device_draw_status));
    if (!blocks || !status) {
+      ir_draw_range_fail("scan allocation failed", count, NULL);
       ctx->out_of_memory = !ir_hip_device_reset(hip);
       return false;
    }
@@ -2070,18 +2086,23 @@ ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
                            1, 1, 1, 0, scan_args) ||
        !ir_profile_launch(frame, frame->module, "ir_device_draw_prefix", 1, 1, 1,
                            1, 1, 1, 0, prefix_args) ||
-       !ir_hip_copy_d2h(hip, &totals, status, sizeof(totals)))
+       !ir_hip_copy_d2h(hip, &totals, status, sizeof(totals))) {
+      ir_draw_range_fail("scan launch or readback failed", count, NULL);
       return false;
+   }
    if (frame->stream.profile.enabled) {
       frame->stream.profile.indirect_batches++;
       frame->stream.profile.indirect_wait_ns += os_time_get_nano() - start;
    }
-   if (totals.invalid)
+   if (totals.invalid) {
+      ir_draw_range_fail("invalid indirect arguments", count, &totals);
       return false;
+   }
    if (totals.vertices > UINT32_MAX || totals.primitives > UINT32_MAX ||
        totals.vertex_groups > UINT32_MAX || totals.setup_groups > UINT32_MAX ||
        totals.geometry_groups > UINT32_MAX) {
       if (count == 1) {
+         ir_draw_range_fail("single draw exceeds 32-bit totals", count, &totals);
          ctx->out_of_memory = true;
          return false;
       }
@@ -2126,7 +2147,6 @@ ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
    for (unsigned i = 0; i < recorded_count; i++)
       prototypes[i].triangle_capacity = triangle_capacity;
    struct ir_epoch_command prototype = prototypes[0];
-   size_t scratch_bytes = 0;
    uint64_t output_offset = ir_scratch_alloc(&scratch_bytes, (gs_vertices ? primitive_capacity : vertex_capacity) * prototype.state.output_stride * 16);
    uint64_t vs_output = gs_vertices ? ir_scratch_alloc(&scratch_bytes, vertex_capacity * IR_MAX_SLOTS * 16) : 0;
    uint64_t gs_indices = gs_vertices ? ir_scratch_alloc(&scratch_bytes, primitive_capacity * 12) : 0;
@@ -2139,6 +2159,10 @@ ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
 split:
       frame->indirect_allocation_cursor = allocation_start;
       if (count == 1) {
+         fprintf(stderr, "instinct: device_draw_range: single draw exceeds the epoch scratch budget "
+                 "(scratch_bytes=%zu budget=%llu vertices=%llu primitives=%llu)\n",
+                 scratch_bytes, (unsigned long long)IR_EPOCH_SCRATCH_BUDGET,
+                 totals.vertices, totals.primitives);
          ctx->out_of_memory = true;
          return false;
       }
