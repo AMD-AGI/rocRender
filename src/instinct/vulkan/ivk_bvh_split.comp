@@ -1,0 +1,131 @@
+/* SPDX-License-Identifier: MIT */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#include "ivk_acceleration_structure.h"
+TYPE(ivk_sbvh_proxy, 8);
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform Args {
+   uint64_t src, dst, sums, triangles, desired, prefix, proxies, total;
+   uint count, primitive_count, reference_count, stage;
+} args;
+
+uint scaled_extra(uint id)
+{
+   uint extra = DEREF(INDEX(uint32_t, args.desired, id));
+   uint total = DEREF(REF(uint32_t)(args.total));
+   uint budget = args.reference_count - args.primitive_count;
+   return total > budget ? uint(uint64_t(extra) * budget / total) : extra;
+}
+
+/* Six vertices suffice after clipping a triangle against two parallel planes. */
+uint clip(vec3 input_vertices[6], uint n, out vec3 output_vertices[6], uint axis, float plane, bool lower)
+{
+   uint out_count = 0;
+   if (n == 0) return 0;
+   vec3 a = input_vertices[n - 1];
+   bool a_inside = lower ? a[axis] >= plane : a[axis] <= plane;
+   for (uint i = 0; i < n; i++) {
+      vec3 b = input_vertices[i];
+      bool b_inside = lower ? b[axis] >= plane : b[axis] <= plane;
+      if (a_inside != b_inside) {
+         float t = clamp((plane - a[axis]) / (b[axis] - a[axis]), 0.0, 1.0);
+         vec3 p = a + t * (b - a);
+         p[axis] = plane;
+         output_vertices[out_count++] = p;
+      }
+      if (b_inside) output_vertices[out_count++] = b;
+      a = b;
+      a_inside = b_inside;
+   }
+   return out_count;
+}
+
+void main()
+{
+   uint id = gl_GlobalInvocationID.x;
+   if (args.stage == 0) {
+      /* Each invocation owns one fixed block. Recursively scan block sums,
+       * then add parent prefixes: deterministic primitive-order exclusive
+       * scan, without floating reductions or atomic allocation races. */
+      uint start = id * IVK_SBVH_SCAN_SIZE;
+      if (start >= args.count) return;
+      uint sum = 0;
+      for (uint i = start; i < min(start + IVK_SBVH_SCAN_SIZE, args.count); i++) {
+         uint value = DEREF(INDEX(uint32_t, args.src, i));
+         DEREF(INDEX(uint32_t, args.dst, i)) = sum;
+         sum += value;
+      }
+      DEREF(INDEX(uint32_t, args.sums, id)) = sum;
+   } else if (args.stage == 1) {
+      if (id < args.count)
+         DEREF(INDEX(uint32_t, args.dst, id)) += DEREF(INDEX(uint32_t, args.src, id / IVK_SBVH_SCAN_SIZE));
+   } else if (args.stage == 2) {
+      if (id < args.count) DEREF(INDEX(uint32_t, args.desired, id)) = scaled_extra(id);
+   } else if (args.stage == 3) {
+      if (id >= args.reference_count) return;
+      ivk_sbvh_proxy proxy;
+      proxy.bounds.min = vec3(NAN);
+      proxy.bounds.max = vec3(NAN);
+      proxy.triangle = 0;
+      proxy.padding = 0;
+      DEREF(INDEX(ivk_sbvh_proxy, args.proxies, id)) = proxy;
+   } else {
+      if (id >= args.primitive_count) return;
+      vk_ir_triangle_node triangle = DEREF(INDEX(vk_ir_triangle_node, args.triangles, id));
+      uint k = 1 + DEREF(INDEX(uint32_t, args.desired, id));
+      uint first = id + DEREF(INDEX(uint32_t, args.prefix, id));
+      vk_aabb full = triangle.base.aabb;
+      vec3 extent = full.max - full.min;
+      uint axis = extent.y > extent.x ? 1 : 0;
+      if (extent.z > extent[axis]) axis = 2;
+      vec3 original[6];
+      float magnitude = max(max(extent.x, extent.y), extent.z);
+      for (uint v = 0; v < 3; v++) {
+         original[v] = vec3(triangle.coords[v][0], triangle.coords[v][1], triangle.coords[v][2]);
+         magnitude = max(magnitude, max(max(abs(original[v].x), abs(original[v].y)), abs(original[v].z)));
+      }
+      /* Each clip point is a + t*(b-a), with float t: subtraction,
+       * division and interpolation each contribute a few ulps of
+       * max(|a|,|b|). Eight epsilons cover both parallel-plane clips.
+       * Intersecting the padded interval with the full triangle AABB is
+       * safe; exact slab intervals tile that AABB on the split axis. */
+      float pad = 8.0 * 1.1920928955078125e-7 * magnitude;
+      float width = extent[axis] / float(k);
+      for (uint j = 0; j < k; j++) {
+         ivk_sbvh_proxy proxy;
+         proxy.triangle = id;
+         proxy.padding = 0;
+         proxy.bounds = full;
+         if (k > 1 && !any(isnan(full.min))) {
+            float lo = max(full.min[axis], full.min[axis] + float(j) * width);
+            float hi = j + 1 == k ? full.max[axis] : min(full.max[axis], full.min[axis] + float(j + 1) * width);
+            vec3 temp[6], polygon[6];
+            uint n = clip(original, 3, temp, axis, lo, true);
+            n = clip(temp, n, polygon, axis, hi, false);
+            if (n != 0) {
+               vec3 bmin = vec3(INFINITY), bmax = vec3(-INFINITY);
+               for (uint v = 0; v < n; v++) {
+                  bmin = min(bmin, polygon[v]);
+                  bmax = max(bmax, polygon[v]);
+               }
+               proxy.bounds.min = max(full.min, bmin - vec3(pad));
+               proxy.bounds.max = min(full.max, bmax + vec3(pad));
+               /* Nonfinite arithmetic or a rounded-empty interval must
+                * never drop a reference: fall back to the full box. */
+               if (any(isnan(proxy.bounds.min)) || any(isnan(proxy.bounds.max)) || any(greaterThan(proxy.bounds.min, proxy.bounds.max)))
+                  proxy.bounds = full;
+            }
+            proxy.bounds.min[axis] = lo;
+            proxy.bounds.max[axis] = hi;
+         }
+         DEREF(INDEX(ivk_sbvh_proxy, args.proxies, first + j)) = proxy;
+      }
+   }
+}

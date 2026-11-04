@@ -11,6 +11,9 @@ struct ivk_cmd_buffer {
    struct ir_command_stream *stream;
    struct vk_shader *shaders[MESA_SHADER_STAGES];
    struct ivk_rt_pipeline *rt_pipeline;
+   /* Recording-only context for the synchronous common BVH encode callback. */
+   uint64_t as_split_triangles, as_split_proxies, as_split_total;
+   uint32_t as_split_primitives;
    struct {
       struct ivk_descriptor_set *sets[IVK_MAX_SETS];
       struct ivk_descriptor_set push[IVK_MAX_SETS];

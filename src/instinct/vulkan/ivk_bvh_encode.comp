@@ -11,6 +11,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #include "ivk_acceleration_structure.h"
+TYPE(ivk_sbvh_proxy, 8);
 TYPE(ivk_bvh_header, 8);
 TYPE(ivk_bvh_box_node, 8);
 TYPE(ivk_bvh_triangle_node, 8);
@@ -26,6 +27,9 @@ layout(push_constant, scalar) uniform Args {
    uint geometry_type;
    uint size;
    uint phase;
+   uint split_primitives;
+   uint reserved;
+   uint64_t triangles, proxies, total;
 } args;
 struct node_info {
    uint depth;
@@ -274,23 +278,48 @@ void main()
    }
    uint ir_leaf_size = args.geometry_type == 0 ? SIZEOF(vk_ir_triangle_node) :
                        args.geometry_type == 1 ? SIZEOF(vk_ir_aabb_node) : SIZEOF(vk_ir_instance_node);
-   uint leaf_size = args.geometry_type == 0 ? SIZEOF(ivk_bvh_triangle_node) :
+   bool split = args.split_primitives != 0;
+   uint written_leaves = split ? args.split_primitives + DEREF(REF(uint32_t)(args.total)) : args.leaf_count;
+   uint leaf_size = (split || args.geometry_type == 0) ? SIZEOF(ivk_bvh_triangle_node) :
                     args.geometry_type == 1 ? SIZEOF(ivk_bvh_aabb_node) : SIZEOF(ivk_bvh_instance_node);
    uint root_offset = args.leaf_count * ir_leaf_size;
    uint leaf_offset = SIZEOF(ivk_bvh_header) + internal_count * SIZEOF(ivk_bvh_box_node);
    if (id == 0) {
       ivk_bvh_header out_header;
       out_header.bounds = DEREF(INDEX(vk_ir_box_node, args.src + root_offset, internal_count - 1)).base.aabb;
-      out_header.compacted_size = args.size;
+      uint real_size = split ? SIZEOF(ivk_bvh_header) +
+         ((internal_count * SIZEOF(ivk_bvh_box_node) + written_leaves * leaf_size + 55) / 56) * 56 : args.size;
+      out_header.compacted_size = real_size;
       out_header.instance_count = args.geometry_type == 2 ? args.leaf_count : 0;
-      out_header.serialization_size = 56 + 8 * out_header.instance_count + args.size;
+      out_header.serialization_size = 56 + 8 * out_header.instance_count + real_size;
       out_header.leaf_nodes_offset = leaf_offset;
       DEREF(REF(ivk_bvh_header)(args.dst)) = out_header;
    }
-   if (id < args.leaf_count) {
+   if (id < written_leaves) {
       uint64_t src = args.src + id * ir_leaf_size;
       uint64_t dst = args.dst + leaf_offset + id * leaf_size;
-      if (args.geometry_type == 0) {
+      if (split) {
+         /* IR leaves retain their original (unsorted) proxy slots. Trailing
+          * inactive references need not be read or encoded. */
+         ivk_sbvh_proxy proxy = DEREF(INDEX(ivk_sbvh_proxy, args.proxies, id));
+         /* Inactive IR leaves are deliberately unwritten by Mesa. Active
+          * AABB leaves retain primitive_id = the global proxy index. */
+         uint reference = isnan(proxy.bounds.min.x) ? id : DEREF(REF(vk_ir_aabb_node)(src)).primitive_id;
+         uint triangle = DEREF(INDEX(ivk_sbvh_proxy, args.proxies, reference)).triangle;
+         vk_ir_triangle_node leaf = DEREF(INDEX(vk_ir_triangle_node, args.triangles, triangle));
+         ivk_bvh_triangle_node out_leaf;
+         out_leaf.coords = leaf.coords;
+         out_leaf.padding = 0;
+         out_leaf.primitive_id = leaf.triangle_id;
+         out_leaf.geometry_id_and_flags = leaf.geometry_id_and_flags;
+         DEREF(REF(ivk_bvh_triangle_node)(dst)) = out_leaf;
+         /* Traversal/intersection are unchanged. Duplicates copy identical
+          * coordinates and IDs, producing identical t and barycentrics;
+          * strict t < tmax makes subsequent duplicates no-ops. Opaque
+          * TerminateOnFirstHit visibility is unchanged. ForceNonOpaque
+          * rays/instances may still invoke any-hit; duplicates are spec-legal
+          * because NO_DUPLICATE_ANY_HIT geometries are excluded. */
+      } else if (args.geometry_type == 0) {
          vk_ir_triangle_node leaf = DEREF(REF(vk_ir_triangle_node)(src));
          ivk_bvh_triangle_node out_leaf;
          out_leaf.coords = leaf.coords;
@@ -339,7 +368,7 @@ void main()
             out_node.bounds[c].min = bounds.min - max(abs(bounds.min), vec3(1)) * 1.1920928955078125e-7;
             out_node.bounds[c].max = bounds.max + max(abs(bounds.max), vec3(1)) * 1.1920928955078125e-7;
             if (offset < root_offset) {
-               uint type = args.geometry_type == 0 ? ivk_bvh_node_triangle :
+               uint type = (split || args.geometry_type == 0) ? ivk_bvh_node_triangle :
                            args.geometry_type == 1 ? ivk_bvh_node_aabb : ivk_bvh_node_instance;
                out_node.children[c] = (leaf_offset + offset / ir_leaf_size * leaf_size) | type;
             } else {

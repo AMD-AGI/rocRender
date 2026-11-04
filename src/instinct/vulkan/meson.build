@@ -30,6 +30,21 @@ ivk_bvh_copy = custom_target(
   depend_files : files('ivk_acceleration_structure.h'),
 )
 
+ivk_bvh_split = []
+foreach shader : ['ivk_bvh_split', 'ivk_bvh_split_leaf']
+  ivk_bvh_split += custom_target(
+    shader + '.spv.h', input : shader + '.comp',
+    output : shader + '.spv.h',
+    command : [prog_glslang, '-V', '--target-env', 'spirv1.5', '-x',
+               '-I' + dir_source_root + '/src',
+               '-I' + dir_source_root + '/src/vulkan/runtime/bvh',
+               '-o', '@OUTPUT@', '@INPUT@'],
+    depend_files : files('ivk_acceleration_structure.h',
+                        '../../vulkan/runtime/bvh/leaf.h',
+                        '../../vulkan/runtime/bvh/vk_bvh_helpers.h'),
+  )
+endforeach
+
 libvulkan_instinct = shared_library(
   'vulkan_instinct',
   files('ivk_instance.c', 'ivk_physical_device.c', 'ivk_device.c', 'ivk_sync.c',
@@ -39,7 +54,7 @@ libvulkan_instinct = shared_library(
         'ivk_event.c', 'ivk_buffer_view.c', 'ivk_sampler.c', 'ivk_query.c',
         'ivk_cmd_rendering.c', 'ivk_cmd_draw.c', 'ivk_acceleration_structure.c',
         'ivk_nir_ray_tracing.c', 'ivk_nir_lower_ray_queries.c', 'ivk_rt_pipeline.c'),
-  ivk_entrypoints, ivk_bvh_encoder, ivk_bvh_copy,
+  ivk_entrypoints, ivk_bvh_encoder, ivk_bvh_copy, ivk_bvh_split,
   # ivk_image.c includes this generated header. idep_vulkan_runtime orders it
   # only for the runtime's own library, so request it before our compiles.
   vk_format_info[1],

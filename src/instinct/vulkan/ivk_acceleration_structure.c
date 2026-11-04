@@ -11,6 +11,39 @@ static const uint32_t encode_spv[] = {
 #include "ivk_bvh_encode.spv.h"
 };
 
+static const uint32_t split_leaf_spv[] = {
+#include "ivk_bvh_split_leaf.spv.h"
+};
+static const uint32_t split_spv[] = {
+#include "ivk_bvh_split.spv.h"
+};
+
+static bool
+ivk_split_eligible(const VkAccelerationStructureBuildGeometryInfoKHR *info, uint64_t primitives)
+{
+   if (info->type != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR ||
+       info->mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR ||
+       (info->flags & (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+                      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR)) ||
+       primitives < IVK_SBVH_MIN_PRIMITIVES)
+      return false;
+   for (uint32_t i = 0; i < info->geometryCount; i++) {
+      const VkAccelerationStructureGeometryKHR *geom = info->pGeometries ? info->pGeometries + i : info->ppGeometries[i];
+      if (geom->geometryType != VK_GEOMETRY_TYPE_TRIANGLES_KHR ||
+          !(geom->flags & VK_GEOMETRY_OPAQUE_BIT_KHR) ||
+          (geom->flags & VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR))
+         return false;
+   }
+   return true;
+}
+
+static uint64_t
+ivk_node_size(uint64_t leaves, uint32_t leaf_size)
+{
+   uint64_t nodes = (MAX2(leaves, 2) - 1) * sizeof(struct ivk_bvh_box_node) + leaves * leaf_size;
+   return sizeof(struct ivk_bvh_header) + util_align_npot(nodes, IVK_BVH_NODE_PREFETCH_SIZE);
+}
+
 static void
 ivk_get_build_config(VkDevice device, struct vk_acceleration_structure_build_state *state)
 {
@@ -29,9 +62,10 @@ ivk_get_as_size(VkDevice device, const struct vk_acceleration_structure_build_st
    case VK_GEOMETRY_TYPE_AABBS_KHR: leaf_size = sizeof(struct ivk_bvh_aabb_node); break;
    default: leaf_size = sizeof(struct ivk_bvh_instance_node); break;
    }
-   uint64_t nodes = (uint64_t)(MAX2(state->leaf_node_count, 2) - 1) * sizeof(struct ivk_bvh_box_node) +
-                    (uint64_t)state->leaf_node_count * leaf_size;
-   return sizeof(struct ivk_bvh_header) + util_align_npot(nodes, IVK_BVH_NODE_PREFETCH_SIZE);
+   uint64_t leaves = state->leaf_node_count;
+   if (ivk_split_eligible(state->build_info, leaves))
+      leaves *= IVK_SBVH_BUDGET;
+   return ivk_node_size(leaves, leaf_size);
 }
 
 /* Per internal node: depth, leaf count, parent and gathered slot.
@@ -39,8 +73,10 @@ ivk_get_as_size(VkDevice device, const struct vk_acceleration_structure_build_st
 static VkDeviceSize
 ivk_get_encode_scratch_size(VkDevice device, const struct vk_acceleration_structure_build_state *state)
 {
-   return (uint64_t)(MAX2(state->leaf_node_count, 2) - 1) * 16 +
-          (uint64_t)state->leaf_node_count * 28;
+   uint64_t leaves = state->leaf_node_count;
+   if (ivk_split_eligible(state->build_info, leaves))
+      leaves *= IVK_SBVH_BUDGET;
+   return (MAX2(leaves, 2) - 1) * 16 + leaves * 28;
 }
 
 static void
@@ -86,8 +122,9 @@ ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_devi
    VkPipelineLayout layout;
    struct encode_args {
       uint64_t src, dst, header, scratch;
-      uint32_t leaf_count, geometry_type, size, phase;
-   } push;
+      uint32_t leaf_count, geometry_type, size, phase, split_primitives, reserved;
+      uint64_t triangles, proxies, total;
+   } push = {0};
    VkResult result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_DRIVER_OFFSET,
       encode_spv, sizeof(encode_spv), sizeof(push), args, 0, &pipeline, false);
    if (result == VK_SUCCESS)
@@ -108,7 +145,13 @@ ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_devi
       push.phase = 0;
       push.leaf_count = state->leaf_node_count;
       push.geometry_type = vk_get_as_geometry_type(state->build_info);
-      push.size = ivk_get_as_size(vk_device_to_handle(device), state);
+      VK_FROM_HANDLE(ivk_cmd_buffer, cmd, buffer);
+      push.split_primitives = cmd->as_split_primitives;
+      push.triangles = cmd->as_split_triangles;
+      push.proxies = cmd->as_split_proxies;
+      push.total = cmd->as_split_total;
+      push.size = push.split_primitives ? ivk_node_size(push.leaf_count, sizeof(struct ivk_bvh_triangle_node)) :
+         ivk_get_as_size(vk_device_to_handle(device), state);
       device->dispatch_table.CmdPushConstants(buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
       ivk_CmdDispatchBase(buffer, 0, 0, 0, DIV_ROUND_UP(MAX2(push.leaf_count, 1), 64), 1, 1);
       /* Native commands execute in order on the HIP stream. The guard sees
@@ -197,6 +240,157 @@ ivk_as_scratch_size(struct ivk_device *device,
       leaves * leaf_size + internal * sizeof(struct vk_ir_box_node);
 }
 
+/* Keep the pre-pass after a conservative common-runtime reservation. The
+ * common runtime's offsets are 32-bit; all arithmetic here is 64-bit first. */
+struct ivk_split_scratch {
+   uint64_t triangles, desired, prefix, proxies, scan, size;
+};
+
+static struct ivk_split_scratch
+ivk_split_scratch_layout(struct ivk_device *device,
+                         const VkAccelerationStructureBuildGeometryInfoKHR *info, uint64_t n)
+{
+   VkAccelerationStructureGeometryKHR geom = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_AABBS_KHR,
+      .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
+   };
+   VkAccelerationStructureBuildGeometryInfoKHR proxy = *info;
+   proxy.geometryCount = 1;
+   proxy.pGeometries = &geom;
+   proxy.ppGeometries = NULL;
+   uint64_t offset = ivk_as_scratch_size(device, &proxy, n * IVK_SBVH_BUDGET);
+   struct ivk_split_scratch layout = {0};
+   if (offset == UINT64_MAX) {
+      layout.size = offset;
+      return layout;
+   }
+   offset = ALIGN_POT(offset, 8);
+   layout.triangles = offset;
+   offset += n * sizeof(struct vk_ir_triangle_node);
+   layout.desired = offset;
+   offset += n * sizeof(uint32_t);
+   layout.prefix = offset;
+   offset += n * sizeof(uint32_t);
+   offset = ALIGN_POT(offset, 8);
+   layout.proxies = offset;
+   offset += n * IVK_SBVH_BUDGET * sizeof(struct ivk_sbvh_proxy);
+   layout.scan = offset;
+   /* Input sums and output prefixes for every recursive scan level. */
+   do {
+      n = DIV_ROUND_UP(n, IVK_SBVH_SCAN_SIZE);
+      offset += 2 * n * sizeof(uint32_t);
+   } while (n > 1);
+   layout.size = offset;
+   return layout;
+}
+
+struct ivk_split_args {
+   uint64_t src, dst, sums, triangles, desired, prefix, proxies, total;
+   uint32_t count, primitive_count, reference_count, stage;
+};
+
+static void
+ivk_split_dispatch(VkCommandBuffer buffer, struct ivk_device *device, VkPipelineLayout layout,
+                   struct ivk_split_args *push, uint32_t threads)
+{
+   device->vk.dispatch_table.CmdPushConstants(buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(*push), push);
+   ivk_CmdDispatchBase(buffer, 0, 0, 0, DIV_ROUND_UP(MAX2(threads, 1), 64), 1, 1);
+   /* Stream dispatches are ordered, but also express the shader dependency to
+    * the common meta implementation. */
+   device->vk.dispatch_table.CmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+      &(VkMemoryBarrier){.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT}, 0, NULL, 0, NULL);
+}
+
+static void
+ivk_split_scan(VkCommandBuffer buffer, struct ivk_device *device, VkPipelineLayout layout,
+               struct ivk_split_args *push, uint64_t src, uint64_t dst, uint64_t scratch, uint32_t count)
+{
+   uint32_t blocks = DIV_ROUND_UP(count, IVK_SBVH_SCAN_SIZE);
+   push->src = src;
+   push->dst = dst;
+   push->sums = scratch;
+   push->count = count;
+   push->stage = 0;
+   ivk_split_dispatch(buffer, device, layout, push, blocks);
+   if (blocks > 1) {
+      uint64_t parent = scratch + blocks * sizeof(uint32_t);
+      ivk_split_scan(buffer, device, layout, push, scratch, parent,
+                     parent + blocks * sizeof(uint32_t), blocks);
+      push->src = parent;
+      push->dst = dst;
+      push->count = count;
+      push->stage = 1;
+      ivk_split_dispatch(buffer, device, layout, push, count);
+   } else {
+      push->total = scratch;
+   }
+}
+
+static VkResult
+ivk_split_prepare(VkCommandBuffer buffer, struct ivk_device *device,
+                   const VkAccelerationStructureBuildGeometryInfoKHR *info,
+                   const VkAccelerationStructureBuildRangeInfoKHR *ranges, uint32_t n,
+                   struct ivk_split_scratch scratch)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, buffer);
+   VkPipeline leaf_pipeline, pipeline;
+   VkPipelineLayout leaf_layout, layout;
+   VkResult result = vk_get_bvh_build_pipeline_spv(&device->vk, &device->as_meta,
+      VK_META_OBJECT_KEY_DRIVER_OFFSET + 2, split_leaf_spv, sizeof(split_leaf_spv),
+      sizeof(struct leaf_args), &device->as_args, 0, &leaf_pipeline, false);
+   if (result == VK_SUCCESS)
+      result = vk_get_bvh_build_pipeline_layout(&device->vk, &device->as_meta, sizeof(struct leaf_args), &leaf_layout);
+   if (result == VK_SUCCESS)
+      result = vk_get_bvh_build_pipeline_spv(&device->vk, &device->as_meta,
+         VK_META_OBJECT_KEY_DRIVER_OFFSET + 3, split_spv, sizeof(split_spv),
+         sizeof(struct ivk_split_args), &device->as_args, 0, &pipeline, false);
+   if (result == VK_SUCCESS)
+      result = vk_get_bvh_build_pipeline_layout(&device->vk, &device->as_meta, sizeof(struct ivk_split_args), &layout);
+   if (result != VK_SUCCESS)
+      return result;
+   uint64_t base = info->scratchData.deviceAddress;
+   cmd->as_split_triangles = base + scratch.triangles;
+   cmd->as_split_proxies = base + scratch.proxies;
+   cmd->as_split_primitives = n;
+   struct leaf_args leaf = {.bvh = cmd->as_split_triangles, .ids = base + scratch.desired};
+   device->vk.dispatch_table.CmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, leaf_pipeline);
+   uint32_t first = 0;
+   for (uint32_t i = 0; i < info->geometryCount; i++) {
+      const VkAccelerationStructureGeometryKHR *geom = info->pGeometries ? info->pGeometries + i : info->ppGeometries[i];
+      leaf.geom_data = vk_fill_geometry_data(info->type, first, i, geom, ranges + i);
+      leaf.header = ranges[i].primitiveCount;
+      device->vk.dispatch_table.CmdPushConstants(buffer, leaf_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(leaf), &leaf);
+      if (ranges[i].primitiveCount)
+         ivk_CmdDispatchBase(buffer, 0, 0, 0, DIV_ROUND_UP(ranges[i].primitiveCount, 64), 1, 1);
+      first += ranges[i].primitiveCount;
+   }
+   device->vk.dispatch_table.CmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+      &(VkMemoryBarrier){.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT}, 0, NULL, 0, NULL);
+   device->vk.dispatch_table.CmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+   struct ivk_split_args push = {
+      .triangles = cmd->as_split_triangles, .desired = base + scratch.desired,
+      .prefix = base + scratch.prefix, .proxies = cmd->as_split_proxies,
+      .primitive_count = n, .reference_count = n * IVK_SBVH_BUDGET,
+   };
+   ivk_split_scan(buffer, device, layout, &push, push.desired, push.prefix, base + scratch.scan, n);
+   push.count = n;
+   push.stage = 2;
+   ivk_split_dispatch(buffer, device, layout, &push, n);
+   ivk_split_scan(buffer, device, layout, &push, push.desired, push.prefix, base + scratch.scan, n);
+   cmd->as_split_total = push.total;
+   push.stage = 3;
+   ivk_split_dispatch(buffer, device, layout, &push, push.reference_count);
+   push.stage = 4;
+   ivk_split_dispatch(buffer, device, layout, &push, n);
+   return VK_SUCCESS;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 ivk_GetAccelerationStructureBuildSizesKHR(VkDevice handle, VkAccelerationStructureBuildTypeKHR type,
    const VkAccelerationStructureBuildGeometryInfoKHR *info, const uint32_t *counts,
@@ -209,6 +403,12 @@ ivk_GetAccelerationStructureBuildSizesKHR(VkDevice handle, VkAccelerationStructu
    }
    uint64_t leaves = 0;
    for (uint32_t i = 0; i < info->geometryCount; i++) leaves += counts[i];
+   if (ivk_split_eligible(info, leaves)) {
+      struct ivk_split_scratch split = ivk_split_scratch_layout(device, info, leaves);
+      sizes->accelerationStructureSize = ivk_node_size(leaves * IVK_SBVH_BUDGET, sizeof(struct ivk_bvh_triangle_node));
+      sizes->buildScratchSize = sizes->updateScratchSize = split.size;
+      return;
+   }
    uint64_t scratch = ivk_as_scratch_size(device, info, leaves);
    if (scratch > UINT32_MAX) {
       struct vk_acceleration_structure_build_state state = {.build_info = info, .leaf_node_count = MIN2(leaves, UINT32_MAX)};
@@ -231,17 +431,61 @@ ivk_CmdBuildAccelerationStructuresKHR(VkCommandBuffer buffer, uint32_t count,
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
+   struct vk_shader *shader = cmd->shaders[MESA_SHADER_COMPUTE];
+   struct ir_descriptor_root root = cmd->descriptors[1].root;
+   uint32_t unsplit_first = 0;
    for (uint32_t i = 0; i < count; i++) {
       uint64_t leaves = 0;
       for (uint32_t j = 0; j < infos[i].geometryCount; j++) leaves += ranges[i][j].primitiveCount;
-      if (ivk_as_scratch_size(device, infos + i, leaves) > UINT32_MAX) {
+      bool split = ivk_split_eligible(infos + i, leaves);
+      struct ivk_split_scratch scratch = {0};
+      uint64_t size;
+      if (split) {
+         scratch = ivk_split_scratch_layout(device, infos + i, leaves);
+         size = scratch.size;
+      } else {
+         size = ivk_as_scratch_size(device, infos + i, leaves);
+      }
+      if (size > UINT32_MAX) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return;
+         break;
+      }
+      if (!split)
+         continue;
+      cmd->as_split_primitives = 0;
+      if (i > unsplit_first)
+         vk_cmd_build_acceleration_structures(buffer, &device->vk, &device->as_meta,
+            i - unsplit_first, infos + unsplit_first, ranges + unsplit_first, &device->as_args);
+      unsplit_first = i + 1;
+      if (split) {
+         result = ivk_split_prepare(buffer, device, infos + i, ranges[i], leaves, scratch);
+         if (result != VK_SUCCESS) {
+            vk_command_buffer_set_error(&cmd->vk, result);
+            break;
+         }
+         VkAccelerationStructureGeometryKHR geom = {
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+            .geometryType = VK_GEOMETRY_TYPE_AABBS_KHR,
+            .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
+            .geometry.aabbs = {
+               .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR,
+               .data.deviceAddress = cmd->as_split_proxies,
+               .stride = sizeof(struct ivk_sbvh_proxy),
+            },
+         };
+         VkAccelerationStructureBuildGeometryInfoKHR proxy = infos[i];
+         proxy.geometryCount = 1;
+         proxy.pGeometries = &geom;
+         proxy.ppGeometries = NULL;
+         VkAccelerationStructureBuildRangeInfoKHR range = {.primitiveCount = leaves * IVK_SBVH_BUDGET};
+         const VkAccelerationStructureBuildRangeInfoKHR *range_ptr = &range;
+         vk_cmd_build_acceleration_structures(buffer, &device->vk, &device->as_meta, 1, &proxy, &range_ptr, &device->as_args);
       }
    }
-   struct vk_shader *shader = cmd->shaders[MESA_SHADER_COMPUTE];
-   struct ir_descriptor_root root = cmd->descriptors[1].root;
-   vk_cmd_build_acceleration_structures(buffer, &device->vk, &device->as_meta, count, infos, ranges, &device->as_args);
+   cmd->as_split_primitives = 0;
+   if (!vk_command_buffer_has_error(&cmd->vk) && count > unsplit_first)
+      vk_cmd_build_acceleration_structures(buffer, &device->vk, &device->as_meta,
+         count - unsplit_first, infos + unsplit_first, ranges + unsplit_first, &device->as_args);
    cmd->shaders[MESA_SHADER_COMPUTE] = shader;
    cmd->descriptors[1].root = root;
 }

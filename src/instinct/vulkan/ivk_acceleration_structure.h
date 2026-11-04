@@ -15,6 +15,19 @@
 
 #define IVK_GEOMETRY_OPAQUE (1u << 31)
 
+#define IVK_SBVH_BUDGET 2u
+#define IVK_SBVH_THRESHOLD 10.0
+#define IVK_SBVH_MIN_PRIMITIVES 1024u
+#define IVK_SBVH_SCAN_SIZE 64u
+
+/* The first 24 bytes are VkAabbPositionsKHR. Mesa retains the proxy index in
+ * vk_ir_aabb_node.primitive_id; the remaining words recover the original leaf. */
+struct ivk_sbvh_proxy {
+   vk_aabb bounds;
+   uint32_t triangle;
+   uint32_t padding;
+};
+
 #define IVK_INSTANCE_FORCE_OPAQUE                 (1u << 31)
 #define IVK_INSTANCE_NO_FORCE_NOT_OPAQUE          (1u << 30)
 #define IVK_INSTANCE_TRIANGLE_FACING_CULL_DISABLE (1u << 29)
