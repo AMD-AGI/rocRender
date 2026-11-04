@@ -107,6 +107,7 @@ struct ir_hip {
    atomic_uint refs;
    simple_mtx_t retired_mutex;
    struct ir_retired_allocation *retired;
+   simple_mtx_t allocation_cache_mutex;
    struct ir_cached_allocation *cache_live;
    struct ir_cached_allocation *allocation_cache[2][IR_HIP_CACHE_BUCKETS];
    size_t allocation_cache_bytes;
@@ -334,7 +335,7 @@ ir_hip_cache_take(struct ir_hip *hip, unsigned bucket, bool host)
 {
    if (bucket == IR_HIP_CACHE_BUCKETS)
       return NULL;
-   simple_mtx_lock(&hip->retired_mutex);
+   simple_mtx_lock(&hip->allocation_cache_mutex);
    struct ir_cached_allocation *entry = hip->allocation_cache[host][bucket];
    if (entry) {
       hip->allocation_cache[host][bucket] = entry->next;
@@ -342,7 +343,7 @@ ir_hip_cache_take(struct ir_hip *hip, unsigned bucket, bool host)
       entry->next = hip->cache_live;
       hip->cache_live = entry;
    }
-   simple_mtx_unlock(&hip->retired_mutex);
+   simple_mtx_unlock(&hip->allocation_cache_mutex);
    return entry ? entry->address : NULL;
 }
 
@@ -355,10 +356,10 @@ ir_hip_cache_track(struct ir_hip *hip, void *ptr, unsigned bucket, bool host)
    if (!entry)
       return; /* Allocation stays valid, but will use the real HIP free. */
    *entry = (struct ir_cached_allocation){.address = ptr, .bucket = bucket, .host = host};
-   simple_mtx_lock(&hip->retired_mutex);
+   simple_mtx_lock(&hip->allocation_cache_mutex);
    entry->next = hip->cache_live;
    hip->cache_live = entry;
-   simple_mtx_unlock(&hip->retired_mutex);
+   simple_mtx_unlock(&hip->allocation_cache_mutex);
 }
 
 /* Caller has established completion. Failed synchronization never reaches
@@ -366,7 +367,7 @@ ir_hip_cache_track(struct ir_hip *hip, void *ptr, unsigned bucket, bool host)
 static bool
 ir_hip_cache_put(struct ir_hip *hip, void *ptr, bool host)
 {
-   simple_mtx_lock(&hip->retired_mutex);
+   simple_mtx_lock(&hip->allocation_cache_mutex);
    struct ir_cached_allocation **link = &hip->cache_live;
    while (*link && ((*link)->address != ptr || (*link)->host != host))
       link = &(*link)->next;
@@ -384,34 +385,51 @@ ir_hip_cache_put(struct ir_hip *hip, void *ptr, bool host)
          free(entry);
       }
    }
-   simple_mtx_unlock(&hip->retired_mutex);
+   simple_mtx_unlock(&hip->allocation_cache_mutex);
    return cached;
 }
 
-/* Last owner only, after retired allocations have drained. Preserve entries
- * if a HIP free fails so the existing quarantine path retains their storage. */
+/* Cache lock is a leaf: no registry/RTC/submission lock is acquired inside.
+ * Cached device backing remains a real hipMalloc allocation, so hipMemGetInfo
+ * already includes it in heap usage and excludes it from the scratch budget.
+ * Evict only completed entries, never cache_live or retired allocations.
+ */
 static bool
-ir_hip_cache_finish(struct ir_hip *hip)
+ir_hip_cache_evict(struct ir_hip *hip)
 {
-   for (unsigned host = 0; host < 2; host++) {
-      for (unsigned bucket = 0; bucket < IR_HIP_CACHE_BUCKETS; bucket++) {
+   bool success = true;
+   simple_mtx_lock(&hip->allocation_cache_mutex);
+   for (unsigned host = 0; host < 2 && success; host++) {
+      for (unsigned bucket = 0; bucket < IR_HIP_CACHE_BUCKETS && success; bucket++) {
          struct ir_cached_allocation **head = &hip->allocation_cache[host][bucket];
          while (*head) {
             struct ir_cached_allocation *entry = *head;
             int status = host ? hip->host_free(entry->address) : hip->mem_free(entry->address);
-            if (!ir_hip_ok(hip, status, "HIP allocation cache teardown"))
-               return false;
+            if (!ir_hip_ok(hip, status, "HIP allocation cache eviction")) {
+               success = false;
+               break; /* Preserve failed storage for retry/quarantine. */
+            }
             *head = entry->next;
+            hip->allocation_cache_bytes -= (size_t)4096 << bucket;
             free(entry);
          }
       }
    }
+   simple_mtx_unlock(&hip->allocation_cache_mutex);
+   return success;
+}
+
+/* Last owner only, after retired allocations have drained. */
+static bool
+ir_hip_cache_finish(struct ir_hip *hip)
+{
+   if (!ir_hip_cache_evict(hip))
+      return false;
    while (hip->cache_live) {
       struct ir_cached_allocation *entry = hip->cache_live;
       hip->cache_live = entry->next;
       free(entry);
    }
-   hip->allocation_cache_bytes = 0;
    return true;
 }
 
@@ -490,6 +508,7 @@ ir_hip_release(struct ir_hip *hip)
       dlclose(hip->runtime);
    simple_mtx_destroy(&hip->submit_mutex);
    simple_mtx_destroy(&hip->retired_mutex);
+   simple_mtx_destroy(&hip->allocation_cache_mutex);
    free(hip);
    return;
 quarantine:
@@ -510,6 +529,7 @@ quarantine:
    if (hip->runtime) dlclose(hip->runtime);
    simple_mtx_destroy(&hip->submit_mutex);
    simple_mtx_destroy(&hip->retired_mutex);
+   simple_mtx_destroy(&hip->allocation_cache_mutex);
    free(hip);
 }
 
@@ -1032,6 +1052,7 @@ ir_hip_create_internal(int ordinal, float priority)
    }
    simple_mtx_init(&hip->submit_mutex, mtx_plain);
    simple_mtx_init(&hip->retired_mutex, mtx_plain);
+   simple_mtx_init(&hip->allocation_cache_mutex, mtx_plain);
    atomic_init(&hip->refs, 1);
    atomic_init(&hip->reset, false);
    atomic_init(&hip->timestamp_last, 0);
@@ -1732,8 +1753,11 @@ ir_hip_alloc(struct ir_hip *hip, size_t bytes)
 #endif
    ptr = ir_hip_cache_take(hip, bucket, false);
    if (!ptr) {
-      if (!ir_hip_ok(hip, hip->mem_alloc(&ptr, capacity), "hipMalloc"))
-         return NULL;
+      if (!ir_hip_ok(hip, hip->mem_alloc(&ptr, capacity), "hipMalloc")) {
+         if (ir_hip_device_reset(hip) || !ir_hip_cache_evict(hip) ||
+             !ir_hip_ok(hip, hip->mem_alloc(&ptr, capacity), "hipMalloc(retry)"))
+            return NULL;
+      }
       ir_hip_cache_track(hip, ptr, bucket, false);
    }
 #ifndef NDEBUG
@@ -2111,8 +2135,11 @@ ir_hip_alloc_pinned(struct ir_hip *hip, size_t bytes)
    unsigned bucket = ir_hip_cache_class(bytes, &capacity);
    ptr = ir_hip_cache_take(hip, bucket, true);
    if (!ptr) {
-      if (!ir_hip_ok(hip, hip->host_alloc(&ptr, capacity, 0), "hipHostMalloc"))
-         return NULL;
+      if (!ir_hip_ok(hip, hip->host_alloc(&ptr, capacity, 0), "hipHostMalloc")) {
+         if (ir_hip_device_reset(hip) || !ir_hip_cache_evict(hip) ||
+             !ir_hip_ok(hip, hip->host_alloc(&ptr, capacity, 0), "hipHostMalloc(retry)"))
+            return NULL;
+      }
       ir_hip_cache_track(hip, ptr, bucket, true);
    }
    return ptr;
@@ -2127,11 +2154,17 @@ ir_hip_alloc_coherent(struct ir_hip *hip, size_t bytes, void **device)
 {
    void *host = NULL;
    *device = NULL;
-   if (!bytes || !hip->host_device_pointer || !ir_hip_select_device(hip) ||
-       !ir_hip_ok(hip, hip->host_alloc(&host, bytes,
-                                      IR_HIP_HOST_MAPPED | IR_HIP_HOST_COHERENT),
-                  "hipHostMalloc(coherent)"))
+   if (!bytes || !hip->host_device_pointer || !ir_hip_select_device(hip))
       return NULL;
+   if (!ir_hip_ok(hip, hip->host_alloc(&host, bytes,
+                                     IR_HIP_HOST_MAPPED | IR_HIP_HOST_COHERENT),
+                  "hipHostMalloc(coherent)")) {
+      if (ir_hip_device_reset(hip) || !ir_hip_cache_evict(hip) ||
+          !ir_hip_ok(hip, hip->host_alloc(&host, bytes,
+                                         IR_HIP_HOST_MAPPED | IR_HIP_HOST_COHERENT),
+                     "hipHostMalloc(coherent retry)"))
+         return NULL;
+   }
    if (!ir_hip_ok(hip, hip->host_device_pointer(device, host, 0),
                   "hipHostGetDevicePointer(coherent)")) {
       ir_hip_free_pinned_complete(hip, host);
