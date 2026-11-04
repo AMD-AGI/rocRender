@@ -185,8 +185,10 @@ ivk_GetQueryPoolResults(VkDevice _device, VkQueryPool _pool, uint32_t first, uin
       _Atomic uint64_t *query = &pool->host[(first + i) * (pool->record_bytes / 8)];
       uint64_t available = atomic_load_explicit(query + values, memory_order_acquire);
       while (!available && (flags & VK_QUERY_RESULT_WAIT_BIT)) {
-         if (ir_hip_poll_reset(device->hip))
+         if (ir_hip_poll_reset(device->hip)) {
+            ivk_device_report_lost(device, "ivk_GetQueryPoolResults", "wait for query availability");
             return VK_ERROR_DEVICE_LOST;
+         }
          os_time_sleep(50);
          available = atomic_load_explicit(query + values, memory_order_acquire);
       }
@@ -204,7 +206,11 @@ ivk_GetQueryPoolResults(VkDevice _device, VkQueryPool _pool, uint32_t first, uin
       if ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) && bytes * (values + 1) <= dataSize - offset)
          memcpy((uint8_t *)pData + offset + bytes * values, &available, bytes);
    }
-   return ir_hip_device_reset(device->hip) ? VK_ERROR_DEVICE_LOST : result;
+   if (ir_hip_device_reset(device->hip)) {
+      ivk_device_report_lost(device, "ivk_GetQueryPoolResults", "query result device reset");
+      return VK_ERROR_DEVICE_LOST;
+   }
+   return result;
 }
 
 void

@@ -3,6 +3,7 @@
 #define IVK_PRIVATE_H
 
 #include "ir_exec.h"
+#include <stdatomic.h>
 #include "vk_alloc.h"
 #include "vk_acceleration_structure.h"
 #include "vk_device.h"
@@ -40,6 +41,7 @@ struct ivk_queue {
 
 struct ivk_device {
    struct vk_device vk;
+   atomic_bool lost_reported;
    struct ir_hip *hip;
    struct ir_exec_device *exec;
    struct ir_shader *noop_fs;
@@ -57,6 +59,8 @@ VK_DEFINE_HANDLE_CASTS(ivk_physical_device, vk.base, VkPhysicalDevice,
                       VK_OBJECT_TYPE_PHYSICAL_DEVICE)
 VK_DEFINE_HANDLE_CASTS(ivk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
 VK_DEFINE_HANDLE_CASTS(ivk_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
+
+void ivk_device_report_lost(struct ivk_device *device, const char *where, const char *reason);
 
 VkResult ivk_enumerate_physical_devices(struct vk_instance *instance);
 void ivk_physical_device_destroy(struct vk_physical_device *pdev);

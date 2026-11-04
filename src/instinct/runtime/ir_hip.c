@@ -121,6 +121,7 @@ struct ir_hip {
    struct ir_exec_context *contexts;
    void *frontend_contexts;
    atomic_bool reset;
+   atomic_int reset_status;
    atomic_uint_fast64_t timestamp_last;
    atomic_uint_fast64_t raster_bytes;
    uint64_t max_kernel_scratch, scratch_lanes;
@@ -244,8 +245,12 @@ ir_hip_ok(struct ir_hip *hip, int result, const char *call)
     */
    if (hip && strncmp(call, "hiprtc", 6) &&
        (result == 4 || result == 214 || result == 700 || result == 702 ||
-        result == 709 || result == 710 || result == 719))
+        result == 709 || result == 710 || result == 719)) {
+      int expected = 0;
+      atomic_compare_exchange_strong_explicit(&hip->reset_status, &expected, result,
+                                             memory_order_relaxed, memory_order_relaxed);
       atomic_store_explicit(&hip->reset, true, memory_order_release);
+   }
    if (result)
       fprintf(stderr, "instinct: %s failed (HIP status %d)\n", call, result);
    return result == 0;
@@ -255,6 +260,12 @@ bool
 ir_hip_device_reset(struct ir_hip *hip)
 {
    return hip && atomic_load_explicit(&hip->reset, memory_order_acquire);
+}
+
+int
+ir_hip_device_reset_status(struct ir_hip *hip)
+{
+   return hip ? atomic_load_explicit(&hip->reset_status, memory_order_relaxed) : 0;
 }
 
 static bool
@@ -1058,6 +1069,7 @@ ir_hip_create_internal(int ordinal, float priority)
    simple_mtx_init(&hip->allocation_cache_mutex, mtx_plain);
    atomic_init(&hip->refs, 1);
    atomic_init(&hip->reset, false);
+   atomic_init(&hip->reset_status, 0);
    atomic_init(&hip->timestamp_last, 0);
    atomic_init(&hip->raster_bytes, 0);
 #ifndef NDEBUG

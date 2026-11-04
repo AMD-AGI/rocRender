@@ -38,6 +38,7 @@ struct ir_exec_device {
    simple_mtx_t *submit_mutex;
    struct util_queue shader_queue, compile_queue, generic_queue;
    atomic_uint shader_jobs;
+   atomic_bool submission_failure_reported;
    /* Lock order: compile_mutex before ready_mutex; ready readers never compile. */
    mtx_t compile_mutex, ready_mutex;
    struct ir_module_job *modules[IR_MODULE_CACHE_ENTRIES];

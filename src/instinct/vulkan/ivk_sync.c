@@ -108,6 +108,7 @@ ivk_sync_wait(struct vk_device *vk_device, struct vk_sync *vk_sync, uint64_t val
    mtx_lock(&sync->mutex);
    while (!sync->signaled && !sync->event) {
       if (vk_device_is_lost(vk_device) || ir_hip_device_reset(device->hip)) {
+         ivk_device_report_lost(device, "ivk_sync_wait", "wait for sync payload");
          result = VK_ERROR_DEVICE_LOST;
          goto done;
       }
@@ -131,6 +132,7 @@ ivk_sync_wait(struct vk_device *vk_device, struct vk_sync *vk_sync, uint64_t val
       mtx_unlock(&sync->mutex);
       for (;;) {
          if (vk_device_is_lost(vk_device) || ir_hip_event_device_reset(event)) {
+            ivk_device_report_lost(device, "ivk_sync_wait", "wait for HIP event");
             result = VK_ERROR_DEVICE_LOST;
             break;
          }
@@ -141,6 +143,7 @@ ivk_sync_wait(struct vk_device *vk_device, struct vk_sync *vk_sync, uint64_t val
             break;
          }
          if (ir_hip_event_device_reset(event)) {
+            ivk_device_report_lost(device, "ivk_sync_wait", "HIP event wait failed");
             result = VK_ERROR_DEVICE_LOST;
             break;
          }

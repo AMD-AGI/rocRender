@@ -69,6 +69,9 @@ bool ir_hip_kernel_launch_on(struct ir_hip *hip, struct ir_hip_kernel *kernel,
 bool
 ir_hip_device_reset(struct ir_hip *hip);
 
+/* First HIP status that made device loss sticky, or zero if none. */
+int ir_hip_device_reset_status(struct ir_hip *hip);
+
 /* Nonblocking queue probe; NOT_READY is normal, device faults are sticky. */
 bool
 ir_hip_poll_reset(struct ir_hip *hip);

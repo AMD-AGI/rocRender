@@ -64,7 +64,11 @@ ivk_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pInfo,
       if (memory->external)
          ir_hip_memory_destroy(memory->external);
       vk_device_memory_destroy(&device->vk, pAllocator, &memory->vk);
-      return ir_hip_device_reset(device->hip) ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      if (ir_hip_device_reset(device->hip)) {
+         ivk_device_report_lost(device, "ivk_AllocateMemory", "HIP memory allocation failed");
+         return VK_ERROR_DEVICE_LOST;
+      }
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
    *pMemory = ivk_device_memory_to_handle(memory);
    return VK_SUCCESS;

@@ -47,8 +47,10 @@ ivk_GetEventStatus(VkDevice _device, VkEvent _event)
 {
    VK_FROM_HANDLE(ivk_device, device, _device);
    VK_FROM_HANDLE(ivk_event, event, _event);
-   if (ir_hip_device_reset(device->hip))
+   if (ir_hip_device_reset(device->hip)) {
+      ivk_device_report_lost(device, "ivk_GetEventStatus", "event status device reset");
       return VK_ERROR_DEVICE_LOST;
+   }
    return atomic_load_explicit(event->host, memory_order_acquire);
 }
 

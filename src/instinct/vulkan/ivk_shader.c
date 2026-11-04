@@ -165,7 +165,11 @@ ivk_compile_core(struct ivk_device *device, nir_shader *nir,
    if (nir->info.stage == MESA_SHADER_COMPUTE &&
        !ir_shader_prepare_compute(device->exec, shader->core)) {
       ivk_shader_destroy(&device->vk, &shader->vk, alloc);
-      return ir_hip_device_reset(device->hip) ? VK_ERROR_DEVICE_LOST : VK_ERROR_UNKNOWN;
+      if (ir_hip_device_reset(device->hip)) {
+         ivk_device_report_lost(device, "ivk_compile_core", "compute shader preparation failed");
+         return VK_ERROR_DEVICE_LOST;
+      }
+      return VK_ERROR_UNKNOWN;
    }
    *out = &shader->vk;
    return VK_SUCCESS;

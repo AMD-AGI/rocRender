@@ -49,6 +49,16 @@ static NORETURN void ir_reject(const char *what)
    fprintf(stderr, "instinct: %s is not implemented\n", what);
    abort();
 }
+
+static bool
+ir_submission_fail(struct ir_exec_device *device, const char *message)
+{
+   if (!atomic_exchange_explicit(&device->submission_failure_reported, true,
+                                 memory_order_relaxed))
+      fprintf(stderr, "instinct: submission failed: %s\n", message);
+   return false;
+}
+
 void
 ir_fence_reference(struct ir_fence **ptr, struct ir_fence *fence)
 {
@@ -2413,6 +2423,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
    struct ir_hip *hip = ctx->screen->hip;
    struct ir_frame *frame = &ctx->frames[ctx->current_frame];
    if (ir_hip_device_reset(hip)) {
+      ir_submission_fail(ctx->screen, "device already lost before frame submission");
       if (fence)
          ir_fence_reference(fence, NULL);
       return;
@@ -2422,8 +2433,13 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
    if (!frame->fence)
       ir_command_stream_finish_clears(&frame->stream);
 #define IR_SUBMIT_FAIL(message) do { \
-   if (ctx->submission.context_owned) { ctx->submit_failed = true; goto device_lost; } \
-   if (ir_hip_device_reset(hip)) goto device_lost; \
+   if (ctx->submission.context_owned) { \
+      ir_submission_fail(ctx->screen, message); \
+      ctx->submit_failed = true; goto device_lost; \
+   } \
+   if (ir_hip_device_reset(hip)) { \
+      ir_submission_fail(ctx->screen, message); goto device_lost; \
+   } \
    ir_reject(message); \
 } while (0)
    bool pending = !frame->fence && frame->stream.commands.size;
@@ -2449,9 +2465,13 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
       }
       if (ctx->screen->generic_debug)
          ir_generic_count(ctx->screen, frame);
-      if (ir_hip_device_reset(ctx->screen->hip)) goto device_lost;
+      if (ir_hip_device_reset(ctx->screen->hip)) {
+         ir_submission_fail(ctx->screen, "frame module preparation");
+         goto device_lost;
+      }
       if (!ir_prepare_epochs(frame, &epochs, &variants)) {
          ctx->out_of_memory = true;
+         ir_submission_fail(ctx->screen, "epoch preparation allocation");
          goto device_lost;
       }
       if (plane && (util_dynarray_num_elements(&epochs, struct ir_epoch) != 1 ||
@@ -3030,6 +3050,7 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
    struct ir_exec_device *screen = ctx->screen;
    struct ir_hip *hip = screen->hip;
    if (ir_hip_device_reset(hip)) {
+      ir_submission_fail(screen, "device already lost before batch submission");
       if (fence)
          ir_fence_reference(fence, NULL);
       return;
@@ -3046,6 +3067,7 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
    ir_frame_module(ctx, frames[0], &variants);
    util_dynarray_fini(&variants);
    if (ir_hip_device_reset(hip)) {
+      ir_submission_fail(screen, "batch initial frame module preparation");
       if (fence) ir_fence_reference(fence, NULL);
       return;
    }
@@ -3096,7 +3118,9 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
    struct ir_compile_plan plan = {.variants = &aggregate_variants};
    struct ir_fence *f = NULL;
 #define IR_BATCH_FAIL(message) do { \
-   if (ir_hip_device_reset(hip)) goto device_lost; \
+   if (ir_hip_device_reset(hip)) { \
+      ir_submission_fail(screen, message); goto device_lost; \
+   } \
    ir_reject(message); \
 } while (0)
    unsigned char frame_keys[MAX_PLANES][BLAKE3_OUT_LEN];
@@ -3118,7 +3142,10 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
       }
       ir_variants_key(&aggregate_variants, plan.key, dynamic_samples, advanced_blend, depth_bounds);
       plan.module = ir_module_get(screen, &aggregate_variants, plan.key, false, dynamic_samples, advanced_blend, depth_bounds, true);
-      if (ir_hip_device_reset(hip)) goto device_lost;
+      if (ir_hip_device_reset(hip)) {
+         ir_submission_fail(screen, "batch module preparation");
+         goto device_lost;
+      }
       if (!plan.module) {
          /* Never wait for union compilation. Cold frames retain the existing
           * exact-set batching policy and their original module identities.
@@ -3154,7 +3181,10 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
    }
    for (unsigned i = 0; i < count; i++) {
       ir_submit_execute(contexts[i], NULL, &planes[i], plan.module ? &plan : NULL);
-      if (ir_hip_device_reset(hip)) goto device_lost;
+      if (ir_hip_device_reset(hip)) {
+         ir_submission_fail(screen, "batch frame submission");
+         goto device_lost;
+      }
    }
    ir_hip_module_destroy_complete(plan.module);
    plan.module = NULL;
@@ -3207,7 +3237,10 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
    f->event = ir_hip_event_record(hip);
    if (!f->event)
       IR_BATCH_FAIL("batch completion event");
-   if (ir_hip_device_reset(hip)) goto device_lost;
+   if (ir_hip_device_reset(hip)) {
+      ir_submission_fail(screen, "batch completion reset");
+      goto device_lost;
+   }
    for (unsigned i = 0; i < count; i++) {
       if (screen->generic_debug)
          ir_generic_count(screen, frames[i]);
@@ -3246,6 +3279,7 @@ ir_exec_device_init(struct ir_exec_device *screen, struct ir_hip *hip)
    mtx_init(&screen->compile_mutex, mtx_plain);
    mtx_init(&screen->ready_mutex, mtx_plain);
    atomic_init(&screen->shader_jobs, 0);
+   atomic_init(&screen->submission_failure_reported, false);
    util_queue_init(&screen->shader_queue, "ir_emit", IR_COMPILE_JOBS, 1,
                    UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY, NULL);
    util_queue_init(&screen->compile_queue, "ir_compile", IR_COMPILE_JOBS, 1,
@@ -4103,17 +4137,17 @@ ir_submission_native(struct ir_submission *submission, struct ir_command_stream 
    for (unsigned i = 0; i < count; i++) {
       struct ir_command_stream *stream = streams[i];
       if (!ir_stream_make_resident(stream, hip))
-         return false;
+         return ir_submission_fail(submission->device, "native stream residency");
       bool capture = debug_get_bool_option("INSTINCT_NATIVE_GRAPH", false) && ir_hip_graph_supported(hip);
       util_dynarray_foreach(&stream->commands, struct ir_cmd, cmd)
          capture &= cmd->type == IR_CMD_DISPATCH || cmd->type == IR_CMD_BARRIER;
       if (capture && stream->resident_graph) {
          if (!ir_hip_graph_launch(stream->resident_graph))
-            return false;
+            return ir_submission_fail(submission->device, "native graph replay");
          continue;
       }
       if (capture && !ir_hip_graph_begin(hip))
-         return false;
+         return ir_submission_fail(submission->device, "native graph capture");
       util_dynarray_foreach(&stream->commands, struct ir_cmd, cmd) {
          switch (cmd->type) {
          case IR_CMD_DISPATCH: {
@@ -4125,7 +4159,7 @@ ir_submission_native(struct ir_submission *submission, struct ir_command_stream 
                                           cs->shader->resources.shared_size, args)) {
                if (capture)
                   ir_hip_graph_destroy_complete(ir_hip_graph_end(hip));
-               return false;
+               return ir_submission_fail(submission->device, "native compute dispatch");
             }
             break;
          }
@@ -4138,38 +4172,38 @@ ir_submission_native(struct ir_submission *submission, struct ir_command_stream 
                copy.element_bytes ? ir_hip_copy_elements(hip, &copy) :
                ir_hip_copy_buffer(hip, copy.dst, src, copy.size);
             if (!success)
-               return false;
+               return ir_submission_fail(submission->device, "native buffer copy");
             break;
          }
          case IR_CMD_TIMESTAMP:
             if (!ir_hip_timestamp_write(hip, cmd->query.counter))
-               return false;
+               return ir_submission_fail(submission->device, "native timestamp write");
             break;
          case IR_CMD_QUERY:
             if (!ir_submit_query(hip, &cmd->query))
-               return false;
+               return ir_submission_fail(submission->device, "native query submission");
             break;
          case IR_CMD_RESOLVE:
             if (!ir_hip_resolve_image(hip, &cmd->resolve))
-               return false;
+               return ir_submission_fail(submission->device, "native image resolve");
             break;
          case IR_CMD_BLIT:
             if (!ir_hip_blit_image(hip, &cmd->blit))
-               return false;
+               return ir_submission_fail(submission->device, "native image blit");
             break;
          case IR_CMD_FILL:
             if (!ir_hip_fill_buffer(hip, cmd->fill.dst, cmd->fill.value, cmd->fill.size))
-               return false;
+               return ir_submission_fail(submission->device, "native buffer fill");
             break;
          case IR_CMD_CLEAR: {
             void *records = (uint8_t *)stream->resident_device + cmd->clear.offset;
             if (!ir_hip_clear_batch(hip, records, &cmd->clear.batch))
-               return false;
+               return ir_submission_fail(submission->device, "native clear submission");
             break;
          }
          case IR_CMD_WAIT_VALUE:
             if (!ir_hip_wait_value(hip, cmd->value.address, cmd->value.value, cmd->value.bits))
-               return false;
+               return ir_submission_fail(submission->device, "native wait on value");
             break;
          case IR_CMD_BARRIER:
             break;
@@ -4180,12 +4214,12 @@ ir_submission_native(struct ir_submission *submission, struct ir_command_stream 
       if (capture) {
          stream->resident_graph = ir_hip_graph_end(hip);
          if (!stream->resident_graph || !ir_hip_graph_launch(stream->resident_graph))
-            return false;
+            return ir_submission_fail(submission->device, "native graph completion or replay");
       }
    }
    struct ir_hip_event *event = ir_hip_event_record(hip);
    if (!event)
-      return false;
+      return ir_submission_fail(submission->device, "native completion event");
    ir_hip_event_destroy(submission->event);
    submission->event = event;
    if (signal)
@@ -4209,9 +4243,9 @@ ir_submission_submit(struct ir_submission *submission,
    struct ir_hip *hip = submission->device->hip;
    ctx->out_of_memory = false;
    if (signal) *signal = NULL;
-   if (ir_hip_device_reset(hip)) return false;
+   if (ir_hip_device_reset(hip)) return ir_submission_fail(submission->device, "device already lost");
    for (unsigned i = 0; i < wait_count; i++)
-      if (!ir_hip_event_queue_wait(hip, waits[i])) return false;
+      if (!ir_hip_event_queue_wait(hip, waits[i])) return ir_submission_fail(submission->device, "wait on external event");
    bool native = !consume && count > 0;
    for (unsigned i = 0; native && i < count; i++)
       native &= ir_stream_native(streams[i]);
@@ -4221,11 +4255,11 @@ ir_submission_submit(struct ir_submission *submission,
    for (unsigned i = 0; i < count; i++) {
       struct ir_frame *frame = &ctx->frames[ctx->current_frame];
       struct ir_command_stream *stream = streams[i];
-      if (!consume && stream == &frame->stream) return false;
+      if (!consume && stream == &frame->stream) return ir_submission_fail(submission->device, "reusing current frame stream without consuming");
       if (stream != &frame->stream) {
          if (frame->fence || frame->recorded) ir_frame_recycle(ctx->screen, frame);
-         if (ir_command_stream_pending(&frame->stream)) return false;
-         if (!consume && !stream->sealed) return false;
+         if (ir_command_stream_pending(&frame->stream)) return ir_submission_fail(submission->device, "frame stream pending");
+         if (!consume && !stream->sealed) return ir_submission_fail(submission->device, "unsealed stream");
          if (consume) {
             struct ir_command_stream empty = frame->stream;
             frame->stream = *stream;
@@ -4246,7 +4280,7 @@ ir_submission_submit(struct ir_submission *submission,
       ctx->out_of_memory = false;
       if (submission->batch) ir_exec_submit_batch(ctx, &fence);
       else ir_exec_submit(ctx, &fence);
-      if (ctx->submit_failed || ir_hip_device_reset(hip)) { ir_fence_reference(&fence, NULL); return false; }
+      if (ctx->submit_failed || ir_hip_device_reset(hip)) { ir_fence_reference(&fence, NULL); return ir_submission_fail(submission->device, "frame execution"); }
    }
    ir_hip_event_destroy(submission->event);
    submission->event = NULL;
@@ -4258,5 +4292,6 @@ ir_submission_submit(struct ir_submission *submission,
       submission->event = ir_hip_event_record(hip);
    }
    if (signal) *signal = submission->event;
-   return !(count || wait_count || signal) || submission->event != NULL;
+   return !(count || wait_count || signal) || submission->event != NULL ||
+          ir_submission_fail(submission->device, "completion event recording");
 }

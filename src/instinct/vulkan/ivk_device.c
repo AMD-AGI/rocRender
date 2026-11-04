@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "ivk_private.h"
+#include <stdio.h>
 #include "ivk_entrypoints.h"
 #include "ivk_sync.h"
 #include "ivk_cmd_buffer.h"
@@ -9,6 +10,25 @@
 #include "vk_common_entrypoints.h"
 #include "nir_builder.h"
 #include "vulkan/wsi/wsi_common_entrypoints.h"
+
+void
+ivk_device_report_lost(struct ivk_device *device, const char *where, const char *reason)
+{
+   if (atomic_exchange_explicit(&device->lost_reported, true, memory_order_relaxed))
+      return;
+   struct ir_hip *hip = device->hip;
+   for (unsigned i = 0; i < ARRAY_SIZE(device->queues); i++) {
+      if (device->has_queue[i] && ir_hip_device_reset(device->queues[i].hip)) {
+         hip = device->queues[i].hip;
+         break;
+      }
+   }
+   if (ir_hip_device_reset(hip))
+      fprintf(stderr, "instinct: device lost: %s (%s; HIP device reset, HIP status %d)\n",
+              where, reason, ir_hip_device_reset_status(hip));
+   else
+      fprintf(stderr, "instinct: device lost: %s (%s)\n", where, reason);
+}
 
 static VkResult
 ivk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
@@ -48,8 +68,11 @@ ivk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    if (!success && !ir_hip_device_reset(queue->hip) &&
        ir_submission_out_of_memory(queue->submission))
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   if (!success)
+   if (!success) {
+      ivk_device_report_lost(container_of(vk_queue->base.device, struct ivk_device, vk),
+                             "ivk_queue_submit", "HIP submission failed");
       return vk_queue_set_lost(vk_queue, "HIP submission failed");
+   }
    for (unsigned i = 0; i < submit->signal_count; i++)
       ivk_sync_set_event(container_of(submit->signals[i].sync, struct ivk_sync, vk), signal);
    return VK_SUCCESS;
@@ -64,6 +87,7 @@ ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCre
                                          sizeof(*device), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!device)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   atomic_init(&device->lost_reported, false);
    struct vk_device_dispatch_table dispatch;
    vk_device_dispatch_table_from_entrypoints(&dispatch, &ivk_device_entrypoints, true);
    vk_device_dispatch_table_from_entrypoints(&dispatch, &wsi_device_entrypoints, false);
