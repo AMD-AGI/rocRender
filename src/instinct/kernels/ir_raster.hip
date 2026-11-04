@@ -1294,8 +1294,33 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
       }
    }
 
-      if (passed_samples)
-         atomicAdd(occlusion, passed_samples);
+      /* Dead pixels still reach this range boundary with zero samples. Error
+       * paths can return earlier, so use only active sources in that case. */
+      unsigned long long active = __ballot(true);
+      unsigned long long queries = __ballot(passed_samples != 0);
+      while (queries) {
+         unsigned leader = __ffsll(queries) - 1;
+         unsigned long long address = __shfl((unsigned long long)occlusion, leader, 64);
+         bool member = (queries & (1ull << lane)) &&
+                       (unsigned long long)occlusion == address;
+         unsigned long long group = __ballot(member);
+         unsigned long long total = member ? passed_samples : 0;
+         if (active == ~0ull) {
+            for (unsigned delta = 32; delta; delta >>= 1)
+               total += __shfl_down(total, delta, 64);
+         } else {
+            total = 0;
+            unsigned long long sources = group;
+            while (sources) {
+               unsigned source = __ffsll(sources) - 1;
+               total += __shfl(passed_samples, source, 64);
+               sources &= sources - 1;
+            }
+         }
+         if (lane == (unsigned)(__ffsll(active) - 1))
+            atomicAdd((unsigned long long *)address, total);
+         queries &= ~group;
+      }
       /* Match the old range-end RGBX canonicalization without spilling tiles. */
       for (unsigned rt = 0; rt < state.nr_cbufs; rt++) {
          if (!(rgbx_targets & (1u << rt)))
