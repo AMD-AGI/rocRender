@@ -2669,9 +2669,12 @@ ir_nir_emit_compute_kernel(struct ir_nir_emitter *e, const char *kernel, const c
                       e->nir->info.workgroup_size[2];
    /* The GL generic evaluator has no fixed workgroup size. Keep its wrapper
     * unconstrained; shader-specific Vulkan/GL kernels use exact bounds. */
-   char bounds[64] = "";
+   char bounds[128] = "";
    if (threads)
-      snprintf(bounds, sizeof(bounds), "__launch_bounds__(%u) ", threads);
+      snprintf(bounds, sizeof(bounds), "__launch_bounds__(%u) %s", threads,
+               e->nir->info.name &&
+               !strcmp(e->nir->info.name, "software ray tracing pipeline wave2") ?
+               "__attribute__((amdgpu_waves_per_eu(2))) " : "");
    ir_nir_printf(e,
          "extern \"C\" __global__ %svoid kernel_%s(const unsigned char *arena, "
          "unsigned ubos, unsigned resources_offset) {\n"

@@ -18,6 +18,10 @@ struct ivk_rt_stage {
 struct ivk_rt_pipeline {
    struct vk_pipeline vk;
    struct ivk_shader *shader;
+   struct ivk_shader *wave2_shader;
+   simple_mtx_t variant_mutex;
+   VkAllocationCallbacks allocator;
+   uint32_t simd_count;
    struct vk_pipeline_layout *layout;
    struct ivk_rt_stage *stages;
    struct ivk_ray_tracing_group *groups;

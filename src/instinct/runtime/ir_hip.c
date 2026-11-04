@@ -757,9 +757,9 @@ ir_parse_pci(const char *pci, unsigned *domain, unsigned *bdf)
 }
 
 static bool
-ir_parse_kfd_properties(FILE *file, uint64_t values[4])
+ir_parse_kfd_properties(FILE *file, uint64_t values[5])
 {
-   const char *required[] = {"domain", "location_id", "vendor_id", "gfx_target_version"};
+   const char *required[] = {"domain", "location_id", "vendor_id", "gfx_target_version", "simd_count"};
    char line[256], key[64], number[128];
    unsigned seen = 0;
    while (fgets(line, sizeof(line), file)) {
@@ -775,7 +775,7 @@ ir_parse_kfd_properties(FILE *file, uint64_t values[4])
       unsigned long long value = strtoull(number, &end, 10);
       if (errno || !number[0] || *end)
          return false;
-      for (unsigned i = 0; i < 4; i++) {
+      for (unsigned i = 0; i < ARRAY_SIZE(required); i++) {
          if (!strcmp(key, required[i])) {
             if (seen & (1u << i))
                return false;
@@ -784,7 +784,7 @@ ir_parse_kfd_properties(FILE *file, uint64_t values[4])
          }
       }
    }
-   return !ferror(file) && seen == 15;
+   return !ferror(file) && (seen & 15) == 15;
 }
 
 static bool
@@ -806,6 +806,7 @@ ir_parse_kfd_gpu_id(FILE *file, unsigned *gpu)
 struct ir_kfd_device {
    unsigned gpu_id;
    uint64_t vendor_id, gfx_target_version;
+   uint32_t simd_count;
 };
 
 /* Match the selected HIP device by full physical PCI identity. HIP ordinals
@@ -824,7 +825,7 @@ ir_hip_kfd_device(struct ir_hip *hip, struct ir_kfd_device *result)
       return false;
    if (!glob("/sys/class/kfd/kfd/topology/nodes/*/properties", 0, NULL, &nodes)) {
       for (size_t i = 0; i < nodes.gl_pathc; i++) {
-         uint64_t values[4] = {0};
+         uint64_t values[5] = {0};
          struct ir_kfd_device found = {0};
          FILE *file = fopen(nodes.gl_pathv[i], "r");
          if (!file)
@@ -835,6 +836,7 @@ ir_hip_kfd_device(struct ir_hip *hip, struct ir_kfd_device *result)
             continue;
          found.vendor_id = values[2];
          found.gfx_target_version = values[3];
+         found.simd_count = values[4] <= UINT32_MAX ? values[4] : 0;
          const char *slash = strrchr(nodes.gl_pathv[i], '/');
          if (snprintf(path, sizeof(path), "%.*s/gpu_id",
                       (int)(slash - nodes.gl_pathv[i]), nodes.gl_pathv[i]) >= (int)sizeof(path))
@@ -918,7 +920,7 @@ ir_hip_get_device_info(int ordinal, struct ir_hip_device_info *info)
    int (*get_memory)(size_t *, int) = dlsym(runtime, "hipDeviceTotalMem");
    int (*get_attribute)(int *, int, int) = dlsym(runtime, "hipDeviceGetAttribute");
    struct ir_hip probe = {.runtime = runtime, .device = ordinal};
-   struct ir_kfd_device kfd;
+   struct ir_kfd_device kfd = {0};
    size_t memory = 0;
    *info = (struct ir_hip_device_info){.ordinal = ordinal};
    bool success = get_name && get_uuid && get_memory && get_attribute &&
@@ -938,6 +940,7 @@ ir_hip_get_device_info(int ordinal, struct ir_hip_device_info *info)
       *outputs[i] = value;
    }
    info->memory_size = memory;
+   info->simd_count = kfd.simd_count;
    int (*get_pci)(char *, int, int) = dlsym(runtime, "hipDeviceGetPCIBusId");
    char pci[32], path[128];
    unsigned device_id = 0;

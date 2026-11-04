@@ -39,6 +39,7 @@ struct ir_hip_device_info {
    uint32_t pci_domain, pci_bus, pci_device, pci_function;
    uint32_t block_size[3], grid_size[3];
    uint32_t max_threads, shared_size, subgroup_size, timestamp_khz;
+   uint32_t simd_count;
 };
 bool ir_hip_enumerate_devices(uint32_t *count);
 bool ir_hip_get_device_info(int ordinal, struct ir_hip_device_info *info);
