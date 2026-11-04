@@ -624,11 +624,11 @@ ir_nir_address_is_offset(nir_def *def, unsigned depth)
 {
    if (depth >= IR_NIR_ADDRESS_DEPTH)
       return false;
-   if (def->bit_size < 64 || def->parent_instr->type == nir_instr_type_load_const)
+   if (def->bit_size < 64 || nir_def_instr(def)->type == nir_instr_type_load_const)
       return true;
-   if (def->parent_instr->type != nir_instr_type_alu)
+   if (nir_def_instr(def)->type != nir_instr_type_alu)
       return false;
-   nir_alu_instr *alu = nir_instr_as_alu(def->parent_instr);
+   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
    nir_def *a = alu->src[0].src.ssa;
    switch (alu->op) {
    case nir_op_mov:
@@ -666,7 +666,7 @@ ir_nir_address_is_global_recurse(nir_def *addr, nir_def **path, unsigned depth, 
    if (depth >= IR_NIR_ADDRESS_DEPTH)
       return false;
    path[depth] = addr;
-   nir_instr *instr = addr->parent_instr;
+   nir_instr *instr = nir_def_instr(addr);
    switch (instr->type) {
    case nir_instr_type_load_const:
       /* Also accept constant halves when reconstructing an absolute address. */
