@@ -2610,8 +2610,11 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                } else if (cmd->type == IR_CMD_COPY) {
                   ir_address src = cmd->copy.src_offset ?
                      (uintptr_t)frame->device + cmd->copy.src_offset : cmd->copy.src;
-                  success = cmd->copy.element_bytes ? ir_hip_copy_elements(hip, &cmd->copy) :
-                     ir_hip_copy_buffer(hip, cmd->copy.dst, src, cmd->copy.size);
+                  struct ir_copy copy = cmd->copy;
+                  copy.src = src;
+                  success = copy.rows ? ir_hip_copy_rows(hip, &copy) :
+                     copy.element_bytes ? ir_hip_copy_elements(hip, &copy) :
+                     ir_hip_copy_buffer(hip, copy.dst, src, copy.size);
                } else if (cmd->type == IR_CMD_TIMESTAMP) {
                   success = ir_hip_timestamp_write(hip, cmd->query.counter);
                } else if (cmd->type == IR_CMD_QUERY) {
@@ -3439,28 +3442,61 @@ struct ir_cmd *ir_command_stream_append(struct ir_command_stream *stream, enum i
    }
    return cmd;
 }
+/* Bounding interval for barriers/arena validation, including all row/layer
+ * gaps and packed element strides. Reject overflow before forming an address.
+ * Transfers are unconditional epoch boundaries, not range-filtered hazards.
+ */
+static bool
+ir_copy_extent(const struct ir_copy *copy, bool source, uint64_t *extent)
+{
+   *extent = 0;
+   if (!copy->size)
+      return true;
+   uint64_t bytes = copy->size;
+   if (copy->element_bytes) {
+      unsigned stride = source ? copy->src_stride : copy->dst_stride;
+      if (!stride || copy->size - 1 > (UINT64_MAX - copy->element_bytes) / stride)
+         return false;
+      bytes = (copy->size - 1) * stride + copy->element_bytes;
+   }
+   if (copy->rows) {
+      if (!copy->layers)
+         return false;
+      uint64_t row = source ? copy->src_row_stride : copy->dst_row_stride;
+      uint64_t layer = source ? copy->src_layer_stride : copy->dst_layer_stride;
+      if (copy->rows > 1 && row > (UINT64_MAX - bytes) / (copy->rows - 1))
+         return false;
+      bytes += (uint64_t)(copy->rows - 1) * row;
+      if (copy->layers > 1 && layer > (UINT64_MAX - bytes) / (copy->layers - 1))
+         return false;
+      bytes += (uint64_t)(copy->layers - 1) * layer;
+   }
+   *extent = bytes;
+   return true;
+}
+
 bool
 ir_command_stream_record(struct ir_command_stream *stream, const struct ir_cmd *command)
 {
    if (stream->sealed) return false;
    if (command->type == IR_CMD_DRAW && !command->d.program) return false;
    if (command->type == IR_CMD_DISPATCH && !command->cs.shader) return false;
-   if (command->type == IR_CMD_COPY && command->copy.size &&
-       (!command->copy.dst || (!!command->copy.src == !!command->copy.src_offset) ||
-        (command->copy.src_offset && (command->copy.src_offset > stream->upload.size ||
-         command->copy.size > stream->upload.size - command->copy.src_offset))))
-      return false;
-   if (command->type == IR_CMD_COPY && command->copy.element_bytes) {
+   if (command->type == IR_CMD_COPY) {
       const struct ir_copy *copy = &command->copy;
-      if (copy->src_offset || copy->element_bytes > 16 ||
-          copy->src_stride < copy->element_bytes || copy->dst_stride < copy->element_bytes ||
-          !copy->byte_mask || (copy->byte_mask >> copy->element_bytes) ||
-          (copy->size && (copy->size - 1 > (UINT64_MAX - copy->element_bytes) / copy->src_stride ||
-                         copy->size - 1 > (UINT64_MAX - copy->element_bytes) / copy->dst_stride)))
+      if (copy->element_bytes &&
+          (copy->src_offset || copy->element_bytes > 16 ||
+           copy->src_stride < copy->element_bytes || copy->dst_stride < copy->element_bytes ||
+           !copy->byte_mask || (copy->byte_mask >> copy->element_bytes)))
+         return false;
+      uint64_t src_extent, dst_extent;
+      if (!ir_copy_extent(copy, true, &src_extent) || !ir_copy_extent(copy, false, &dst_extent))
          return false;
       if (copy->size &&
-          (copy->src > UINT64_MAX - (copy->size - 1) * copy->src_stride - copy->element_bytes ||
-           copy->dst > UINT64_MAX - (copy->size - 1) * copy->dst_stride - copy->element_bytes))
+          (!copy->dst || (!!copy->src == !!copy->src_offset) ||
+           copy->dst > UINT64_MAX - dst_extent ||
+           (copy->src && copy->src > UINT64_MAX - src_extent) ||
+           (copy->src_offset && (copy->src_offset > stream->upload.size ||
+                                src_extent > stream->upload.size - copy->src_offset))))
          return false;
    }
    if (command->type == IR_CMD_FILL &&
@@ -4096,8 +4132,11 @@ ir_submission_native(struct ir_submission *submission, struct ir_command_stream 
          case IR_CMD_COPY: {
             ir_address src = cmd->copy.src_offset ?
                (uintptr_t)stream->resident_device + cmd->copy.src_offset : cmd->copy.src;
-            bool success = cmd->copy.element_bytes ? ir_hip_copy_elements(hip, &cmd->copy) :
-               ir_hip_copy_buffer(hip, cmd->copy.dst, src, cmd->copy.size);
+            struct ir_copy copy = cmd->copy;
+            copy.src = src;
+            bool success = copy.rows ? ir_hip_copy_rows(hip, &copy) :
+               copy.element_bytes ? ir_hip_copy_elements(hip, &copy) :
+               ir_hip_copy_buffer(hip, copy.dst, src, copy.size);
             if (!success)
                return false;
             break;

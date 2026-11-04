@@ -118,7 +118,7 @@ struct ir_hip {
    bool preserve_current;
    int (*primary_release)(int);
    void *clear_batch, *stencil_blit, *timestamp;
-   void *transfer_module, *copy_buffer, *copy_elements, *fill_buffer, *wait_value, *query_timestamp, *query_copy;
+   void *transfer_module, *copy_buffer, *copy_rows, *copy_elements, *copy_elements_rows, *fill_buffer, *wait_value, *query_timestamp, *query_copy;
    void *blit_module[2], *blit_kernel[2], *resolve_kernel[2];
    int timestamp_fd;
    uint32_t timestamp_gpu;
@@ -1708,6 +1708,8 @@ ir_hip_prepare_transfers(struct ir_hip *hip)
    }
    void *copy = NULL, *fill = NULL, *wait = NULL;
    if (!ir_hip_ok(hip, hip->module_function(&copy, module->module, "ir_copy_buffer"), "hipModuleGetFunction(copy)") ||
+       !ir_hip_ok(hip, hip->module_function(&hip->copy_rows, module->module, "ir_copy_rows"), "hipModuleGetFunction(copy_rows)") ||
+       !ir_hip_ok(hip, hip->module_function(&hip->copy_elements_rows, module->module, "ir_copy_elements_rows"), "hipModuleGetFunction(copy_elements_rows)") ||
        !ir_hip_ok(hip, hip->module_function(&hip->copy_elements, module->module, "ir_copy_elements"), "hipModuleGetFunction(copy_elements)") ||
        !ir_hip_ok(hip, hip->module_function(&fill, module->module, "ir_fill_buffer"), "hipModuleGetFunction(fill)") ||
        !ir_hip_ok(hip, hip->module_function(&wait, module->module, "ir_wait_value"), "hipModuleGetFunction(wait)") ||
@@ -1886,6 +1888,46 @@ ir_hip_copy_elements(struct ir_hip *hip, const struct ir_copy *copy)
    void *args[] = {&dst, &src, &count, &bytes, &src_stride, &dst_stride, &mask};
    return ir_hip_ok(hip, hip->launch(hip->copy_elements, blocks, 1, 1, 256, 1, 1, 0,
                                     hip->stream, args, NULL), "hipModuleLaunchKernel(copy_elements)");
+}
+
+bool
+ir_hip_copy_rows(struct ir_hip *hip, const struct ir_copy *copy)
+{
+   if (!copy->size)
+      return true;
+   uint64_t row_count = (uint64_t)copy->rows * copy->layers;
+   if (row_count == 1)
+      return copy->element_bytes ? ir_hip_copy_elements(hip, copy) :
+         ir_hip_copy_buffer(hip, copy->dst, copy->src, copy->size);
+   if (!copy->element_bytes &&
+       copy->src_row_stride == copy->size && copy->dst_row_stride == copy->size &&
+       copy->src_layer_stride == (uint64_t)copy->rows * copy->size &&
+       copy->dst_layer_stride == (uint64_t)copy->rows * copy->size)
+      return ir_hip_copy_buffer(hip, copy->dst, copy->src, row_count * copy->size);
+   if (!row_count || !ir_hip_select_device(hip) || !ir_hip_prepare_transfers(hip))
+      return false;
+   uint64_t src = copy->src, dst = copy->dst, count = copy->size;
+   uint64_t src_row = copy->src_row_stride, dst_row = copy->dst_row_stride;
+   uint64_t src_layer = copy->src_layer_stride, dst_layer = copy->dst_layer_stride;
+   unsigned rows = copy->rows;
+   unsigned bytes = copy->element_bytes, src_stride = copy->src_stride;
+   unsigned dst_stride = copy->dst_stride, mask = copy->byte_mask;
+   /* Select x coverage for the narrowest possible row alignment. Each y block
+    * owns a row, including short rows; both dimensions use grid-stride loops.
+    */
+   unsigned unit = 1;
+   if (!bytes) {
+      uint64_t alignment = src | dst | count | src_row | dst_row | src_layer | dst_layer;
+      unit = !(alignment & 15) ? 16 : !(alignment & 3) ? 4 : 1;
+   }
+   unsigned blocks = MIN2((count / unit - 1) / 256 + 1, 4096);
+   unsigned row_blocks = MIN2(row_count, 65535);
+   void *args[] = {&dst, &src, &count, &rows, &row_count,
+                  &src_row, &dst_row, &src_layer, &dst_layer,
+                  &bytes, &src_stride, &dst_stride, &mask};
+   return ir_hip_ok(hip, hip->launch(bytes ? hip->copy_elements_rows : hip->copy_rows,
+                                    blocks, row_blocks, 1, 256, 1, 1, 0,
+                                    hip->stream, args, NULL), "hipModuleLaunchKernel(copy_rows)");
 }
 
 bool

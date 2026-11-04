@@ -65,6 +65,57 @@ ir_copy_buffer(unsigned char *dst, const unsigned char *src, unsigned long long 
    }
 }
 
+/* y enumerates block rows across array layers or 3D slices. Never flatten
+ * across row padding: vector stores are restricted to aligned complete rows.
+ */
+extern "C" __global__ void
+ir_copy_rows(unsigned char *dst, const unsigned char *src, unsigned long long bytes,
+             unsigned rows, unsigned long long row_count,
+             unsigned long long src_row_stride, unsigned long long dst_row_stride,
+             unsigned long long src_layer_stride, unsigned long long dst_layer_stride)
+{
+   unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+   unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+   for (unsigned long long row = blockIdx.y; row < row_count; row += gridDim.y) {
+      const unsigned char *s = src + (row / rows) * src_layer_stride +
+                                   (row % rows) * src_row_stride;
+      unsigned char *d = dst + (row / rows) * dst_layer_stride +
+                              (row % rows) * dst_row_stride;
+      unsigned long long alignment = (unsigned long long)s | (unsigned long long)d | bytes;
+      if (!(alignment & 15)) {
+         for (unsigned long long i = index; i < bytes / 16; i += stride)
+            ((uint4 *)d)[i] = ((const uint4 *)s)[i];
+      } else if (!(alignment & 3)) {
+         for (unsigned long long i = index; i < bytes / 4; i += stride)
+            ((unsigned *)d)[i] = ((const unsigned *)s)[i];
+      } else {
+         for (unsigned long long i = index; i < bytes; i += stride)
+            d[i] = s[i];
+      }
+   }
+}
+
+extern "C" __global__ void
+ir_copy_elements_rows(unsigned char *dst, const unsigned char *src, unsigned long long count,
+                      unsigned rows, unsigned long long row_count,
+                      unsigned long long src_row_stride, unsigned long long dst_row_stride,
+                      unsigned long long src_layer_stride, unsigned long long dst_layer_stride,
+                      unsigned bytes, unsigned src_stride, unsigned dst_stride, unsigned mask)
+{
+   unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+   unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+   for (unsigned long long row = blockIdx.y; row < row_count; row += gridDim.y) {
+      const unsigned char *s = src + (row / rows) * src_layer_stride +
+                                   (row % rows) * src_row_stride;
+      unsigned char *d = dst + (row / rows) * dst_layer_stride +
+                              (row % rows) * dst_row_stride;
+      for (unsigned long long i = index; i < count; i += stride)
+         for (unsigned c = 0; c < bytes; c++)
+            if (mask & (1u << c))
+               d[i * dst_stride + c] = s[i * src_stride + c];
+   }
+}
+
 extern "C" __global__ void
 ir_fill_buffer(unsigned *dst, unsigned value, unsigned long long words)
 {

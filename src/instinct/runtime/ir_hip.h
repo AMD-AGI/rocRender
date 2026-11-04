@@ -143,6 +143,7 @@ bool ir_hip_prepare_transfers(struct ir_hip *hip);
 bool ir_hip_copy_buffer(struct ir_hip *hip, uint64_t dst, uint64_t src, uint64_t bytes);
 struct ir_copy;
 bool ir_hip_copy_elements(struct ir_hip *hip, const struct ir_copy *copy);
+bool ir_hip_copy_rows(struct ir_hip *hip, const struct ir_copy *copy);
 bool ir_hip_fill_buffer(struct ir_hip *hip, uint64_t dst, uint32_t value, uint64_t bytes);
 bool ir_hip_wait_value(struct ir_hip *hip, uint64_t address, uint64_t value, uint32_t bits);
 struct ir_cmd_resolve;

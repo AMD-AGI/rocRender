@@ -7,14 +7,6 @@
 #include "util/format/u_format.h"
 
 static void
-ivk_copy_region(struct ivk_cmd_buffer *cmd, ir_address dst, ir_address src, uint64_t size)
-{
-   struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {.dst = dst, .src = src, .size = size}};
-   if (!ir_command_stream_record(cmd->stream, &copy))
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-}
-
-static void
 ivk_copy_buffer_image(struct ivk_cmd_buffer *cmd, const struct ivk_image *image,
                        ir_address buffer, const VkBufferImageCopy2 *region, bool to_image)
 {
@@ -29,33 +21,31 @@ ivk_copy_buffer_image(struct ivk_cmd_buffer *cmd, const struct ivk_image *image,
    unsigned width = DIV_ROUND_UP(region->imageExtent.width, desc->block.width);
    unsigned height = DIV_ROUND_UP(region->imageExtent.height, desc->block.height);
    unsigned depth = MAX2(region->imageExtent.depth, vk_image_subresource_layer_count(&image->vk, s));
-   for (unsigned z = 0; z < depth; z++) {
-      for (unsigned y = 0; y < height; y++) {
-         ir_address a = image_base + z * l->layer_stride + y * l->row_stride;
-         ir_address b = buffer + region->bufferOffset + z * layout.image_stride_B + y * layout.row_stride_B;
-         unsigned packed_bytes = vk_format_get_blocksize(image->vk.format);
-         bool stencil = s->aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT;
-         bool packed = stencil ? packed_bytes > 1 :
-            s->aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && vk_format_has_stencil(image->vk.format);
-         if (packed) {
-            unsigned offset = stencil ? (image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 : 4) : 0;
-            unsigned bytes = stencil ? 1 : image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 : 4;
-            a += offset;
-            struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
-               .src = to_image ? b : a, .dst = to_image ? a : b,
-               .size = region->imageExtent.width, .element_bytes = bytes,
-               .src_stride = to_image ? layout.element_size_B : packed_bytes,
-               .dst_stride = to_image ? packed_bytes : layout.element_size_B,
-               .byte_mask = BITFIELD_MASK(bytes),
-            }};
-            if (!ir_command_stream_record(cmd->stream, &copy))
-               vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-         } else {
-            ivk_copy_region(cmd, to_image ? a : b, to_image ? b : a,
-                             (uint64_t)width * layout.element_size_B);
-         }
-      }
+   ir_address a = image_base, b = buffer + region->bufferOffset;
+   unsigned packed_bytes = vk_format_get_blocksize(image->vk.format);
+   bool stencil = s->aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT;
+   bool packed = stencil ? packed_bytes > 1 :
+      s->aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && vk_format_has_stencil(image->vk.format);
+   unsigned bytes = stencil ? 1 : image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 : 4;
+   if (packed && stencil)
+      a += image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 : 4;
+   struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
+      .src = to_image ? b : a, .dst = to_image ? a : b,
+      .size = packed ? region->imageExtent.width : (uint64_t)width * layout.element_size_B,
+      .rows = height, .layers = depth,
+      .src_row_stride = to_image ? layout.row_stride_B : l->row_stride,
+      .dst_row_stride = to_image ? l->row_stride : layout.row_stride_B,
+      .src_layer_stride = to_image ? layout.image_stride_B : l->layer_stride,
+      .dst_layer_stride = to_image ? l->layer_stride : layout.image_stride_B,
+   }};
+   if (packed) {
+      copy.copy.element_bytes = bytes;
+      copy.copy.src_stride = to_image ? layout.element_size_B : packed_bytes;
+      copy.copy.dst_stride = to_image ? packed_bytes : layout.element_size_B;
+      copy.copy.byte_mask = BITFIELD_MASK(bytes);
    }
+   if (!ir_command_stream_record(cmd->stream, &copy))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -114,23 +104,22 @@ ivk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
       }
       unsigned bytes = stencil ? 1 : src->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 :
                        packed ? vk_format_get_blocksize(vk_format_get_aspect_format(src->vk.format, aspects)) : src_bytes;
-      for (unsigned z = 0; z < depth; z++) {
-         for (unsigned y = 0; y < height; y++) {
-            ir_address source = s + z * sl->layer_stride + y * sl->row_stride;
-            ir_address destination = d + z * dl->layer_stride + y * dl->row_stride;
-            if (packed) {
-               struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
-                  .src = source, .dst = destination, .size = (uint64_t)r->extent.width * src->vk.samples,
-                  .element_bytes = bytes, .src_stride = src_bytes, .dst_stride = dst_bytes,
-                  .byte_mask = BITFIELD_MASK(bytes),
-               }};
-               if (!ir_command_stream_record(cmd->stream, &copy))
-                  vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-            } else {
-               ivk_copy_region(cmd, destination, source, (uint64_t)width * src_bytes * src->vk.samples);
-            }
-         }
+      struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
+         .src = s, .dst = d,
+         .size = packed ? (uint64_t)r->extent.width * src->vk.samples :
+                         (uint64_t)width * src_bytes * src->vk.samples,
+         .rows = height, .layers = depth,
+         .src_row_stride = sl->row_stride, .dst_row_stride = dl->row_stride,
+         .src_layer_stride = sl->layer_stride, .dst_layer_stride = dl->layer_stride,
+      }};
+      if (packed) {
+         copy.copy.element_bytes = bytes;
+         copy.copy.src_stride = src_bytes;
+         copy.copy.dst_stride = dst_bytes;
+         copy.copy.byte_mask = BITFIELD_MASK(bytes);
       }
+      if (!ir_command_stream_record(cmd->stream, &copy))
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 }
 

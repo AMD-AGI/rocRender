@@ -266,6 +266,12 @@ struct ir_copy {
     */
    uint8_t element_bytes, src_stride, dst_stride;
    uint16_t byte_mask;
+   /* Optional strided region: size is bytes (or elements) per row. rows == 0
+    * keeps the legacy 1D copy and ignores all row/layer fields.
+    */
+   uint32_t rows, layers;
+   uint64_t src_row_stride, dst_row_stride;
+   uint64_t src_layer_stride, dst_layer_stride;
 };
 
 struct ir_fill {
