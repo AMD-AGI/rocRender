@@ -14,11 +14,10 @@ static const uint32_t encode_spv[] = {
 static void
 ivk_get_build_config(VkDevice device, struct vk_acceleration_structure_build_state *state)
 {
-   /* LBVH's Morton keys bound depth to 32 key bits plus primitive index bits.
-    * A 64-entry stack per hierarchy therefore covers the advertised limits.
-    * Updates rebuild from the original geometry, including in-place updates.
-    */
-   state->config.internal_type = VK_INTERNAL_BUILD_TYPE_LBVH;
+   /* Keep PLOC for quality builds. Unlike Morton-key LBVH, PLOC has no
+    * hard depth bound; the encoder must enforce the traversal stack limit. */
+   if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_PLOC)
+      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_LBVH;
 }
 
 static VkDeviceSize
