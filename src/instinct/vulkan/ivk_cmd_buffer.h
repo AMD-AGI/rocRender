@@ -6,6 +6,12 @@
 #include "vk_command_pool.h"
 #include "ivk_descriptor_set.h"
 
+struct ivk_query_slab {
+   struct ivk_query_slab *next;
+   void *device;
+   uint64_t size, used;
+};
+
 struct ivk_cmd_buffer {
    struct vk_command_buffer vk;
    struct ir_command_stream *stream;
@@ -30,6 +36,7 @@ struct ivk_cmd_buffer {
       uint64_t size;
    } vertex_buffers[IR_VERTEX_MAX_ELEMENTS];
    ir_address occlusion_counter;
+   struct ivk_query_slab *query_slabs;
    /* Persistent coherent allocation: four XFB offsets, then four PGQ lanes. */
    void *xfb_counter_host;
    ir_address xfb_counters;

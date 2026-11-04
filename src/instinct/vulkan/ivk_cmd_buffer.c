@@ -91,6 +91,8 @@ ivk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd, VkCommandBufferResetFlags
    memset(cmd->vertex_buffers, 0, sizeof(cmd->vertex_buffers));
    cmd->index_address = cmd->index_size = 0;
    cmd->occlusion_counter = 0;
+   for (struct ivk_query_slab *slab = cmd->query_slabs; slab; slab = slab->next)
+      slab->used = 0;
    cmd->xfb_active = false;
    memset(cmd->xfb_buffers, 0, sizeof(cmd->xfb_buffers));
    memset(cmd->xfb_written, 0, sizeof(cmd->xfb_written));
@@ -109,6 +111,12 @@ ivk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
    struct vk_command_pool *pool = vk_cmd->pool;
    ivk_cmd_buffer_reap(vk_cmd);
    struct ivk_device *device = container_of(cmd->vk.base.device, struct ivk_device, vk);
+   while (cmd->query_slabs) {
+      struct ivk_query_slab *slab = cmd->query_slabs;
+      cmd->query_slabs = slab->next;
+      ir_hip_free(device->hip, slab->device);
+      vk_free(&pool->alloc, slab);
+   }
    ir_hip_free_pinned_complete(device->hip, cmd->xfb_counter_host);
    ir_command_stream_destroy(cmd->stream);
    ivk_cmd_buffer_free_push(cmd);

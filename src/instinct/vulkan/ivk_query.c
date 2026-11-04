@@ -76,6 +76,38 @@ ivk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
 }
 
+/* Recorded addresses stay valid across slab growth and command-buffer replay.
+ * The single graphics queue orders submissions using these device counters. */
+static ir_address
+ivk_query_alloc_counter(struct ivk_cmd_buffer *cmd, unsigned count)
+{
+   uint64_t bytes = count * 16ull;
+   struct ivk_query_slab *slab = cmd->query_slabs;
+   while (slab && bytes > slab->size - slab->used)
+      slab = slab->next;
+   if (!slab) {
+      slab = vk_zalloc(&cmd->vk.pool->alloc, sizeof(*slab), 8,
+                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!slab) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return 0;
+      }
+      struct ivk_device *device = container_of(cmd->vk.base.device, struct ivk_device, vk);
+      slab->size = MAX2(bytes, 4096);
+      slab->device = ir_hip_alloc(device->hip, slab->size);
+      if (!slab->device) {
+         vk_free(&cmd->vk.pool->alloc, slab);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return 0;
+      }
+      slab->next = cmd->query_slabs;
+      cmd->query_slabs = slab;
+   }
+   ir_address address = (uintptr_t)slab->device + slab->used;
+   slab->used += bytes;
+   return address;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 ivk_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t index,
                   VkQueryControlFlags flags)
@@ -87,11 +119,14 @@ ivk_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t ind
       ivk_CmdBeginQueryIndexedEXT(commandBuffer, _pool, index, flags, 0);
       return;
    }
-   cmd->occlusion_counter = pool->address + index * 16ull;
+   unsigned count = MAX2(util_bitcount(cmd->rendering.view_mask), 1);
+   cmd->occlusion_counter = ivk_query_alloc_counter(cmd, count);
+   if (!cmd->occlusion_counter)
+      return;
    struct ir_cmd begin = {.type = IR_CMD_QUERY, .query = {
       .op = IR_QUERY_BEGIN,
       .type = flags & VK_QUERY_CONTROL_PRECISE_BIT ? IR_QUERY_OCCLUSION_PRECISE : IR_QUERY_OCCLUSION_BOOLEAN,
-      .counter = cmd->occlusion_counter, .count = MAX2(util_bitcount(cmd->rendering.view_mask), 1),
+      .counter = cmd->occlusion_counter, .count = count,
    }};
    if (!ir_command_stream_record(cmd->stream, &begin))
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -114,7 +149,13 @@ ivk_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t index
    unsigned count = MAX2(util_bitcount(cmd->rendering.view_mask), 1);
    for (unsigned i = 0; i < count; i++) {
       end.query.counter = pool->address + (index + i) * 16ull;
-      if (!ir_command_stream_record(cmd->stream, &end))
+      struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
+         .src = cmd->occlusion_counter + i * 16ull,
+         .dst = end.query.counter, .size = 8,
+      }};
+      /* Publish the result before the pool's availability word. */
+      if (!ir_command_stream_record(cmd->stream, &copy) ||
+          !ir_command_stream_record(cmd->stream, &end))
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
    cmd->occlusion_counter = 0;
