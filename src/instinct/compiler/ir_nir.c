@@ -646,6 +646,11 @@ ir_nir_address_is_offset(nir_def *def, unsigned depth)
    case nir_op_ishl:
       return nir_src_is_const(alu->src[1].src) &&
              ir_nir_address_is_offset(a, depth + 1);
+   /* A 32x32->64 product of two 32-bit values (index * stride) cannot carry
+    * a 64-bit pointer, so it is always an offset. */
+   case nir_op_umul_2x32_64:
+   case nir_op_imul_2x32_64:
+      return true;
    default:
       return false;
    }
