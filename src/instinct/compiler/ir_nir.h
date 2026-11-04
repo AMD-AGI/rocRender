@@ -38,6 +38,8 @@ struct ir_nir_resources {
    /* Only these implicit samplers need quad reconvergence if mipmapped. */
    uint32_t divergent_implicit_samplers;
    uint32_t per_sample;
+   /* Fragment execution has no effect when all color writes are disabled. */
+   bool depth_elidable;
 };
 
 struct ir_stream_output_info {

@@ -2767,6 +2767,57 @@ ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
    return ir_nir_emit_with_null_descriptors(shader, name, resources, generic, false, error);
 }
 
+/* Run before terminate/demote lowering: an elidable result must not hide a
+ * killed invocation, a memory side effect, or a non-color output. Unknown
+ * intrinsics are rejected unless NIR explicitly permits their elimination.
+ */
+static bool
+ir_nir_depth_elidable(nir_shader *nir)
+{
+   const uint64_t colors = BITFIELD64_BIT(FRAG_RESULT_COLOR) |
+      (BITFIELD64_MASK(FRAG_RESULT_DATA7 + 1) &
+       ~BITFIELD64_MASK(FRAG_RESULT_DATA0)) |
+      BITFIELD64_BIT(FRAG_RESULT_DUAL_SRC_BLEND);
+   if (nir->info.stage != MESA_SHADER_FRAGMENT || nir->info.fs.uses_discard ||
+       (nir->info.outputs_written & ~colors))
+      return false;
+   nir_foreach_function_impl(impl, nir) nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_call)
+            return false;
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         /* Atomic-counter reads are marked eliminable by NIR, but remain
+          * excluded along with every atomic operation by this proof. */
+         if (strstr(nir_intrinsic_infos[in->intrinsic].name, "atomic"))
+            return false;
+         if (nir_intrinsic_has_access(in) &&
+             (nir_intrinsic_access(in) & ACCESS_VOLATILE))
+            return false;
+         if (in->intrinsic == nir_intrinsic_store_output) {
+            unsigned location = nir_intrinsic_io_semantics(in).location;
+            if (location >= 64 || !(colors & BITFIELD64_BIT(location)))
+               return false;
+            continue;
+         }
+         if (in->intrinsic == nir_intrinsic_store_deref) {
+            nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
+            nir_variable *var = nir_deref_instr_get_variable(deref);
+            if (!nir_deref_mode_is(deref, nir_var_shader_out) || !var ||
+                var->data.location >= 64 ||
+                !(colors & BITFIELD64_BIT(var->data.location)))
+               return false;
+            continue;
+         }
+         if (!(nir_intrinsic_infos[in->intrinsic].flags &
+               NIR_INTRINSIC_CAN_ELIMINATE))
+            return false;
+      }
+   }
+   return true;
+}
+
 char *
 ir_nir_emit_with_null_descriptors(const struct nir_shader *shader, const char *name,
             struct ir_nir_resources *resources, struct ir_generic_shader **generic,
@@ -2840,6 +2891,16 @@ ir_nir_emit_with_null_descriptors(const struct nir_shader *shader, const char *n
    options.skip_lower_packing_ops = 0;
    e.nir->options = &options;
    nir_inline_functions(e.nir);
+   if (e.nir->info.stage == MESA_SHADER_FRAGMENT) {
+      bool progress;
+      do {
+         progress = nir_opt_copy_prop(e.nir);
+         progress |= nir_opt_constant_folding(e.nir);
+         progress |= nir_opt_dead_cf(e.nir);
+         progress |= nir_opt_dce(e.nir);
+      } while (progress);
+      e.resources.depth_elidable = ir_nir_depth_elidable(e.nir);
+   }
    ir_nir_preserve_discard_helpers(e.nir);
    nir_lower_terminate_to_demote(e.nir);
    /* Common passes and backend CFG emission consume lowered continue edges. */
