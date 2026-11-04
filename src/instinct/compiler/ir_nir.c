@@ -601,6 +601,161 @@ ir_nir_emit_image(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
    return true;
 }
 
+/* NIR global operations can also dereference generic/private pointers (notably
+ * the stack-local poly tess/vertex parameter structs). Only specialize proven
+ * device addresses; unknown instructions, local/shared/scratch derefs, mixed
+ * selects/phis and chains reaching the depth limit retain flat accesses.
+ * Rooted loop-carried phis are allowed only after checking all incoming edges.
+ *
+ * Global roots: absolute 64-bit constants, addresses read from global/UBO/
+ * SSBO/push/constant memory, and explicit device descriptor/SBT/base pointers.
+ * Packed 32-bit halves must BOTH have that provenance. load_vs_outputs_poly
+ * is an output-slot bitmask (vp.outputs = cmd.vs_outputs), NOT an address.
+ * Offset expressions are not pointer roots: a widened <=32-bit integer, or
+ * its constant scaling/shift, may be added to a pointer without changing its
+ * provenance. Never ignore a second unknown 64-bit pointer in an addition.
+ * Memory-loaded addresses follow the device-address ABI; loading a pointer
+ * does not imply that the memory containing the pointer was itself global.
+ */
+#define IR_NIR_ADDRESS_DEPTH 32
+
+static bool
+ir_nir_address_is_offset(nir_def *def, unsigned depth)
+{
+   if (depth >= IR_NIR_ADDRESS_DEPTH)
+      return false;
+   if (def->bit_size < 64 || def->parent_instr->type == nir_instr_type_load_const)
+      return true;
+   if (def->parent_instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(def->parent_instr);
+   nir_def *a = alu->src[0].src.ssa;
+   switch (alu->op) {
+   case nir_op_mov:
+   case nir_op_u2u64:
+   case nir_op_i2i64:
+      return ir_nir_address_is_offset(a, depth + 1);
+   case nir_op_iadd:
+      return ir_nir_address_is_offset(a, depth + 1) &&
+             ir_nir_address_is_offset(alu->src[1].src.ssa, depth + 1);
+   case nir_op_imul:
+      if (nir_src_is_const(alu->src[0].src))
+         return ir_nir_address_is_offset(alu->src[1].src.ssa, depth + 1);
+      return nir_src_is_const(alu->src[1].src) &&
+             ir_nir_address_is_offset(a, depth + 1);
+   case nir_op_ishl:
+      return nir_src_is_const(alu->src[1].src) &&
+             ir_nir_address_is_offset(a, depth + 1);
+   default:
+      return false;
+   }
+}
+
+static bool
+ir_nir_address_is_global_recurse(nir_def *addr, nir_def **path, unsigned depth, bool *root)
+{
+   /* Loop-carried pointer phis commonly feed themselves in RT traversal.
+    * Check every incoming edge, but do not mistake a backedge for an unknown
+    * root. The wrapper also requires an actual global terminal, so a cycle
+    * alone cannot establish provenance. Unknown incoming values still fail.
+    */
+   for (unsigned i = 0; i < depth; i++) {
+      if (path[i] == addr)
+         return true;
+   }
+   if (depth >= IR_NIR_ADDRESS_DEPTH)
+      return false;
+   path[depth] = addr;
+   nir_instr *instr = addr->parent_instr;
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+      /* Also accept constant halves when reconstructing an absolute address. */
+      *root = true;
+      return true;
+   case nir_instr_type_intrinsic:
+      switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+      case nir_intrinsic_load_global:
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_ubo_vec4:
+      case nir_intrinsic_load_ssbo:
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_constant:
+      case nir_intrinsic_load_vulkan_descriptor:
+      case nir_intrinsic_load_global_base_ptr:
+      case nir_intrinsic_load_constant_base_ptr:
+      case nir_intrinsic_load_shader_record_ptr:
+      case nir_intrinsic_load_sbt_base_amd:
+      case nir_intrinsic_load_const_buf_base_addr_lvp:
+         *root = true;
+         return true;
+      default:
+         return false;
+      }
+   case nir_instr_type_phi: {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      nir_foreach_phi_src(src, phi) {
+         if (!ir_nir_address_is_global_recurse(src->src.ssa, path, depth + 1, root))
+            return false;
+      }
+      return !exec_list_is_empty(&phi->srcs);
+   }
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      nir_def *a = alu->src[0].src.ssa;
+      switch (alu->op) {
+      case nir_op_mov:
+      case nir_op_vec2:
+      case nir_op_vec3:
+      case nir_op_vec4:
+         for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+            if (!ir_nir_address_is_global_recurse(alu->src[i].src.ssa, path, depth + 1, root))
+               return false;
+         }
+         return true;
+      case nir_op_pack_64_2x32:
+      case nir_op_unpack_64_2x32:
+      case nir_op_unpack_64_2x32_split_x:
+      case nir_op_unpack_64_2x32_split_y:
+         return ir_nir_address_is_global_recurse(a, path, depth + 1, root);
+      case nir_op_pack_64_2x32_split:
+         return ir_nir_address_is_global_recurse(a, path, depth + 1, root) &&
+                ir_nir_address_is_global_recurse(alu->src[1].src.ssa, path, depth + 1, root);
+      case nir_op_bcsel:
+         return ir_nir_address_is_global_recurse(alu->src[1].src.ssa, path, depth + 1, root) &&
+                ir_nir_address_is_global_recurse(alu->src[2].src.ssa, path, depth + 1, root);
+      case nir_op_iadd: {
+         nir_def *b = alu->src[1].src.ssa;
+         bool a_offset = ir_nir_address_is_offset(a, depth + 1);
+         bool b_offset = ir_nir_address_is_offset(b, depth + 1);
+         if (a_offset != b_offset)
+            return ir_nir_address_is_global_recurse(a_offset ? b : a, path, depth + 1, root);
+         return ir_nir_address_is_global_recurse(a, path, depth + 1, root) &&
+                ir_nir_address_is_global_recurse(b, path, depth + 1, root);
+      }
+      /* Widening an offset alone does not turn it into a pointer. */
+      case nir_op_u2u64:
+      case nir_op_i2i64:
+         return a->bit_size == 64 &&
+                ir_nir_address_is_global_recurse(a, path, depth + 1, root);
+      default:
+         return false;
+      }
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+ir_nir_address_is_global(nir_def *addr)
+{
+   nir_def *path[IR_NIR_ADDRESS_DEPTH];
+   bool root = false;
+   return addr->bit_size == 64 &&
+          ir_nir_address_is_global_recurse(addr, path, 0, &root) && root;
+}
+
 static void
 ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
 {
@@ -703,6 +858,9 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          return;
       }
       ir_nir_source(x, sizeof(x), in->src[address], 0, 'u');
+      /* The table evaluator has no original address SSA: keep it flat. */
+      bool global_address = !e->generic && ir_nir_address_is_global(in->src[address].ssa);
+      const char *space = global_address ? "__attribute__((address_space(1))) " : "";
       if (global_load && !e->generic && bits == 32 && n > 1 &&
           !(nir_intrinsic_access(in) & ACCESS_VOLATILE) && nir_intrinsic_align(in) >= 8) {
          /* Copy exactly the requested components, including vec3, without
@@ -717,15 +875,15 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
             ir_nir_printf(e, "{ typedef unsigned global_vector "
                              "__attribute__((ext_vector_type(%u), aligned(%u), may_alias)); "
                              "global_vector value = *(const global_vector "
-                             "__attribute__((address_space(1))) *)%s;\n",
-                          n, nir_intrinsic_align(in), x);
+                             "%s*)%s;\n",
+                          n, nir_intrinsic_align(in), space, x);
          } else {
             /* ROCm 7.2 EarlyCSE crashes on assume_aligned with AS1. */
             ir_nir_printf(e, "{ unsigned value[%u]; "
                              "__builtin_assume((%s & %uull) == 0); "
                              "__builtin_memcpy(value, (const unsigned "
-                             "__attribute__((address_space(1))) *)%s, %u);\n",
-                          n, x, nir_intrinsic_align(in) - 1, x, n * 4);
+                             "%s*)%s, %u);\n",
+                          n, x, nir_intrinsic_align(in) - 1, space, x, n * 4);
          }
          for (unsigned c = 0; c < n; c++)
             ir_nir_printf(e, "s%u[%u] = value[%u];\n", id, c, c);
@@ -734,7 +892,7 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       }
       if (global_store && e->nir->info.stage == MESA_SHADER_FRAGMENT)
          ir_nir_printf(e, "if (!(helper || demoted)) {\n");
-      bool uniform_readonly = global_load && !e->generic &&
+      bool uniform_readonly = global_load && global_address &&
          e->nir->info.stage != MESA_SHADER_TESS_CTRL &&
          e->nir->info.stage != MESA_SHADER_TESS_EVAL &&
          !nir_src_is_divergent(&in->src[0]) &&
@@ -750,16 +908,16 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                                bits == 16 ? "unsigned short" : "unsigned char";
             if (global_store) {
                ir_nir_source(y, sizeof(y), in->src[0], c, 'u');
-               ir_nir_printf(e, "*(volatile %s __attribute__((address_space(1)))*)((unsigned char __attribute__((address_space(1)))*)%s + %u) = %s;\n",
-                             type, x, c * (bits / 8), y);
+               ir_nir_printf(e, "*(volatile %s %s*)((unsigned char %s*)%s + %u) = %s;\n",
+                             type, space, space, x, c * (bits / 8), y);
             } else {
-               ir_nir_printf(e, "s%u[%u] = *(const volatile %s __attribute__((address_space(1)))*)((const unsigned char __attribute__((address_space(1)))*)%s + %u);\n",
-                             id, c, type, x, c * (bits / 8));
+               ir_nir_printf(e, "s%u[%u] = *(const volatile %s %s*)((const unsigned char %s*)%s + %u);\n",
+                             id, c, type, space, space, x, c * (bits / 8));
             }
          } else if (global_store) {
             ir_nir_source(y, sizeof(y), in->src[0], c, 'u');
-            ir_nir_printf(e, "{ %s value = %s; __builtin_memcpy((unsigned char __attribute__((address_space(1)))*)%s + %s, &value, %u); }\n",
-                          bits == 64 ? "unsigned long long" : "unsigned", y, x, e->generic ? "ins.imm[1]" : ir_generic_number(c * (bits / 8)), bits / 8);
+            ir_nir_printf(e, "{ %s value = %s; __builtin_memcpy((unsigned char %s*)%s + %s, &value, %u); }\n",
+                          bits == 64 ? "unsigned long long" : "unsigned", y, space, x, e->generic ? "ins.imm[1]" : ir_generic_number(c * (bits / 8)), bits / 8);
          } else if (uniform_readonly) {
             ir_nir_printf(e, "s%u[%u] = ir_uniform_load<%s>(%s + %uull);\n", id, c,
                           bits == 64 ? "unsigned long long" : bits == 32 ? "unsigned" :
@@ -767,8 +925,8 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          } else {
             if (bits < 32)
                ir_nir_printf(e, "s%u[%u] = 0;\n", id, c);
-            ir_nir_printf(e, "__builtin_memcpy(&s%u[%u], (const unsigned char __attribute__((address_space(1)))*)%s + %s, %u);\n",
-                          id, c, x, e->generic ? "ins.imm[1]" : ir_generic_number(c * (bits / 8)), bits / 8);
+            ir_nir_printf(e, "__builtin_memcpy(&s%u[%u], (const unsigned char %s*)%s + %s, %u);\n",
+                          id, c, space, x, e->generic ? "ins.imm[1]" : ir_generic_number(c * (bits / 8)), bits / 8);
          }
       }
       if (global_store && e->nir->info.stage == MESA_SHADER_FRAGMENT)

@@ -30,9 +30,10 @@ ir_scratch_store(unsigned __attribute__((address_space(5))) *scratch, unsigned o
    __builtin_memcpy((unsigned char __attribute__((address_space(5))) *)scratch + offset, &value, sizeof(value));
 }
 
-/* Only call for addresses proven subgroup-uniform by NIR. Keep both halves
- * in SGPRs and preserve byte alignment through memcpy; casting to T* would
- * incorrectly promise alignment for byte-addressed UBO/global loads.
+/* Only call for device-global addresses proven subgroup-uniform by NIR.
+ * AS4 is not valid for private/shared pointers even when subgroup-uniform.
+ * Keep both halves in SGPRs and preserve byte alignment through memcpy;
+ * casting to T* would incorrectly promise alignment for byte-addressed loads.
  */
 static __device__ __attribute__((always_inline)) unsigned long long
 ir_uniform_u64(unsigned long long value)
