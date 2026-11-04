@@ -658,17 +658,8 @@ ivk_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCo
                                  const VkDeviceSize *pCounterBufferOffsets)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
-   if (!cmd->xfb_counter_host) {
-      struct ivk_device *device = container_of(cmd->vk.base.device, struct ivk_device, vk);
-      void *address = NULL;
-      /* One graphics queue orders all submissions using these counters. */
-      cmd->xfb_counter_host = ir_hip_alloc_coherent(device->hip, 64, &address);
-      if (!cmd->xfb_counter_host) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return;
-      }
-      cmd->xfb_counters = (uintptr_t)address;
-   }
+   if (!ivk_cmd_buffer_ensure_xfb_counters(cmd))
+      return;
    /* Initialize all buffers on the device timeline, including unlisted and
     * null counters. A command buffer can be submitted repeatedly. */
    struct ir_cmd zero = {.type = IR_CMD_FILL, .fill = {.dst = cmd->xfb_counters, .size = 32}};

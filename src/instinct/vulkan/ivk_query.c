@@ -230,6 +230,9 @@ ivk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool _pool,
       ivk_CmdBeginQuery(commandBuffer, _pool, query, flags);
       return;
    }
+   if (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT &&
+       !ivk_cmd_buffer_ensure_xfb_counters(cmd))
+      return;
    ir_address address = pool->address + query * (uint64_t)pool->record_bytes;
    struct ir_cmd reset = {.type = IR_CMD_FILL, .fill = {.dst = address, .size = pool->record_bytes}};
    if (!ir_command_stream_record(cmd->stream, &reset))

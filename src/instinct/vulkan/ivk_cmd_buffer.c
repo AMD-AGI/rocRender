@@ -30,6 +30,23 @@ ivk_cmd_buffer_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
    return VK_SUCCESS;
 }
 
+bool
+ivk_cmd_buffer_ensure_xfb_counters(struct ivk_cmd_buffer *cmd)
+{
+   if (cmd->xfb_counter_host)
+      return true;
+   struct ivk_device *device = container_of(cmd->vk.base.device, struct ivk_device, vk);
+   void *address = NULL;
+   /* One graphics queue orders all submissions using these counters. */
+   cmd->xfb_counter_host = ir_hip_alloc_coherent(device->hip, 64, &address);
+   if (!cmd->xfb_counter_host) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return false;
+   }
+   cmd->xfb_counters = (uintptr_t)address;
+   return true;
+}
+
 static void
 ivk_cmd_buffer_reap(struct vk_command_buffer *vk_cmd)
 {

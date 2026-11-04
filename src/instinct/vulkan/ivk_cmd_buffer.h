@@ -45,6 +45,7 @@ struct ivk_cmd_buffer {
 };
 VK_DEFINE_HANDLE_CASTS(ivk_cmd_buffer, vk.base, VkCommandBuffer,
                       VK_OBJECT_TYPE_COMMAND_BUFFER)
+bool ivk_cmd_buffer_ensure_xfb_counters(struct ivk_cmd_buffer *cmd);
 void ivk_write_as_query(struct ivk_cmd_buffer *cmd, VkQueryPool handle, uint32_t index, uint64_t source);
 void ivk_dispatch_unaligned(struct ivk_cmd_buffer *cmd, uint32_t x, uint32_t y, uint32_t z);
 extern const struct vk_command_buffer_ops ivk_cmd_buffer_ops;
