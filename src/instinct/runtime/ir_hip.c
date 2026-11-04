@@ -30,6 +30,8 @@
 #include "util/u_queue.h"
 
 #include <dlfcn.h>
+#include <elf.h>
+#include <endian.h>
 #include <spawn.h>
 #include <signal.h>
 #include <poll.h>
@@ -1456,6 +1458,223 @@ fail:
    return false;
 }
 
+/* Mesa's ac_msgpack API is writer-only. This reader keeps borrowed spans and
+ * validates even ignored values; bounded recursion also rejects hostile nesting.
+ */
+struct ir_msgpack {
+   const uint8_t *p;
+   size_t left;
+};
+
+struct ir_msgpack_value {
+   enum { IR_MP_OTHER, IR_MP_STRING, IR_MP_UINT, IR_MP_MAP, IR_MP_ARRAY } type;
+   const uint8_t *data;
+   uint64_t size;
+   struct ir_msgpack children;
+};
+
+static bool
+ir_msgpack_take(struct ir_msgpack *m, size_t n, const uint8_t **p)
+{
+   if (n > m->left)
+      return false;
+   *p = m->p;
+   m->p += n;
+   m->left -= n;
+   return true;
+}
+
+static bool
+ir_msgpack_number(struct ir_msgpack *m, unsigned n, uint64_t *value)
+{
+   const uint8_t *p;
+   if (!ir_msgpack_take(m, n, &p))
+      return false;
+   *value = 0;
+   for (unsigned i = 0; i < n; i++)
+      *value = (*value << 8) | p[i];
+   return true;
+}
+
+static bool
+ir_msgpack_read(struct ir_msgpack *m, struct ir_msgpack_value *v, unsigned depth)
+{
+   const uint8_t *p;
+   uint64_t n = 0;
+   unsigned length_bytes = 0, extra = 0;
+   bool signed_int = false;
+   memset(v, 0, sizeof(*v));
+   if (depth > 64 || !ir_msgpack_take(m, 1, &p))
+      return false;
+   uint8_t tag = *p;
+   if (tag <= 0x7f) {
+      v->type = IR_MP_UINT;
+      v->size = tag;
+      return true;
+   }
+   if (tag >= 0xe0)
+      return true; /* Negative fixint cannot be a spill count. */
+   if ((tag & 0xf0) == 0x80) {
+      v->type = IR_MP_MAP;
+      n = tag & 15;
+   } else if ((tag & 0xf0) == 0x90) {
+      v->type = IR_MP_ARRAY;
+      n = tag & 15;
+   } else if ((tag & 0xe0) == 0xa0) {
+      v->type = IR_MP_STRING;
+      n = tag & 31;
+   } else {
+      switch (tag) {
+      case 0xc0: case 0xc2: case 0xc3: return true;
+      case 0xc4: case 0xc5: case 0xc6: length_bytes = 1u << (tag - 0xc4); break;
+      case 0xc7: case 0xc8: case 0xc9:
+         length_bytes = 1u << (tag - 0xc7); extra = 1; break;
+      case 0xca: n = 4; break;
+      case 0xcb: n = 8; break;
+      case 0xcc: case 0xcd: case 0xce: case 0xcf:
+      case 0xd0: case 0xd1: case 0xd2: case 0xd3:
+         signed_int = tag >= 0xd0;
+         if (!ir_msgpack_number(m, 1u << ((tag - 0xcc) & 3), &n))
+            return false;
+         if (!signed_int || !(n >> ((8u << ((tag - 0xcc) & 3)) - 1))) {
+            v->type = IR_MP_UINT;
+            v->size = n;
+         }
+         return true;
+      case 0xd4: case 0xd5: case 0xd6: case 0xd7: case 0xd8:
+         n = 1u << (tag - 0xd4); extra = 1; break;
+      case 0xd9: case 0xda: case 0xdb:
+         v->type = IR_MP_STRING; length_bytes = 1u << (tag - 0xd9); break;
+      case 0xdc: case 0xdd:
+         v->type = IR_MP_ARRAY; length_bytes = 2u << (tag - 0xdc); break;
+      case 0xde: case 0xdf:
+         v->type = IR_MP_MAP; length_bytes = 2u << (tag - 0xde); break;
+      default: return false; /* Reserved 0xc1. */
+      }
+   }
+   if (length_bytes && !ir_msgpack_number(m, length_bytes, &n))
+      return false;
+   v->size = n;
+   if (v->type == IR_MP_MAP || v->type == IR_MP_ARRAY) {
+      uint64_t count = n * (v->type == IR_MP_MAP ? 2 : 1);
+      if (count > m->left)
+         return false;
+      v->children = *m;
+      for (uint64_t i = 0; i < count; i++) {
+         struct ir_msgpack_value ignored;
+         if (!ir_msgpack_read(m, &ignored, depth + 1))
+            return false;
+      }
+      v->children.left -= m->left;
+      return true;
+   }
+   if (n > SIZE_MAX - extra || !ir_msgpack_take(m, (size_t)n + extra, &p))
+      return false;
+   v->data = p;
+   return true;
+}
+
+static bool
+ir_msgpack_key(const struct ir_msgpack_value *v, const char *key)
+{
+   return v->type == IR_MP_STRING && v->size == strlen(key) &&
+          !memcmp(v->data, key, v->size);
+}
+
+static int
+ir_hip_metadata_vgpr_spills(const uint8_t *data, size_t bytes, const char *kernel)
+{
+   struct ir_msgpack m = {data, bytes};
+   struct ir_msgpack_value root, key, value;
+   if (!ir_msgpack_read(&m, &root, 0) || m.left || root.type != IR_MP_MAP)
+      return -1;
+   int result = -1;
+   m = root.children;
+   for (uint64_t i = 0; i < root.size; i++) {
+      if (!ir_msgpack_read(&m, &key, 0) || !ir_msgpack_read(&m, &value, 0))
+         return -1;
+      if (!ir_msgpack_key(&key, "amdhsa.kernels"))
+         continue;
+      if (value.type != IR_MP_ARRAY)
+         return -1;
+      struct ir_msgpack kernels = value.children;
+      for (uint64_t j = 0; j < value.size; j++) {
+         struct ir_msgpack_value entry;
+         if (!ir_msgpack_read(&kernels, &entry, 0) || entry.type != IR_MP_MAP)
+            return -1;
+         struct ir_msgpack fields = entry.children;
+         bool matches = false;
+         int spills = -1;
+         for (uint64_t k = 0; k < entry.size; k++) {
+            struct ir_msgpack_value field, val;
+            if (!ir_msgpack_read(&fields, &field, 0) ||
+                !ir_msgpack_read(&fields, &val, 0))
+               return -1;
+            if (ir_msgpack_key(&field, ".name"))
+               matches = ir_msgpack_key(&val, kernel);
+            else if (ir_msgpack_key(&field, ".vgpr_spill_count"))
+               spills = val.type == IR_MP_UINT && val.size <= INT_MAX ? (int)val.size : -1;
+         }
+         if (matches)
+            result = spills;
+      }
+   }
+   return result;
+}
+
+/* Read ELF structures with memcpy: code objects need not be host-aligned.
+ * gfx950 code objects are ELF64 little-endian; metadata lives in SHT_NOTE.
+ */
+static int
+ir_hip_code_vgpr_spills(const void *code, size_t bytes, const char *kernel)
+{
+   Elf64_Ehdr eh;
+   if (!code || !kernel || bytes < sizeof(eh))
+      return -1;
+   memcpy(&eh, code, sizeof(eh));
+   if (memcmp(eh.e_ident, ELFMAG, SELFMAG) || eh.e_ident[EI_CLASS] != ELFCLASS64 ||
+       eh.e_ident[EI_DATA] != ELFDATA2LSB || eh.e_ident[EI_VERSION] != EV_CURRENT ||
+       le16toh(eh.e_machine) != EM_AMDGPU || le16toh(eh.e_shentsize) != sizeof(Elf64_Shdr))
+      return -1;
+   uint64_t offset = le64toh(eh.e_shoff);
+   unsigned count = le16toh(eh.e_shnum);
+   if (!count || offset > bytes || count > (bytes - offset) / sizeof(Elf64_Shdr))
+      return -1;
+   int result = -1;
+   for (unsigned i = 0; i < count; i++) {
+      Elf64_Shdr sh;
+      memcpy(&sh, (const uint8_t *)code + offset + i * sizeof(sh), sizeof(sh));
+      if (le32toh(sh.sh_type) != SHT_NOTE)
+         continue;
+      uint64_t start = le64toh(sh.sh_offset), size = le64toh(sh.sh_size);
+      if (start > bytes || size > bytes - start)
+         return -1;
+      struct ir_msgpack notes = {(const uint8_t *)code + start, size};
+      while (notes.left) {
+         const uint8_t *p, *name, *desc;
+         Elf64_Nhdr nh;
+         if (!ir_msgpack_take(&notes, sizeof(nh), &p))
+            return -1;
+         memcpy(&nh, p, sizeof(nh));
+         uint64_t namesz = le32toh(nh.n_namesz), descsz = le32toh(nh.n_descsz);
+         if (!ir_msgpack_take(&notes, (namesz + 3) & ~UINT64_C(3), &name) ||
+             !ir_msgpack_take(&notes, (descsz + 3) & ~UINT64_C(3), &desc))
+            return -1;
+         if (le32toh(nh.n_type) == 32 && namesz == 7 && !memcmp(name, "AMDGPU", 7)) {
+            int spills = ir_hip_metadata_vgpr_spills(desc, descsz, kernel);
+            if (spills < 0)
+               return -1;
+            result = spills;
+         }
+      }
+   }
+   return result;
+}
+
+/* Retry spills well beyond what costs occupancy: Genesis has zero, while the
+ * big SAPIEN raster has 750 under the two-wave cap. */
+#define IR_RASTER_SPILL_RETRY_THRESHOLD 64
+
 static struct ir_hip_module *
 ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error, bool low_priority, const atomic_bool *cancel)
 {
@@ -1499,11 +1718,48 @@ ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error, 
    simple_mtx_unlock(&ir_rtc_mutex);
    bool compiled = ir_compile_child(hip, source, &code, &bytes, &log, low_priority, cancel);
    simple_mtx_lock(&ir_rtc_mutex);
-   if (!compiled || (cancel && atomic_load(cancel)) ||
+   if (!compiled || (cancel && atomic_load(cancel)))
+      goto fail;
+   if (strstr(source, "ir_raster_kernel(") &&
+       !strstr(source, "#define IR_RASTER_UNCAPPED") &&
+       ir_hip_code_vgpr_spills(code, bytes, "ir_raster_kernel") > IR_RASTER_SPILL_RETRY_THRESHOLD) {
+      static const char prefix[] = "#define IR_RASTER_UNCAPPED 1\n";
+      size_t len = strlen(source);
+      char *uncapped = len <= SIZE_MAX - sizeof(prefix) ? malloc(sizeof(prefix) + len) : NULL;
+      char *retry_code = NULL, *retry_log = NULL;
+      size_t retry_bytes = 0;
+      bool retried = false;
+      if (uncapped) {
+         memcpy(uncapped, prefix, sizeof(prefix) - 1);
+         memcpy(uncapped + sizeof(prefix) - 1, source, len + 1);
+         simple_mtx_unlock(&ir_rtc_mutex);
+         retried = ir_compile_child(hip, uncapped, &retry_code, &retry_bytes,
+                                    &retry_log, low_priority, cancel);
+         simple_mtx_lock(&ir_rtc_mutex);
+         free(uncapped);
+      }
+      if (retried) {
+         free(code);
+         code = retry_code;
+         bytes = retry_bytes;
+      } else {
+         free(retry_code);
+         if (!cancel || !atomic_load(cancel))
+            fprintf(stderr, "instinct: uncapped raster retry failed; keeping capped object: %s\n",
+                    retry_log ? retry_log : "out of memory");
+      }
+      free(retry_log);
+   }
+   if ((cancel && atomic_load(cancel)) ||
        !ir_hip_ok(hip, hip->module_load(&module->module, code), "hipModuleLoadData"))
       goto fail;
+   /* Selection is deterministic in the source and compiler. Cache the chosen
+    * object under the original key so warm loads need neither compile nor retry.
+    */
    if (hip->cache) disk_cache_put(hip->cache, key, code, bytes, NULL);
 loaded:
+   /* The uncapping prefix adds no kernels: the original __global__ list still
+    * matches the loaded object, including a warm-cache uncapped object. */
    if (!ir_hip_module_scratch(hip, module->module, source)) {
       ir_hip_ok(hip, hip->module_unload(module->module), "hipModuleUnload(scratch admission)");
       goto fail;

@@ -1334,10 +1334,16 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
    }
 }
 
-/* Host tile selection only reduces this shared maximum. Avoid reserving
- * registers for a 1024-thread group that this executor never launches, and
- * keep two waves per SIMD so memory latency in the primitive walk overlaps. */
-extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) __attribute__((amdgpu_waves_per_eu(2))) void
+/* Host tile selection only reduces this shared maximum. Two waves per SIMD
+ * help non-spilling Genesis modules (128 VGPRs), but cap the big SAPIEN module
+ * at 256 arch VGPRs and cause 750 spills versus 155 uncapped. The runtime
+ * retries only heavily spilling modules without this occupancy cap. */
+#ifndef IR_RASTER_UNCAPPED
+#define IR_RASTER_OCCUPANCY __attribute__((amdgpu_waves_per_eu(2)))
+#else
+#define IR_RASTER_OCCUPANCY
+#endif
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) IR_RASTER_OCCUPANCY void
 ir_raster_kernel(const ir_frame_plane *planes)
 {
    const ir_frame_plane &p = planes[blockIdx.z];
