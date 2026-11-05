@@ -1009,16 +1009,24 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
    switch (in->intrinsic) {
    case nir_intrinsic_optimization_barrier_vgpr_amd:
    case nir_intrinsic_optimization_barrier_sgpr_amd:
-      /* Use integer storage, including for floats and sub-dword values: the
-       * empty tied-output asm preserves every bit without any conversion.
+      /* Always constrain 32-bit integer words to VGPRs, including uniform
+       * NIR inputs. An SGPR constraint can otherwise require an illegal copy
+       * after LLVM divergence lowering. memcpy preserves float/pointer bits;
+       * sub-dword values and booleans already use unsigned SSA storage.
        */
       for (unsigned c = 0; c < n; c++) {
          ir_nir_source(x, sizeof(x), in->src[0], c, 'u');
-         ir_nir_printf(e, "{ %s value = %s; asm volatile(\"\" : \"+%s\"(value)); "
-                          "s%u[%u] = value; }\n",
-                       in->def.bit_size == 64 ? "unsigned long long" : "unsigned", x,
-                       in->intrinsic == nir_intrinsic_optimization_barrier_vgpr_amd ? "v" : "s",
-                       id, c);
+         if (in->def.bit_size == 64) {
+            ir_nir_printf(e, "{ unsigned long long value = %s; unsigned words[2]; "
+                             "__builtin_memcpy(words, &value, 8); "
+                             "asm volatile(\"\" : \"+v\"(words[0]), \"+v\"(words[1])); "
+                             "__builtin_memcpy(&value, words, 8); s%u[%u] = value; }\n",
+                          x, id, c);
+         } else {
+            ir_nir_printf(e, "{ unsigned value = %s; "
+                             "asm volatile(\"\" : \"+v\"(value)); s%u[%u] = value; }\n",
+                          x, id, c);
+         }
       }
       return;
    case nir_intrinsic_load_subgroup_size:
@@ -1141,7 +1149,13 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
           * opaque tied output prevents LLVM sharing their derived loads
           * with the dispatch preheader or another exclusive stage.
           */
-         ir_nir_printf(e, "asm volatile(\"\" : \"+s\"(resources), \"+s\"(ubos));\n");
+         ir_nir_printf(e, "{ unsigned resource_words[2], ubo_words[2]; "
+                          "__builtin_memcpy(resource_words, &resources, 8); "
+                          "__builtin_memcpy(ubo_words, &ubos, 8); "
+                          "asm volatile(\"\" : \"+v\"(resource_words[0]), \"+v\"(resource_words[1]), "
+                          "\"+v\"(ubo_words[0]), \"+v\"(ubo_words[1])); "
+                          "__builtin_memcpy(&resources, resource_words, 8); "
+                          "__builtin_memcpy(&ubos, ubo_words, 8); }\n");
          return;
       }
       if (e->nir->info.stage == MESA_SHADER_TESS_CTRL &&
