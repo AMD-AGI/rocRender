@@ -47,9 +47,15 @@ ivk_node_size(uint64_t leaves, uint32_t leaf_size)
 static void
 ivk_get_build_config(VkDevice device, struct vk_acceleration_structure_build_state *state)
 {
-   /* Keep PLOC for quality builds. Unlike Morton-key LBVH, PLOC has no
-    * hard depth bound; the encoder must enforce the traversal stack limit. */
-   if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_PLOC)
+   /* Honor the application's build preference. Common code selects PLOC for
+    * every top-level build with more than a few instances, even when the
+    * application asks for build speed or will update the structure. Those
+    * builds use LBVH; trace-quality and default builds keep PLOC. Unlike
+    * Morton-key LBVH, PLOC has no hard depth bound; the encoder enforces the
+    * traversal stack limit for both. */
+   if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_PLOC ||
+       (state->build_info->flags & (VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+                                    VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)))
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_LBVH;
 }
 
