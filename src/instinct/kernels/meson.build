@@ -14,7 +14,6 @@ foreach source : [
   ['ir_texture.h', 'ir_texture_header.h', 'ir_texture_header'],
   ['ir_texture.hip', 'ir_texture_source.h', 'ir_texture_source'],
   ['ir_bc.hip', 'ir_bc_source.h', 'ir_bc_source'],
-  ['ir_bptc.hip', 'ir_bptc_source.h', 'ir_bptc_source'],
   ['ir_vertex.h', 'ir_vertex_header.h', 'ir_vertex_header'],
   ['ir_vertex.hip', 'ir_vertex_source.h', 'ir_vertex_source'],
   ['ir_device_draw.hip', 'ir_device_draw_source.h', 'ir_device_draw_source'],
@@ -34,6 +33,15 @@ foreach source : [
     command : [prog_python, '@INPUT@', '@OUTPUT@', '-n', source[2]],
   )
 endforeach
+
+ir_bptc_source_h = custom_target(
+  'ir_bptc_source.h',
+  input : ['prepare_bptc.py', '../../util/format/texcompress_bptc_tmp.h',
+           'ir_bptc_glue.hip', files_xxd],
+  output : ['ir_bptc.hip', 'ir_bptc_source.h'],
+  command : [prog_python, '@INPUT0@', meson.project_source_root(),
+             '@OUTPUT0@', '@OUTPUT1@'],
+)
 
 ir_poly_tess_source_h = custom_target(
   'ir_poly_tess_source.h',
