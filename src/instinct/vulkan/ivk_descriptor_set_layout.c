@@ -176,42 +176,64 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
    return VK_SUCCESS;
 }
 
+static bool
+ivk_layout_size(const VkDescriptorSetLayoutCreateInfo *pInfo, uint64_t *out_size,
+                uint64_t *out_variable_fixed, const VkDescriptorSetLayoutBinding **out_variable)
+{
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo *flags =
+      vk_find_struct_const(pInfo->pNext, DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO);
+   uint64_t size = 0, next_binding = 0, dynamic = 0;
+   *out_variable = NULL;
+   *out_variable_fixed = 0;
+   for (;;) {
+      unsigned index = UINT_MAX;
+      for (unsigned i = 0; i < pInfo->bindingCount; i++) {
+         uint32_t number = pInfo->pBindings[i].binding;
+         if (number >= next_binding && (index == UINT_MAX || number < pInfo->pBindings[index].binding))
+            index = i;
+      }
+      if (index == UINT_MAX)
+         break;
+      const VkDescriptorSetLayoutBinding *b = &pInfo->pBindings[index];
+      if (b->binding == UINT32_MAX)
+         return false;
+      next_binding = (uint64_t)b->binding + 1;
+      uint32_t stride = ivk_binding_stride(b);
+      if (!stride)
+         return false;
+      size = align64(size, 16);
+      if (flags && index < flags->bindingCount &&
+          (flags->pBindingFlags[index] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)) {
+         *out_variable = b;
+         *out_variable_fixed = size;
+      }
+      size += (uint64_t)b->descriptorCount * stride;
+      if (b->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+          b->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+         dynamic += b->descriptorCount;
+   }
+   *out_size = size;
+   return size <= UINT32_MAX - 15 && dynamic <= IVK_MAX_DYNAMIC_BUFFERS;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 ivk_GetDescriptorSetLayoutSupport(VkDevice device, const VkDescriptorSetLayoutCreateInfo *pInfo,
                                    VkDescriptorSetLayoutSupport *pSupport)
 {
    VK_FROM_HANDLE(ivk_device, dev, device);
-   uint64_t size = 0, dynamic = 0;
-   for (unsigned i = 0; i < pInfo->bindingCount; i++) {
-      const VkDescriptorSetLayoutBinding *b = &pInfo->pBindings[i];
-      uint32_t stride = ivk_binding_stride(b);
-      if (!stride) {
-         pSupport->supported = false;
-         return;
-      }
-      size += (uint64_t)b->descriptorCount * stride + 15;
-      if (b->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
-          b->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
-         dynamic += b->descriptorCount;
-   }
-   pSupport->supported = size <= UINT32_MAX && dynamic <= IVK_MAX_DYNAMIC_BUFFERS;
+   uint64_t size, fixed;
+   const VkDescriptorSetLayoutBinding *variable_binding;
+   pSupport->supported = ivk_layout_size(pInfo, &size, &fixed, &variable_binding);
    VkDescriptorSetVariableDescriptorCountLayoutSupport *variable =
       vk_find_struct(pSupport->pNext, DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT);
    if (variable) {
       variable->maxVariableDescriptorCount = 0;
-      const VkDescriptorSetLayoutBindingFlagsCreateInfo *flags =
-         vk_find_struct_const(pInfo->pNext, DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO);
-      for (unsigned i = 0; flags && i < flags->bindingCount; i++) {
-         if (!(flags->pBindingFlags[i] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT))
-            continue;
-         const VkDescriptorSetLayoutBinding *b = &pInfo->pBindings[i];
-         uint32_t stride = ivk_binding_stride(b);
-         uint64_t fixed = size - (uint64_t)b->descriptorCount * stride;
-         uint32_t limit = b->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ?
+      if (variable_binding && fixed <= UINT32_MAX - 15) {
+         uint32_t limit = variable_binding->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ?
             dev->vk.physical->properties.maxInlineUniformBlockSize :
             dev->vk.physical->properties.maxPerSetDescriptors;
-         if (fixed < UINT32_MAX)
-            variable->maxVariableDescriptorCount = MIN2(limit, (UINT32_MAX - fixed) / stride);
+         variable->maxVariableDescriptorCount =
+            MIN2(limit, (UINT32_MAX - 15 - fixed) / ivk_binding_stride(variable_binding));
       }
    }
 }
