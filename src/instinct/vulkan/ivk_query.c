@@ -10,7 +10,7 @@ struct ivk_query_pool {
    struct vk_query_pool vk;
    _Atomic uint64_t *host;
    ir_address address;
-   uint32_t record_bytes;
+   uint32_t record_bytes, statistics_mask;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(ivk_query_pool, vk.base, VkQueryPool, VK_OBJECT_TYPE_QUERY_POOL)
 
@@ -21,6 +21,7 @@ ivk_CreateQueryPool(VkDevice _device, const VkQueryPoolCreateInfo *pInfo,
    VK_FROM_HANDLE(ivk_device, device, _device);
    *pPool = VK_NULL_HANDLE;
    if (pInfo->queryType != VK_QUERY_TYPE_TIMESTAMP && pInfo->queryType != VK_QUERY_TYPE_OCCLUSION &&
+       pInfo->queryType != VK_QUERY_TYPE_PIPELINE_STATISTICS &&
        pInfo->queryType != VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT &&
        pInfo->queryType != VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT &&
        pInfo->queryType != VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR &&
@@ -30,6 +31,10 @@ ivk_CreateQueryPool(VkDevice _device, const VkQueryPoolCreateInfo *pInfo,
    if (!pool)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    pool->record_bytes = pInfo->queryType == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 24 : 16;
+   if (pInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+      pool->statistics_mask = pInfo->pipelineStatistics;
+      pool->record_bytes = (util_bitcount(pool->statistics_mask) + 1) * 8;
+   }
    void *address = NULL;
    pool->host = ir_hip_alloc_coherent(device->hip, (uint64_t)pInfo->queryCount * pool->record_bytes, &address);
    if (!pool->host) {
@@ -120,6 +125,17 @@ ivk_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t ind
       return;
    }
    unsigned count = MAX2(util_bitcount(cmd->rendering.view_mask), 1);
+   if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+      /* Eleven fixed bit-order counters; pack only enabled bits at end. */
+      cmd->statistics_counter = ivk_query_alloc_counter(cmd, count * 6);
+      if (!cmd->statistics_counter) return;
+      struct ir_cmd reset = {.type = IR_CMD_FILL, .fill = {
+         .dst = cmd->statistics_counter, .size = count * 88ull,
+      }};
+      if (!ir_command_stream_record(cmd->stream, &reset))
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
    cmd->occlusion_counter = ivk_query_alloc_counter(cmd, count);
    if (!cmd->occlusion_counter)
       return;
@@ -140,6 +156,29 @@ ivk_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t index
    if (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||
        pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
       ivk_CmdEndQueryIndexedEXT(commandBuffer, _pool, index, 0);
+      return;
+   }
+   if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+      unsigned views = MAX2(util_bitcount(cmd->rendering.view_mask), 1);
+      for (unsigned view = 0; view < views; view++) {
+         ir_address dst = pool->address + (index + view) * (uint64_t)pool->record_bytes;
+         unsigned value = 0;
+         u_foreach_bit(bit, pool->statistics_mask) {
+            struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
+               .src = cmd->statistics_counter + view * 88ull + bit * 8ull,
+               .dst = dst + value++ * 8ull, .size = 8,
+            }};
+            if (!ir_command_stream_record(cmd->stream, &copy))
+               vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         struct ir_cmd end = {.type = IR_CMD_QUERY, .query = {
+            .op = IR_QUERY_END, .counter = dst,
+            .availability = dst + pool->record_bytes - 8,
+         }};
+         if (!ir_command_stream_record(cmd->stream, &end))
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      cmd->statistics_counter = 0;
       return;
    }
    struct ir_cmd end = {.type = IR_CMD_QUERY, .query = {
@@ -204,7 +243,9 @@ ivk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool _pool, ui
    VK_FROM_HANDLE(ivk_buffer, buffer, _buffer);
    struct ir_cmd copy = {.type = IR_CMD_QUERY, .query = {
       .op = IR_QUERY_COPY_RESULTS, .type = IR_QUERY_TIMESTAMP, .counter = pool->address + first * (uint64_t)pool->record_bytes,
-      .source_stride = pool->record_bytes, .second_offset = pool->record_bytes == 24 ? 8 : 0,
+      .source_stride = pool->record_bytes,
+      .value_count = pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS ? util_bitcount(pool->statistics_mask) : 0,
+      .second_offset = pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 8 : 0,
       .availability_offset = pool->record_bytes - 8,
       .result = buffer->vk.device_address + offset, .count = count, .stride = stride,
       .result_flags = ivk_query_flags(flags),

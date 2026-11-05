@@ -105,6 +105,13 @@ extern "C" __global__ void ir_tess_kernel(const unsigned char *arena,
          }
          __syncthreads();
 
+#if IR_PIPELINE_STATISTICS
+         if (cmd.statistics && threadIdx.x == 0) {
+            atomicAdd((unsigned long long *)cmd.statistics + 1, 1ull);
+            if (cmd.tcs_present)
+               atomicAdd((unsigned long long *)cmd.statistics + 8, 1ull);
+         }
+#endif
          float4 unused[IR_RASTER_SLOTS] = {};
          if (cmd.tcs_present) {
             if (threadIdx.x < cmd.tess_output &&
@@ -225,6 +232,10 @@ extern "C" __global__ void ir_tess_kernel(const unsigned char *arena,
        (unsigned *)(scratch + output_cmd.tess_indices) +
        (element ? index_base : (size_t)slot * 24576);
    params.ccw = cmd.tess_ccw && !cmd.tess_points && cmd.tess_domain != 2;
+#if IR_PIPELINE_STATISTICS
+   if (cmd.statistics && threadIdx.x == 0)
+      atomicAdd((unsigned long long *)cmd.statistics + 9, (unsigned long long)domain_count);
+#endif
    for (unsigned i = threadIdx.x; i < domain_count; i += 64) {
       float4 output[IR_RASTER_SLOTS] = {};
       if (!ir_run_tes(cmd.tes, nullptr, output,

@@ -451,7 +451,7 @@ ir_smooth_line_edges(ir_setup_triangle &tri, float width)
 static __device__ void
 ir_setup_small(const float4 original[3], ir_primitive &primitive,
                const float4 *vertices, const ir_raster_state &state, unsigned *error,
-               bool clipped = false)
+               bool clipped = false, unsigned long long statistics = 0)
 {
    bool point = state.primitive_kind == IR_PRIMITIVE_POINT;
    ir_clip_vertex v[2] = {{original[0], make_float3(1.f, 0.f, 0.f)},
@@ -484,6 +484,9 @@ ir_setup_small(const float4 original[3], ir_primitive &primitive,
    }
    if (!point && lo >= hi)
       return;
+#if IR_PIPELINE_STATISTICS
+   if (statistics && !clipped) ir_statistics_add(statistics, 6);
+#endif
    ir_clip_vertex ends[2] = {v[0], v[1]};
    if (!point) {
       if (lo > 0.f)
@@ -702,8 +705,9 @@ ir_stream_output_store(const unsigned char *arena, const unsigned char *scratch,
    }
 }
 
-extern "C" __global__ void
-ir_setup_kernel(const ir_frame_plane *planes)
+template<bool Statistics>
+static __device__ __forceinline__ void
+ir_setup_execute(const ir_frame_plane *planes)
 {
    const ir_frame_plane &plane = planes[blockIdx.z];
    if (blockIdx.x >= plane.setup_groups)
@@ -732,6 +736,7 @@ ir_setup_kernel(const ir_frame_plane *planes)
                  ->patch
            : 0;
    ir_raster_state state = cmd.state;
+   unsigned long long statistics = Statistics ? cmd.statistics : 0;
    if (!cmd.tess_batch && cmd.tess_patch_map &&
        tess_patch >= ((const unsigned *)(scratch + cmd.tess_patch_map))[0]) {
       if (t < cmd.count) {
@@ -907,6 +912,11 @@ ir_setup_kernel(const ir_frame_plane *planes)
          atomicAdd((unsigned long long *)key, (unsigned long long)__popcll(group));
       counters &= ~group;
    }
+   if (Statistics) {
+      if (!cmd.gs_vertices && !cmd.tess_patches)
+         ir_statistics_add(statistics, 1);
+      if (cmd.gs_vertices) ir_statistics_add(statistics, 4);
+   }
    if (cmd.stream_output) {
       unsigned ordinal = (cmd.gs_vertices || cmd.tess_patches)
                              ? ((const unsigned *)(scratch + cmd.generated))[t]
@@ -915,6 +925,7 @@ ir_setup_kernel(const ir_frame_plane *planes)
    }
    if (state.rasterizer_discard || primitive.stream != 0)
       return;
+   if (Statistics) ir_statistics_add(statistics, 5);
    /* Cull distances reject whole assembled primitives, before clipping but
     * after primitive counters and transform feedback consume original outputs.
     * GLSL links clip and cull arrays consecutively in the same two vec4 slots.
@@ -974,7 +985,7 @@ ir_setup_kernel(const ir_frame_plane *planes)
    if (state.primitive_kind == IR_PRIMITIVE_POINT && state.point_smooth && !state.point_size_slot)
       state.primitive_size = fmaxf(state.primitive_size, 2.f);
    if (state.primitive_kind != IR_PRIMITIVE_TRIANGLE) {
-      ir_setup_small(original, primitive, vertices, state, error);
+      ir_setup_small(original, primitive, vertices, state, error, false, statistics);
       return;
    }
 
@@ -995,6 +1006,8 @@ ir_setup_kernel(const ir_frame_plane *planes)
    }
    bool pipeline_clip = false;
    unsigned count = ir_clip_triangle(original, polygon, vertices, primitive.ids, state, error, edge_mask, &pipeline_clip);
+   if (Statistics)
+      ir_statistics_add(statistics, 6, count > 2 ? count - 2 : 0);
    for (unsigned k = 1; k + 1 < count; k++) {
       ir_clip_vertex v[3] = {polygon[0], polygon[k], polygon[k + 1]};
       float4 p[3] = {v[0].position, v[1].position, v[2].position};
@@ -1179,6 +1192,21 @@ ir_setup_kernel(const ir_frame_plane *planes)
       }
       primitive.triangles[primitive.count++] = tri;
    }
+}
+
+extern "C" __global__ void
+ir_setup_kernel(const ir_frame_plane *planes)
+{
+   const ir_frame_plane &plane = planes[blockIdx.z];
+   if (blockIdx.x >= plane.setup_groups) return;
+   const ir_epoch_work &job = plane.setup_work[blockIdx.x];
+   if (job.command == ~0u) return;
+#if IR_PIPELINE_STATISTICS
+   if (plane.commands[job.command].statistics)
+      ir_setup_execute<true>(planes);
+   else
+#endif
+      ir_setup_execute<false>(planes);
 }
 
 /* One block per command carries a segmented phase through bounded chunks.

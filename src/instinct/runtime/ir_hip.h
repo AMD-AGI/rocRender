@@ -167,7 +167,10 @@ bool ir_hip_blit_image(struct ir_hip *hip, const struct ir_cmd_blit *blit);
 bool ir_hip_timestamp_write(struct ir_hip *hip, uint64_t address);
 bool ir_hip_query_copy(struct ir_hip *hip, uint64_t src, uint64_t dst, uint32_t count,
                         uint32_t stride, uint32_t flags, uint32_t source_stride,
-                       uint32_t value_offset, uint32_t second_offset, uint32_t availability_offset);
+                       uint32_t value_offset, uint32_t second_offset, uint32_t availability_offset,
+                       uint32_t value_count);
+bool ir_hip_query_add_dispatch(struct ir_hip *hip, uint64_t counter, uint64_t indirect,
+                               uint32_t invocations, const uint32_t grid[3]);
 
 /* Resource admission only; non-admitted shaders retain HIP specialization. */
 bool

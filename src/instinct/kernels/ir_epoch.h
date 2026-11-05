@@ -63,6 +63,9 @@ struct ir_epoch_command {
    unsigned sample_locations;
    unsigned clear;
    struct ir_epoch_clear c;
+   /* Separate from clear payload: draw epochs may contain leading clears.
+    * Removing the pointer from raster_state keeps total descriptor size fixed. */
+   unsigned long long statistics;
 };
 
 struct ir_epoch_continuation {
@@ -94,6 +97,31 @@ struct ir_tess_batch {
 /* Chunks split only at element boundaries, except a single oversized GS
  * element, whose primitive_base/primitives retain the existing sub-chunks. */
 #ifdef __cplusplus
+/* Statistics count actual stage executions. Reduce only participating active
+ * lanes (early returns are legal); one global device atomic per wave. */
+static __device__ __attribute__((always_inline)) void
+ir_statistics_add(unsigned long long counter, unsigned bit,
+                  unsigned long long value = 1)
+{
+   if (!counter) return;
+   unsigned long long active = __ballot(true);
+   unsigned leader = __ffsll(active) - 1;
+   unsigned long long total = value;
+   if (active == ~0ull) {
+      for (unsigned delta = 32; delta; delta >>= 1)
+         total += __shfl_down(total, delta, 64);
+   } else {
+      total = 0;
+      while (active) {
+         unsigned source = __ffsll(active) - 1;
+         total += __shfl(value, source, 64);
+         active &= active - 1;
+      }
+   }
+   if ((threadIdx.x & 63u) == leader && total)
+      atomicAdd((unsigned long long *)counter + bit, total);
+}
+
 static __device__ const ir_tess_element *
 ir_tess_primitive_element(const unsigned char *scratch,
                           const ir_epoch_command &cmd, unsigned primitive,

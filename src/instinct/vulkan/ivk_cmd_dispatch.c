@@ -192,6 +192,17 @@ ivk_record_dispatch(struct ivk_cmd_buffer *cmd, const uint32_t base[3],
    memcpy(dispatch.cs.arguments.grid, grid, sizeof(dispatch.cs.arguments.grid));
    memcpy(dispatch.cs.arguments.base, base, sizeof(dispatch.cs.arguments.base));
    dispatch.cs.arguments.indirect_address = indirect;
+   if (!cmd->meta_dispatch && (cmd->statistics_counter || cmd->inherited_statistics)) {
+      ir_command_stream_mark_statistics(cmd->stream);
+      struct ir_cmd add = {.type = IR_CMD_QUERY, .query = {
+         .op = IR_QUERY_ADD_DISPATCH,
+         .counter = cmd->statistics_counter ? cmd->statistics_counter + 80 : UINT64_MAX,
+         .result = indirect, .count = shader->block[0] * shader->block[1] * shader->block[2],
+         .dispatch_grid = {grid[0], grid[1], grid[2]},
+      }};
+      if (!ir_command_stream_record(cmd->stream, &add))
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
    if (!ir_command_stream_record(cmd->stream, &dispatch))
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
 }
@@ -224,7 +235,10 @@ ivk_dispatch_unaligned(struct ivk_cmd_buffer *cmd, uint32_t x, uint32_t y, uint3
    struct ivk_shader *shader = container_of(cmd->shaders[MESA_SHADER_COMPUTE], struct ivk_shader, vk);
    const uint32_t base[3] = {0}, limit[3] = {x, y, z};
    const uint32_t grid[3] = {DIV_ROUND_UP(x, shader->block[0]), DIV_ROUND_UP(y, shader->block[1]), DIV_ROUND_UP(z, shader->block[2])};
+   bool saved = cmd->meta_dispatch;
+   cmd->meta_dispatch = true;
    ivk_record_dispatch(cmd, base, grid, 0, limit);
+   cmd->meta_dispatch = saved;
 }
 
 /* Keep old allocations alive: an earlier command buffer may reference them.

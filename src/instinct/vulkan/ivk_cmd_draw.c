@@ -342,6 +342,7 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
          state->depth_func == IR_FUNC_GREATER || state->depth_func == IR_FUNC_GEQUAL ||
          state->depth_func == IR_FUNC_ALWAYS) &&
       !state->stencil_enable && !dyn->ds.depth.bounds_test.enable && !state->occlusion &&
+      !(cmd->statistics_counter || cmd->inherited_statistics) &&
       !state->alpha_enable && !state->polygon_stipple_enable && !state->line_stipple_factor &&
       state->fill_front == IR_POLYGON_MODE_FILL && state->fill_back == IR_POLYGON_MODE_FILL &&
       dyn->rs.conservative_mode == VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
@@ -580,6 +581,13 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
       if (draw.d.indirect) {
          struct ir_indirect args = *(const struct ir_indirect *)ir_command_stream_map(cmd->stream, draw.d.indirect);
          draw.d.indirect = ir_command_stream_alloc(cmd->stream, &args, sizeof(args));
+      }
+      if (cmd->statistics_counter)
+         draw.d.statistics = cmd->statistics_counter +
+            util_bitcount(cmd->rendering.view_mask & ((1u << view) - 1)) * 88ull;
+      if (cmd->statistics_counter || cmd->inherited_statistics) {
+         if (!cmd->statistics_counter) draw.d.statistics = UINT64_MAX;
+         ir_command_stream_mark_statistics(cmd->stream);
       }
       draw.d.state.view_index = view;
       draw.d.state.multiview = cmd->rendering.view_mask != 0;

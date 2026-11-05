@@ -139,7 +139,7 @@ struct ir_hip {
    bool preserve_current;
    int (*primary_release)(int);
    void *clear_batch, *stencil_blit, *timestamp;
-   void *transfer_module, *copy_buffer, *copy_rows, *copy_elements, *copy_elements_rows, *fill_buffer, *wait_value, *query_timestamp, *query_copy;
+   void *transfer_module, *copy_buffer, *copy_rows, *copy_elements, *copy_elements_rows, *fill_buffer, *wait_value, *query_timestamp, *query_copy, *query_add_dispatch;
    void *blit_module[2], *blit_kernel[2], *resolve_kernel[2];
    int timestamp_fd;
    uint32_t timestamp_gpu;
@@ -2252,7 +2252,8 @@ ir_hip_prepare_transfers(struct ir_hip *hip)
        !ir_hip_ok(hip, hip->module_function(&fill, module->module, "ir_fill_buffer"), "hipModuleGetFunction(fill)") ||
        !ir_hip_ok(hip, hip->module_function(&wait, module->module, "ir_wait_value"), "hipModuleGetFunction(wait)") ||
        !ir_hip_ok(hip, hip->module_function(&hip->query_timestamp, module->module, "ir_query_timestamp"), "hipModuleGetFunction(query_timestamp)") ||
-       !ir_hip_ok(hip, hip->module_function(&hip->query_copy, module->module, "ir_query_copy"), "hipModuleGetFunction(query_copy)")) {
+       !ir_hip_ok(hip, hip->module_function(&hip->query_copy, module->module, "ir_query_copy"), "hipModuleGetFunction(query_copy)") ||
+       !ir_hip_ok(hip, hip->module_function(&hip->query_add_dispatch, module->module, "ir_query_add_dispatch"), "hipModuleGetFunction(query_add_dispatch)")) {
       ir_hip_module_destroy_complete(module);
       return false;
    }
@@ -2284,7 +2285,8 @@ ir_hip_timestamp_write(struct ir_hip *hip, uint64_t address)
 bool
 ir_hip_query_copy(struct ir_hip *hip, uint64_t src, uint64_t dst, uint32_t count,
                    uint32_t stride, uint32_t flags, uint32_t source_stride,
-                   uint32_t value_offset, uint32_t second_offset, uint32_t availability_offset)
+                   uint32_t value_offset, uint32_t second_offset, uint32_t availability_offset,
+                   uint32_t value_count)
 {
    if (!count)
       return true;
@@ -2299,9 +2301,21 @@ ir_hip_query_copy(struct ir_hip *hip, uint64_t src, uint64_t dst, uint32_t count
    source_stride = source_stride ? source_stride : 16;
    availability_offset = availability_offset ? availability_offset : 8;
    void *args[] = {&src, &dst, &count, &stride, &flags, &source_stride,
-                  &value_offset, &second_offset, &availability_offset};
+                  &value_offset, &second_offset, &availability_offset, &value_count};
    return ir_hip_ok(hip, hip->launch(hip->query_copy, MIN2(DIV_ROUND_UP(count, 256), 65535), 1, 1,
                                     256, 1, 1, 0, hip->stream, args, NULL), "hipModuleLaunchKernel(query_copy)");
+}
+
+bool
+ir_hip_query_add_dispatch(struct ir_hip *hip, uint64_t counter, uint64_t indirect,
+                          uint32_t invocations, const uint32_t grid[3])
+{
+   if (!ir_hip_select_device(hip) || !ir_hip_prepare_transfers(hip))
+      return false;
+   uint32_t x = grid[0], y = grid[1], z = grid[2];
+   void *args[] = {&counter, &indirect, &invocations, &x, &y, &z};
+   return ir_hip_ok(hip, hip->launch(hip->query_add_dispatch, 1, 1, 1,
+                      1, 1, 1, 0, hip->stream, args, NULL), "query dispatch count");
 }
 
 static struct ir_texture

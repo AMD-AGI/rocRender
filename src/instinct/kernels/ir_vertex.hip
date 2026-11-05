@@ -65,8 +65,9 @@ ir_vertex_channel_value(const unsigned char *p, const ir_vertex_channel &c)
    return __float_as_uint(f);
 }
 
-extern "C" __global__ void
-ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
+template<bool Statistics>
+static __device__ __forceinline__ void
+ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
                  const ir_epoch_command *commands, const ir_epoch_work *work,
                  unsigned *error)
 {
@@ -158,6 +159,13 @@ ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
    }
    if (!ir_run_vs(cmd.vs, input, output, ubos, resources, ids, false))
       atomicOr(error, IR_RASTER_ERROR_STATE);
+   if (Statistics) {
+      ir_statistics_add(cmd.statistics, 2);
+      /* Direct pulls execute once per submitted non-restart index. The
+       * indirect continuation expands shared vertices, so IA is counted
+       * by its argument cursor instead. */
+      if (!cmd.indirect) ir_statistics_add(cmd.statistics, 0);
+   }
    unsigned long long mask = (cmd.gs_vertices || cmd.tess_patches) ? ~0ull : cmd.state.output_mask;
    unsigned stride = (cmd.gs_vertices || cmd.tess_patches) ? IR_RASTER_SLOTS : cmd.state.output_stride;
    unsigned compact = 0;
@@ -165,6 +173,21 @@ ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
    for (unsigned slot = 0; slot < IR_RASTER_SLOTS; slot++)
       if (mask & (1ull << slot))
          outputs[(size_t)output_vertex * stride + compact++] = output[slot];
+}
+
+extern "C" __global__ void
+ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
+                 const ir_epoch_command *commands, const ir_epoch_work *work,
+                 unsigned *error)
+{
+   const ir_epoch_work &job = work[blockIdx.x];
+   if (job.command == ~0u) return;
+#if IR_PIPELINE_STATISTICS
+   if (commands[job.command].statistics)
+      ir_vertex_execute<true>(arena, scratch, commands, work, error);
+   else
+#endif
+      ir_vertex_execute<false>(arena, scratch, commands, work, error);
 }
 
 /* Segment the device index stream; topology templates remain Mesa-generated. */
@@ -605,6 +628,17 @@ ir_indirect_kernel(unsigned char *arena, unsigned char *scratch,
          args.draw++; args.instance = args.scan = args.ready = args.primitive = args.primitive_id = 0;
          continue;
       }
+#if IR_PIPELINE_STATISTICS
+      if (cmd.statistics && !args.scan && !args.ready && !args.scanning) {
+         unsigned long long vertices = params[0];
+         if (state.restart) {
+            vertices = 0;
+            for (unsigned i = 0; i < params[0]; i++)
+               vertices += !ir_restart_token(state, i);
+         }
+         atomicAdd((unsigned long long *)cmd.statistics, vertices);
+      }
+#endif
       cmd.instance = args.instance;
       if (args.draw_id_offset) {
          const ir_ubo_table *ubos = (const ir_ubo_table *)(arena + cmd.ubos[0]);

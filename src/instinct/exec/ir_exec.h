@@ -184,8 +184,11 @@ struct ir_cmd_draw {
    /* API arguments plus the lowered V1 work bounds below. V3 will derive
     * indirect work bounds entirely on device rather than host continuation. */
    struct ir_draw_arguments arguments;
-   ir_offset constants;
-   uint32_t constant_bytes;
+   union {
+      struct { ir_offset constants; uint32_t constant_bytes; };
+      /* Vulkan statistics reuse the unused draw-constant ABI words. */
+      ir_address statistics;
+   };
    struct ir_raster_state state;
    ir_address depth;
    unsigned vertex_state, indices, edge_masks, indirect, stream_output, viewports;
@@ -327,6 +330,7 @@ enum ir_query_op {
    IR_QUERY_BEGIN,
    IR_QUERY_END,
    IR_QUERY_COPY_RESULTS,
+   IR_QUERY_ADD_DISPATCH,
 };
 
 /** Result/counter storage belongs to the frontend; no query-object references.
@@ -341,6 +345,8 @@ struct ir_query_command {
    /* Zero defaults: 16-byte source records, value at 0, availability at 8.
     * second_offset == 0 means a single result value. */
    uint32_t source_stride, value_offset, second_offset, availability_offset;
+   /* Zero preserves the legacy one/two-value layout. */
+   uint32_t value_count, dispatch_grid[3];
    bool wait;
 };
 
@@ -423,6 +429,11 @@ void *ir_command_stream_map(struct ir_command_stream *stream, ir_offset offset);
 void ir_command_stream_relocate(struct ir_command_stream *stream, ir_offset offset, ir_offset target);
 struct ir_cmd *ir_command_stream_append(struct ir_command_stream *stream, enum ir_command_type type);
 bool ir_command_stream_record(struct ir_command_stream *stream, const struct ir_cmd *command);
+void ir_command_stream_mark_statistics(struct ir_command_stream *stream);
+bool ir_command_stream_has_statistics(const struct ir_command_stream *stream);
+uint32_t ir_command_stream_count(struct ir_command_stream *stream);
+void ir_command_stream_inherit_statistics(struct ir_command_stream *stream, uint32_t first,
+                                          ir_address counter, uint32_t view_mask);
 bool ir_command_stream_seal(struct ir_command_stream *stream);
 /** Copy a sealed recording into an unsealed destination, adjusting arena
  * offsets/relocations and retaining shader references. Source remains immutable

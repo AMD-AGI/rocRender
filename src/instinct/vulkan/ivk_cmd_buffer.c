@@ -89,7 +89,8 @@ ivk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd, VkCommandBufferResetFlags
    cmd->compute_root = cmd->compute_ubos = cmd->compute_resources = 0;
    memset(cmd->vertex_buffers, 0, sizeof(cmd->vertex_buffers));
    cmd->index_address = cmd->index_size = 0;
-   cmd->occlusion_counter = 0;
+   cmd->occlusion_counter = cmd->statistics_counter = 0;
+   cmd->inherited_statistics = 0;
    for (struct ivk_query_slab *slab = cmd->query_slabs; slab; slab = slab->next)
       slab->used = 0;
    cmd->xfb_active = false;
@@ -153,6 +154,8 @@ ivk_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegin
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    vk_command_buffer_begin(&cmd->vk, pInfo);
    memset(cmd->inherited_formats, 0, sizeof(cmd->inherited_formats));
+   cmd->inherited_statistics = cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
+      pInfo->pInheritanceInfo ? pInfo->pInheritanceInfo->pipelineStatistics : 0;
    const VkCommandBufferInheritanceRenderingInfo *inheritance =
       vk_get_command_buffer_inheritance_rendering_info(cmd->vk.level, pInfo);
    if (inheritance) {
@@ -193,6 +196,8 @@ ivk_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCoun
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    for (unsigned i = 0; i < commandBufferCount; i++) {
       VK_FROM_HANDLE(ivk_cmd_buffer, secondary, pCommandBuffers[i]);
+      bool statistics = ir_command_stream_has_statistics(secondary->stream);
+      uint32_t first = statistics ? ir_command_stream_count(cmd->stream) : 0;
       bool success = cmd->rendering_active ?
          ir_command_stream_execute_rendering(cmd->stream, secondary->stream, &cmd->rendering) :
          ir_command_stream_execute(cmd->stream, secondary->stream);
@@ -200,6 +205,8 @@ ivk_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCoun
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;
       }
+      if (statistics) ir_command_stream_inherit_statistics(cmd->stream, first, cmd->statistics_counter,
+                                            cmd->rendering.view_mask);
    }
    /* Vulkan command state is undefined after executing secondaries. */
    memset(cmd->shaders, 0, sizeof(cmd->shaders));

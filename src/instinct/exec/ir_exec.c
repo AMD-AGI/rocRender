@@ -462,7 +462,7 @@ ir_variant_id(struct util_dynarray *variants, struct ir_shader *shader)
 
 static char *
 ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
-                 size_t *bytes, const char *generic, bool dynamic_samples, bool advanced_blend, bool depth_bounds, bool device_indirect)
+                 size_t *bytes, const char *generic, bool dynamic_samples, bool advanced_blend, bool depth_bounds, bool device_indirect, bool statistics)
 {
    struct util_dynarray source = UTIL_DYNARRAY_INIT;
    unsigned count = util_dynarray_num_elements(variants, struct ir_shader *);
@@ -535,6 +535,7 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
       tess |= stage == MESA_SHADER_TESS_CTRL || stage == MESA_SHADER_TESS_EVAL;
       sampling |= (*shader)->resources.images || (*shader)->resources.textures;
    }
+   ir_source_append(&source, statistics ? "#define IR_PIPELINE_STATISTICS 1\n" : "#define IR_PIPELINE_STATISTICS 0\n");
    ir_source_append(&source, advanced_blend ? "#define IR_ADVANCED_BLEND 1\n" : "#define IR_ADVANCED_BLEND 0\n");
    ir_source_append(&source, depth_bounds ? "#define IR_DEPTH_BOUNDS 1\n" : "#define IR_DEPTH_BOUNDS 0\n");
    ir_source_append(&source, device_indirect ? "#define IR_DEVICE_INDIRECT_RASTER 1\n" : "#define IR_DEVICE_INDIRECT_RASTER 0\n");
@@ -760,7 +761,7 @@ ir_generic_execute(void *data, void *gdata, int index)
    if (generic) {
       struct util_dynarray empty = UTIL_DYNARRAY_INIT;
       size_t bytes;
-      char *source = ir_module_source(screen, &empty, &bytes, generic, true, true, true, true);
+      char *source = ir_module_source(screen, &empty, &bytes, generic, true, true, true, true, true);
       screen->generic_module = ir_hip_compile_priority(screen->hip, source, &error, screen->generic_low_priority, &screen->generic_cancel);
       free(source);
       free(generic);
@@ -812,7 +813,7 @@ ir_module_job_destroy(struct ir_module_job *job)
  * reference only after completion and graph destruction, even on eviction. */
 static struct ir_hip_module *
 ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
-              const unsigned char key[BLAKE3_OUT_LEN], bool wait, bool dynamic_samples, bool advanced_blend, bool depth_bounds, bool device_indirect, bool fatal)
+              const unsigned char key[BLAKE3_OUT_LEN], bool wait, bool dynamic_samples, bool advanced_blend, bool depth_bounds, bool device_indirect, bool statistics, bool fatal)
 {
    struct ir_hip_module *module = NULL;
    if (wait)
@@ -860,7 +861,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
    if (!job && slot < IR_MODULE_CACHE_ENTRIES && pending < IR_COMPILE_JOBS &&
        util_queue_is_initialized(&screen->compile_queue)) {
       size_t bytes;
-      char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples, advanced_blend, depth_bounds, device_indirect);
+      char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples, advanced_blend, depth_bounds, device_indirect, statistics);
       bool evict[IR_MODULE_CACHE_ENTRIES] = {false};
       size_t retained = screen->compile_bytes;
       if (screen->modules[slot]) {
@@ -958,7 +959,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
          fprintf(stderr, "instinct compile: synchronous admission fallback\n");
       /* Admission failure is not a rendering fallback. Compile the real source. */
       size_t bytes;
-      char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples, advanced_blend, depth_bounds, device_indirect), *error = NULL;
+      char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples, advanced_blend, depth_bounds, device_indirect, statistics), *error = NULL;
       module = ir_hip_compile(screen->hip, source, &error);
       free(source);
       if (!module) {
@@ -983,7 +984,7 @@ struct ir_prewarm_job {
  * screening. Screening never admits a compile job or touches module ownership.
  */
 static void
-ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN], bool dynamic_samples, bool advanced_blend, bool depth_bounds, bool device_indirect)
+ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN], bool dynamic_samples, bool advanced_blend, bool depth_bounds, bool device_indirect, bool statistics)
 {
    unsigned n = util_dynarray_num_elements(variants, struct ir_shader *);
    qsort(variants->data, n, sizeof(struct ir_shader *), ir_variant_compare);
@@ -1001,6 +1002,7 @@ ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN
    _mesa_blake3_update(&hash, &advanced_blend, sizeof(advanced_blend));
    _mesa_blake3_update(&hash, &depth_bounds, sizeof(depth_bounds));
    _mesa_blake3_update(&hash, &device_indirect, sizeof(device_indirect));
+   if (statistics) _mesa_blake3_update(&hash, &statistics, sizeof(statistics));
    util_dynarray_foreach(variants, struct ir_shader *, v)
       _mesa_blake3_update(&hash, (*v)->name, strlen((*v)->name) + 1);
    _mesa_blake3_final(&hash, key);
@@ -1025,8 +1027,8 @@ ir_prewarm_execute(void *data, void *gdata, int index)
       util_dynarray_append(&variants, job->shaders[i]);
    }
    unsigned char key[BLAKE3_OUT_LEN];
-   ir_variants_key(&variants, key, false, false, false, false);
-   ir_hip_module_destroy_complete(ir_module_get(job->screen, &variants, key, false, false, false, false, false, true));
+   ir_variants_key(&variants, key, false, false, false, false, false);
+   ir_hip_module_destroy_complete(ir_module_get(job->screen, &variants, key, false, false, false, false, false, false, true));
    util_dynarray_fini(&variants);
 }
 
@@ -1142,6 +1144,12 @@ ir_frame_device_indirect(const struct ir_frame *frame)
    return false;
 }
 
+static bool
+ir_frame_statistics(const struct ir_frame *frame)
+{
+   return frame->stream.statistics;
+}
+
 /* Compute preparation publishes these fields before returning the pipeline
  * handle to the app, so they are stable by command recording time. */
 static bool
@@ -1178,7 +1186,7 @@ ir_frame_variants(struct ir_frame *frame, struct util_dynarray *variants,
          *v = shaders[s];
       }
    }
-   ir_variants_key(variants, key, ir_frame_dynamic_samples(frame), ir_frame_advanced_blend(frame), ir_frame_depth_bounds(frame), ir_frame_device_indirect(frame));
+   ir_variants_key(variants, key, ir_frame_dynamic_samples(frame), ir_frame_advanced_blend(frame), ir_frame_depth_bounds(frame), ir_frame_device_indirect(frame), ir_frame_statistics(frame));
 }
 
 static void
@@ -1231,7 +1239,7 @@ ir_frame_module(struct ir_exec_context *ctx, struct ir_frame *frame,
       bool pending_generic = admitted && atomic_load(&screen->generic_started) &&
          !atomic_load_explicit(&screen->generic_done, memory_order_acquire);
       module = ir_module_get(screen, variants, key, !admitted || (!usable && !pending_generic),
-                             ir_frame_dynamic_samples(frame), ir_frame_advanced_blend(frame), ir_frame_depth_bounds(frame), ir_frame_device_indirect(frame), true);
+                             ir_frame_dynamic_samples(frame), ir_frame_advanced_blend(frame), ir_frame_depth_bounds(frame), ir_frame_device_indirect(frame), ir_frame_statistics(frame), true);
       if (module) break;
       if (admitted && usable) {
          module = generic;
@@ -1533,7 +1541,8 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                 target->draw_id_offset != next->d.draw_id_offset ||
                 ((const struct ir_ubo_table *)ir_frame_data(frame, target->ubos[0]))->sizes[0] !=
                    ((const struct ir_ubo_table *)ir_frame_data(frame, next->d.ubos[0]))->sizes[0] ||
-                !ir_epoch_target_equal(target, &next->d) || ir_epoch_dependency(frame, target, &next->d))
+                !ir_epoch_target_equal(target, &next->d) ||
+                (frame->stream.statistics && target->statistics != next->d.statistics) || ir_epoch_dependency(frame, target, &next->d))
                break;
             end++;
          }
@@ -1567,6 +1576,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
             if (target->state.depth_only != d->state.depth_only ||
                 (end != first && (target->stream_output || d->stream_output)) ||
                 !ir_epoch_target_equal(target, d) ||
+                (frame->stream.statistics && target->statistics != d->statistics) ||
                 (end != first && ir_epoch_dependency(frame, target, d)))
                break;
             /* Chunked tessellation GS commands own an epoch; output and setup
@@ -1853,6 +1863,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                   }
                   epoch->tess_batch.command_count++;
                }
+               if (frame->stream.statistics) c.statistics = d->statistics;
                ir_epoch_append_command(&commands, &c);
                ir_epoch_work_append(&vertex_work, index, d->input_vertices);
             }
@@ -1881,6 +1892,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                         .target = r->dst == (uintptr_t)target->depth ? 0 :
                                   (unsigned)ir_clear_target(target, r->dst)},
                };
+               if (frame->stream.statistics) command.statistics = target->statistics;
                memcpy(command.c.value, c->value, sizeof(command.c.value));
                memcpy(command.c.mask, c->mask, sizeof(command.c.mask));
                ir_epoch_append_command(&commands, &command);
@@ -2259,6 +2271,7 @@ ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
          .ubos = {d->ubos[0], d->ubos[1], d->ubos[2], d->ubos[3]},
          .resources = {d->resources[0], d->resources[1], d->resources[2], d->resources[3]},
       };
+      if (frame->stream.statistics) prototypes[i].statistics = d->statistics;
       prototypes[i].state.output_mask = gs_vertices ? UINT64_MAX : d->program->vs->resources.output_slots;
       prototypes[i].state.output_stride = util_bitcount64(prototypes[i].state.output_mask);
       if (d->sample_locations)
@@ -2748,7 +2761,12 @@ ir_submit_query(struct ir_hip *hip, const struct ir_query_command *query)
    case IR_QUERY_COPY_RESULTS:
       return ir_hip_query_copy(hip, query->counter, query->result, query->count,
                                query->stride, query->result_flags, query->source_stride,
-                               query->value_offset, query->second_offset, query->availability_offset);
+                               query->value_offset, query->second_offset, query->availability_offset,
+                               query->value_count);
+   case IR_QUERY_ADD_DISPATCH:
+      if (!query->counter) return true;
+      return ir_hip_query_add_dispatch(hip, query->counter, query->result,
+                                       query->count, query->dispatch_grid);
    default:
       fprintf(stderr, "instinct: submit_query: invalid operation (op=%u)\n", query->op);
       return false;
@@ -3354,7 +3372,7 @@ static bool
 ir_batch_eligible(struct ir_exec_context *ctx, struct ir_bins *shape)
 {
    struct ir_frame *frame = &ctx->frames[ctx->current_frame];
-   if (ctx->robust || frame->fence || ctx->active_occlusion || ctx->active_primitive_queries)
+   if (frame->stream.statistics || ctx->robust || frame->fence || ctx->active_occlusion || ctx->active_primitive_queries)
       return false;
    ir_command_stream_finish_clears(&frame->stream);
    struct ir_cmd_draw *target = NULL;
@@ -3530,15 +3548,16 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
       util_dynarray_fini(&candidate_variants);
    }
    if (mixed) {
-      bool dynamic_samples = false, advanced_blend = false, depth_bounds = false, device_indirect = false;
+      bool dynamic_samples = false, advanced_blend = false, depth_bounds = false, device_indirect = false, statistics = false;
       for (unsigned i = 0; i < count; i++) {
          dynamic_samples |= ir_frame_dynamic_samples(frames[i]);
          advanced_blend |= ir_frame_advanced_blend(frames[i]);
          depth_bounds |= ir_frame_depth_bounds(frames[i]);
          device_indirect |= ir_frame_device_indirect(frames[i]);
+         statistics |= ir_frame_statistics(frames[i]);
       }
-      ir_variants_key(&aggregate_variants, plan.key, dynamic_samples, advanced_blend, depth_bounds, device_indirect);
-      plan.module = ir_module_get(screen, &aggregate_variants, plan.key, false, dynamic_samples, advanced_blend, depth_bounds, device_indirect, true);
+      ir_variants_key(&aggregate_variants, plan.key, dynamic_samples, advanced_blend, depth_bounds, device_indirect, statistics);
+      plan.module = ir_module_get(screen, &aggregate_variants, plan.key, false, dynamic_samples, advanced_blend, depth_bounds, device_indirect, statistics, true);
       if (ir_hip_device_reset(hip)) {
          ir_submission_fail(screen, "batch module preparation");
          goto device_lost;
@@ -3807,6 +3826,7 @@ ir_command_stream_reset(struct ir_command_stream *stream)
    util_dynarray_clear(&stream->relocations);
    stream->profile = (struct ir_profile){0};
    stream->sealed = false;
+   stream->statistics = false;
 }
 void
 ir_command_stream_destroy(struct ir_command_stream *stream)
@@ -4039,7 +4059,7 @@ ir_rebase_command(struct ir_cmd *cmd, ir_offset base)
    switch (cmd->type) {
    case IR_CMD_DRAW: {
       struct ir_cmd_draw *d = &cmd->d;
-      d->constants = ir_rebase_offset(d->constants, base);
+      /* Draw constant words are reserved; Vulkan uses them for statistics. */
       unsigned *offsets[] = {&d->vertex_state, &d->indices, &d->edge_masks,
                              &d->indirect, &d->stream_output, &d->viewports,
                              &d->sample_locations};
@@ -4111,6 +4131,7 @@ ir_command_stream_execute(struct ir_command_stream *dst, const struct ir_command
    memset((uint8_t *)dst->upload.data + dst->upload.size, 0, base - dst->upload.size);
    memcpy((uint8_t *)dst->upload.data + base, src->upload.data, src->upload.size);
    dst->upload.size = base + src->upload.size;
+   dst->statistics |= src->statistics;
    unsigned first = dst->commands.size;
    if (src->commands.size)
       memcpy((uint8_t *)dst->commands.data + first, src->commands.data, src->commands.size);
@@ -4224,6 +4245,42 @@ ir_command_stream_execute_rendering(struct ir_command_stream *dst,
       }
    }
    return true;
+}
+
+void
+ir_command_stream_mark_statistics(struct ir_command_stream *stream)
+{
+   stream->statistics = true;
+}
+
+bool
+ir_command_stream_has_statistics(const struct ir_command_stream *stream)
+{
+   return stream->statistics;
+}
+
+uint32_t
+ir_command_stream_count(struct ir_command_stream *stream)
+{
+   ir_command_stream_finish_clears(stream);
+   return util_dynarray_num_elements(&stream->commands, struct ir_cmd);
+}
+
+void
+ir_command_stream_inherit_statistics(struct ir_command_stream *stream, uint32_t first,
+                                      ir_address counter, uint32_t view_mask)
+{
+   for (unsigned i = first; i < ir_command_stream_count(stream); i++) {
+      struct ir_cmd *cmd = util_dynarray_element(&stream->commands, struct ir_cmd, i);
+      if (cmd->type == IR_CMD_DRAW && cmd->d.statistics == UINT64_MAX)
+         cmd->d.statistics = counter ? counter +
+            util_bitcount(view_mask & ((1u << cmd->d.state.view_index) - 1)) * 88ull : 0;
+      if (cmd->type == IR_CMD_QUERY && cmd->query.op == IR_QUERY_ADD_DISPATCH &&
+          cmd->query.counter == UINT64_MAX) {
+         if (counter) cmd->query.counter = counter + 80;
+         else cmd->query.counter = 0;
+      }
+   }
 }
 
 bool
@@ -4417,8 +4474,8 @@ ir_shader_prepare_compute(struct ir_exec_device *device, struct ir_shader *shade
       return false;
    *(struct ir_shader **)variants.data = shader;
    unsigned char key[BLAKE3_OUT_LEN];
-   ir_variants_key(&variants, key, false, false, false, false);
-   struct ir_hip_module *module = ir_module_get(device, &variants, key, true, false, false, false, false, false);
+   ir_variants_key(&variants, key, false, false, false, false, false);
+   struct ir_hip_module *module = ir_module_get(device, &variants, key, true, false, false, false, false, false, false);
    mtx_lock(&device->compile_mutex);
    if (module && !shader->compute_kernel && !shader->compute_indirect_kernel) {
       char entry[sizeof(shader->name) + 8];
@@ -4676,6 +4733,7 @@ ir_submission_submit(struct ir_submission *submission,
             util_dynarray_fini(&frame->stream.resources);
             util_dynarray_fini(&frame->stream.relocations);
             frame->recorded = stream;
+            frame->stream.statistics = stream->statistics;
             frame->stream.commands = stream->commands;
             frame->stream.resources = stream->resources;
             frame->stream.relocations = stream->relocations;

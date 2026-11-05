@@ -190,6 +190,13 @@ ir_geometry_kernel(const unsigned char *arena, unsigned char *scratch,
       ids.base_instance = state.base_instance;
       ids.view_index = state.view_index;
    }
+#if IR_PIPELINE_STATISTICS
+   if (cmd.statistics) {
+      ir_statistics_add(cmd.statistics, 3);
+      if (!cmd.tess_patches)
+         ir_statistics_add(cmd.statistics, 1, invocation_id == 0);
+   }
+#endif
    if (!ir_run_gs(cmd.gs, input, output, ubos, resources, ids, false, emitted,
                   indices, streams, primitive_id + (cmd.tess_patches ? 0 : cmd.gs_primitive_base), invocation_id,
                   cmd.state.flatshade_first, input_indices))

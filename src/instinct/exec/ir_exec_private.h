@@ -77,6 +77,7 @@ struct ir_command_stream {
    unsigned last_resources[IR_NUM_STAGES], last_generic_code[IR_NUM_STAGES];
    const struct ir_generic_shader *last_generic[IR_NUM_STAGES];
    bool sealed;
+   bool statistics;
    /* Submission_mutex protects native resident arena publication. Sealed arena
     * bytes are immutable, so overlapping submissions may share this upload.
     */

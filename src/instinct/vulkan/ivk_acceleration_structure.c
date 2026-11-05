@@ -433,6 +433,8 @@ ivk_CmdBuildAccelerationStructuresKHR(VkCommandBuffer buffer, uint32_t count,
    }
    struct vk_shader *shader = cmd->shaders[MESA_SHADER_COMPUTE];
    struct ir_descriptor_root root = cmd->descriptors[1].root;
+   bool saved_meta = cmd->meta_dispatch;
+   cmd->meta_dispatch = true;
    uint32_t unsplit_first = 0;
    for (uint32_t i = 0; i < count; i++) {
       uint64_t leaves = 0;
@@ -486,6 +488,7 @@ ivk_CmdBuildAccelerationStructuresKHR(VkCommandBuffer buffer, uint32_t count,
    if (!vk_command_buffer_has_error(&cmd->vk) && count > unsplit_first)
       vk_cmd_build_acceleration_structures(buffer, &device->vk, &device->as_meta,
          count - unsplit_first, infos + unsplit_first, ranges + unsplit_first, &device->as_args);
+   cmd->meta_dispatch = saved_meta;
    cmd->shaders[MESA_SHADER_COMPUTE] = shader;
    cmd->descriptors[1].root = root;
 }
@@ -519,9 +522,12 @@ ivk_copy_as(VkCommandBuffer buffer, uint64_t src, uint64_t dst, uint32_t mode)
    }
    struct vk_shader *shader = cmd->shaders[MESA_SHADER_COMPUTE];
    struct ir_descriptor_root root = cmd->descriptors[1].root;
+   bool saved_meta = cmd->meta_dispatch;
+   cmd->meta_dispatch = true;
    device->vk.dispatch_table.CmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
    device->vk.dispatch_table.CmdPushConstants(buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
    ivk_CmdDispatchBase(buffer, 0, 0, 0, 64, 1, 1);
+   cmd->meta_dispatch = saved_meta;
    cmd->shaders[MESA_SHADER_COMPUTE] = shader;
    cmd->descriptors[1].root = root;
 }

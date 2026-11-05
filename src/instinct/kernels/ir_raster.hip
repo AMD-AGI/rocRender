@@ -609,9 +609,9 @@ ir_pass_lanes(unsigned long long hits, unsigned flags)
    return hits | ((hits & 0x0000ffff0000ffffull) << 16) | ((hits >> 16) & 0x0000ffff0000ffffull);
 }
 
-template<unsigned MaxThreads = IR_RASTER_MAX_THREADS>
+template<unsigned MaxThreads, bool Statistics>
 __device__ __forceinline__ void
-ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
+ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scratch,
                  const ir_epoch_command *commands, const ir_primitive *primitives,
                  ir_bins initial_bins, unsigned char *depth,
                  const ir_raster_state &initial_state, unsigned *error, unsigned layer,
@@ -657,6 +657,7 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
       return;
 
    unsigned samples = state.sample_count;
+   unsigned long long fs_count = 0;
    unsigned all_samples = (1u << samples) - 1;
    extern __shared__ unsigned tile_storage[];
    unsigned *dst = tile_storage + threadIdx.x;
@@ -1204,6 +1205,9 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
                                  ir_sample_info{invocation, state.multisample ? input_coverage : 1u,
                                                 invocation_pos.x, invocation_pos.y},
                                  shader_mask, ubos, resources, ir_draw_id{0,0,0,0,0,state.view_index}, !covered);
+            /* Include helper invocations and shader-discarded fragments;
+             * depth-rejected lanes never enter the shader call region. */
+            if (Statistics) fs_count++;
             coverage &= shader_mask;
             if (!covered || !keep)
                continue;
@@ -1353,6 +1357,8 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
          break;
       bins = (++range_plane)->bins;
    } while (true);
+   if (Statistics)
+      ir_statistics_add(commands[0].statistics, 7, fs_count);
    for (unsigned rt = 0; rt < state.nr_cbufs; rt++) {
       const ir_color_state &target = state.cbufs[rt];
       unsigned char *ptr = ir_color_pointer(target, x, y, samples, live, layer);
@@ -1373,6 +1379,27 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
       if (stencil_ptr && (stencil_dirty & (1u << sample)))
          stencil_ptr[sample * state.stencil_bytes] = dst_stencil[sample * blockDim.x];
    }
+}
+
+/* Select once per tile, before the inner raster loops. The uncounted
+ * specialization has no fs_count register or increments, ballots or atomics.
+ * Epoch compatibility requires a common statistics address across ranges. */
+template<unsigned MaxThreads = IR_RASTER_MAX_THREADS>
+__device__ __forceinline__ void
+ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
+                  const ir_epoch_command *commands, const ir_primitive *primitives,
+                  ir_bins bins, unsigned char *depth, const ir_raster_state &state,
+                  unsigned *error, unsigned layer, const ir_frame_plane *planes,
+                  unsigned ranges, unsigned tile_x, unsigned tile_y)
+{
+#if IR_PIPELINE_STATISTICS
+   if (commands[0].statistics)
+      ir_raster_execute_counted<MaxThreads, true>(arena, scratch, commands, primitives,
+         bins, depth, state, error, layer, planes, ranges, tile_x, tile_y);
+   else
+#endif
+      ir_raster_execute_counted<MaxThreads, false>(arena, scratch, commands, primitives,
+         bins, depth, state, error, layer, planes, ranges, tile_x, tile_y);
 }
 
 /* Host tile selection only reduces this shared maximum. Two waves per SIMD

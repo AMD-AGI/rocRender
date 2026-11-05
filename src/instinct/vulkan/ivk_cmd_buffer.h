@@ -35,7 +35,9 @@ struct ivk_cmd_buffer {
       ir_address address;
       uint64_t size;
    } vertex_buffers[IR_VERTEX_MAX_ELEMENTS];
-   ir_address occlusion_counter;
+   ir_address occlusion_counter, statistics_counter;
+   uint32_t inherited_statistics;
+   bool meta_dispatch;
    struct ivk_query_slab *query_slabs;
    /* Persistent device allocation: four XFB offsets, then four PGQ lanes. */
    void *xfb_counter_device;
