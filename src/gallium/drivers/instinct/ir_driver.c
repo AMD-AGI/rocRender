@@ -4600,8 +4600,7 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    struct ir_screen *screen = ir_screen(pscreen);
    simple_mtx_lock(screen->submit_mutex);
    ctx->exec = ir_exec_context_create(screen->exec, ctx->robust,
-      ir_debug(IR_DEBUG_PROFILE),
-      debug_get_bool_option("INSTINCT_GRAPH", false));
+      ir_debug(IR_DEBUG_PROFILE));
    if (!ctx->exec)
       ir_reject("executor context allocation");
    ctx->next = *ir_context_list(screen);

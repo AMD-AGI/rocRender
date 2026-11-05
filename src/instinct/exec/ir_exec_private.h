@@ -58,7 +58,7 @@ struct ir_exec_device {
 struct ir_profile {
    bool enabled;
    const void *context;
-   uint64_t id, draws, clears, dispatches, epochs, launches, upload_bytes, graph_launches, uploads;
+   uint64_t id, draws, clears, dispatches, epochs, launches, upload_bytes, uploads;
    int64_t record_ns, submit_start, submit_ns, completion_ns, recycle_wait_ns;
    uint64_t indirect_batches;
    int64_t indirect_wait_ns;
@@ -85,7 +85,6 @@ struct ir_command_stream {
    void *resident_host, *resident_device;
    size_t resident_capacity;
    bool resident_valid;
-   struct ir_hip_graph *resident_graph;
 };
 struct ir_indirect_allocation {
    void *pointer;
@@ -103,10 +102,6 @@ struct ir_frame {
    struct ir_fence *fence;
    struct ir_hip_module *module;
    unsigned char module_key[BLAKE3_OUT_LEN];
-   struct ir_hip_graph *graph;
-   unsigned char graph_key[BLAKE3_OUT_LEN];
-   uint64_t graph_kernels;
-   bool graph_seen;
 };
 struct ir_relocation {
    unsigned offset, target;
@@ -126,7 +121,7 @@ struct ir_exec_context {
     * and slot 8 is the tile-sized active list. */
    struct ir_indirect_allocation device_draw_arena[9];
    unsigned current_frame;
-   bool robust, profile_enabled, graph_enabled, submit_failed, out_of_memory;
+   bool robust, profile_enabled, submit_failed, out_of_memory;
    unsigned active_occlusion, active_primitive_queries;
    uint64_t next_profile_id;
    struct ir_exec_context *next;

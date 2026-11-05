@@ -197,18 +197,7 @@ struct ir_hip {
    int (*event_query)(void *);
    int (*event_sync)(void *);
    int (*event_destroy)(void *);
-   int (*capture_begin)(void *, int);
-   int (*capture_end)(void *, void **);
-   int (*graph_instantiate)(void **, void *, void **, char *, size_t);
-   int (*graph_launch)(void *, void *);
-   int (*graph_destroy)(void *);
-   int (*graph_exec_destroy)(void *);
    int (*event_elapsed)(float *, void *, void *);
-};
-
-struct ir_hip_graph {
-   struct ir_hip *hip;
-   void *exec;
 };
 
 struct ir_hip_memory {
@@ -1125,13 +1114,6 @@ ir_hip_create_internal(int ordinal, float priority)
    IR_HIP_LOAD(hip->runtime, hip->event_query, "hipEventQuery");
    IR_HIP_LOAD(hip->runtime, hip->event_sync, "hipEventSynchronize");
    IR_HIP_LOAD(hip->runtime, hip->event_destroy, "hipEventDestroy");
-   /* Graph replay is optional on runtimes without the complete API. */
-   hip->capture_begin = dlsym(hip->runtime, "hipStreamBeginCapture");
-   hip->capture_end = dlsym(hip->runtime, "hipStreamEndCapture");
-   hip->graph_instantiate = dlsym(hip->runtime, "hipGraphInstantiate");
-   hip->graph_launch = dlsym(hip->runtime, "hipGraphLaunch");
-   hip->graph_destroy = dlsym(hip->runtime, "hipGraphDestroy");
-   hip->graph_exec_destroy = dlsym(hip->runtime, "hipGraphExecDestroy");
    IR_HIP_LOAD(hip->runtime, hip->event_elapsed, "hipEventElapsedTime");
    IR_HIP_LOAD(hip->runtime, hip->stream_wait_event, "hipStreamWaitEvent");
    hip->stream_device = dlsym(hip->runtime, "hipStreamGetDevice");
@@ -2034,61 +2016,6 @@ ir_hip_launch(struct ir_hip_module *module, const char *name,
                                 block_y, block_z, shared_bytes, hip->stream,
                                 args, NULL),
                     "hipModuleLaunchKernel");
-}
-
-bool
-ir_hip_graph_supported(struct ir_hip *hip)
-{
-   return hip->capture_begin && hip->capture_end && hip->graph_instantiate &&
-          hip->graph_launch && hip->graph_destroy && hip->graph_exec_destroy;
-}
-
-bool
-ir_hip_graph_begin(struct ir_hip *hip)
-{
-   /* Thread-local capture avoids restricting unrelated streams in the process. */
-   return ir_hip_select_device(hip) &&
-          ir_hip_ok(hip, hip->capture_begin(hip->stream, 1), "hipStreamBeginCapture");
-}
-
-struct ir_hip_graph *
-ir_hip_graph_end(struct ir_hip *hip)
-{
-   void *captured = NULL;
-   if (!ir_hip_ok(hip, hip->capture_end(hip->stream, &captured), "hipStreamEndCapture"))
-      return NULL;
-   struct ir_hip_graph *graph = calloc(1, sizeof(*graph));
-   bool ok = graph && ir_hip_ok(hip, hip->graph_instantiate(&graph->exec, captured,
-                                                     NULL, NULL, 0),
-                                "hipGraphInstantiate");
-   ir_hip_ok(hip, hip->graph_destroy(captured), "hipGraphDestroy");
-   if (!ok) {
-      free(graph);
-      return NULL;
-   }
-   graph->hip = hip;
-   atomic_fetch_add(&hip->refs, 1);
-   return graph;
-}
-
-bool
-ir_hip_graph_launch(struct ir_hip_graph *graph)
-{
-   struct ir_hip *hip = graph->hip;
-   return ir_hip_select_device(hip) &&
-          ir_hip_ok(hip, hip->graph_launch(graph->exec, hip->stream), "hipGraphLaunch");
-}
-
-void
-ir_hip_graph_destroy_complete(struct ir_hip_graph *graph)
-{
-   if (!graph)
-      return;
-   struct ir_hip *hip = graph->hip;
-   if (ir_hip_select_device(hip))
-      ir_hip_ok(hip, hip->graph_exec_destroy(graph->exec), "hipGraphExecDestroy");
-   ir_hip_release(hip);
-   free(graph);
 }
 
 bool

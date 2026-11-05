@@ -12,7 +12,6 @@ struct ir_target;
 const struct ir_target *ir_hip_target(const struct ir_hip *hip);
 struct ir_hip_event;
 struct ir_hip_module;
-struct ir_hip_graph;
 struct ir_hip_kernel;
 
 simple_mtx_t *
@@ -241,23 +240,6 @@ ir_hip_copy_d2h_async(struct ir_hip *hip, void *dst, const void *src, size_t byt
 /* All kernels referencing this module must have completed before this call. */
 void
 ir_hip_module_destroy_complete(struct ir_hip_module *module);
-
-/* Graphs capture kernels only; callers serialize capture on the HIP stream. */
-bool
-ir_hip_graph_supported(struct ir_hip *hip);
-
-bool
-ir_hip_graph_begin(struct ir_hip *hip);
-
-struct ir_hip_graph *
-ir_hip_graph_end(struct ir_hip *hip);
-
-bool
-ir_hip_graph_launch(struct ir_hip_graph *graph);
-
-/* All launches must have completed before destroying their executable graph. */
-void
-ir_hip_graph_destroy_complete(struct ir_hip_graph *graph);
 
 bool
 ir_hip_synchronize(struct ir_hip *hip);

@@ -490,7 +490,7 @@ void ir_submission_reap(struct ir_submission *submission);
  * Registration is queue-local; no frontend pointer is inspected by the executor.
  */
 struct ir_exec_context;
-struct ir_exec_context *ir_exec_context_create(struct ir_exec_device *device, bool robust, bool profile, bool graph);
+struct ir_exec_context *ir_exec_context_create(struct ir_exec_device *device, bool robust, bool profile);
 void ir_exec_context_destroy(struct ir_exec_context *context);
 struct ir_command_stream *ir_exec_context_recording(struct ir_exec_context *context, unsigned *slot);
 unsigned ir_exec_context_recording_slot(const struct ir_exec_context *context);
@@ -509,7 +509,7 @@ void ir_exec_device_check_completed(struct ir_exec_device *device);
  * objects. Frontends retain resources and shader objects through completion.
  *
  * A sealed stream is reusable and immutable. Graphics submissions own derived
- * upload/scratch/status/graph state. Native exact-compute/transfer streams may
+ * upload/scratch/status state. Native exact-compute/transfer streams may
  * cache an immutable device-resident arena, shared by ordered submissions on
  * their owning HIP stream; reset frees it only after all uses complete. Neither
  * path patches CPU recording bytes or device descriptor contents at replay. Pool reset is legal only after every using submission
