@@ -43,6 +43,7 @@ struct gathered_leaf {
 };
 TYPE(node_info, 4);
 TYPE(gathered_leaf, 4);
+shared uint guard_maximum[64];
 
 uint node_index(uint id)
 {
@@ -273,7 +274,32 @@ void main()
    vk_ir_header header = DEREF(REF(vk_ir_header)(args.header));
    uint internal_count = header.ir_internal_node_count;
    if (args.phase == 1) {
-      if (id == 0) guard_depth(internal_count);
+      /* Phase 0 publishes each internal child's unique parent. Its separate
+       * dispatch must finish before any lane walks these links. Check all
+       * internal nodes in parallel, stopping at the first unsafe depth. */
+      uint limit = args.geometry_type == 2 ? IVK_MAX_TLAS_DEPTH : IVK_MAX_BLAS_DEPTH;
+      uint maximum = 0;
+      for (uint i = id; i < internal_count; i += gl_WorkGroupSize.x) {
+         uint depth = 0;
+         uint index = i;
+         while (index != 0 && depth < limit) {
+            index = node_index(DEREF(INDEX(node_info, args.scratch, index)).parent);
+            depth++;
+         }
+         maximum = max(maximum, depth);
+      }
+      guard_maximum[id] = maximum;
+      barrier();
+      if (id == 0) {
+         for (uint i = 1; i < gl_WorkGroupSize.x; i++)
+            maximum = max(maximum, guard_maximum[i]);
+         if (maximum >= limit)
+            guard_depth(internal_count);
+#ifdef IVK_BVH_DEBUG_DEPTH
+         else
+            check_depth(limit);
+#endif
+      }
       return;
    }
    uint ir_leaf_size = args.geometry_type == 0 ? SIZEOF(vk_ir_triangle_node) :
@@ -373,7 +399,9 @@ void main()
                out_node.children[c] = (leaf_offset + offset / ir_leaf_size * leaf_size) | type;
             } else {
                uint index = (offset - root_offset) / SIZEOF(vk_ir_box_node);
-               out_node.children[c] = (SIZEOF(ivk_bvh_header) + (internal_count - index - 1) * SIZEOF(ivk_bvh_box_node)) | ivk_bvh_node_internal;
+               uint child_index = internal_count - index - 1;
+               out_node.children[c] = node_id(child_index);
+               DEREF(INDEX(node_info, args.scratch, child_index)).parent = node_id(id);
             }
          }
       }

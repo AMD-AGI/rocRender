@@ -154,8 +154,10 @@ ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_devi
          ivk_get_as_size(vk_device_to_handle(device), state);
       device->dispatch_table.CmdPushConstants(buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
       ivk_CmdDispatchBase(buffer, 0, 0, 0, DIV_ROUND_UP(MAX2(push.leaf_count, 1), 64), 1, 1);
-      /* Native commands execute in order on the HIP stream. The guard sees
-       * all encoded nodes, and completes before any subsequent AS use. */
+      /* Native commands execute in order on the HIP stream. The parallel
+       * depth check needs every parent link published by phase 0: a workgroup
+       * barrier cannot replace this dispatch-wide dependency. The serial
+       * restructuring fallback completes before any subsequent AS use. */
       push.phase = 1;
       device->dispatch_table.CmdPushConstants(buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
       ivk_CmdDispatchBase(buffer, 0, 0, 0, 1, 1, 1);
