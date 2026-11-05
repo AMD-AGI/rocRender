@@ -635,6 +635,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
    unsigned y = tile_y * initial_bins.tile_height + threadIdx.x / 16;
    bool live = x < state.width && y < state.height;
    unsigned lane = threadIdx.x & 63u;
+   const unsigned long long wave_lanes = __ballot(true);
    unsigned long long quad = 0x30003ull << (lane & ~17u);
 
    if (!ir_state_valid(state)) {
@@ -737,12 +738,12 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
    unsigned candidate = 0;
    while (true) {
       if (!pending) {
-         if (at >= end && large >= large_end)
+         if ((__ballot(at >= end && large >= large_end) & wave_lanes) == wave_lanes)
             break;
          unsigned b = large < large_end ? bins.coarse[large] : ~0u;
          unsigned long long index = at + lane;
          candidate = index < end ? bins.fine[index] : ~0u;
-         unsigned long long fine_mask = __ballot(candidate < b);
+         unsigned long long fine_mask = __ballot(candidate < b) & wave_lanes;
          bool take = candidate < b;
          if (fine_mask) {
             at += __popcll(fine_mask);
@@ -754,7 +755,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
          pending = __ballot(take && ir_raster_candidate(bins, primitives, commands, candidate, layer,
                                                         tile_x * 16,
                                                         tile_y * bins.tile_height + wave_row,
-                                                        wave_rows, tile_x, tile_y));
+                                                        wave_rows, tile_x, tile_y)) & wave_lanes;
          if (pending & (1ull << lane))
             ir_fast_fill(fast[lane], primitives, commands, candidate,
                          depth && state.depth_format);
@@ -776,7 +777,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
             unsigned covered = 0;
             bool hit = live && ir_fast_live(f, x, y, ms ? samples : 1, ms,
                                             dst_z, dst_stencil, depth_ptr != nullptr, covered, commands[f.command].state);
-            if (!__ballot(hit))
+            if (!(__ballot(hit) & wave_lanes))
                pending &= ~(1ull << c);
             /* Later tests would need the tile values this candidate may write. */
             else if (f.flags & 128)
@@ -794,7 +795,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
          unsigned covered = 0;
          bool hit = live && ir_fast_live(f, x, y, ms ? samples : 1, ms,
                                          dst_z, dst_stencil, depth_ptr != nullptr, covered, commands[f.command].state);
-         unsigned long long busy = ir_pass_lanes(__ballot(hit), f.flags);
+         unsigned long long busy = ir_pass_lanes(__ballot(hit) & wave_lanes, f.flags) & wave_lanes;
          if (!busy)
             continue;
          fast_coverage = live ? (ms ? covered : (covered ? all_samples : 0u)) : 0u;
@@ -802,8 +803,8 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
           * same draw take lanes this pass leaves idle. A skipped triangle keeps
           * every pixel it covers for a later pass, so each pixel still sees its
           * triangles in primitive order. */
-         unsigned long long scan = pending, blocked = 0, idle = ~__ballot(live);
-         while ((f.flags & 256) && scan && (busy | idle) != ~0ull) {
+         unsigned long long scan = pending, blocked = 0, idle = wave_lanes & ~__ballot(live);
+         while ((f.flags & 256) && scan && (busy | idle) != wave_lanes) {
             unsigned c = __ffsll(scan) - 1;
             scan &= scan - 1;
             const ir_fast_tri &g = fast[c];
@@ -811,8 +812,8 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
                break;
             hit = live && ir_fast_live(g, x, y, ms ? samples : 1, ms,
                                        dst_z, dst_stencil, depth_ptr != nullptr, covered, commands[g.command].state);
-            unsigned long long lanes = ir_pass_lanes(__ballot(hit), g.flags);
-            unsigned long long touched = __ballot(covered != 0);
+            unsigned long long lanes = ir_pass_lanes(__ballot(hit) & wave_lanes, g.flags) & wave_lanes;
+            unsigned long long touched = __ballot(covered != 0) & wave_lanes;
             if (g.command != f.command || (lanes & busy) || (touched & blocked)) {
                blocked |= touched;
                continue;
@@ -1483,6 +1484,7 @@ ir_raster_depth_execute(const ir_frame_plane *planes, unsigned tile_x, unsigned 
    float depth = ptr ? ir_load_depth(ptr, target.depth_format) : 1.f;
    bool dirty = false;
    unsigned lane = threadIdx.x & 63u;
+   const unsigned long long wave_lanes = __ballot(true);
    unsigned row = (threadIdx.x & ~63u) / 16;
    unsigned rows = min(4u, p.bins.tile_height - min(row, p.bins.tile_height));
    for (unsigned range = 0; range < max(p.raster_ranges, 1u); range++) {
@@ -1497,11 +1499,11 @@ ir_raster_depth_execute(const ir_frame_plane *planes, unsigned tile_x, unsigned 
       unsigned long long end = region_live ? bins.tiles[tile_slot + 1] : 0;
       unsigned long long large = bins.offsets[regions * bins.chunks];
       unsigned long long large_end = bins.offsets[(regions + 1) * bins.chunks];
-      while (at < end || large < large_end) {
+      while (__ballot(at < end || large < large_end) & wave_lanes) {
          unsigned b = large < large_end ? bins.coarse[large] : ~0u;
          unsigned long long index = at + lane;
          unsigned candidate = index < end ? bins.fine[index] : ~0u;
-         unsigned long long fine = __ballot(candidate < b);
+         unsigned long long fine = __ballot(candidate < b) & wave_lanes;
          bool take = candidate < b;
          if (fine) {
             at += __popcll(fine);
@@ -1512,7 +1514,7 @@ ir_raster_depth_execute(const ir_frame_plane *planes, unsigned tile_x, unsigned 
          }
          unsigned long long pending = __ballot(take &&
             ir_raster_candidate(bins, r.primitives, r.commands, candidate, p.layer,
-               tile_x * 16, tile_y * bins.tile_height + row, rows, tile_x, tile_y));
+               tile_x * 16, tile_y * bins.tile_height + row, rows, tile_x, tile_y)) & wave_lanes;
          while (pending) {
             unsigned source = __ffsll(pending) - 1;
             pending &= pending - 1;
@@ -1530,7 +1532,7 @@ ir_raster_depth_execute(const ir_frame_plane *planes, unsigned tile_x, unsigned 
                const ir_setup_triangle &tri = primitive.triangles[k];
                bool covered = draw_live &&
                   ir_sample_covered(tri, IR_PRIMITIVE_TRIANGLE, x * 256 + 128, y * 256 + 128);
-               if (!__ballot(covered))
+               if (!(__ballot(covered) & wave_lanes))
                   continue;
                if (covered) {
                   float3 bary = ir_pixel_barycentric(tri, state, IR_PRIMITIVE_TRIANGLE, x + .5f, y + .5f);
