@@ -39,8 +39,8 @@ struct ir_nir_resources {
    /* Only these implicit samplers need quad reconvergence if mipmapped. */
    uint32_t divergent_implicit_samplers;
    uint32_t per_sample;
-   /* Zero rejects splitting; otherwise prefix/continuation transport dwords. */
-   uint32_t fs_split_words;
+   /* Proven all-cheap guard predicate, with full original-FS quad replay. */
+   bool fs_quad_split;
    /* Fragment execution has no effect when all color writes are disabled. */
    bool depth_elidable;
 };

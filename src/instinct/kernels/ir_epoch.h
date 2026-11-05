@@ -67,15 +67,12 @@ struct ir_epoch_command {
     * Removing the pointer from raster_state keeps total descriptor size fixed. */
    unsigned long long statistics;
    /* Zero disables the proven single-primitive, two-phase fragment path. */
-   unsigned long long fs_split_queue;
+   unsigned long long fs_split_queue, fs_split_primitives;
    unsigned fs_split_capacity;
 };
 
-/* Fixed transport budget shared with the FS compiler. Queue entries are
- * invocation-private SSA bits, never interpolator/quad pointers. */
-struct ir_fs_split_record {
-   unsigned x, y, live[16];
-};
+/* One packed quad record: x/2 (14 bits), y/2 (14 bits), covered lanes (4 bits).
+ * The coverage mask preserves raster clipping/scissor/depth rejection exactly. */
 struct ir_fs_split_queue {
    unsigned count;
 };

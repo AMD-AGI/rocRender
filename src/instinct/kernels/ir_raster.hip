@@ -1590,23 +1590,42 @@ ir_fs_split_finish(const unsigned char *arena, unsigned char *scratch,
    const ir_raster_state &state = cmd.state;
    ir_fs_split_queue *queue = (ir_fs_split_queue *)(scratch + cmd.fs_split_queue);
    unsigned count = min(queue->count, cmd.fs_split_capacity);
+   if (!count) return;
    const unsigned char *const *ubos = (const unsigned char *const *)(arena + cmd.ubos[1]);
    const ir_shader_resources *resources = cmd.resources[1] ?
       (const ir_shader_resources *)(arena + cmd.resources[1]) : nullptr;
-   ir_fs_split_record *records = (ir_fs_split_record *)(queue + 1);
-   for (unsigned index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
-        index += gridDim.x * blockDim.x) {
-      ir_fs_split_record &record = records[index];
+   const unsigned *records = (const unsigned *)(queue + 1);
+   const ir_primitive *primitives = (const ir_primitive *)(scratch + cmd.fs_split_primitives);
+   const ir_primitive &primitive = primitives[0];
+   const ir_setup_triangle &tri = primitive.triangles[0];
+   const float4 *vertices = (const float4 *)(scratch + cmd.output);
+   /* Match the raster ABI's 16-column 2x2 quads, including y-neighbours at
+    * lane XOR 16. Consecutive records fill every quad of the queried wave. */
+   unsigned local_quad = (threadIdx.x / 32) * 8 + (threadIdx.x % 16) / 2;
+   unsigned quads = blockDim.x / 4;
+   unsigned corner = (threadIdx.x & 1u) | ((threadIdx.x & 16u) >> 3);
+   for (unsigned index = blockIdx.x * quads + local_quad; index < count;
+        index += gridDim.x * quads) {
+      unsigned record = records[index];
+      unsigned x = (record & 0x3fffu) * 2 + (corner & 1);
+      unsigned y = ((record >> 14) & 0x3fffu) * 2 + (corner >> 1);
+      bool covered = (record >> (28 + corner)) & 1u;
+      float3 bary = ir_pixel_barycentric(tri, state, IR_PRIMITIVE_TRIANGLE, x + .5f, y + .5f);
+      float4 weights = ir_interpolation_weights(tri, bary);
+      float reciprocal_w = bary.x * tri.iw[0] + bary.y * tri.iw[1] + bary.z * tri.iw[2];
       float4 color[IR_MAX_RENDER_TARGETS] = {}, secondary = {};
-      if (!ir_run_fs_continuation(cmd.fs, record.live, color, secondary, ubos, resources,
-                                 ir_draw_id{0,0,0,0,0,state.view_index})) {
-         atomicOr(error, IR_RASTER_ERROR_STATE);
-         return;
-      }
+      float depth = 0.f; unsigned mask = covered ? 1 : 0;
+      bool keep = ir_run_fs(cmd.fs, vertices, primitive, state, tri,
+         make_float3(weights.x, weights.y, weights.z), weights,
+         make_float4(x + .5f, y + .5f, ir_triangle_depth(tri, bary), reciprocal_w),
+         (tri.top_left & IR_SETUP_FRONT) != 0, color, secondary, depth,
+         ir_sample_info{0, mask, .5f, .5f}, mask, ubos, resources,
+         ir_draw_id{0,0,0,0,0,state.view_index}, !covered, nullptr, 0, x, y, error);
+      if (!covered || !keep) continue;
       for (unsigned rt = 0; rt < state.nr_cbufs; rt++) {
          if (!(state.color_outputs & (1u << rt))) continue;
          const ir_color_state &target = state.cbufs[rt];
-         unsigned char *ptr = ir_color_pointer(target, record.x, record.y, 1, true, 0);
+         unsigned char *ptr = ir_color_pointer(target, x, y, 1, true, 0);
          if (!ptr) continue;
          ir_color_value value = ir_color_write(color[rt], secondary,
             ir_color_load(ptr, target.bytes), target, state);

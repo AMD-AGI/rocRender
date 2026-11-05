@@ -657,26 +657,31 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
                   "bool keep = %s(input, output, ubos, resources, ids, helper, sample, &interp);\n",
                   VARYING_SLOT_POS, VARYING_SLOT_FACE,
                   VARYING_SLOT_PNTC, VARYING_SLOT_PNTC, v->name);
-         if (v->resources.fs_split_words) {
-            /* The already generated input setup precedes its normal call. */
+         if (v->resources.fs_quad_split) {
             char *normal_call = strstr(call, "bool keep =");
             *normal_call = 0;
             ir_source_append(&source, call);
-            char split_call[2048];
+            char split_call[3072];
             snprintf(split_call, sizeof(split_call),
-               "bool keep = true; if (queue) { unsigned live[%u]; "
-               "bool heavy = %s_prefix(input, output, ubos, resources, ids, helper, sample, &interp, live); "
-               "unsigned long long heavy_lanes = __ballot(heavy && !helper); "
-               "unsigned base = 0; unsigned leader = __ffsll(heavy_lanes) - 1; "
+               "bool keep = true; if (queue && primitive.count == 1) { float4 predicate_output[64] = {}; "
+               "%s_predicate(input, predicate_output, ubos, resources, ids, helper, sample, &interp); "
                "unsigned lane = threadIdx.x %% warpSize; "
-               "if (heavy_lanes && lane == leader) base = atomicAdd(&queue->count, __popcll(heavy_lanes)); "
-               "if (heavy_lanes) base = __shfl(base, leader, warpSize); "
-               "if (heavy && !helper) { unsigned index = base + __popcll(heavy_lanes & ((1ull << lane) - 1)); "
-               "if (index < capacity) { ir_fs_split_record &record = ((ir_fs_split_record *)(queue + 1))[index]; "
-               "record.x=x; record.y=y; for (unsigned i=0;i<%u;i++) record.live[i]=live[i]; } "
-               "else atomicOr(error, IR_RASTER_ERROR_RANGE); } "
-               "keep = !heavy; } else keep = %s(input, output, ubos, resources, ids, helper, sample, &interp);\n",
-               v->resources.fs_split_words, v->name, v->resources.fs_split_words, v->name);
+               "unsigned long long quad = 0x30003ull << (lane & ~17u); "
+               "bool heavy = (__ballot(__float_as_uint(predicate_output[%u].x) != 0) & quad) != 0; "
+               "unsigned long long covered = __ballot(!helper); "
+               "unsigned owner = __ffsll(quad & __ballot(true)) - 1; "
+               "unsigned long long owners = __ballot(heavy && lane == owner && (covered & quad)); "
+               "unsigned base = 0, leader = __ffsll(owners) - 1; "
+               "if (owners && lane == leader) base = atomicAdd(&queue->count, __popcll(owners)); "
+               "if (owners) base = __shfl(base, leader, warpSize); "
+               "if (owners & (1ull << lane)) { unsigned index = base + __popcll(owners & ((1ull << lane) - 1)); "
+               "unsigned qbase = lane & ~17u; unsigned mask = (covered >> qbase) & 3u; "
+               "mask |= ((covered >> (qbase + 16)) & 3u) << 2; "
+               "if (index < capacity) ((unsigned *)(queue + 1))[index] = "
+               "(x / 2) | ((y / 2) << 14) | (mask << 28); else atomicOr(error, IR_RASTER_ERROR_RANGE); } "
+               "keep = !heavy && %s(input, output, ubos, resources, ids, helper, sample, &interp); "
+               "} else keep = %s(input, output, ubos, resources, ids, helper, sample, &interp);\n",
+               v->name, FRAG_RESULT_DATA0, v->name, v->name);
             ir_source_append(&source, split_call);
          } else {
             ir_source_append(&source, call);
@@ -755,26 +760,6 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
       ir_source_append(&source, ir_geometry_source);
    ir_source_append(&source, ir_setup_source);
    ir_source_append(&source, ir_bin_source);
-   ir_source_append(&source,
-      "__device__ bool ir_run_fs_continuation(unsigned variant, unsigned *live, float4 *color, float4 &secondary, "
-      "const unsigned char *const *ubos, const ir_shader_resources *resources, ir_draw_id ids) { "
-      "float4 output[64] = {}; switch (variant) {\n");
-   for (unsigned i = 0; i < count; i++) {
-      struct ir_shader *v = *util_dynarray_element(variants, struct ir_shader *, i);
-      if (v->nir->info.stage != MESA_SHADER_FRAGMENT || !v->resources.fs_split_words)
-         continue;
-      char call[512];
-      snprintf(call, sizeof(call), "case %u: { %s_continuation(output, ubos, resources, ids, live);\n", i, v->name);
-      ir_source_append(&source, call);
-      bool broadcast = v->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR);
-      for (unsigned rt = 0; rt < IR_MAX_RENDER_TARGETS; rt++) {
-         snprintf(call, sizeof(call), "color[%u]=output[%u];\n", rt, broadcast ? FRAG_RESULT_COLOR : FRAG_RESULT_DATA0 + rt);
-         ir_source_append(&source, call);
-      }
-      snprintf(call, sizeof(call), "secondary=output[%u]; return true; }\n", FRAG_RESULT_DUAL_SRC_BLEND);
-      ir_source_append(&source, call);
-   }
-   ir_source_append(&source, "default: return false; } }\n");
    ir_source_append(&source, ir_raster_source);
    ir_source_append(&source, ir_device_draw_source);
    char *zero = util_dynarray_grow(&source, char, 1);
@@ -1464,6 +1449,10 @@ ir_epoch_storage(struct ir_frame *frame, struct ir_epoch *epoch, size_t *scratch
 {
    epoch->primitive_offset = ir_scratch_alloc(scratch,
       (size_t)epoch->primitives * sizeof(struct ir_primitive));
+   if (epoch->fs_split) {
+      struct ir_epoch_command *c = ir_frame_data(frame, epoch->commands);
+      c->fs_split_primitives = epoch->primitive_offset;
+   }
    struct ir_bins *bins = &epoch->bins;
    bins->count = MIN2(epoch->primitives, IR_BIN_BATCH);
    bins->chunks = DIV_ROUND_UP(bins->count, IR_BIN_CHUNK);
@@ -1979,19 +1968,22 @@ epoch_complete:
              target->state.fill_front == IR_POLYGON_MODE_FILL &&
              target->state.fill_back == IR_POLYGON_MODE_FILL &&
              target->state.sample_count == 1 && target->state.layers == 1 &&
+             target->state.width <= 32768 && target->state.height <= 32768 &&
              !target->state.depth_test && !target->state.stencil_enable &&
+             !(target->state.clip_plane_enable & IR_DEPTH_BOUNDS_ENABLE) &&
              !target->state.occlusion && !target->state.alpha_enable &&
              !target->state.alpha_to_coverage && !target->state.alpha_to_one &&
              !target->state.per_sample && !target->state.depth_output &&
              !target->state.writes_memory && !ir_epoch_dependency(frame, target, target) &&
-             target->program->fs->resources.fs_split_words) {
-            uint64_t pixels = (uint64_t)target->state.width * target->state.height;
+             target->program->fs->resources.fs_quad_split) {
+            uint64_t pixels = (uint64_t)DIV_ROUND_UP(target->state.width, 2) * DIV_ROUND_UP(target->state.height, 2);
             if (pixels && pixels <= UINT_MAX &&
-                pixels <= (SIZE_MAX - sizeof(struct ir_fs_split_queue)) / sizeof(struct ir_fs_split_record)) {
+                pixels <= (SIZE_MAX - sizeof(struct ir_fs_split_queue)) / sizeof(unsigned)) {
                struct ir_epoch_command *c = commands.data;
                c->fs_split_queue = ir_scratch_alloc(&scratch, sizeof(struct ir_fs_split_queue) +
-                  (size_t)pixels * sizeof(struct ir_fs_split_record));
+                  (size_t)pixels * sizeof(unsigned));
                c->fs_split_capacity = pixels;
+               c->state.needs_quads = 1;
                epoch->fs_split = true;
             }
          }
