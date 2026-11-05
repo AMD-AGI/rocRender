@@ -8,6 +8,9 @@
 #include "ir_hip.h"
 #include "ir_target.h"
 #include "ir_debug.h"
+#include "util/log.h"
+#undef MESA_LOG_TAG
+#define MESA_LOG_TAG "instinct"
 #include "ir_clear_source.h"
 #include "ir_transfer_source.h"
 #include "ir_texture.h"
@@ -246,7 +249,7 @@ ir_hip_ok(struct ir_hip *hip, int result, const char *call)
       atomic_store_explicit(&hip->reset, true, memory_order_release);
    }
    if (result)
-      fprintf(stderr, "instinct: %s failed (HIP status %d)\n", call, result);
+      mesa_loge("%s failed (HIP status %d)\n", call, result);
    return result == 0;
 }
 
@@ -548,7 +551,7 @@ ir_hip_load_sym(void *lib, const char *name, void *dst)
    void *sym = dlsym(lib, name);
 
    if (!sym) {
-      fprintf(stderr, "instinct: missing %s\n", name);
+      mesa_loge("missing %s\n", name);
       return false;
    }
    memcpy(dst, &sym, sizeof(sym));
@@ -570,7 +573,7 @@ ir_hip_open_runtime(void)
 
    dl_iterate_phdr(ir_hip_find_runtime, &loaded);
    if (loaded.count > 1) {
-      fprintf(stderr, "instinct: refusing multiple loaded HIP runtimes\n");
+      mesa_loge("refusing multiple loaded HIP runtimes\n");
       return NULL;
    }
 
@@ -1171,7 +1174,7 @@ ir_hip_create_internal(int ordinal, float priority)
       goto fail;
    if (!hip->primary_context || (current && current != hip->primary_context)) {
       hip->preserve_current = true;
-      fprintf(stderr, "instinct: a non-primary HIP context cannot share the submission owner\n");
+      mesa_loge("a non-primary HIP context cannot share the submission owner\n");
       goto fail;
    }
    simple_mtx_lock(&ir_hip_registry_mutex);
@@ -1197,7 +1200,7 @@ ir_hip_create_internal(int ordinal, float priority)
    if (!ir_hip_kfd_device(hip, &selected) ||
        !ir_target_query(&hip->target, hip->runtime, hip->device) ||
        !ir_target_admitted(&hip->target, selected.vendor_id, selected.gfx_target_version)) {
-      fprintf(stderr, "instinct: bridge requires verified supported AMD CDNA wave64, got %s\n",
+      mesa_loge("bridge requires verified supported AMD CDNA wave64, got %s\n",
               device_name);
       goto fail;
    }
@@ -1213,7 +1216,7 @@ ir_hip_create_internal(int ordinal, float priority)
     */
    module = ir_hip_compile(hip, ir_hip_clear_source, &error);
    if (!module) {
-      fprintf(stderr, "instinct: clear compilation failed: %s\n",
+      mesa_loge("clear compilation failed: %s\n",
               error ? error : "unknown error");
       free(error);
       goto fail;
@@ -1261,7 +1264,7 @@ fail:
    {
       const char *dl_error = dlerror();
 
-      fprintf(stderr, "instinct: HIP initialization failed%s%s\n",
+      mesa_loge("HIP initialization failed%s%s\n",
               dl_error ? ": " : "", dl_error ? dl_error : "");
    }
    ir_hip_release(hip);
@@ -1529,7 +1532,7 @@ ir_hip_module_scratch(struct ir_hip *hip, void *module, const char *source)
       scratch = MAX2(scratch, (uint64_t)local * hip->scratch_lanes);
       found++;
       if (debug)
-         fprintf(stderr, "instinct scratch: %s local=%d scratch=%" PRIu64 "\n",
+         mesa_logi("scratch: %s local=%d scratch=%" PRIu64 "\n",
                  entry, local, (uint64_t)local * hip->scratch_lanes);
    }
    if (found != expected)
@@ -1539,7 +1542,7 @@ ir_hip_module_scratch(struct ir_hip *hip, void *module, const char *source)
    simple_mtx_unlock(&ir_hip_registry_mutex);
    return true;
 fail:
-   fprintf(stderr, "instinct: scratch metadata admission failed (kernels %u/%u)\n",
+   mesa_loge("scratch metadata admission failed (kernels %u/%u)\n",
            found, expected);
    assert(!"scratch metadata admission failed");
    return false;
@@ -1836,7 +1839,7 @@ ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error, 
       } else {
          free(retry_code);
          if (!cancel || !atomic_load(cancel))
-            fprintf(stderr, "instinct: uncapped raster retry failed; keeping capped object: %s\n",
+            mesa_logw("uncapped raster retry failed; keeping capped object: %s\n",
                     retry_log ? retry_log : "out of memory");
       }
       free(retry_log);
@@ -1870,7 +1873,7 @@ fail:
    if (!log)
       log = strdup("HIP module compilation or loading failed");
    if (!cancel || !atomic_load(cancel))
-      fprintf(stderr, "instinct: %s\n", log ? log : "out of memory compiling module");
+      mesa_loge("%s\n", log ? log : "out of memory compiling module");
    if (error)
       *error = log;
    else
@@ -2077,7 +2080,7 @@ ir_hip_retire_allocation(struct ir_hip *hip, void *ptr, bool host)
    if (!allocation) {
       /* The failed queue must not observe reclaimed/reused storage even when
        * bookkeeping allocation itself fails. Process teardown still owns ptr. */
-      fprintf(stderr, "instinct: retaining faulted allocation without metadata\n");
+      mesa_logw("retaining faulted allocation without metadata\n");
       return;
    }
    allocation->address = ptr;
@@ -2162,7 +2165,7 @@ ir_hip_prepare_transfers(struct ir_hip *hip)
    char *error = NULL;
    struct ir_hip_module *module = ir_hip_compile(hip, ir_hip_transfer_source, &error);
    if (!module) {
-      fprintf(stderr, "instinct: transfer compilation failed: %s\n", error ? error : "out of memory");
+      mesa_loge("transfer compilation failed: %s\n", error ? error : "out of memory");
       free(error);
       return false;
    }
@@ -2191,14 +2194,10 @@ ir_hip_prepare_transfers(struct ir_hip *hip)
 bool
 ir_hip_timestamp_write(struct ir_hip *hip, uint64_t address)
 {
-   if (!ir_hip_select_device(hip)) {
-      fprintf(stderr, "instinct: timestamp_write: device selection failed\n");
+   if (!ir_hip_select_device(hip))
       return false;
-   }
-   if (!ir_hip_prepare_transfers(hip)) {
-      fprintf(stderr, "instinct: timestamp_write: transfer preparation failed\n");
+   if (!ir_hip_prepare_transfers(hip))
       return false;
-   }
    void *args[] = {&address};
    return ir_hip_ok(hip, hip->launch(hip->query_timestamp, 1, 1, 1, 1, 1, 1, 0,
                                     hip->stream, args, NULL), "hipModuleLaunchKernel(query_timestamp)");
@@ -2212,14 +2211,10 @@ ir_hip_query_copy(struct ir_hip *hip, uint64_t src, uint64_t dst, uint32_t count
 {
    if (!count)
       return true;
-   if (!ir_hip_select_device(hip)) {
-      fprintf(stderr, "instinct: query_copy: device selection failed\n");
+   if (!ir_hip_select_device(hip))
       return false;
-   }
-   if (!ir_hip_prepare_transfers(hip)) {
-      fprintf(stderr, "instinct: query_copy: transfer preparation failed\n");
+   if (!ir_hip_prepare_transfers(hip))
       return false;
-   }
    source_stride = source_stride ? source_stride : 16;
    availability_offset = availability_offset ? availability_offset : 8;
    void *args[] = {&src, &dst, &count, &stride, &flags, &source_stride,
@@ -2255,10 +2250,8 @@ ir_blit_texture(const struct ir_image_view *view, bool srgb, bool is_3d)
 static bool
 ir_hip_prepare_blit(struct ir_hip *hip, bool bc)
 {
-   if (!ir_hip_select_device(hip)) {
-      fprintf(stderr, "instinct: prepare_blit: device selection failed\n");
+   if (!ir_hip_select_device(hip))
       return false;
-   }
    if (!hip->blit_module[bc]) {
       const char *parts[] = {ir_state_header, ir_raster_header, ir_texture_header,
                              ir_format_source, bc ? "#define IR_ENABLE_BC 1\n" : "",
@@ -2269,7 +2262,7 @@ ir_hip_prepare_blit(struct ir_hip *hip, bool bc)
          size += strlen(parts[i]);
       char *source = calloc(size, 1);
       if (!source) {
-         fprintf(stderr, "instinct: prepare_blit: source allocation failed\n");
+         mesa_loge("prepare_blit: source allocation failed\n");
          return false;
       }
       for (unsigned i = 0; i < ARRAY_SIZE(parts); i++)
@@ -2278,7 +2271,7 @@ ir_hip_prepare_blit(struct ir_hip *hip, bool bc)
       struct ir_hip_module *module = ir_hip_compile(hip, source, &error);
       free(source);
       if (!module) {
-         fprintf(stderr, "instinct: blit compilation failed: %s\n", error ? error : "out of memory");
+         mesa_loge("blit compilation failed: %s\n", error ? error : "out of memory");
          free(error);
          return false;
       }
@@ -2298,10 +2291,8 @@ bool
 ir_hip_blit_image(struct ir_hip *hip, const struct ir_cmd_blit *blit)
 {
    bool bc = blit->src.format & IR_FORMAT_BC;
-   if (!ir_hip_prepare_blit(hip, bc)) {
-      fprintf(stderr, "instinct: blit_image: blit preparation failed\n");
+   if (!ir_hip_prepare_blit(hip, bc))
       return false;
-   }
    struct ir_blit_params params = {
       .src = ir_blit_texture(&blit->src, blit->src_srgb, blit->src_3d),
       .dst = ir_blit_texture(&blit->dst, false, blit->dst_3d),
@@ -2327,10 +2318,8 @@ ir_hip_blit_image(struct ir_hip *hip, const struct ir_cmd_blit *blit)
 bool
 ir_hip_resolve_image(struct ir_hip *hip, const struct ir_cmd_resolve *resolve)
 {
-   if (!ir_hip_prepare_blit(hip, false)) {
-      fprintf(stderr, "instinct: resolve_image: blit preparation failed\n");
+   if (!ir_hip_prepare_blit(hip, false))
       return false;
-   }
    const struct ir_image_copy *r = &resolve->region;
    struct ir_resolve_params params = {
       .src = ir_blit_texture(&r->src, resolve->srgb, false),
@@ -2361,14 +2350,10 @@ ir_hip_copy_buffer(struct ir_hip *hip, uint64_t dst, uint64_t src, uint64_t byte
    const uint64_t hip_copy_min_bytes = 1u << 24;
    if (bytes >= hip_copy_min_bytes && !((dst | src | bytes) & 15))
       return ir_hip_copy_d2d_async(hip, (void *)(uintptr_t)dst, (const void *)(uintptr_t)src, bytes);
-   if (!ir_hip_select_device(hip)) {
-      fprintf(stderr, "instinct: copy_buffer: device selection failed\n");
+   if (!ir_hip_select_device(hip))
       return false;
-   }
-   if (!ir_hip_prepare_transfers(hip)) {
-      fprintf(stderr, "instinct: copy_buffer: transfer preparation failed\n");
+   if (!ir_hip_prepare_transfers(hip))
       return false;
-   }
    unsigned blocks = MIN2((bytes - 1) / (256 * 16) + 1, 4096);
    void *args[] = {&dst, &src, &bytes};
    return ir_hip_ok(hip, hip->launch(hip->copy_buffer, blocks, 1, 1, 256, 1, 1, 0,
@@ -2380,14 +2365,10 @@ ir_hip_copy_elements(struct ir_hip *hip, const struct ir_copy *copy)
 {
    if (!copy->size)
       return true;
-   if (!ir_hip_select_device(hip)) {
-      fprintf(stderr, "instinct: copy_elements: device selection failed\n");
+   if (!ir_hip_select_device(hip))
       return false;
-   }
-   if (!ir_hip_prepare_transfers(hip)) {
-      fprintf(stderr, "instinct: copy_elements: transfer preparation failed\n");
+   if (!ir_hip_prepare_transfers(hip))
       return false;
-   }
    uint64_t src = copy->src, dst = copy->dst, count = copy->size;
    unsigned bytes = copy->element_bytes, src_stride = copy->src_stride;
    unsigned dst_stride = copy->dst_stride, mask = copy->byte_mask;
@@ -2412,18 +2393,14 @@ ir_hip_copy_rows(struct ir_hip *hip, const struct ir_copy *copy)
        copy->dst_layer_stride == (uint64_t)copy->rows * copy->size)
       return ir_hip_copy_buffer(hip, copy->dst, copy->src, row_count * copy->size);
    if (!row_count) {
-      fprintf(stderr, "instinct: copy_rows: zero row count (rows=%u, layers=%u)\n",
+      mesa_loge("copy_rows: zero row count (rows=%u, layers=%u)\n",
               copy->rows, copy->layers);
       return false;
    }
-   if (!ir_hip_select_device(hip)) {
-      fprintf(stderr, "instinct: copy_rows: device selection failed\n");
+   if (!ir_hip_select_device(hip))
       return false;
-   }
-   if (!ir_hip_prepare_transfers(hip)) {
-      fprintf(stderr, "instinct: copy_rows: transfer preparation failed\n");
+   if (!ir_hip_prepare_transfers(hip))
       return false;
-   }
    uint64_t src = copy->src, dst = copy->dst, count = copy->size;
    uint64_t src_row = copy->src_row_stride, dst_row = copy->dst_row_stride;
    uint64_t src_layer = copy->src_layer_stride, dst_layer = copy->dst_layer_stride;
@@ -2454,18 +2431,14 @@ ir_hip_fill_buffer(struct ir_hip *hip, uint64_t dst, uint32_t value, uint64_t by
    if (!bytes)
       return true;
    if ((dst | bytes) & 3) {
-      fprintf(stderr, "instinct: fill_buffer: unaligned dst/size (dst=0x%" PRIx64 ", bytes=%" PRIu64 ")\n",
+      mesa_loge("fill_buffer: unaligned dst/size (dst=0x%" PRIx64 ", bytes=%" PRIu64 ")\n",
               dst, bytes);
       return false;
    }
-   if (!ir_hip_select_device(hip)) {
-      fprintf(stderr, "instinct: fill_buffer: device selection failed\n");
+   if (!ir_hip_select_device(hip))
       return false;
-   }
-   if (!ir_hip_prepare_transfers(hip)) {
-      fprintf(stderr, "instinct: fill_buffer: transfer preparation failed\n");
+   if (!ir_hip_prepare_transfers(hip))
       return false;
-   }
    uint64_t words = bytes / 4;
    unsigned blocks = MIN2((words - 1) / (256 * 4) + 1, 4096);
    void *args[] = {&dst, &value, &words};
@@ -2477,22 +2450,18 @@ bool
 ir_hip_wait_value(struct ir_hip *hip, uint64_t address, uint64_t value, uint32_t bits)
 {
    if (bits != 32 && bits != 64) {
-      fprintf(stderr, "instinct: wait_value: invalid bits (bits=%u)\n", bits);
+      mesa_loge("wait_value: invalid bits (bits=%u)\n", bits);
       return false;
    }
    if (address % (bits / 8)) {
-      fprintf(stderr, "instinct: wait_value: unaligned address (address=0x%" PRIx64 ", bits=%u)\n",
+      mesa_loge("wait_value: unaligned address (address=0x%" PRIx64 ", bits=%u)\n",
               address, bits);
       return false;
    }
-   if (!ir_hip_select_device(hip)) {
-      fprintf(stderr, "instinct: wait_value: device selection failed\n");
+   if (!ir_hip_select_device(hip))
       return false;
-   }
-   if (!ir_hip_prepare_transfers(hip)) {
-      fprintf(stderr, "instinct: wait_value: transfer preparation failed\n");
+   if (!ir_hip_prepare_transfers(hip))
       return false;
-   }
    void *args[] = {&address, &value, &bits};
    return ir_hip_ok(hip, hip->launch(hip->wait_value, 1, 1, 1, 1, 1, 1, 0,
                                     hip->stream, args, NULL), "hipModuleLaunchKernel(wait)");
@@ -2502,10 +2471,8 @@ static bool
 ir_hip_copy_d2d_async(struct ir_hip *hip, void *dst, const void *src,
                       size_t bytes)
 {
-   if (!ir_hip_select_device(hip)) {
-      fprintf(stderr, "instinct: copy_d2d_async: device selection failed\n");
+   if (!ir_hip_select_device(hip))
       return false;
-   }
    return ir_hip_ok(hip, hip->copy(dst, src, bytes, IR_HIP_MEMCPY_D2D, hip->stream),
                     "hipMemcpyAsync(D2D)");
 }

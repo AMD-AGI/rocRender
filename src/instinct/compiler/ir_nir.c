@@ -2,6 +2,9 @@
 #include "ir_nir.h"
 #include "ir_target.h"
 #include "ir_debug.h"
+#include "util/log.h"
+#undef MESA_LOG_TAG
+#define MESA_LOG_TAG "instinct"
 #include "ir_generic.h"
 #include "util/u_dynarray.h"
 #include "ir_texture.h"
@@ -3372,7 +3375,7 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
    struct ir_fs_quad_split quad_split = ir_fs_quad_analyze(e.nir);
    if (e.nir->info.stage == MESA_SHADER_FRAGMENT &&
        ir_debug(IR_DEBUG_COMPILE))
-      fprintf(stderr, "instinct FS split %s: %s (%u guards)\n",
+      mesa_logi("FS split %s: %s (%u guards)\n",
               name, quad_split.reason, quad_split.guards);
    if (quad_split.predicate) {
       char *predicate_name = ralloc_asprintf(quad_split.predicate, "%s_predicate", name);

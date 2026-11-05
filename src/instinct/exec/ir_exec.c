@@ -2,6 +2,9 @@
 #include "ir_hip.h"
 #include "ir_target.h"
 #include "ir_debug.h"
+#include "util/log.h"
+#undef MESA_LOG_TAG
+#define MESA_LOG_TAG "instinct"
 #include "ir_nir.h"
 #include "ir_generic.h"
 #include "ir_generic_header.h"
@@ -88,7 +91,7 @@ ir_format_from_pipe(enum pipe_format format)
 
 static NORETURN void ir_reject(const char *what)
 {
-   fprintf(stderr, "instinct: %s is not implemented\n", what);
+   mesa_loge("%s is not implemented\n", what);
    abort();
 }
 
@@ -97,7 +100,7 @@ ir_submission_fail(struct ir_exec_device *device, const char *message)
 {
    if (!atomic_exchange_explicit(&device->submission_failure_reported, true,
                                  memory_order_relaxed))
-      fprintf(stderr, "instinct: submission failed: %s\n", message);
+      mesa_loge("submission failed: %s\n", message);
    return false;
 }
 
@@ -328,7 +331,7 @@ ir_frame_recycle(struct ir_exec_device *screen, struct ir_frame *frame)
          /* Host observation includes queueing and delayed polling, not GPU time.
           * IDs are per context; output is emitted once when a slot is retired.
           */
-         fprintf(stderr, "instinct profile context=%p frame=%" PRIu64
+         mesa_logi("profile context=%p frame=%" PRIu64
                  " draws=%" PRIu64 " clears=%" PRIu64 " dispatches=%" PRIu64 " commands=%" PRIu64
                  " epochs=%" PRIu64 " launches=%" PRIu64
                  " uploads=%" PRIu64 " upload_bytes=%" PRIu64 " status_reads=1 status_bytes=4"
@@ -798,7 +801,7 @@ ir_generic_execute(void *data, void *gdata, int index)
       free(generic);
    }
    if (!screen->generic_module && !atomic_load(&screen->generic_cancel))
-      fprintf(stderr, "instinct generic executor unavailable: %s\n", error ? error : "out of memory");
+      mesa_logw("generic executor unavailable: %s\n", error ? error : "out of memory");
    free(error);
    atomic_store_explicit(&screen->generic_done, true, memory_order_release);
    ir_compile_completed(screen);
@@ -946,7 +949,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
             mtx_unlock(&screen->ready_mutex);
             screen->compile_bytes += bytes;
             if (debug)
-               fprintf(stderr, "instinct compile: queued %s %zu bytes\n", wait ? "demand" : "prewarm", bytes);
+               mesa_logi("compile: queued %s %zu bytes\n", wait ? "demand" : "prewarm", bytes);
             util_queue_add_job(&screen->compile_queue, job, &job->fence,
                                ir_module_job_execute, NULL, bytes);
          }
@@ -958,7 +961,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
       job->age = ++screen->compile_age;
       if (wait || atomic_load_explicit(&job->done, memory_order_acquire)) {
          if (debug)
-            fprintf(stderr, "instinct compile: demand %s\n",
+            mesa_logi("compile: demand %s\n",
                     atomic_load_explicit(&job->done, memory_order_acquire) ? "ready" : "wait");
          /* Non-admitted shaders retain exact specialized demand compilation. */
          if (wait) {
@@ -975,7 +978,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
          atomic_load_explicit(&job->done, memory_order_acquire);
          module = job->module;
          if (!module) {
-            fprintf(stderr, "instinct frame module: %s\n",
+            mesa_loge("frame module: %s\n",
                     job->error ? job->error : "unknown failure");
             if (fatal && !ir_hip_device_reset(screen->hip))
                ir_reject("frame module compilation");
@@ -987,14 +990,14 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
    mtx_unlock(&screen->compile_mutex);
    if (wait && !module) {
       if (debug)
-         fprintf(stderr, "instinct compile: synchronous admission fallback\n");
+         mesa_logw("compile: synchronous admission fallback\n");
       /* Admission failure is not a rendering fallback. Compile the real source. */
       size_t bytes;
       char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples, advanced_blend, depth_bounds, device_indirect, statistics), *error = NULL;
       module = ir_hip_compile(screen->hip, source, &error);
       free(source);
       if (!module) {
-         fprintf(stderr, "instinct frame module: %s\n", error ? error : "unknown failure");
+         mesa_loge("frame module: %s\n", error ? error : "unknown failure");
          free(error);
          if (fatal && !ir_hip_device_reset(screen->hip))
             ir_reject("frame module compilation");
@@ -1277,7 +1280,7 @@ ir_frame_module(struct ir_exec_context *ctx, struct ir_frame *frame,
          atomic_store(&screen->generic_used, true);
          ir_hip_module_reference(module);
          if (ir_debug(IR_DEBUG_COMPILE))
-            fprintf(stderr, "instinct compile: generic cold-demand execution\n");
+            mesa_logi("compile: generic cold-demand execution\n");
          break;
       }
       if (!pending_generic) {
@@ -2145,7 +2148,7 @@ ir_bins_crosscheck(struct ir_frame *frame, void *device_planes,
       struct ir_bin_snapshot *snapshot = &snapshots[i];
       ok = ir_hip_copy_d2h(hip, reference, snapshot->device, snapshot->bytes);
       if (ok && memcmp(snapshot->host, reference, snapshot->bytes)) {
-         fprintf(stderr, "instinct: fused bin mismatch plane=%u buffer=%s\n",
+         mesa_loge("fused bin mismatch plane=%u buffer=%s\n",
                  i / 7, snapshot->name);
          ok = false;
       }
@@ -2318,12 +2321,12 @@ static void
 ir_draw_range_fail(const char *reason, unsigned count, const struct ir_device_draw_status *totals)
 {
    if (totals)
-      fprintf(stderr, "instinct: device_draw_range: %s (count=%u invalid=%u overflow=%u vertices=%llu "
+      mesa_loge("device_draw_range: %s (count=%u invalid=%u overflow=%u vertices=%llu "
               "primitives=%llu vertex_groups=%llu setup_groups=%llu geometry_groups=%llu)\n",
               reason, count, totals->invalid, totals->overflow, totals->vertices, totals->primitives,
               totals->vertex_groups, totals->setup_groups, totals->geometry_groups);
    else
-      fprintf(stderr, "instinct: device_draw_range: %s (count=%u)\n", reason, count);
+      mesa_loge("device_draw_range: %s (count=%u)\n", reason, count);
 }
 
 static bool
@@ -2449,7 +2452,7 @@ ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
    size_t minimum_scratch = vs_bytes + 510 + MIN2(primitive_capacity, IR_BIN_BATCH) * primitive_bytes;
    if (minimum_scratch > scratch_budget) {
       if (count == 1)
-         fprintf(stderr, "instinct: device draw needs %zu bytes, budget %zu (vertices=%llu primitives=%llu)\n",
+         mesa_loge("device draw needs %zu bytes, budget %zu (vertices=%llu primitives=%llu)\n",
                  minimum_scratch, scratch_budget, (unsigned long long)vertex_capacity,
                  (unsigned long long)primitive_capacity);
       free(prototypes);
@@ -2576,7 +2579,7 @@ split:
       regions * 2 * sizeof(unsigned) + 16 + (size_t)ranges * sizeof(uint64_t));
    size_t budget = bin_budget - MIN2(bin_budget, active_bytes);
    if (range_bytes > budget) {
-      fprintf(stderr, "instinct: device draw bins need %zu bytes, budget %zu\n", range_bytes, budget);
+      mesa_loge("device draw bins need %zu bytes, budget %zu\n", range_bytes, budget);
       ctx->out_of_memory = true;
       return false;
    }
@@ -2704,7 +2707,7 @@ ir_device_draw_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
    for (unsigned i = 0; i < recorded_count; i++) {
       if (recorded[i].d.arguments.max_draw_count > UINT_MAX - count ||
           recorded[i].d.program->tes || recorded[i].d.restart) {
-         fprintf(stderr, "instinct: device_draw_submit: %s (draw=%u, count=%u, max_draw_count=%u)\n",
+         mesa_loge("device_draw_submit: %s (draw=%u, count=%u, max_draw_count=%u)\n",
                  recorded[i].d.arguments.max_draw_count > UINT_MAX - count ? "count overflow" :
                  recorded[i].d.program->tes ? "tessellation evaluation unsupported" : "restart unsupported",
                  i, count, recorded[i].d.arguments.max_draw_count);
@@ -2723,7 +2726,7 @@ ir_device_draw_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
       return ir_hip_fill_buffer(hip, (uintptr_t)status, 0, sizeof(struct ir_device_draw_status));
    void *decoded = ir_device_draw_alloc(ctx, frame, (size_t)count * sizeof(struct ir_device_draw));
    if (!decoded) {
-      fprintf(stderr, "instinct: device_draw_submit: decode allocation failed (count=%u)\n", count);
+      mesa_loge("device_draw_submit: decode allocation failed (count=%u)\n", count);
       ctx->out_of_memory = !ir_hip_device_reset(hip);
       return false;
    }
@@ -2745,7 +2748,7 @@ ir_device_draw_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
                      &byte_stride, &byte_offset, &instances, &first_instance};
       if (!ir_profile_launch(frame, frame->module, "ir_device_draw_decode", DIV_ROUND_UP(maximum, IR_EXEC_BLOCK_THREADS),
                              1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, args)) {
-         fprintf(stderr, "instinct: device_draw_submit: decode launch failed (draw=%u, max_draw_count=%u)\n",
+         mesa_loge("device_draw_submit: decode launch failed (draw=%u, max_draw_count=%u)\n",
                  i, maximum);
          return false;
       }
@@ -2823,7 +2826,7 @@ ir_transfer_fail(const struct ir_frame *frame, const struct ir_cmd *cmd, unsigne
 {
    switch (cmd->type) {
    case IR_CMD_DRAW:
-      fprintf(stderr, "instinct: transfer failed: draw src=0x%" PRIx64 " size=%" PRIu64
+      mesa_loge("transfer failed: draw src=0x%" PRIx64 " size=%" PRIu64
               " count_address=0x%" PRIx64 " stride=%u max_draw_count=%u recorded_count=%u\n",
               cmd->d.arguments.argument_address, cmd->d.arguments.argument_size,
               cmd->d.arguments.count_address, cmd->d.arguments.stride,
@@ -2832,7 +2835,7 @@ ir_transfer_fail(const struct ir_frame *frame, const struct ir_cmd *cmd, unsigne
    case IR_CMD_COPY: {
       const struct ir_copy *c = &cmd->copy;
       uint64_t src = c->src_offset ? (uintptr_t)frame->device + c->src_offset : c->src;
-      fprintf(stderr, "instinct: transfer failed: %s dst=0x%" PRIx64 " src=0x%" PRIx64
+      mesa_loge("transfer failed: %s dst=0x%" PRIx64 " src=0x%" PRIx64
               " size=%" PRIu64 " rows=%u layers=%u element_bytes=%u src_stride=%u dst_stride=%u"
               " src_row_stride=%" PRIu64 " dst_row_stride=%" PRIu64
               " src_layer_stride=%" PRIu64 " dst_layer_stride=%" PRIu64 " byte_mask=0x%x\n",
@@ -2842,17 +2845,17 @@ ir_transfer_fail(const struct ir_frame *frame, const struct ir_cmd *cmd, unsigne
       break;
    }
    case IR_CMD_TIMESTAMP:
-      fprintf(stderr, "instinct: transfer failed: timestamp dst=0x%" PRIx64 "\n", cmd->query.counter);
+      mesa_loge("transfer failed: timestamp dst=0x%" PRIx64 "\n", cmd->query.counter);
       break;
    case IR_CMD_QUERY:
-      fprintf(stderr, "instinct: transfer failed: query op=%u src=0x%" PRIx64 " dst=0x%" PRIx64
+      mesa_loge("transfer failed: query op=%u src=0x%" PRIx64 " dst=0x%" PRIx64
               " availability=0x%" PRIx64 " count=%u stride=%u source_stride=%u flags=0x%x\n",
               cmd->query.op, cmd->query.counter, cmd->query.result, cmd->query.availability,
               cmd->query.count, cmd->query.stride, cmd->query.source_stride, cmd->query.result_flags);
       break;
    case IR_CMD_RESOLVE: {
       const struct ir_image_copy *r = &cmd->resolve.region;
-      fprintf(stderr, "instinct: transfer failed: resolve dst=0x%" PRIx64 " src=0x%" PRIx64
+      mesa_loge("transfer failed: resolve dst=0x%" PRIx64 " src=0x%" PRIx64
               " extent=%ux%ux%u src_row_stride=%" PRIu64 " dst_row_stride=%" PRIu64
               " src_layer_stride=%" PRIu64 " dst_layer_stride=%" PRIu64 " samples=%u mode=%u aspects=0x%x\n",
               r->dst.address, r->src.address, r->extent[0], r->extent[1], r->extent[2],
@@ -2862,7 +2865,7 @@ ir_transfer_fail(const struct ir_frame *frame, const struct ir_cmd *cmd, unsigne
    }
    case IR_CMD_BLIT: {
       const struct ir_cmd_blit *b = &cmd->blit;
-      fprintf(stderr, "instinct: transfer failed: blit dst=0x%" PRIx64 " src=0x%" PRIx64
+      mesa_loge("transfer failed: blit dst=0x%" PRIx64 " src=0x%" PRIx64
               " layers=%u src_layer=%u dst_layer=%u src_row_stride=%" PRIu64 " dst_row_stride=%" PRIu64
               " src_layer_stride=%" PRIu64 " dst_layer_stride=%" PRIu64
               " src_offsets=(%d,%d,%d)-(%d,%d,%d) dst_offsets=(%d,%d,%d)-(%d,%d,%d) linear=%u\n",
@@ -2875,11 +2878,11 @@ ir_transfer_fail(const struct ir_frame *frame, const struct ir_cmd *cmd, unsigne
       break;
    }
    case IR_CMD_FILL:
-      fprintf(stderr, "instinct: transfer failed: fill dst=0x%" PRIx64 " size=%" PRIu64 " value=0x%x\n",
+      mesa_loge("transfer failed: fill dst=0x%" PRIx64 " size=%" PRIu64 " value=0x%x\n",
               cmd->fill.dst, cmd->fill.size, cmd->fill.value);
       break;
    default:
-      fprintf(stderr, "instinct: transfer failed: wait_value address=0x%" PRIx64
+      mesa_loge("transfer failed: wait_value address=0x%" PRIx64
               " bits=%u value=0x%" PRIx64 "\n", cmd->value.address, cmd->value.bits, cmd->value.value);
       break;
    }
@@ -2914,7 +2917,7 @@ ir_submit_query(struct ir_hip *hip, const struct ir_query_command *query)
       return ir_hip_query_add_dispatch(hip, query->counter, query->result,
                                        query->count, query->dispatch_grid);
    default:
-      fprintf(stderr, "instinct: submit_query: invalid operation (op=%u)\n", query->op);
+      mesa_loge("submit_query: invalid operation (op=%u)\n", query->op);
       return false;
    }
 }
@@ -2934,7 +2937,7 @@ ir_generic_count(struct ir_exec_device *screen, const struct ir_frame *frame)
                full |= cmd->d.state.cbufs[rt].advanced_blend != 0;
             screen->generic_full_draws += full;
          }
-   fprintf(stderr, "instinct generic selection: generic=%u generic_frames=%" PRIu64
+   mesa_logi("generic selection: generic=%u generic_frames=%" PRIu64
            " exact_frames=%" PRIu64 " generic_draws=%" PRIu64 " full_draws=%" PRIu64 "\n",
            generic_used, screen->generic_frames, screen->exact_frames,
            screen->generic_draws, screen->generic_full_draws);
@@ -3062,7 +3065,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
             repacked = true;
          }
          if (!frame->scratch) {
-            fprintf(stderr, "instinct: epoch scratch needs %zu bytes, budget %" PRIu64 "\n",
+            mesa_loge("epoch scratch needs %zu bytes, budget %" PRIu64 "\n",
                     frame->scratch_bytes, available);
             frame->scratch_capacity = 0;
             ctx->out_of_memory = !ir_hip_device_reset(hip);
@@ -3776,7 +3779,7 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
          frames[i]->stream.profile.submit_ns = os_time_get_nano() - frames[i]->stream.profile.submit_start;
    }
    if (frames[0]->stream.profile.enabled)
-      fprintf(stderr, "instinct batch planes=%u setup_dispatches=1 bin_dispatches=shared raster_dispatches=1 screen=%p context=%p\n", count, screen, ctx);
+      mesa_logi("batch planes=%u setup_dispatches=1 bin_dispatches=shared raster_dispatches=1 screen=%p context=%p\n", count, screen, ctx);
    if (fence)
       ir_fence_reference(fence, f);
    ir_fence_reference(&f, NULL);
@@ -3831,7 +3834,7 @@ ir_exec_device_finish(struct ir_exec_device *screen)
 {
    ir_compile_destroy(screen);
    if (screen->generic_debug)
-      fprintf(stderr, "instinct generic usage: started=%u generic_frames=%" PRIu64
+      mesa_logi("generic usage: started=%u generic_frames=%" PRIu64
               " exact_frames=%" PRIu64 " generic_draws=%" PRIu64 " full_draws=%" PRIu64 "\n",
               atomic_load(&screen->generic_started), screen->generic_frames, screen->exact_frames,
               screen->generic_draws, screen->generic_full_draws);
