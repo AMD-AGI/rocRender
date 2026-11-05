@@ -2471,18 +2471,6 @@ split:
    plane.active_region_marks = plane.active_regions + regions;
    plane.active_region_count = plane.active_region_marks + regions;
    plane.fine_count = (unsigned long long *)((uint8_t *)plane.active_region_count + 16);
-   if (debug_get_bool_option("INSTINCT_RANGE_DEBUG", false)) {
-      size_t frame_slots = 0;
-      for (unsigned f = 0; f < ARRAY_SIZE(ctx->frames); f++)
-         util_dynarray_foreach(&ctx->frames[f].indirect_allocations, struct ir_indirect_allocation, a)
-            if (a->pointer)
-               frame_slots += ir_device_draw_allocation_bytes(a->size);
-      fprintf(stderr, "ir-ranges primitives=%u layers=%u tiles=%zu range_bytes=%zu budget=%zu ranges=%u waves=%u window=%u setup_blocks=%llu arena_bytes=%zu arena_budget=%zu frame_slots=%zu\n",
-              pc, draw->state.layers, tiles, range_bytes, budget, ranges,
-              DIV_ROUND_UP(pc, ranges * IR_BIN_BATCH), window_capacity,
-              (unsigned long long)sg * DIV_ROUND_UP(pc, window_capacity),
-              ir_device_draw_arena_bytes(ctx), arena_budget, frame_slots);
-   }
    void *setup_args[] = {&device_plane};
    /* Active raster blocks already stride over the compact tile list. Avoid
     * issuing a framebuffer-sized grid whose mostly empty blocks only exit. */
@@ -2658,9 +2646,6 @@ ir_device_draw_run(struct ir_exec_context *ctx, struct ir_frame *frame,
       frame->stream.profile.indirect_batches++;
       frame->stream.profile.indirect_wait_ns += os_time_get_nano() - start;
    }
-   if (debug_get_bool_option("INSTINCT_RANGE_DEBUG", false))
-      fprintf(stderr, "ir-device-run groups=%u syncs=1 slot_grows=%" PRIu64 " slot_free_syncs=0\n",
-              groups, frame->indirect_slot_grows);
    for (unsigned i = 0; i < groups && success; i++) {
       const struct ir_device_draw_prepared *p = &prepared[i];
       if (p->count)
