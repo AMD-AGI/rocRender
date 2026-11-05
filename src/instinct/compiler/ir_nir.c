@@ -1007,6 +1007,20 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       return;
    }
    switch (in->intrinsic) {
+   case nir_intrinsic_optimization_barrier_vgpr_amd:
+   case nir_intrinsic_optimization_barrier_sgpr_amd:
+      /* Use integer storage, including for floats and sub-dword values: the
+       * empty tied-output asm preserves every bit without any conversion.
+       */
+      for (unsigned c = 0; c < n; c++) {
+         ir_nir_source(x, sizeof(x), in->src[0], c, 'u');
+         ir_nir_printf(e, "{ %s value = %s; asm volatile(\"\" : \"+%s\"(value)); "
+                          "s%u[%u] = value; }\n",
+                       in->def.bit_size == 64 ? "unsigned long long" : "unsigned", x,
+                       in->intrinsic == nir_intrinsic_optimization_barrier_vgpr_amd ? "v" : "s",
+                       id, c);
+      }
+      return;
    case nir_intrinsic_load_subgroup_size:
       ir_nir_printf(e, "s%u[0] = 64u;\n", id);
       return;
@@ -1116,6 +1130,20 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       ir_nir_printf(e, "s%u[0] = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);\n", id);
       return;
    case nir_intrinsic_barrier:
+      if (e->nir->info.stage == MESA_SHADER_COMPUTE && e->nir->info.name &&
+          (!strcmp(e->nir->info.name, "software ray tracing pipeline") ||
+           !strcmp(e->nir->info.name, "software ray tracing pipeline wave2")) &&
+          nir_intrinsic_execution_scope(in) == SCOPE_NONE &&
+          nir_intrinsic_memory_scope(in) == SCOPE_NONE &&
+          nir_intrinsic_memory_semantics(in) == 0 &&
+          nir_intrinsic_memory_modes(in) == nir_var_mem_ubo) {
+         /* These are the emitter's own roots, not NIR SSA pointers. An
+          * opaque tied output prevents LLVM sharing their derived loads
+          * with the dispatch preheader or another exclusive stage.
+          */
+         ir_nir_printf(e, "asm volatile(\"\" : \"+s\"(resources), \"+s\"(ubos));\n");
+         return;
+      }
       if (e->nir->info.stage == MESA_SHADER_TESS_CTRL &&
           (nir_intrinsic_execution_scope(in) == SCOPE_NONE ||
            nir_intrinsic_execution_scope(in) == SCOPE_SUBGROUP)) {

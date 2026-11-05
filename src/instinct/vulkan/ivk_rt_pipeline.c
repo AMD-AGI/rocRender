@@ -1409,6 +1409,75 @@ ivk_rt_specialize_lds(nir_shader *nir, const struct ir_hip_device_info *info, bo
               info->shared_size_per_cu, (unsigned long long)existing);
 }
 
+/* Private stage-entry marker: no execution or memory synchronization. Unlike
+ * the AMD value barriers it has neither CAN_ELIMINATE nor CAN_REORDER. The HIP
+ * emitter recognizes this exact signature and launders its descriptor roots.
+ */
+static void
+ivk_rt_stage_entry(nir_builder *b)
+{
+   nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_NONE,
+               .memory_semantics = 0, .memory_modes = nir_var_mem_ubo);
+}
+
+/* Do this after inlining, including synchronous AH/IS bodies, but before CSE.
+ * A barrier on a loaded UBO value alone is too late: CSE could share the load
+ * with the preheader. Give every stage a distinct opaque zero binding offset
+ * instead, so both NIR and LLVM must derive its addresses locally. This covers
+ * launch dimensions, SSP arguments and application descriptors/push constants
+ * without changing their arithmetic or duplicating unused input loads.
+ */
+static void
+ivk_rt_localize_stage_inputs(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_metadata_require(impl, nir_metadata_dominance);
+   nir_foreach_block(entry, impl) {
+      nir_intrinsic_instr *marker = NULL;
+      nir_foreach_instr(instr, entry) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic == nir_intrinsic_barrier &&
+             nir_intrinsic_execution_scope(in) == SCOPE_NONE &&
+             nir_intrinsic_memory_scope(in) == SCOPE_NONE &&
+             nir_intrinsic_memory_semantics(in) == 0 &&
+             nir_intrinsic_memory_modes(in) == nir_var_mem_ubo) {
+            marker = in;
+            break;
+         }
+      }
+      if (!marker)
+         continue;
+      nir_builder b = nir_builder_at(nir_after_instr(&marker->instr));
+      nir_def *binding_zero = nir_optimization_barrier_sgpr_amd(&b, 32, nir_imm_int(&b, 0));
+      nir_def *raw_id = nir_load_global_invocation_id(&b, 32);
+      nir_def *id = nir_optimization_barrier_vgpr_amd(&b, 32, raw_id);
+      nir_foreach_block(block, impl) {
+         if (!nir_block_dominates(entry, block))
+            continue;
+         bool below = block != entry;
+         nir_foreach_instr_safe(instr, block) {
+            if (instr == nir_def_instr(id)) {
+               below = true;
+               continue;
+            }
+            if (!below || instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            b.cursor = nir_before_instr(instr);
+            if (in->intrinsic == nir_intrinsic_load_global_invocation_id) {
+               nir_def_replace(&in->def, id);
+            } else if (in->intrinsic == nir_intrinsic_load_ubo ||
+                       in->intrinsic == nir_intrinsic_load_ubo_vec4) {
+               nir_src_rewrite(&in->src[0], nir_iadd(&b, in->src[0].ssa, binding_zero));
+            }
+         }
+      }
+   }
+   nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 static VkResult
 ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
                        const VkAllocationCallbacks *alloc, unsigned mode, bool wave2,
@@ -1533,6 +1602,7 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    nir_store_var(&b, compiler.next_pc, nir_imm_int(&b, 0), 1);
    nir_push_if(&b, park_traversal ? run_trav :
                nir_ieq_imm(&b, current_pc, compiler.traversal_pc));
+   ivk_rt_stage_entry(&b);
    ivk_rt_traverse(&b, &compiler);
    nir_pop_if(&b, NULL);
    unsigned dispatch_ifs = 0;
@@ -1543,6 +1613,15 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
       for (uint32_t j = 0; j <= stage->resume_count; j++) {
          uint32_t entry_pc = j ? stage->resume_base + j - 1 : stage->pc;
          nir_push_if(&b, nir_ieq_imm(&b, current_pc, entry_pc));
+         ivk_rt_stage_entry(&b);
+         /* Only a fresh raygen entry owns the raygen record. A resume must
+          * retain the dispatched record state, just as before this change. */
+         if (!j && stage->nir->info.stage == MESA_SHADER_RAYGEN) {
+            nir_def *record = ivk_load_trace_ray_command_field(&b,
+               offsetof(VkTraceRaysIndirectCommand2KHR, raygenShaderRecordAddress), 1, 64);
+            nir_store_var(&b, compiler.state.shader_record_ptr,
+                          nir_iadd_imm(&b, record, IVK_RAY_TRACING_GROUP_HANDLE_SIZE), 1);
+         }
          ivk_rt_inline_stage(&b, &compiler, j ? stage->resumes[j - 1] : stage->nir, stage->resume_base);
          /* Entries are mutually exclusive for the immutable dispatch PC.
           * Remove selected lanes from the remaining compare chain. */
@@ -1570,6 +1649,7 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    nir_remove_non_entrypoints(b.shader);
    nir_lower_returns(b.shader);
    nir_lower_global_vars_to_local(b.shader);
+   ivk_rt_localize_stage_inputs(b.shader);
    ivk_rt_optimize(b.shader);
    struct ivk_physical_device *physical = container_of(device->vk.physical, struct ivk_physical_device, vk);
    ivk_rt_specialize_lds(b.shader, &physical->info, wave2);
