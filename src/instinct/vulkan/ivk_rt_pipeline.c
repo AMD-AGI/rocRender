@@ -1299,14 +1299,15 @@ ivk_rt_frame_access(nir_intrinsic_instr *intr, unsigned *offset,
  * Use the union of resume live slots: it is safe even when different sites
  * overlay different values. Keep the original explicit-variable/attribute
  * prefix fixed because callees can address it through the payload ABI. */
-static void
+static const char *
 ivk_rt_pack_frames(struct ivk_rt_stage *stage, unsigned prefix)
 {
    if (!stage->resume_count)
-      return;
+      return "no_resumes";
    unsigned old_size = stage->nir->scratch_size;
    if (!old_size || prefix > old_size)
-      return;
+      return "invalid_prefix";
+   const char *reason = "allocation";
    void *mem_ctx = ralloc_context(NULL);
    uint8_t *live = rzalloc_array(mem_ctx, uint8_t, old_size);
    uint8_t *alignment = rzalloc_array(mem_ctx, uint8_t, old_size);
@@ -1314,6 +1315,7 @@ ivk_rt_pack_frames(struct ivk_rt_stage *stage, unsigned prefix)
    if (!live || !alignment || !map)
       goto out;
 
+   reason = "nonconstant_frame_address";
    /* Validate before modifying anything. All shaders, including resumes that
     * themselves call, must agree on the same offset mapping. */
    for (unsigned s = 0; s <= stage->resume_count; s++) {
@@ -1328,8 +1330,15 @@ ivk_rt_pack_frames(struct ivk_rt_stage *stage, unsigned prefix)
                continue;
             nir_src addr = intr->src[load ? 0 : 1];
             if (!nir_src_is_const(addr)) {
-               if (!ivk_rt_payload_address(stage, addr.ssa))
+               if (!ivk_rt_payload_address(stage, addr.ssa)) {
+                  if (getenv("IVK_RT_STACK_INFO")) {
+                     fprintf(stderr, "IVK_RT_PACK_SKIP stage=%s shader=%u prefix=%u address_ssa=%u\n",
+                             _mesa_shader_stage_to_string(nir->info.stage), s, prefix, addr.ssa->index);
+                     nir_print_instr(instr, stderr);
+                     fputc('\n', stderr);
+                  }
                   goto out;
+               }
                continue;
             }
             unsigned offset, bytes, mask;
@@ -1337,8 +1346,10 @@ ivk_rt_pack_frames(struct ivk_rt_stage *stage, unsigned prefix)
                continue;
             nir_def *value = load ? &intr->def : intr->src[0].ssa;
             if (!bytes || offset > old_size ||
-                bytes * value->num_components > old_size - offset)
+                bytes * value->num_components > old_size - offset) {
+               reason = "access_out_of_frame";
                goto out;
+            }
             /* Only spilled SSA slots may move. Reads in the original stage
              * also keep a slot live (e.g. explicit frame locals). */
             if (load) {
@@ -1366,6 +1377,7 @@ ivk_rt_pack_frames(struct ivk_rt_stage *stage, unsigned prefix)
       map[i] = end++;
    }
    unsigned new_size = align(end, 16);
+   reason = "overlapping_access";
    /* An overlapping access with a different width must remain contiguous.
     * If the mapping cannot preserve it, keep this stage untouched. */
    for (unsigned s = 0; s <= stage->resume_count; s++) {
@@ -1398,8 +1410,11 @@ ivk_rt_pack_frames(struct ivk_rt_stage *stage, unsigned prefix)
          }
       }
    }
-   if (new_size > old_size)
+   if (new_size > old_size) {
+      reason = "frame_grew";
       goto out;
+   }
+   reason = "none";
 
    for (unsigned s = 0; s <= stage->resume_count; s++) {
       nir_shader *nir = s ? stage->resumes[s - 1] : stage->nir;
@@ -1476,6 +1491,7 @@ ivk_rt_pack_frames(struct ivk_rt_stage *stage, unsigned prefix)
    }
 out:
    ralloc_free(mem_ctx);
+   return reason;
 }
 
 static VkResult
@@ -1518,12 +1534,12 @@ ivk_rt_lower_stage(struct ivk_rt_stage *stage)
       nir_lower_shader_calls(nir, &calls, &stage->resumes, &stage->resume_count, nir);
    }
    unsigned frame_before = nir->scratch_size;
-   ivk_rt_pack_frames(stage, frame_prefix);
+   const char *pack_skip = ivk_rt_pack_frames(stage, frame_prefix);
    stage->stack_size = nir->scratch_size;
    if (getenv("IVK_RT_STACK_INFO"))
-      fprintf(stderr, "IVK_RT_STAGE stage=%s stack_size=%u frame_before=%u frame_after=%u frame_vars=%u local_vars=%u\n",
+      fprintf(stderr, "IVK_RT_STAGE stage=%s stack_size=%u frame_before=%u frame_after=%u frame_prefix=%u pack_skip=%s frame_vars=%u local_vars=%u\n",
               _mesa_shader_stage_to_string(nir->info.stage), stage->stack_size,
-              frame_before, stage->stack_size, frame_vars, local_vars);
+              frame_before, stage->stack_size, frame_prefix, pack_skip, frame_vars, local_vars);
    struct blob blob;
    blob_init(&blob);
    nir_serialize(&blob, nir, true);
