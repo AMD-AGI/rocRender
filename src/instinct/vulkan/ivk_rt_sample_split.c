@@ -722,13 +722,6 @@ ivk_rt_ss_instrument(nir_shader *nir, uint32_t fields)
 }
 
 static nir_def *
-ss_arg(nir_builder *b, unsigned offset, unsigned bits)
-{
-   unsigned base = sizeof(struct ir_descriptor_root) + sizeof(VkTraceRaysIndirectCommand2KHR) + 8;
-   return nir_load_ubo(b, 1, bits, nir_imm_int(b, 0), nir_imm_int(b, base + offset),
-                       .align_mul = bits / 8, .range = bits / 8);
-}
-static nir_def *
 ss_identity(nir_builder *b, struct ss_phi *p)
 {
    nir_def *v;
@@ -813,7 +806,7 @@ ss_transform(struct ss_analysis *a, bool reducer, bool repair)
    nir_function_impl *impl = nir_shader_get_entrypoint(a->nir);
    nir_builder b = nir_builder_create(impl);
    b.cursor = nir_before_cf_node(&a->loop->cf_node);
-   nir_def *S = ss_arg(&b, offsetof(struct ivk_rt_ss_args, S), 32);
+   nir_def *S = ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, S), 32);
    nir_def *id = nir_vec3(&b, nir_load_reloc_const_intel(&b, .param_idx = 0),
                           nir_load_reloc_const_intel(&b, .param_idx = 1),
                           nir_load_reloc_const_intel(&b, .param_idx = 2));
@@ -850,7 +843,7 @@ ss_transform(struct ss_analysis *a, bool reducer, bool repair)
       nir_def *w = nir_channel(&b, size, 0), *h = nir_channel(&b, size, 1);
       nir_def *P = nir_imul(&b, nir_u2u64(&b, w), nir_imul(&b, nir_u2u64(&b, h), nir_u2u64(&b, nir_channel(&b, size, 2))));
       nir_def *pixel = nir_iadd(&b, nir_channel(&b, launch, 0), nir_imul(&b, w, nir_iadd(&b, nir_channel(&b, launch, 1), nir_imul(&b, h, nir_channel(&b, launch, 2)))));
-      nir_def *partial = ss_arg(&b, offsetof(struct ivk_rt_ss_args, partial), 64);
+      nir_def *partial = ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, partial), 64);
       /* Carry planes are immutable throughout repair: all groups may seed
        * concurrently from pass-one exits without a read/write race. */
       nir_push_if(&b, nir_ieq_imm(&b, ss_load(&b, partial, S, P, pixel, g, taint_word, 1), 0));
@@ -918,7 +911,7 @@ ss_transform(struct ss_analysis *a, bool reducer, bool repair)
                           nir_load_reloc_const_intel(&b, .param_idx = 2));
    g = nir_umod(&b, nir_channel(&b, id, 0), S);
    if (reducer) {
-      S = ss_arg(&b, offsetof(struct ivk_rt_ss_args, S), 32);
+      S = ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, S), 32);
       id = nir_load_global_invocation_id(&b, 32);
       g = nir_imm_int(&b, 0);
    }
@@ -929,7 +922,7 @@ ss_transform(struct ss_analysis *a, bool reducer, bool repair)
    nir_def *pixel = reducer ? nir_load_reloc_const_intel(&b, .param_idx = 3) :
       nir_iadd(&b, repair ? nir_channel(&b, id, 0) : nir_udiv(&b, nir_channel(&b, id, 0), S),
          nir_imul(&b, w, nir_iadd(&b, nir_channel(&b, id, 1), nir_imul(&b, h, nir_channel(&b, id, 2)))));
-   nir_def *partial = ss_arg(&b, offsetof(struct ivk_rt_ss_args, partial), 64);
+   nir_def *partial = ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, partial), 64);
 
    /* Capture epilogue uses before adding reduction uses. */
    struct util_dynarray uses[SS_MAX_PHIS];
@@ -993,9 +986,9 @@ ss_transform(struct ss_analysis *a, bool reducer, bool repair)
    nir_store_var(&b, group, nir_iadd_imm(&b, rg, 1), 1);
    nir_pop_loop(&b, NULL);
    nir_push_if(&b, ss_flag_load(&b, &taint));
-   nir_def *fix_count = ss_arg(&b, offsetof(struct ivk_rt_ss_args, fix_count), 64);
+   nir_def *fix_count = ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, fix_count), 64);
    nir_def *slot = nir_global_atomic(&b, 32, fix_count, nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_iadd);
-   nir_def *list = ss_arg(&b, offsetof(struct ivk_rt_ss_args, fix_list), 64);
+   nir_def *list = ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, fix_list), 64);
    nir_store_global(&b, pixel, nir_iadd(&b, list, nir_imul_imm(&b, nir_u2u64(&b, slot), 4)), .write_mask = 1, .align_mul = 4);
    /* The following dispatch re-renders the exact legacy list. */
    nir_jump(&b, nir_jump_return);

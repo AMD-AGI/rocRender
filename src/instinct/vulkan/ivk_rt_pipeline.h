@@ -17,6 +17,14 @@ struct ivk_rt_ss_args {
    uint32_t capacity, pad2;
    uint64_t input_list, input_count;
 };
+enum ivk_rt_variant_mode {
+   IVK_RT_VARIANT_LEGACY,      /* whole launch grid, no sample splitting */
+   IVK_RT_VARIANT_SPLIT,       /* launch x is split into S sample lanes per pixel */
+   IVK_RT_VARIANT_FIX_LIST,    /* launch x indexes the fix list, bounded by fix_count */
+   IVK_RT_VARIANT_REDUCE,      /* launch x is a linear pixel index for the reduce pass */
+   IVK_RT_VARIANT_REPAIR,      /* fix list with S sample lanes per entry */
+   IVK_RT_VARIANT_REDUCE_LIST, /* launch x indexes the input list for the reduce pass */
+};
 struct ivk_rt_stage {
    nir_shader *nir, *ss_front;
    nir_shader **resumes;
@@ -44,6 +52,8 @@ struct ivk_rt_pipeline {
 struct ivk_cmd_buffer;
 void ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipeline,
                             const VkTraceRaysIndirectCommand2KHR *trace, uint64_t indirect);
+struct nir_builder;
+struct nir_def *ivk_ss_arg(struct nir_builder *b, unsigned offset, unsigned bits);
 void ivk_rt_ss_release(struct ivk_rt_pipeline *pipeline);
 /* Exact legacy fallback for pixels not repaired by the split variants. */
 VkResult ivk_rt_compile_ss_fix(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,

@@ -99,7 +99,7 @@ ivk_load_trace_ray_command_field(nir_builder *b, uint32_t command_offset,
    return value;
 }
 
-static nir_def *
+nir_def *
 ivk_ss_arg(nir_builder *b, unsigned offset, unsigned bits)
 {
    unsigned base = sizeof(struct ir_descriptor_root) +
@@ -109,18 +109,18 @@ ivk_ss_arg(nir_builder *b, unsigned offset, unsigned bits)
 }
 
 static nir_def *
-ivk_ss_launch_id(nir_builder *b, unsigned mode)
+ivk_ss_launch_id(nir_builder *b, enum ivk_rt_variant_mode mode)
 {
    nir_def *id = nir_load_global_invocation_id(b, 32);
-   if (!mode)
+   if (mode == IVK_RT_VARIANT_LEGACY)
       return id;
    nir_def *x = nir_channel(b, id, 0);
-   if (mode == 1)
+   if (mode == IVK_RT_VARIANT_SPLIT)
       return nir_vec3(b, nir_udiv(b, x, ivk_ss_arg(b, offsetof(struct ivk_rt_ss_args, S), 32)),
                       nir_channel(b, id, 1), nir_channel(b, id, 2));
-   nir_def *list = ivk_ss_arg(b, mode == 5 ? offsetof(struct ivk_rt_ss_args, input_list) : offsetof(struct ivk_rt_ss_args, fix_list), 64);
-   if (mode == 4) x = nir_udiv(b, x, ivk_ss_arg(b, offsetof(struct ivk_rt_ss_args, S), 32));
-   nir_def *p = mode == 3 ? x : nir_load_global(b, 1, 32, nir_iadd(b, list, nir_imul_imm(b, nir_u2u64(b, x), 4)), .align_mul = 4);
+   nir_def *list = ivk_ss_arg(b, mode == IVK_RT_VARIANT_REDUCE_LIST ? offsetof(struct ivk_rt_ss_args, input_list) : offsetof(struct ivk_rt_ss_args, fix_list), 64);
+   if (mode == IVK_RT_VARIANT_REPAIR) x = nir_udiv(b, x, ivk_ss_arg(b, offsetof(struct ivk_rt_ss_args, S), 32));
+   nir_def *p = mode == IVK_RT_VARIANT_REDUCE ? x : nir_load_global(b, 1, 32, nir_iadd(b, list, nir_imul_imm(b, nir_u2u64(b, x), 4)), .align_mul = 4);
    nir_def *size = ivk_load_trace_ray_command_field(b, offsetof(VkTraceRaysIndirectCommand2KHR, width), 3, 32);
    nir_def *w = nir_channel(b, size, 0), *h = nir_channel(b, size, 1);
    nir_def *yz = nir_udiv(b, p, w);
@@ -220,7 +220,7 @@ struct ivk_ray_tracing_pipeline_compiler {
    uint32_t current_frame;
    uint32_t traversal_pc;
    nir_variable *ss_fresh[32];
-   unsigned ss_mode; /* 0: legacy, 1: split, 2: fix list */
+   enum ivk_rt_variant_mode ss_mode;
 
 };
 
@@ -882,7 +882,7 @@ ivk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
             def = nir_load_global(b, 1, 32, nir_iadd(b, list, nir_imul_imm(b, nir_u2u64(b, def), 4)), .align_mul = 4);
          }
       } else {
-         assert(compiler->ss_mode == 1 || compiler->ss_mode == 4);
+         assert(compiler->ss_mode == IVK_RT_VARIANT_SPLIT || compiler->ss_mode == IVK_RT_VARIANT_REPAIR);
          def = nir_channel(b, nir_load_global_invocation_id(b, 32), component);
       }
       break;
@@ -1846,7 +1846,7 @@ ivk_rt_localize_stage_inputs(nir_shader *nir)
 
 static VkResult
 ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
-                       const VkAllocationCallbacks *alloc, unsigned mode, bool wave2,
+                       const VkAllocationCallbacks *alloc, enum ivk_rt_variant_mode mode, bool wave2,
                        struct ivk_shader **output)
 {
    const nir_shader_compiler_options *options = device->vk.shader_ops->get_nir_options(device->vk.physical, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
@@ -1857,7 +1857,7 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    b.shader->info.first_ubo_is_default_ubo = true;
    struct ivk_ray_tracing_pipeline_compiler compiler = {.pipeline = pipeline, .flags = pipeline->vk.flags, .ss_mode = mode};
    ivk_ray_tracing_state_init(b.shader, &compiler);
-   if (mode == 1 || mode == 4)
+   if (mode == IVK_RT_VARIANT_SPLIT || mode == IVK_RT_VARIANT_REPAIR)
       for (unsigned field = 0; field < 32; field++)
          if (pipeline->ss_carry_fields & (1u << field))
             compiler.ss_fresh[field] = nir_variable_create(b.shader, nir_var_shader_temp, glsl_uint_type(), "ss fresh payload write");
@@ -1877,12 +1877,12 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    nir_def *id = nir_load_global_invocation_id(&b, 32);
    nir_def *size = ivk_load_trace_ray_command_field(&b, offsetof(VkTraceRaysIndirectCommand2KHR, width), 3, 32);
    nir_def *outside;
-   if (mode == 2 || mode == 4) {
+   if (mode == IVK_RT_VARIANT_FIX_LIST || mode == IVK_RT_VARIANT_REPAIR) {
       nir_def *count = nir_load_global(&b, 1, 32,
          ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, fix_count), 64), .align_mul = 4);
-      if (mode == 4) count = nir_imul(&b, count, ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, S), 32));
+      if (mode == IVK_RT_VARIANT_REPAIR) count = nir_imul(&b, count, ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, S), 32));
       outside = nir_uge(&b, nir_channel(&b, id, 0), count);
-   } else if (mode == 1) {
+   } else if (mode == IVK_RT_VARIANT_SPLIT) {
       nir_def *S = ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, S), 32);
       nir_def *P = nir_imul(&b, nir_u2u64(&b, nir_channel(&b, size, 0)),
          nir_imul(&b, nir_u2u64(&b, nir_channel(&b, size, 1)), nir_u2u64(&b, nir_channel(&b, size, 2))));
@@ -1907,7 +1907,7 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    nir_store_var(&b, compiler.state.shader_record_ptr, raygen.shader_record_ptr, 1);
    nir_store_var(&b, compiler.next_pc, nir_imm_int(&b, 0), 1);
    uint32_t pc = 1, raygen_frame = 0, nested_frame = 0;
-   if (mode == 1 || mode == 4)
+   if (mode == IVK_RT_VARIANT_SPLIT || mode == IVK_RT_VARIANT_REPAIR)
       for (unsigned i = 0; i < pipeline->stage_count; i++)
          pc = MAX2(pc, pipeline->stages[i].pc + 1);
    for (uint32_t i = 0; i < pipeline->stage_count; i++) {
@@ -1917,7 +1917,7 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
          stage->resume_base = pipeline->stages[stage->canonical].resume_base;
          continue;
       }
-      if (mode != 1 && mode != 4)
+      if (mode != IVK_RT_VARIANT_SPLIT && mode != IVK_RT_VARIANT_REPAIR)
          stage->pc = pc++;
       stage->resume_base = pc;
       pc += stage->resume_count;
@@ -2038,7 +2038,7 @@ ivk_rt_compile_reduce(struct ivk_device *device, struct ivk_rt_pipeline *pipelin
                       const VkAllocationCallbacks *alloc, nir_shader *nir, bool list)
 {
    nir_builder b = nir_builder_create(nir_shader_get_entrypoint(nir));
-   struct ivk_ray_tracing_pipeline_compiler compiler = {.pipeline = pipeline, .ss_mode = list ? 5 : 3};
+   struct ivk_ray_tracing_pipeline_compiler compiler = {.pipeline = pipeline, .ss_mode = list ? IVK_RT_VARIANT_REDUCE_LIST : IVK_RT_VARIANT_REDUCE};
    ivk_ray_tracing_state_init(nir, &compiler);
    b.cursor = nir_before_impl(b.impl);
    nir_def *id = nir_load_global_invocation_id(&b, 32);
@@ -2076,14 +2076,14 @@ ivk_rt_compile_ss_fix(struct ivk_device *device, struct ivk_rt_pipeline *pipelin
 {
    if (!pipeline->ss_enabled || pipeline->ss_fix_shader)
       return VK_SUCCESS;
-   return ivk_rt_compile_variant(device, pipeline, alloc, 2, false, &pipeline->ss_fix_shader);
+   return ivk_rt_compile_variant(device, pipeline, alloc, IVK_RT_VARIANT_FIX_LIST, false, &pipeline->ss_fix_shader);
 }
 
 static VkResult
 ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
                const VkAllocationCallbacks *alloc)
 {
-   VkResult result = ivk_rt_compile_variant(device, pipeline, alloc, 0, false, &pipeline->shader);
+   VkResult result = ivk_rt_compile_variant(device, pipeline, alloc, IVK_RT_VARIANT_LEGACY, false, &pipeline->shader);
    if (result != VK_SUCCESS)
       return result;
    unsigned rg = UINT_MAX;
@@ -2104,7 +2104,7 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
       return VK_SUCCESS;
    }
    struct ivk_rt_stage *legacy = pipeline->stages;
-   struct ivk_rt_stage *stages = calloc(pipeline->stage_count, sizeof(*stages));
+   struct ivk_rt_stage *stages = vk_zalloc(&pipeline->allocator, MAX2(pipeline->stage_count, 1) * sizeof(*stages), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (!stages) {
       ralloc_free(split); ralloc_free(reduce); ralloc_free(repair);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -2125,21 +2125,21 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
    if (result == VK_SUCCESS) result = ivk_rt_lower_stage(&stages[rg]);
    pipeline->stages = stages;
    if (result == VK_SUCCESS)
-      result = ivk_rt_compile_variant(device, pipeline, alloc, 1, false, &pipeline->ss_shader);
+      result = ivk_rt_compile_variant(device, pipeline, alloc, IVK_RT_VARIANT_SPLIT, false, &pipeline->ss_shader);
    if (result == VK_SUCCESS)
-      result = ivk_rt_compile_variant(device, pipeline, alloc, 1, true, &pipeline->ss_wave2_shader);
+      result = ivk_rt_compile_variant(device, pipeline, alloc, IVK_RT_VARIANT_SPLIT, true, &pipeline->ss_wave2_shader);
    ralloc_free(split);
    stages[rg] = legacy[rg];
    stages[rg].nir = repair;
    stages[rg].resumes = NULL;
    stages[rg].resume_count = 0;
    if (result == VK_SUCCESS) result = ivk_rt_lower_stage(&stages[rg]);
-   if (result == VK_SUCCESS) result = ivk_rt_compile_variant(device, pipeline, alloc, 4, false, &pipeline->ss_repair_shader);
+   if (result == VK_SUCCESS) result = ivk_rt_compile_variant(device, pipeline, alloc, IVK_RT_VARIANT_REPAIR, false, &pipeline->ss_repair_shader);
    pipeline->stages = legacy;
    ralloc_free(repair);
    for (unsigned i = 0; i < pipeline->stage_count; i++)
       if (i != rg && stages[i].canonical == i) ralloc_free(stages[i].nir);
-   free(stages);
+   vk_free(&pipeline->allocator, stages);
    /* Split and legacy continuation numbering can differ. Restore the legacy
     * SBT mapping, then fixup is compiled from the untouched legacy stages. */
    unsigned pc = 1;
@@ -2186,19 +2186,19 @@ ivk_rt_compile_wave2(void *data, void *global_data, int thread_index)
       .stage_count = pipeline->stage_count, .group_count = pipeline->group_count,
       .recursion_depth = pipeline->recursion_depth, .simd_count = pipeline->simd_count,
    };
-   variant.stages = calloc(MAX2(variant.stage_count, 1), sizeof(*variant.stages));
-   variant.groups = calloc(MAX2(variant.group_count, 1), sizeof(*variant.groups));
+   variant.stages = vk_zalloc(&pipeline->allocator, MAX2(variant.stage_count, 1) * sizeof(*variant.stages), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   variant.groups = vk_zalloc(&pipeline->allocator, MAX2(variant.group_count, 1) * sizeof(*variant.groups), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (variant.stages && variant.groups) {
       memcpy(variant.stages, pipeline->stages, variant.stage_count * sizeof(*variant.stages));
       memcpy(variant.groups, pipeline->groups, variant.group_count * sizeof(*variant.groups));
       struct ivk_shader *candidate = NULL;
-      if (ivk_rt_compile_variant(device, &variant, &pipeline->allocator, 0, true, &candidate) == VK_SUCCESS)
+      if (ivk_rt_compile_variant(device, &variant, &pipeline->allocator, IVK_RT_VARIANT_LEGACY, true, &candidate) == VK_SUCCESS)
          atomic_store_explicit(&pipeline->wave2_shader, candidate, memory_order_release);
       else if (candidate)
          vk_shader_destroy(&device->vk, &candidate->vk, &pipeline->allocator);
    }
-   free(variant.stages);
-   free(variant.groups);
+   vk_free(&pipeline->allocator, variant.stages);
+   vk_free(&pipeline->allocator, variant.groups);
 }
 
 static void
@@ -2229,8 +2229,8 @@ ivk_rt_destroy(struct vk_device *device, struct vk_pipeline *base, const VkAlloc
    for (uint32_t i = 0; pipeline->stages && i < pipeline->stage_count; i++)
       if (pipeline->stages[i].canonical == i)
          ralloc_free(pipeline->stages[i].nir);
-   free(pipeline->stages);
-   free(pipeline->groups);
+   vk_free(&pipeline->allocator, pipeline->stages);
+   vk_free(&pipeline->allocator, pipeline->groups);
    if (pipeline->layout)
       vk_pipeline_layout_unref(device, pipeline->layout);
    vk_pipeline_free(device, alloc, base);
@@ -2244,6 +2244,26 @@ ivk_rt_bind(struct vk_command_buffer *base, struct vk_pipeline *pipeline)
 }
 
 static const struct vk_pipeline_ops ivk_rt_ops = {.destroy = ivk_rt_destroy, .cmd_bind = ivk_rt_bind};
+
+static VkResult
+ivk_rt_stage_clone(struct ivk_rt_stage *dst, const struct ivk_rt_stage *src)
+{
+   dst->nir = nir_shader_clone(NULL, src->nir);
+   dst->ss_front = src->ss_front ? nir_shader_clone(dst->nir, src->ss_front) : NULL;
+   dst->stack_size = src->stack_size;
+   dst->resume_count = src->resume_count;
+   if (!dst->nir)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   dst->resumes = ralloc_array(dst->nir, nir_shader *, src->resume_count);
+   if (src->resume_count && !dst->resumes)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   for (uint32_t k = 0; k < src->resume_count; k++) {
+      dst->resumes[k] = nir_shader_clone(dst->nir, src->resumes[k]);
+      if (!dst->resumes[k])
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   return VK_SUCCESS;
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL
 ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferred, VkPipelineCache cache,
@@ -2277,8 +2297,8 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
       }
       pipeline->layout = vk_pipeline_layout_from_handle(info->layout);
       vk_pipeline_layout_ref(pipeline->layout);
-      pipeline->stages = calloc(MAX2(pipeline->stage_count, 1), sizeof(*pipeline->stages));
-      pipeline->groups = calloc(MAX2(pipeline->group_count, 1), sizeof(*pipeline->groups));
+      pipeline->stages = vk_zalloc(&pipeline->allocator, MAX2(pipeline->stage_count, 1) * sizeof(*pipeline->stages), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      pipeline->groups = vk_zalloc(&pipeline->allocator, MAX2(pipeline->group_count, 1) * sizeof(*pipeline->groups), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       VkResult error = pipeline->stages && pipeline->groups ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
       for (uint32_t i = 0; error == VK_SUCCESS && i < info->stageCount; i++) {
          struct ivk_rt_stage *stage = pipeline->stages + i;
@@ -2337,17 +2357,7 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
                }
                if (dst->canonical != stage_base + j)
                   continue;
-               dst->nir = nir_shader_clone(NULL, src->nir);
-               dst->ss_front = src->ss_front ? nir_shader_clone(dst->nir, src->ss_front) : NULL;
-               dst->stack_size = src->stack_size;
-               dst->resume_count = src->resume_count;
-               if (!dst->nir) { error = VK_ERROR_OUT_OF_HOST_MEMORY; break; }
-               dst->resumes = ralloc_array(dst->nir, nir_shader *, src->resume_count);
-               if (src->resume_count && !dst->resumes) { error = VK_ERROR_OUT_OF_HOST_MEMORY; break; }
-               for (uint32_t k = 0; k < src->resume_count; k++) {
-                  dst->resumes[k] = nir_shader_clone(dst->nir, src->resumes[k]);
-                  if (!dst->resumes[k]) { error = VK_ERROR_OUT_OF_HOST_MEMORY; break; }
-               }
+               error = ivk_rt_stage_clone(dst, src);
             }
             for (uint32_t j = 0; j < library->group_count; j++) {
                struct ivk_ray_tracing_group *dst = pipeline->groups + group_base + j;
