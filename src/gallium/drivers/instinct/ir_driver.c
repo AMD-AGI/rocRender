@@ -10,6 +10,7 @@
 #include "ir_public.h"
 #include "ir_exec.h"
 #include "ir_debug.h"
+#include "ir_target.h"
 #include "instinct_interop.h"
 #include "frontend/winsys_handle.h"
 #include "ir_texture.h"
@@ -151,6 +152,7 @@ struct ir_screen {
    struct ir_hip *hip;
    simple_mtx_t *submit_mutex;
    struct ir_exec_device *exec;
+   char name[64];
 };
 struct ir_memory_object {
    struct pipe_memory_object base;
@@ -346,7 +348,11 @@ ir_stage_index(mesa_shader_stage stage)
 static const char *
 ir_get_name(struct pipe_screen *pscreen)
 {
-   return "instinct (HIP gfx950, experimental)";
+   struct ir_screen *screen = ir_screen(pscreen);
+   if (!screen->name[0])
+      snprintf(screen->name, sizeof(screen->name), "instinct (HIP %s, experimental)",
+               ir_hip_target(screen->hip)->processor);
+   return screen->name;
 }
 
 static const char *

@@ -136,6 +136,15 @@ static const struct target_row *row_for(const struct ir_target *t)
          if (!strcmp(t->processor, targets[i].processor)) return &targets[i];
    return NULL;
 }
+static const struct { unsigned pci_device_id; const char *name; } marketing_names[] = {
+   {0x75a3, "AMD Instinct MI355X"},
+};
+const char *ir_target_marketing_name(unsigned pci_device_id)
+{
+   for (unsigned i = 0; i < sizeof(marketing_names)/sizeof(marketing_names[0]); i++)
+      if (marketing_names[i].pci_device_id == pci_device_id) return marketing_names[i].name;
+   return NULL;
+}
 const struct ir_target *ir_target_conservative(void)
 {
    static const struct ir_target fallback = {

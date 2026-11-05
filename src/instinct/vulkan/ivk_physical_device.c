@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "ivk_private.h"
+#include "ir_target.h"
 #include "ivk_entrypoints.h"
 #include "ivk_image.h"
 #include "vk_format.h"
@@ -538,7 +539,7 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .shaderDenormPreserveFloat16 = true,
       .shaderDenormPreserveFloat32 = true,
       .shaderDenormPreserveFloat64 = true,
-      .subgroupSize = 64,
+      .subgroupSize = IR_TARGET_WAVE_SIZE,
       .subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
       .subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
                                      VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
@@ -546,10 +547,10 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
                                      VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT |
                                      VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
                                      VK_SUBGROUP_FEATURE_ROTATE_BIT | VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT,
-      .minSubgroupSize = 64,
-      .maxSubgroupSize = 64,
+      .minSubgroupSize = IR_TARGET_WAVE_SIZE,
+      .maxSubgroupSize = IR_TARGET_WAVE_SIZE,
       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
-      .maxComputeWorkgroupSubgroups = pdev->info.max_threads / 64,
+      .maxComputeWorkgroupSubgroups = pdev->info.max_threads / IR_TARGET_WAVE_SIZE,
       .maxMemoryAllocationSize = pdev->info.memory_size - IR_HIP_MEMORY_RESERVE_FLOOR,
       .maxBufferSize = pdev->info.memory_size - IR_HIP_MEMORY_RESERVE_FLOOR,
       .maxTimelineSemaphoreValueDifference = UINT64_MAX,
@@ -568,7 +569,9 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
    /* ROCm may expose the generic "AMD Radeon Graphics" marketing string for
     * CDNA. The verified MI355 PCI ID is more useful than that fallback.
     */
-   const char *name = pdev->info.pci_device_id == 0x75a3 ? "AMD Instinct MI355X" : pdev->info.name;
+   const char *name = ir_target_marketing_name(pdev->info.pci_device_id);
+   if (!name)
+      name = pdev->info.name;
    snprintf(p->deviceName, sizeof(p->deviceName), "%s (Instinct)", name);
    snprintf(p->driverName, sizeof(p->driverName), "instinct");
    snprintf(p->driverInfo, sizeof(p->driverInfo), "Mesa %s (experimental)", PACKAGE_VERSION);

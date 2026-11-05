@@ -11,6 +11,9 @@
  * emission off the flags ivk_compile_core derives from them. */
 #define IVK_RT_MEGAKERNEL_NAME "software ray tracing pipeline"
 #define IVK_RT_MEGAKERNEL_WAVE2_NAME "software ray tracing pipeline wave2"
+
+/* Tuning target for split-sample partials per SIMD, not an architecture limit. */
+#define IVK_RT_SS_TARGET_WAVES 128
 struct ivk_ray_tracing_group_handle { uint32_t index, ahit, recursive; };
 struct ivk_ray_tracing_group {
    struct ivk_ray_tracing_group_handle handle;

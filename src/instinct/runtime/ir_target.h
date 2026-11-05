@@ -39,6 +39,8 @@ struct ir_target_tuning {
 /* No ROCm link/build dependency. Reads the versioned HIP device-properties ABI
  * from the dlopened runtime. Fails closed on unsupported ABI or non-wave64. */
 bool ir_target_query(struct ir_target *target, void *runtime, int ordinal);
+/* NULL when the PCI device id has no known marketing name. */
+const char *ir_target_marketing_name(unsigned pci_device_id);
 bool ir_target_admitted(const struct ir_target *target, unsigned vendor,
                         unsigned kfd_gfx_version);
 const struct ir_target_tuning *ir_target_tuning(const struct ir_target *target,

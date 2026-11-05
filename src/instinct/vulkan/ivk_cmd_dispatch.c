@@ -257,7 +257,6 @@ ivk_dispatch_unaligned(struct ivk_cmd_buffer *cmd, uint32_t x, uint32_t y, uint3
    cmd->meta_dispatch = saved;
 }
 
-#define IVK_RT_SS_TARGET_WAVES 128
 
 static void
 ivk_record_rt_launch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
@@ -333,13 +332,13 @@ ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipel
          S /= 2;
    }
    bool split = eligible && S > 1;
-   if (split && (pipeline->ss_shader->block[0] != 64 ||
-       ((uint64_t)trace->width * S + 63) / 64 > 65535 ||
+   if (split && (pipeline->ss_shader->block[0] != IR_TARGET_WAVE_SIZE ||
+       ((uint64_t)trace->width * S + IR_TARGET_WAVE_SIZE - 1) / IR_TARGET_WAVE_SIZE > 65535 ||
        trace->height > 65535 || trace->depth > 65535))
       split = false;
    /* Use the split kernel's effective W*S*H*D launch, not application P. */
    uint64_t effective = P * (split ? S : 1);
-   bool wave2 = !indirect && simd_count && effective >= (uint64_t)2 * simd_count * 64;
+   bool wave2 = !indirect && simd_count && effective >= (uint64_t)2 * simd_count * IR_TARGET_WAVE_SIZE;
    struct ivk_shader *legacy = pipeline->shader;
    if (!split && wave2) {
       struct ivk_shader *variant = atomic_load_explicit(&pipeline->wave2_shader, memory_order_acquire);
