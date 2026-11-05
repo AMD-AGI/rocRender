@@ -19,4 +19,16 @@ struct ivk_buffer {
 VK_DEFINE_NONDISP_HANDLE_CASTS(ivk_device_memory, vk.base, VkDeviceMemory,
                               VK_OBJECT_TYPE_DEVICE_MEMORY)
 VK_DEFINE_NONDISP_HANDLE_CASTS(ivk_buffer, vk.base, VkBuffer, VK_OBJECT_TYPE_BUFFER)
+
+static inline void
+ivk_clear_dedicated_requirements(VkMemoryRequirements2 *requirements)
+{
+   vk_foreach_struct(ext, requirements->pNext) {
+      if (ext->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+         VkMemoryDedicatedRequirements *dedicated = (void *)ext;
+         dedicated->prefersDedicatedAllocation = false;
+         dedicated->requiresDedicatedAllocation = false;
+      }
+   }
+}
 #endif

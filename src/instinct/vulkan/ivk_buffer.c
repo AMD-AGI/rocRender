@@ -43,13 +43,7 @@ ivk_GetDeviceBufferMemoryRequirements(VkDevice device,
       .alignment = 64,
       .memoryTypeBits = external && external->handleTypes ? 1 : 3,
    };
-   vk_foreach_struct(ext, pRequirements->pNext) {
-      if (ext->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
-         VkMemoryDedicatedRequirements *dedicated = (void *)ext;
-         dedicated->prefersDedicatedAllocation = false;
-         dedicated->requiresDedicatedAllocation = false;
-      }
-   }
+   ivk_clear_dedicated_requirements(pRequirements);
 }
 
 VKAPI_ATTR void VKAPI_CALL

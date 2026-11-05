@@ -432,13 +432,7 @@ ivk_GetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirements
    pRequirements->memoryRequirements = (VkMemoryRequirements){
       .size = image->size, .alignment = 64, .memoryTypeBits = image->vk.external_handle_types ? 1 : 3,
    };
-   vk_foreach_struct(ext, pRequirements->pNext) {
-      if (ext->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
-         VkMemoryDedicatedRequirements *d = (void *)ext;
-         d->prefersDedicatedAllocation = false;
-         d->requiresDedicatedAllocation = false;
-      }
-   }
+   ivk_clear_dedicated_requirements(pRequirements);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -453,13 +447,7 @@ ivk_GetDeviceImageMemoryRequirements(VkDevice device, const VkDeviceImageMemoryR
       .size = supported ? image.size : 0, .alignment = 64,
       .memoryTypeBits = image.vk.external_handle_types ? 1 : 3,
    };
-   vk_foreach_struct(ext, pRequirements->pNext) {
-      if (ext->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
-         VkMemoryDedicatedRequirements *d = (void *)ext;
-         d->prefersDedicatedAllocation = false;
-         d->requiresDedicatedAllocation = false;
-      }
-   }
+   ivk_clear_dedicated_requirements(pRequirements);
    vk_image_finish(&image.vk);
 }
 
@@ -500,11 +488,10 @@ ivk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount, const VkBindImageM
    return VK_SUCCESS;
 }
 
-VKAPI_ATTR void VKAPI_CALL
-ivk_GetImageSubresourceLayout(VkDevice device, VkImage _image,
-                              const VkImageSubresource *pSubresource, VkSubresourceLayout *pLayout)
+static void
+ivk_image_subresource_layout(const struct ivk_image *image, const VkImageSubresource *pSubresource,
+                             VkSubresourceLayout *pLayout)
 {
-   VK_FROM_HANDLE(ivk_image, image, _image);
    unsigned plane = ivk_image_aspect_plane(image, pSubresource->aspectMask);
    const struct ivk_image_level *l = ivk_image_plane_level_const(image, plane, pSubresource->mipLevel);
    VkExtent3D extent = vk_image_mip_level_extent(&image->vk, pSubresource->mipLevel);
@@ -515,11 +502,11 @@ ivk_GetImageSubresourceLayout(VkDevice device, VkImage _image,
 }
 
 VKAPI_ATTR void VKAPI_CALL
-ivk_GetImageSubresourceLayout2(VkDevice device, VkImage image,
+ivk_GetImageSubresourceLayout2(VkDevice device, VkImage _image,
                                const VkImageSubresource2 *subresource, VkSubresourceLayout2 *layout)
 {
-   ivk_GetImageSubresourceLayout(device, image, &subresource->imageSubresource,
-                                &layout->subresourceLayout);
+   VK_FROM_HANDLE(ivk_image, image, _image);
+   ivk_image_subresource_layout(image, &subresource->imageSubresource, &layout->subresourceLayout);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -531,8 +518,7 @@ ivk_GetDeviceImageSubresourceLayout(VkDevice _device,
    struct ivk_image image = {0};
    vk_image_init(&device->vk, &image.vk, info->pCreateInfo);
    if (ivk_image_layout(&image))
-      ivk_GetImageSubresourceLayout(_device, ivk_image_to_handle(&image),
-                                   &info->pSubresource->imageSubresource,
+      ivk_image_subresource_layout(&image, &info->pSubresource->imageSubresource,
                                    &layout->subresourceLayout);
    else
       layout->subresourceLayout = (VkSubresourceLayout){0};
