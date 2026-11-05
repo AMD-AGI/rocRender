@@ -459,8 +459,14 @@ ir_raster_candidate(const ir_bins &bins, const ir_primitive *primitives,
                     const ir_epoch_command *commands, unsigned t, unsigned layer,
                     unsigned tx, unsigned ty, unsigned th, unsigned tile_x, unsigned tile_y)
 {
-   const ir_bin_bounds &bounds = bins.bounds[t - bins.first];
-   if (bounds.layer != layer || !ir_bin_contains(bounds, tile_x, tile_y))
+   /* Fine/large-list merge lanes may carry the ~0u end sentinel. Keep the
+    * address safe even when the compiler predicates/speculates this helper
+    * across the caller's `take &&` guard.
+    */
+   bool valid = t >= bins.first && t - bins.first < bins.count;
+   unsigned relative = valid ? t - bins.first : 0;
+   const ir_bin_bounds &bounds = bins.bounds[relative];
+   if (!valid || bounds.layer != layer || !ir_bin_contains(bounds, tile_x, tile_y))
       return false;
    const ir_primitive &primitive = primitives[t];
    const ir_epoch_command &cmd = commands[primitive.command];
