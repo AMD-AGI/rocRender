@@ -831,15 +831,17 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          ir_nir_printf(e, "{ unsigned long long address = %s;\n", x);
       } else if (shared_op) {
          ir_nir_printf(e, "{ const ir_shader_buffer &buffer = shared; "
-                          "unsigned long long offset = (unsigned long long)%s + %s;\n",
+                          "unsigned long long offset = %s, base_offset = %s; "
+                          "offset = offset <= ~0ull - base_offset ? offset + base_offset : ~0ull;\n",
                        x, e->generic ? "ins.imm[1]" : ir_generic_number(nir_intrinsic_base(in)));
       } else {
          ir_nir_source(y, sizeof(y), in->src[first], 0, 'u');
          e->resources.buffers = UINT32_MAX;
-         ir_nir_printf(e, "{ unsigned index = %s; "
+         ir_nir_printf(e, "{ unsigned long long index = %s; "
                           "ir_shader_buffer buffer = index < IR_MAX_SHADER_BUFFERS ? "
                           "resources->buffers[index] : ir_shader_buffer{}; "
-                          "unsigned long long offset = (unsigned long long)%s + %s;\n", y, x, e->generic ? "ins.imm[1]" : "0u");
+                          "unsigned long long offset = %s, base_offset = %s; "
+                          "offset = offset <= ~0ull - base_offset ? offset + base_offset : ~0ull;\n", y, x, e->generic ? "ins.imm[1]" : "0u");
       }
       if (shared_op && (load || store) && bits == 32 && !e->generic &&
           !(nir_intrinsic_access(in) & ACCESS_VOLATILE)) {
@@ -856,8 +858,8 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          for (unsigned c = 0; c < components; c++) {
             if (store && !(nir_intrinsic_write_mask(in) & (1u << c)))
                continue;
-            ir_nir_printf(e, "{ unsigned long long o = offset + %u; "
-                             "bool ok = o <= buffer.size && 4 <= buffer.size - o;\n", c * 4);
+            ir_nir_printf(e, "{ unsigned long long o = offset <= ~0ull - %u ? offset + %u : ~0ull; "
+                             "bool ok = o <= buffer.size && 4 <= buffer.size - o;\n", c * 4, c * 4);
             if (load)
                ir_nir_printf(e, "s%u[%u] = 0; if (ok) {\n", id, c);
             else
@@ -880,19 +882,20 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          ir_nir_printf(e, "}\n");
          return;
       }
+      /* Saturate component additions before the helpers check bounds. */
       if (load) {
          for (unsigned c = 0; c < n; c++)
-            ir_nir_printf(e, "s%u[%u] = ir_buffer_load%s%s(buffer, offset + %u);\n", id, c,
+            ir_nir_printf(e, "s%u[%u] = ir_buffer_load%s%s(buffer, offset <= ~0ull - %u ? offset + %u : ~0ull);\n", id, c,
                           bits == 64 ? "64" : bits == 16 ? "16" : bits == 8 ? "8" : "",
-                          shared_op ? "" : "<true>", (bits / 8) * c);
+                          shared_op ? "" : "<true>", (bits / 8) * c, (bits / 8) * c);
       } else if (store) {
          for (unsigned c = 0; c < in->num_components; c++) {
             if (!(nir_intrinsic_write_mask(in) & (1u << c)))
                continue;
             ir_nir_source(y, sizeof(y), in->src[0], c, 'u');
-            ir_nir_printf(e, "if (!(helper || demoted)) ir_buffer_store%s%s(buffer, offset + %u, %s);\n",
+            ir_nir_printf(e, "if (!(helper || demoted)) ir_buffer_store%s%s(buffer, offset <= ~0ull - %u ? offset + %u : ~0ull, %s);\n",
                           bits == 64 ? "64" : bits == 16 ? "16" : bits == 8 ? "8" : "",
-                          shared_op ? "" : "<true>", (bits / 8) * c, y);
+                          shared_op ? "" : "<true>", (bits / 8) * c, (bits / 8) * c, y);
          }
       } else {
          bool signed_op, swap;
@@ -1431,12 +1434,15 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       }
       /* Optimizations can speculate a UBO load from the untaken side of a
        * select. Check the recorded binding length before forming its pointer.
-       * Wide arithmetic prevents vec4 scaling/component additions wrapping.
+       * Saturate vec4 arithmetic on overflow; keep binding indices wide.
+       * Subtract offset only after comparing it with the 32-bit size.
        */
-      ir_nir_printf(e, "{ unsigned binding = %s; unsigned long long offset = %s;\n",
+      ir_nir_printf(e, "{ unsigned long long binding = %s; unsigned long long offset = %s;\n",
                     x, e->generic ? "generic_offset" : y);
       if (in->intrinsic == nir_intrinsic_load_ubo_vec4)
-         ir_nir_printf(e, "offset = 16ull * (offset + %s) + %s;\n",
+         ir_nir_printf(e, "unsigned long long base_offset = %s, component_offset = %s; "
+                          "offset = offset <= (~0ull - component_offset) / 16ull - base_offset ? "
+                          "16ull * (offset + base_offset) + component_offset : ~0ull;\n",
                        e->generic ? "ins.imm[0]" : ir_generic_number(nir_intrinsic_base(in)),
                        e->generic ? "ins.imm[1]" : ir_generic_number((in->def.bit_size / 8) * nir_intrinsic_component(in)));
       unsigned bytes = in->def.bit_size / 8;
@@ -1450,7 +1456,7 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                      !nir_src_is_divergent(&in->src[0]) &&
                      !nir_src_is_divergent(&in->src[1]);
       if (uniform) {
-         ir_nir_printf(e, "binding = __builtin_amdgcn_readfirstlane(binding); "
+         ir_nir_printf(e, "binding = ir_uniform_u64(binding); "
                           "offset = ir_uniform_u64(offset);\n"
                           "unsigned long long table = ir_uniform_u64((unsigned long long)ubos);\n"
                           "unsigned long long base = 0; unsigned size = 0;\n"
@@ -1462,7 +1468,7 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                           "}\n");
          for (unsigned c = 0; c < n; c++) {
             ir_nir_printf(e, "s%u[%u] = 0;\n", id, c);
-            ir_nir_printf(e, "if (base && offset + %uull <= size) "
+            ir_nir_printf(e, "if (base && offset <= size && %uull <= size - offset) "
                              "s%u[%u] = ir_uniform_load<%s>(base + offset + %u);\n",
                           (c + 1) * bytes, id, c,
                           bytes == 8 ? "unsigned long long" : bytes == 4 ? "unsigned" :
@@ -1479,7 +1485,8 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       for (unsigned c = 0; c < n; c++) {
          ir_nir_printf(e, "s%u[%u] = 0;\n", id, c);
          ir_nir_printf(e, "if (ubos && binding < IR_MAX_CONST_BUFFERS && ubos[binding] && "
-                          "offset + %uull <= ((const ir_ubo_table*)ubos)->sizes[binding]) "
+                          "offset <= ((const ir_ubo_table*)ubos)->sizes[binding] && "
+                          "%uull <= ((const ir_ubo_table*)ubos)->sizes[binding] - offset) "
                           "__builtin_memcpy(&s%u[%u], ubos[binding] + offset + %u, %u);\n",
                        (c + 1) * bytes, id, c, c * bytes, bytes);
       }
