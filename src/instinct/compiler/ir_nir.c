@@ -1769,12 +1769,13 @@ ir_nir_texture_traits(char *out, size_t size, const struct ir_nir_emitter *e,
    }
    unsigned dimension = tex->sampler_dim == GLSL_SAMPLER_DIM_1D ? 1 :
                         tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? 3 : 2;
-   snprintf(out, size, "ir_texture_traits<%u, %u, %u, %u, %u, %u, %u>",
+   snprintf(out, size, "ir_texture_traits<%u, %u, %u, %u, %u, %u, %u, %u>",
             dimension, tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE,
             tex->is_array, tex->is_shadow,
             tex->is_shadow && tex->is_new_style_shadow,
             nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0,
-            tex->op == nir_texop_txb);
+            tex->op == nir_texop_txb,
+            e->nir->info.stage == MESA_SHADER_FRAGMENT);
 }
 
 static void

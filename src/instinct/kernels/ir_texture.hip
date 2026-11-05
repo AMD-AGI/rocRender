@@ -1,11 +1,13 @@
 /* NIR-known shape and operation traits. Negative boolean traits and dimension
  * zero retain the descriptor/argument-driven path for generic callers. Formats,
  * filtering, wrapping and LOD clamps deliberately remain descriptor state.
+ * FragmentFast admits the small UNORM sampler only in fragment-stage callers.
  */
 template <unsigned Dim = 0, int Cube = -1, int Array = -1,
           int Shadow = -1, int ShadowScalar = -1, int Offsets = -1,
-          int ShaderBias = -1>
+          int ShaderBias = -1, bool FragmentFast = false>
 struct ir_texture_traits {
+   static constexpr bool fragment_fast = FragmentFast;
    template <class Texture>
    static __device__ unsigned dimension(const Texture &texture)
    { return Dim ? Dim : texture.dimension; }
@@ -33,6 +35,47 @@ struct ir_sample_texture {
    unsigned swizzle[4];
    bool unorm8;
 };
+
+/* Shape and storage admission is checked before constructing this header.
+ * Constant members let the shared inline footprint discard cube/3D/MSAA/BC
+ * handling without duplicating its coordinate or interpolation arithmetic. */
+struct ir_fast_sample_texture {
+   const ir_texture_level *levels;
+   unsigned last_level, format, bytes, srgb;
+   unsigned swizzle[4];
+   bool unorm8;
+   static constexpr unsigned layers = 1, dimension = 2, sample_count = 1, cube = 0;
+};
+
+template <class Texture>
+static __device__ bool
+ir_texture_compressed(const Texture &texture)
+{
+#ifdef IR_ENABLE_BC
+   return texture.format & IR_FORMAT_BC;
+#else
+   return false;
+#endif
+}
+
+static __device__ bool
+ir_texture_compressed(const ir_fast_sample_texture &texture)
+{
+   return false;
+}
+
+template <class Texture>
+static __device__ bool
+ir_texture_integer(const Texture &texture)
+{
+   return IR_TEXTURE_IS_INTEGER(texture.format);
+}
+
+static __device__ bool
+ir_texture_integer(const ir_fast_sample_texture &texture)
+{
+   return false;
+}
 
 /* Normalized coordinates are reduced before conversion to integer texels. */
 static __device__ float
@@ -181,13 +224,39 @@ ir_texture_decode(const Texture &texture, const unsigned char *p, int x, int y)
 }
 
 
+/* Reuse the exact codec with a compile-time format, rather than carrying the
+ * full packed/depth/integer/BC decoder into every hot tap. Alignment fallbacks
+ * and the sRGB8 LUT are consequently identical to the generic decoder. */
+template <unsigned Format>
+struct ir_fast_decode_texture {
+   static constexpr unsigned format = Format;
+   static constexpr unsigned bytes = (Format & IR_TEXTURE_BUFFER) ? Format & 7u : 4;
+   unsigned srgb;
+};
+
+static __device__ __attribute__((always_inline)) float4
+ir_texture_decode(const ir_fast_sample_texture &texture, const unsigned char *p, int x, int y)
+{
+#define IR_FAST_DECODE(F) case F: return ir_texture_decode(ir_fast_decode_texture<F>{texture.srgb}, p, x, y)
+   switch (texture.format) {
+   IR_FAST_DECODE(IR_TEXTURE_RGBA8);
+   IR_FAST_DECODE(IR_TEXTURE_BGRA8);
+   IR_FAST_DECODE(IR_TEXTURE_RGBX8);
+   IR_FAST_DECODE(IR_TEXTURE_BGRX8);
+   IR_FAST_DECODE(IR_TEXTURE_BUFFER | 0x11u);
+   IR_FAST_DECODE(IR_TEXTURE_BUFFER | 0x21u);
+   }
+#undef IR_FAST_DECODE
+   __builtin_unreachable(); /* ir_sample_2d admission lists these exact formats. */
+}
+
 template <class Texture>
 static __device__ __attribute__((always_inline)) float4
 ir_texture_load(const Texture &texture, const ir_texture_level &level,
                 int x, int y, unsigned layer, unsigned sample = 0)
 {
 #ifdef IR_ENABLE_BC
-   if (texture.format & IR_FORMAT_BC) {
+   if (ir_texture_compressed(texture)) {
       const unsigned char *block = (const unsigned char *)level.address +
          (unsigned long long)layer * level.layer_stride +
          (unsigned long long)(y >> 2) * level.stride + (unsigned long long)(x >> 2) * texture.bytes;
@@ -333,7 +402,7 @@ template <class Texture>
 static __device__ float4
 ir_texture_swizzle(const Texture &texture, float4 value)
 {
-   bool integer = IR_TEXTURE_IS_INTEGER(texture.format);
+   bool integer = ir_texture_integer(texture);
    float channels[6] = {value.x, value.y, value.z, value.w, 0.0f,
                         integer ? __uint_as_float(1u) : 1.0f};
    return make_float4(channels[texture.swizzle[0]], channels[texture.swizzle[1]],
@@ -477,6 +546,15 @@ ir_texture_border(const Texture &texture, const ir_sampler &sampler)
    return make_float4(border[0], border[1], border[2], border[3]);
 }
 
+static __device__ __attribute__((always_inline)) float4
+ir_texture_border(const ir_fast_sample_texture &texture, const ir_sampler &sampler)
+{
+   float border[4];
+   for (unsigned c = 0; c < 4; c++)
+      border[c] = fminf(fmaxf(sampler.border[c], 0.f), 1.f);
+   return make_float4(border[0], border[1], border[2], border[3]);
+}
+
 template <class Traits = ir_texture_traits<>, class Texture = ir_texture>
 static __device__ __attribute__((always_inline)) float4
 ir_texture_fetch(const Texture &texture, const ir_sampler &sampler,
@@ -556,10 +634,7 @@ ir_texture_fetch_quad(const Texture &texture, const ir_sampler &sampler,
    if (!(vx[0] && vx[1] && vy[0] && (one_d || vy[1])))
       border = ir_texture_border(texture, sampler);
 
-   bool compressed = false;
-#ifdef IR_ENABLE_BC
-   compressed = texture.format & IR_FORMAT_BC;
-#endif
+   bool compressed = ir_texture_compressed(texture);
    unsigned long long dx[2] = {
       (compressed ? (unsigned long long)(ix[0] >> 2) : (unsigned long long)ix[0] * texture.sample_count) * texture.bytes,
       (compressed ? (unsigned long long)(ix[1] >> 2) : (unsigned long long)ix[1] * texture.sample_count) * texture.bytes};
@@ -677,6 +752,14 @@ ir_texture_uses_unorm8_filter(const ir_texture &texture,
 template <class Traits = ir_texture_traits<>>
 static __device__ bool
 ir_texture_uses_unorm8_filter(const ir_sample_texture &texture,
+                             const ir_sampler &sampler, bool shadow)
+{
+   return texture.unorm8;
+}
+
+template <class Traits = ir_texture_traits<>>
+static __device__ bool
+ir_texture_uses_unorm8_filter(const ir_fast_sample_texture &texture,
                              const ir_sampler &sampler, bool shadow)
 {
    return texture.unorm8;
@@ -828,7 +911,7 @@ ir_texture_lod_bias(const ir_sampler &sampler, float shader_bias)
 
 template <class Traits = ir_texture_traits<>>
 static __device__ float4
-ir_sample_2d(const ir_texture &descriptor, const ir_sampler &sampler_descriptor,
+ir_sample_2d_generic(const ir_texture &descriptor, const ir_sampler &sampler_descriptor,
              float s, float t, float layer_coord, float lod,
              bool shadow, bool shadow_scalar, float reference,
              int offset_s = 0, int offset_t = 0, int offset_r = 0,
@@ -888,6 +971,80 @@ ir_sample_2d(const ir_texture &descriptor, const ir_sampler &sampler_descriptor,
          ir_texture_mix_unorm8(value, next, mip_weight) : ir_texture_mix(value, next, weight);
    }
 
+   return shadow_scalar ? value : ir_texture_swizzle(texture, value);
+}
+
+/* Descriptor indices can be nonuniform in both graphics and RT. Do not use
+ * readfirstlane here: a lane must admit its own descriptor and operation. For
+ * ordinary uniform bindings this branch is uniform without changing semantics.
+ * Leave generic sampling's inlining policy unchanged. Outlining that path can
+ * change float contraction/NaN propagation and force caller ABI spills.
+ * Float formats deliberately retain the generic arithmetic and decoder.
+ */
+template <class Traits = ir_texture_traits<>>
+static __device__ __attribute__((always_inline)) float4
+ir_sample_2d(const ir_texture &descriptor, const ir_sampler &sampler,
+             float s, float t, float layer_coord, float lod,
+             bool shadow, bool shadow_scalar, float reference,
+             int offset_s = 0, int offset_t = 0, int offset_r = 0,
+             float shader_bias = 0.0f)
+{
+   /* Keep compute/RT callers on the original sampler without even constructing
+    * fast-path state: their already large shaders cannot afford its live set. */
+   if constexpr (!Traits::fragment_fast)
+      return ir_sample_2d_generic<Traits>(descriptor, sampler, s, t, layer_coord, lod,
+         shadow, shadow_scalar, reference, offset_s, offset_t, offset_r, shader_bias);
+
+   shadow = Traits::shadow(shadow);
+   shadow_scalar = Traits::shadow_scalar(shadow_scalar);
+   offset_s = Traits::offset(offset_s);
+   offset_t = Traits::offset(offset_t);
+   offset_r = Traits::offset(offset_r);
+   shader_bias = Traits::bias(shader_bias);
+   unsigned format = descriptor.format;
+   bool rgba8 = format <= IR_TEXTURE_BGRX8 && descriptor.bytes == 4;
+   bool rg8 = (format == (IR_TEXTURE_BUFFER | 0x11u) && descriptor.bytes == 1) ||
+              (format == (IR_TEXTURE_BUFFER | 0x21u) && descriptor.bytes == 2);
+   bool wrap_s = sampler.wrap_s == IR_WRAP_REPEAT || sampler.wrap_s == IR_WRAP_EDGE ||
+                 sampler.wrap_s == IR_WRAP_MIRROR || sampler.wrap_s == IR_WRAP_MIRROR_EDGE || sampler.wrap_s == IR_WRAP_CLAMP;
+   bool wrap_t = sampler.wrap_t == IR_WRAP_REPEAT || sampler.wrap_t == IR_WRAP_EDGE ||
+                 sampler.wrap_t == IR_WRAP_MIRROR || sampler.wrap_t == IR_WRAP_MIRROR_EDGE || sampler.wrap_t == IR_WRAP_CLAMP;
+   bool fast = Traits::dimension(descriptor) == 2 && !Traits::cube(descriptor) &&
+      descriptor.layers == 1 && descriptor.sample_count == 1 &&
+      !shadow && !offset_r && wrap_s && wrap_t &&
+      (rgba8 || rg8) &&
+      (sampler.mip_filter == IR_MIP_NONE || sampler.mip_filter == IR_MIP_NEAREST ||
+       descriptor.last_level == 0);
+   if (!fast)
+      return ir_sample_2d_generic<Traits>(descriptor, sampler, s, t, layer_coord, lod,
+         shadow, shadow_scalar, reference, offset_s, offset_t, offset_r, shader_bias);
+
+   /* Preserve S/T offsets in the shared coordinate path, including offsets
+    * applied before clamping. NIR-known no-offset calls still fold to zero. */
+   using FastTraits = ir_texture_traits<2, 0, 0, 0, -1, -1>;
+   ir_fast_sample_texture texture = {
+      descriptor.levels, descriptor.last_level, format, descriptor.bytes, descriptor.srgb,
+      {descriptor.swizzle[0], descriptor.swizzle[1], descriptor.swizzle[2], descriptor.swizzle[3]},
+      false
+   };
+   texture.unorm8 = ir_texture_unorm8_eligible<FastTraits>(texture, sampler, false);
+   bool linear = sampler.min_linear;
+   unsigned level = 0;
+   /* Same bias, clamps, min/mag choice and nearest-mip tie as the fallback.
+    * A one-level image cannot have a second mip even with linear mip filtering.
+    */
+   if (sampler.mip_filter != IR_MIP_NONE || sampler.min_linear != sampler.mag_linear) {
+      lod += ir_texture_lod_bias(sampler, shader_bias);
+      lod = fmaxf(fminf(lod, sampler.max_lod), sampler.min_lod);
+      bool minify = lod > 0.0f;
+      linear = minify ? sampler.min_linear : sampler.mag_linear;
+      if (minify && sampler.mip_filter == IR_MIP_NEAREST) {
+         lod = fminf(fmaxf(lod, 0.0f), (float)texture.last_level);
+         level = (unsigned)fmaxf(ceilf(lod + 0.5f) - 1.0f, 0.0f);
+      }
+   }
+   float4 value = ir_sample_plane<FastTraits>(texture, sampler, level, linear,
+                                             s, t, 0, false, reference, offset_s, offset_t);
    return shadow_scalar ? value : ir_texture_swizzle(texture, value);
 }
 
