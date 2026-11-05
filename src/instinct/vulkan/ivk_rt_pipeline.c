@@ -1299,9 +1299,76 @@ ivk_rt_frame_access(nir_intrinsic_instr *intr, unsigned *offset,
  * Use the union of resume live slots: it is safe even when different sites
  * overlay different values. Keep the original explicit-variable/attribute
  * prefix fixed because callees can address it through the payload ABI. */
+/* A resume's phi can feed a store back to the very slot it loaded. That
+ * store is not a semantic consumer: counting it makes unused components
+ * immortal. Follow phi edges, but ignore respills of this same movable slot.
+ * Other stores (including the ABI prefix) remain real consumers. */
+static unsigned
+ivk_rt_slot_read_mask(nir_def *def, unsigned offset, unsigned prefix,
+                      struct hash_table *visited)
+{
+   if (_mesa_hash_table_search(visited, def))
+      return 0;
+   _mesa_hash_table_insert(visited, def, def);
+   unsigned mask = 0;
+   nir_foreach_use(src, def) {
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type == nir_instr_type_phi) {
+         mask |= ivk_rt_slot_read_mask(&nir_instr_as_phi(use)->def,
+                                      offset, prefix, visited);
+         continue;
+      }
+      if (use->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(use);
+         if (offset >= prefix && store->intrinsic == nir_intrinsic_store_scratch &&
+             src == &store->src[0] && nir_src_is_const(store->src[1]) &&
+             nir_src_as_uint(store->src[1]) == offset)
+            continue;
+      }
+      mask |= nir_src_components_read(src);
+   }
+   return mask;
+}
+
+static bool
+ivk_rt_drop_undef_frame_stores(nir_shader *nir)
+{
+   bool progress = false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+         if (store->intrinsic != nir_intrinsic_store_scratch)
+            continue;
+         unsigned mask = nir_intrinsic_write_mask(store);
+         unsigned before = mask;
+         for (unsigned c = 0; c < store->src[0].ssa->num_components; c++) {
+            nir_scalar scalar = nir_scalar_resolved(store->src[0].ssa, c);
+            if (nir_def_instr(scalar.def)->type == nir_instr_type_undef)
+               mask &= ~(1u << c);
+         }
+         if (!mask)
+            nir_instr_remove(instr);
+         else
+            nir_intrinsic_set_write_mask(store, mask);
+         progress |= before != mask;
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 static const char *
 ivk_rt_pack_frames(struct ivk_rt_stage *stage, unsigned prefix)
 {
+   /* Undef elimination is independent of address remapping and must not be
+    * suppressed when a dynamic frame access prevents compaction. */
+   for (unsigned s = 0; s <= stage->resume_count; s++) {
+      nir_shader *nir = s ? stage->resumes[s - 1] : stage->nir;
+      if (ivk_rt_drop_undef_frame_stores(nir))
+         nir_opt_dce(nir);
+   }
    if (!stage->resume_count)
       return "no_resumes";
    unsigned old_size = stage->nir->scratch_size;
@@ -1353,6 +1420,9 @@ ivk_rt_pack_frames(struct ivk_rt_stage *stage, unsigned prefix)
             /* Only spilled SSA slots may move. Reads in the original stage
              * also keep a slot live (e.g. explicit frame locals). */
             if (load) {
+               struct hash_table *visited = _mesa_pointer_hash_table_create(mem_ctx);
+               mask = ivk_rt_slot_read_mask(value, offset, prefix, visited);
+               _mesa_hash_table_destroy(visited, NULL);
                for (unsigned c = 0; c < value->num_components; c++) {
                   if (!(mask & (1u << c)))
                      continue;
@@ -1451,6 +1521,11 @@ ivk_rt_pack_frames(struct ivk_rt_stage *stage, unsigned prefix)
                continue;
             bool load = intr->intrinsic == nir_intrinsic_load_scratch;
             nir_def *value = load ? &intr->def : intr->src[0].ssa;
+            if (load) {
+               for (unsigned c = 0; c < value->num_components; c++)
+                  if (!live[offset + c * bytes])
+                     mask &= ~(1u << c);
+            }
             b.cursor = nir_before_instr(instr);
             /* Keep vector accesses when all their bytes survived contiguously.
              * Only accesses spanning a removed hole need scalarization. */
