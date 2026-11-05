@@ -131,6 +131,7 @@ struct ir_hip {
    unsigned compute_units;
    struct ir_target target;
    char architecture_option[96];
+   unsigned block_threads, block_shared_bytes;
    struct disk_cache *cache;
    char device_lib_option[PATH_MAX];
    char compiler_path[PATH_MAX];
@@ -1202,6 +1203,13 @@ ir_hip_create_internal(int ordinal, float priority)
                   "hipDeviceGetAttribute(CU count)") || threads < 64 || cus <= 0)
       goto fail;
    hip->compute_units = cus;
+   int block_threads = 0, block_shared = 0;
+   /* HIP attributes 56/74 are max threads per block / shared bytes per block,
+    * also used by ir_hip_get_device_info. Missing limits disable bin fusion. */
+   if (!get_attribute(&block_threads, 56, hip->device) && block_threads > 0)
+      hip->block_threads = block_threads;
+   if (!get_attribute(&block_shared, 74, hip->device) && block_shared > 0)
+      hip->block_shared_bytes = block_shared;
    hip->scratch_lanes = (uint64_t)64 * (threads / 64) * cus;
    void *current = NULL;
    if (!ir_hip_ok(hip, context_current(&current), "hipCtxGetCurrent") ||
@@ -2026,6 +2034,19 @@ ir_hip_kernel_launch(struct ir_hip_kernel *kernel, const uint32_t grid[3],
 {
    return kernel && ir_hip_kernel_launch_on(kernel->module->hip, kernel, grid,
                                            block, shared_bytes, args);
+}
+
+void
+ir_hip_block_limits(struct ir_hip *hip, unsigned *threads, unsigned *shared_bytes)
+{
+   *threads = hip->block_threads;
+   *shared_bytes = hip->block_shared_bytes;
+}
+
+struct ir_hip *
+ir_hip_module_owner(struct ir_hip_module *module)
+{
+   return module->hip;
 }
 
 bool

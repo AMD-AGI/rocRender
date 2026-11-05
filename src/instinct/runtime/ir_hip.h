@@ -54,6 +54,9 @@ bool ir_hip_get_memory_info(int ordinal, uint64_t *free_bytes, uint64_t *total_b
 bool ir_hip_owner_memory_info(struct ir_hip *hip, uint64_t *free_bytes,
                               uint64_t *reserve_bytes);
 unsigned ir_hip_compute_units(struct ir_hip *hip);
+/* Cached device limits; querying them does not disturb graph capture. */
+void ir_hip_block_limits(struct ir_hip *hip, unsigned *threads, unsigned *shared_bytes);
+struct ir_hip *ir_hip_module_owner(struct ir_hip_module *module);
 size_t ir_hip_raster_budget(struct ir_hip *hip, size_t reusable);
 void ir_hip_raster_account(struct ir_hip *hip, size_t bytes, bool allocate);
 

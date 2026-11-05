@@ -2002,8 +2002,9 @@ ir_bins_prefix(struct ir_frame *frame, void *device_planes,
 }
 
 static bool
-ir_bins_build(struct ir_frame *frame, void *device_planes,
-              const struct ir_frame_plane *planes, unsigned count)
+ir_bins_build_general(struct ir_frame *frame, void *device_planes,
+                      const struct ir_frame_plane *planes, unsigned count,
+                      bool fused_bounds)
 {
    unsigned chunks = 0, histogram = 0, tiles = 0, regions = 0;
    for (unsigned i = 0; i < count; i++) {
@@ -2016,11 +2017,14 @@ ir_bins_build(struct ir_frame *frame, void *device_planes,
    bool scatter = false;
    void *bounds_args[] = {&device_planes};
    void *args[] = {&device_planes, &scatter};
-   if (!ir_profile_launch(frame, frame->module, "ir_bin_bounds_kernel", chunks, 1, count,
+   unsigned clear_groups = DIV_ROUND_UP(histogram, IR_BIN_CHUNK);
+   if (!ir_profile_launch(frame, frame->module,
+                          fused_bounds ? "ir_bin_bounds_clear_kernel" : "ir_bin_bounds_kernel",
+                          fused_bounds ? MAX2(chunks, clear_groups) : chunks, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, bounds_args) ||
-       !ir_profile_launch(frame, frame->module, "ir_bin_count_clear_kernel",
-                          DIV_ROUND_UP(histogram, IR_BIN_CHUNK), 1, count,
-                          IR_BIN_CHUNK, 1, 1, 0, bounds_args) ||
+       (!fused_bounds && !ir_profile_launch(frame, frame->module, "ir_bin_count_clear_kernel",
+                                           clear_groups, 1, count,
+                                           IR_BIN_CHUNK, 1, 1, 0, bounds_args)) ||
        !ir_profile_launch(frame, frame->module, "ir_bin_coarse_kernel", chunks, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args) ||
        !ir_bins_prefix(frame, device_planes, count, histogram, false))
@@ -2043,6 +2047,98 @@ ir_bins_build(struct ir_frame *frame, void *device_planes,
                           IR_BIN_CHUNK, 1, 1, 0, args))
       return false;
    return true;
+}
+
+/* Validation is deliberately synchronous and excluded from graph capture. Copy
+ * full allocated ranges, not just live entries, to catch unintended writes too.
+ * The reference leaves unused capacity untouched, as does the fused path.
+ */
+static bool
+ir_bins_crosscheck(struct ir_frame *frame, void *device_planes,
+                  const struct ir_frame_plane *planes, unsigned count)
+{
+   struct ir_hip *hip = ir_hip_module_owner(frame->module);
+   struct ir_bin_snapshot {
+      const void *device;
+      void *host;
+      size_t bytes;
+      const char *name;
+   } *snapshots = calloc((size_t)count * 7, sizeof(*snapshots));
+   if (!snapshots)
+      return false;
+   bool ok = true;
+   size_t largest = 0;
+   for (unsigned i = 0; ok && i < count; i++) {
+      const struct ir_bins *b = &planes[i].bins;
+      size_t histogram = (size_t)(b->regions_x * b->regions_y + 1) * b->chunks;
+      size_t tiles = (size_t)b->tiles_x * b->tiles_y;
+      struct ir_bin_snapshot entries[] = {
+         {b->bounds, NULL, b->count * sizeof(*b->bounds), "bounds"},
+         {b->counts, NULL, histogram * sizeof(*b->counts), "counts"},
+         {b->offsets, NULL, (histogram + 1) * sizeof(*b->offsets), "offsets"},
+         {b->coarse, NULL, (size_t)b->count * (IR_BIN_MAX_REGIONS + 1) * sizeof(*b->coarse), "coarse/large"},
+         {b->tiles, NULL, (tiles + 1) * sizeof(*b->tiles), "tiles"},
+         {b->fine, NULL, (size_t)b->count * MIN2(tiles, IR_BIN_MAX_REGIONS * 64u) * sizeof(*b->fine), "fine"},
+         {planes[i].error, NULL, sizeof(*planes[i].error), "error"},
+      };
+      for (unsigned j = 0; ok && j < ARRAY_SIZE(entries); j++) {
+         struct ir_bin_snapshot *snapshot = &snapshots[i * 7 + j];
+         *snapshot = entries[j];
+         largest = MAX2(largest, snapshot->bytes);
+         snapshot->host = malloc(MAX2(snapshot->bytes, 1));
+         ok = snapshot->host &&
+            ir_hip_copy_d2h(hip, snapshot->host, snapshot->device, snapshot->bytes);
+      }
+   }
+   void *reference = ok ? malloc(MAX2(largest, 1)) : NULL;
+   ok = ok && reference && ir_bins_build_general(frame, device_planes, planes, count, false);
+   for (unsigned i = 0; ok && i < count * 7; i++) {
+      struct ir_bin_snapshot *snapshot = &snapshots[i];
+      ok = ir_hip_copy_d2h(hip, reference, snapshot->device, snapshot->bytes);
+      if (ok && memcmp(snapshot->host, reference, snapshot->bytes)) {
+         fprintf(stderr, "instinct: fused bin mismatch plane=%u buffer=%s\n",
+                 i / 7, snapshot->name);
+         ok = false;
+      }
+   }
+   for (unsigned i = 0; i < count * 7; i++)
+      free(snapshots[i].host);
+   free(reference);
+   free(snapshots);
+   return ok;
+}
+
+static bool
+ir_bins_build(struct ir_frame *frame, void *device_planes,
+              const struct ir_frame_plane *planes, unsigned count)
+{
+   if (planes[0].bins.sparse)
+      return ir_bins_build_general(frame, device_planes, planes, count, false);
+   unsigned threads, shared_bytes;
+   ir_hip_block_limits(ir_hip_module_owner(frame->module), &threads, &shared_bytes);
+   /* Bound per-thread membership work to one device block's primitive range,
+    * and both scan arrays to its queried LDS budget. No architecture constants.
+    * The scan itself is wave-size independent and uses the existing scan range.
+    */
+   bool small = threads != 0;
+   unsigned length = 0;
+   for (unsigned i = 0; i < count; i++) {
+      const struct ir_bins *b = &planes[i].bins;
+      unsigned histogram = (b->regions_x * b->regions_y + 1) * b->chunks;
+      unsigned tiles = b->tiles_x * b->tiles_y;
+      length = MAX3(length, histogram, tiles);
+      small &= !b->sparse && b->count <= MIN2(threads, IR_BIN_SCAN_BLOCK);
+   }
+   small &= length <= IR_BIN_SCAN_BLOCK &&
+            (uint64_t)length * 2 * sizeof(unsigned long long) <= shared_bytes;
+   void *args[] = {&device_planes};
+   bool ok = small ? ir_profile_launch(frame, frame->module, "ir_bin_small_kernel",
+                                      1, 1, count, MIN2(threads, IR_BIN_CHUNK), 1, 1,
+                                      length * 2 * sizeof(unsigned long long), args) :
+                    ir_bins_build_general(frame, device_planes, planes, count, true);
+   if (ok && debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false))
+      ok = ir_bins_crosscheck(frame, device_planes, planes, count);
+   return ok;
 }
 
 static bool
@@ -2998,7 +3094,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
       bool transfer_frame = false;
       util_dynarray_foreach(&epochs, struct ir_epoch, e)
          transfer_frame |= e->transfer != NULL;
-      if (!plane && ctx->graph_enabled && !indirect_frame && !transfer_frame && !tess_batch_frame && ir_hip_graph_supported(hip)) {
+      if (!plane && ctx->graph_enabled && !debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false) && !indirect_frame && !transfer_frame && !tess_batch_frame && ir_hip_graph_supported(hip)) {
          ir_frame_graph_key(frame, &epochs, graph_key);
          bool same = frame->graph_seen &&
             !memcmp(graph_key, frame->graph_key, sizeof(graph_key));

@@ -4,15 +4,13 @@ ir_bin_contains(const ir_bin_bounds &b, unsigned x, unsigned y)
    return x >= b.minx && x < b.maxx && y >= b.miny && y < b.maxy;
 }
 
-extern "C" __global__ void
-ir_bin_bounds_kernel(const ir_frame_plane *planes)
+static __device__ void
+ir_bin_compute_bounds(const ir_frame_plane &plane, unsigned i)
 {
-   const ir_frame_plane &plane = planes[blockIdx.z];
    const unsigned char *arena = plane.arena;
    const ir_primitive *primitives = plane.primitives;
    const ir_epoch_command *commands = plane.commands;
    const ir_bins &bins = plane.bins;
-   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
    if (i >= bins.count)
       return;
    const ir_primitive &p = primitives[bins.first + i];
@@ -60,6 +58,24 @@ ir_bin_bounds_kernel(const ir_frame_plane *planes)
       b = {(unsigned)x0 / 16, (unsigned)y0 / bins.tile_height,
            ((unsigned)x1 + 15) / 16, ((unsigned)y1 + bins.tile_height - 1) / bins.tile_height, p.layer};
    bins.bounds[i] = b;
+}
+
+extern "C" __global__ void
+ir_bin_bounds_kernel(const ir_frame_plane *planes)
+{
+   ir_bin_compute_bounds(planes[blockIdx.z], blockIdx.x * blockDim.x + threadIdx.x);
+}
+
+/* Bounds and histogram initialization have no dependency on one another. */
+extern "C" __global__ void
+ir_bin_bounds_clear_kernel(const ir_frame_plane *planes)
+{
+   const ir_frame_plane &plane = planes[blockIdx.z];
+   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+   ir_bin_compute_bounds(plane, i);
+   const ir_bins &bins = plane.bins;
+   if (!*plane.error && i < (bins.regions_x * bins.regions_y + 1) * bins.chunks)
+      bins.counts[i] = 0;
 }
 
 /* The histogram remains region-major, including zero entries in empty regions. */
@@ -332,6 +348,107 @@ ir_bin_fine_kernel(const ir_frame_plane *planes, bool scatter)
          } else {
             bins.tiles[tile] = written[thread];
          }
+      }
+   }
+}
+
+/* One workgroup owns an entire bounded epoch. Histogram entries retain the
+ * region-major/chunk-minor layout; scatter walks ids in increasing order, just
+ * like the sorted coarse pairs and fine membership ranks in the general path.
+ */
+static __device__ void
+ir_bin_small_prefix(unsigned long long *values, unsigned long long *scratch,
+                    unsigned long long *output, unsigned n,
+                    unsigned long long capacity, unsigned *error)
+{
+   unsigned long long limit = capacity + 1;
+   for (unsigned step = 1; step < n; step *= 2) {
+      for (unsigned i = threadIdx.x; i < n; i += blockDim.x)
+         scratch[i] = i < step ? values[i] :
+            ir_bin_scan_add(values[i - step], values[i], limit);
+      __syncthreads();
+      unsigned long long *swap = values; values = scratch; scratch = swap;
+   }
+   for (unsigned i = threadIdx.x; i < n; i += blockDim.x)
+      output[i] = i ? values[i - 1] : 0;
+   if (!threadIdx.x) {
+      output[n] = n ? values[n - 1] : 0;
+      if (output[n] > capacity)
+         atomicOr(error, IR_RASTER_ERROR_RANGE);
+   }
+   __syncthreads();
+}
+
+static __device__ bool
+ir_bin_small_region(const ir_bin_bounds &b, const ir_bins &bins, unsigned region)
+{
+   if (b.minx == b.maxx || b.miny == b.maxy)
+      return false;
+   unsigned x0 = b.minx / 8, y0 = b.miny / 8;
+   unsigned x1 = (b.maxx + 7) / 8, y1 = (b.maxy + 7) / 8;
+   bool large = (unsigned long long)(x1 - x0) * (y1 - y0) > IR_BIN_MAX_REGIONS;
+   if (region == bins.regions_x * bins.regions_y)
+      return large;
+   return !large && region % bins.regions_x >= x0 && region % bins.regions_x < x1 &&
+          region / bins.regions_x >= y0 && region / bins.regions_x < y1;
+}
+
+extern "C" __global__ void
+ir_bin_small_kernel(const ir_frame_plane *planes)
+{
+   const ir_frame_plane &plane = planes[blockIdx.z];
+   const ir_bins &bins = plane.bins;
+   extern __shared__ unsigned long long storage[];
+   unsigned histogram = (bins.regions_x * bins.regions_y + 1) * bins.chunks;
+   unsigned tiles = bins.tiles_x * bins.tiles_y;
+   unsigned long long *scratch = storage + max(histogram, tiles);
+   for (unsigned i = threadIdx.x; i < bins.count; i += blockDim.x)
+      ir_bin_compute_bounds(plane, i);
+   __syncthreads();
+   if (*plane.error)
+      return;
+   for (unsigned h = threadIdx.x; h < histogram; h += blockDim.x) {
+      unsigned region = h / bins.chunks, chunk = h % bins.chunks, total = 0;
+      for (unsigned i = chunk * IR_BIN_CHUNK; i < min((chunk + 1) * IR_BIN_CHUNK, bins.count); i++)
+         total += ir_bin_small_region(bins.bounds[i], bins, region);
+      bins.counts[h] = total;
+      storage[h] = total;
+   }
+   __syncthreads();
+   ir_bin_small_prefix(storage, scratch, bins.offsets, histogram,
+                       (unsigned long long)bins.count * (IR_BIN_MAX_REGIONS + 1), plane.error);
+   if (*plane.error)
+      return;
+   for (unsigned h = threadIdx.x; h < histogram; h += blockDim.x) {
+      unsigned region = h / bins.chunks, chunk = h % bins.chunks;
+      unsigned long long at = bins.offsets[h];
+      for (unsigned i = chunk * IR_BIN_CHUNK; i < min((chunk + 1) * IR_BIN_CHUNK, bins.count); i++)
+         if (ir_bin_small_region(bins.bounds[i], bins, region))
+            bins.coarse[at++] = bins.first + i;
+   }
+   __syncthreads();
+   for (unsigned tile = threadIdx.x; tile < tiles; tile += blockDim.x) {
+      unsigned x = tile % bins.tiles_x, y = tile / bins.tiles_x;
+      unsigned region = (y / 8) * bins.regions_x + x / 8, total = 0;
+      for (unsigned long long at = bins.offsets[region * bins.chunks];
+           at < bins.offsets[(region + 1) * bins.chunks]; at++)
+         total += ir_bin_contains(bins.bounds[bins.coarse[at] - bins.first], x, y);
+      storage[tile] = total;
+   }
+   __syncthreads();
+   ir_bin_small_prefix(storage, scratch, bins.tiles, tiles,
+                       (unsigned long long)bins.count * min(tiles, IR_BIN_MAX_REGIONS * 64u), plane.error);
+   if (*plane.error)
+      return;
+   for (unsigned tile = threadIdx.x; tile < tiles; tile += blockDim.x) {
+      unsigned x = tile % bins.tiles_x, y = tile / bins.tiles_x;
+      unsigned region = (y / 8) * bins.regions_x + x / 8;
+      unsigned long long out = bins.tiles[tile];
+      for (unsigned long long at = bins.offsets[region * bins.chunks];
+           at < bins.offsets[(region + 1) * bins.chunks]; at++) {
+         unsigned id = bins.coarse[at];
+         if (ir_bin_contains(bins.bounds[id - bins.first], x, y))
+            bins.fine[out++] = id;
       }
    }
 }
