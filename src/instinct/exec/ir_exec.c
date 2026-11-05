@@ -233,8 +233,9 @@ ir_shader_emit_execute(void *data, void *gdata, int index)
        : shader->nir->info.stage == MESA_SHADER_TESS_CTRL ? "ir_tcs"
        : shader->nir->info.stage == MESA_SHADER_TESS_EVAL ? "ir_tes"
                                                           : "ir_cs";
-   shader->source = ir_nir_emit_with_null_descriptors(shader->nir, name, &shader->resources,
-                                                    NULL, shader->null_descriptors, &shader->emit_error);
+   shader->source = ir_nir_emit_for_target(shader->nir, name, &shader->resources,
+                         NULL, shader->null_descriptors,
+                         ir_hip_target(shader->emit_screen->hip), &shader->emit_error);
    if (shader->source) {
       unsigned char digest[BLAKE3_OUT_LEN];
       char hex[BLAKE3_HEX_LEN];
@@ -242,8 +243,9 @@ ir_shader_emit_execute(void *data, void *gdata, int index)
       _mesa_blake3_format(hex, digest);
       snprintf(shader->name, sizeof(shader->name), "%s_%s", name, hex);
       free(shader->source);
-      shader->source = ir_nir_emit_with_null_descriptors(shader->nir, shader->name, &shader->resources,
-                                   &shader->generic, shader->null_descriptors, &shader->emit_error);
+      shader->source = ir_nir_emit_for_target(shader->nir, shader->name, &shader->resources,
+                            &shader->generic, shader->null_descriptors,
+                            ir_hip_target(shader->emit_screen->hip), &shader->emit_error);
    }
    atomic_store_explicit(&shader->emitted, true, memory_order_release);
 }
@@ -4431,6 +4433,7 @@ struct ir_shader *ir_shader_create_with_null_descriptors(struct ir_exec_device *
    struct ir_shader *shader = calloc(1, sizeof(*shader));
    if (!shader) { ralloc_free(nir); return NULL; }
    shader->nir = nir;
+   shader->emit_screen = device;
    shader->null_descriptors = enabled;
    atomic_init(&shader->refs, 1);
    atomic_init(&shader->emitted, false);
@@ -4438,7 +4441,6 @@ struct ir_shader *ir_shader_create_with_null_descriptors(struct ir_exec_device *
    unsigned pending = atomic_load(&device->shader_jobs);
    while (pending < IR_COMPILE_JOBS && util_queue_is_initialized(&device->shader_queue)) {
       if (atomic_compare_exchange_weak(&device->shader_jobs, &pending, pending + 1)) {
-         shader->emit_screen = device;
          shader->emit_queued = true;
          atomic_fetch_add(&shader->refs, 1);
          util_queue_add_job(&device->shader_queue, shader, &shader->emit_fence,

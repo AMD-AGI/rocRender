@@ -17,6 +17,7 @@ enum ir_stage {
 
 
 struct nir_shader;
+struct ir_target;
 struct ir_generic_shader;
 
 struct ir_nir_resources {
@@ -121,6 +122,10 @@ char *ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name
 char *ir_nir_emit_with_null_descriptors(const struct nir_shader *shader, const char *name,
                   struct ir_nir_resources *resources,
                   struct ir_generic_shader **generic, bool enabled, char **error);
+char *ir_nir_emit_for_target(const struct nir_shader *shader, const char *name,
+                  struct ir_nir_resources *resources,
+                  struct ir_generic_shader **generic, bool enabled,
+                  const struct ir_target *target, char **error);
 char *ir_nir_generic_source(char **error);
 
 /* Mesa's shared advanced-blend equations emitted for the existing tile executor. */

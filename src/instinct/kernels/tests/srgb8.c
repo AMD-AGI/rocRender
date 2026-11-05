@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "ir_compiler_options.h"
+#include "ir_target.h"
 #include "ir_state_header.h"
 #include "ir_raster_header.h"
 #include "ir_texture_header.h"
@@ -82,6 +83,10 @@ main(void)
    }
    CHECK(status);
    CHECK(hipSetDevice(0));
+   struct ir_target target;
+   if (!ir_target_query(&target, hip, 0)) return 1;
+   char architecture[96];
+   snprintf(architecture, sizeof(architecture), "--gpu-architecture=%s", target.id);
    LOAD(hip, hipMalloc);
    LOAD(hip, hipFree);
    LOAD(hip, hipMemcpyDtoH);
@@ -163,7 +168,7 @@ main(void)
    void *program = NULL;
    CHECK(hiprtcCreateProgram(&program, source, "instinct.hip", 0, NULL, NULL));
    free(source);
-   const char *options[] = {IR_HIPRTC_OPTIONS(device_lib)};
+   const char *options[] = {IR_HIPRTC_OPTIONS(architecture, device_lib)};
    status = hiprtcCompileProgram(program, IR_HIPRTC_OPTION_COUNT(device_lib), options);
    CHECK(hiprtcGetProgramLogSize(program, &bytes));
    if (bytes) {

@@ -8,6 +8,9 @@
 #include "util/simple_mtx.h"
 
 struct ir_hip;
+struct ir_target;
+const struct ir_target *ir_hip_target(const struct ir_hip *hip);
+const char *ir_hip_target_string(const struct ir_hip *hip);
 struct ir_hip_event;
 struct ir_hip_module;
 struct ir_hip_graph;

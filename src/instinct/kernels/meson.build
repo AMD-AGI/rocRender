@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 ir_embedded_sources = []
 foreach source : [
+  ['ir_target_quirks.h', 'ir_target_quirks_header.h', 'ir_target_quirks_header'],
   ['ir_state.h', 'ir_state_header.h', 'ir_state_header'],
   ['ir_format.hip', 'ir_format_source.h', 'ir_format_source'],
   ['ir_epoch.h', 'ir_epoch_header.h', 'ir_epoch_header'],

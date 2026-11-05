@@ -1,5 +1,6 @@
 /* Emit the supported NIR subset as HIP device functions. */
 #include "ir_nir.h"
+#include "ir_target.h"
 #include "ir_generic.h"
 #include "util/u_dynarray.h"
 #include "ir_texture.h"
@@ -33,6 +34,7 @@ struct ir_nir_emitter {
    bool derivatives;
    bool null_descriptors;
    nir_shader *nir;
+   const struct ir_target *target;
    unsigned scratch_pad;
    struct ir_nir_resources resources;
    unsigned texture_mask, sampler_mask;
@@ -1479,16 +1481,26 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       }
       /* Keep global loads separate from the zero result. Merging a global
        * UBO pointer with a private fallback array produces flat private loads
-       * after inlining. Avoid that address-space join on gfx950. Check each scalar
+       * after inlining. Avoid that address-space join on affected targets. Check each scalar
        * directly so partially in-bounds vectors retain their valid components.
        */
       for (unsigned c = 0; c < n; c++) {
-         ir_nir_printf(e, "s%u[%u] = 0;\n", id, c);
-         ir_nir_printf(e, "if (ubos && binding < IR_MAX_CONST_BUFFERS && ubos[binding] && "
-                          "offset <= ((const ir_ubo_table*)ubos)->sizes[binding] && "
-                          "%uull <= ((const ir_ubo_table*)ubos)->sizes[binding] - offset) "
-                          "__builtin_memcpy(&s%u[%u], ubos[binding] + offset + %u, %u);\n",
-                       (c + 1) * bytes, id, c, c * bytes, bytes);
+         if (e->target->quirks & IR_TARGET_QUIRK_UBO_GUARDED_LOAD) {
+            ir_nir_printf(e, "s%u[%u] = 0;\n", id, c);
+            ir_nir_printf(e, "if (ubos && binding < IR_MAX_CONST_BUFFERS && ubos[binding] && "
+                             "offset <= ((const ir_ubo_table*)ubos)->sizes[binding] && "
+                             "%uull <= ((const ir_ubo_table*)ubos)->sizes[binding] - offset) "
+                             "__builtin_memcpy(&s%u[%u], ubos[binding] + offset + %u, %u);\n",
+                          (c + 1) * bytes, id, c, c * bytes, bytes);
+         } else {
+            ir_nir_printf(e, "{ unsigned long long zero = 0; "
+                             "const void *p = ubos && binding < IR_MAX_CONST_BUFFERS && ubos[binding] && "
+                             "offset <= ((const ir_ubo_table*)ubos)->sizes[binding] && "
+                             "%uull <= ((const ir_ubo_table*)ubos)->sizes[binding] - offset "
+                             "? (const void *)(ubos[binding] + offset + %u) : (const void *)&zero; "
+                             "__builtin_memcpy(&s%u[%u], p, %u); }\n",
+                          (c + 1) * bytes, c * bytes, id, c, bytes);
+         }
       }
       ir_nir_printf(e, "}\n");
       return;
@@ -2758,11 +2770,14 @@ ir_nir_emit_compute_kernel(struct ir_nir_emitter *e, const char *kernel, const c
    /* The GL generic evaluator has no fixed workgroup size. Keep its wrapper
     * unconstrained; shader-specific Vulkan/GL kernels use exact bounds. */
    char bounds[128] = "";
+   char occupancy[96] = "";
+   unsigned waves = ir_target_waves_per_eu(e->target, IR_KERNEL_RT);
+   if (waves && e->nir->info.name &&
+       !strcmp(e->nir->info.name, "software ray tracing pipeline wave2"))
+      snprintf(occupancy, sizeof(occupancy), "__attribute__((amdgpu_waves_per_eu(%u))) ", waves);
    if (threads)
       snprintf(bounds, sizeof(bounds), "__launch_bounds__(%u) %s", threads,
-               e->nir->info.name &&
-               !strcmp(e->nir->info.name, "software ray tracing pipeline wave2") ?
-               "__attribute__((amdgpu_waves_per_eu(2))) " : "");
+               occupancy);
    ir_nir_printf(e,
          "extern \"C\" __global__ %svoid kernel_%s(const unsigned char *arena, "
          "unsigned ubos, unsigned resources_offset) {\n"
@@ -2907,15 +2922,16 @@ ir_nir_depth_elidable(nir_shader *nir)
 }
 
 char *
-ir_nir_emit_with_null_descriptors(const struct nir_shader *shader, const char *name,
+ir_nir_emit_for_target(const struct nir_shader *shader, const char *name,
             struct ir_nir_resources *resources, struct ir_generic_shader **generic,
-            bool enabled, char **error)
+            bool enabled, const struct ir_target *target, char **error)
 {
    if (resources)
       *resources = (struct ir_nir_resources){0};
    if (error)
       *error = NULL;
-   struct ir_nir_emitter e = { .generic_output = generic, .null_descriptors = enabled };
+   struct ir_nir_emitter e = { .generic_output = generic, .null_descriptors = enabled,
+                              .target = target ? target : ir_target_conservative() };
    if (generic)
       *generic = NULL;
    nir_shader_compiler_options options = shader && shader->options ? *shader->options : (nir_shader_compiler_options){0};
@@ -2963,10 +2979,9 @@ ir_nir_emit_with_null_descriptors(const struct nir_shader *shader, const char *n
    options.lower_flrp32 = options.lower_flrp64 = true;
    options.lower_fmod = options.lower_ffract = true;
    options.lower_scmp = true;
-   /* gfx950 has native signed/unsigned packed dot4, including saturation.
-    * Mesa lowers mixed sign and 2x16 to wrapping arithmetic/comparisons. */
-   options.has_sdot_4x8 = options.has_udot_4x8 = true;
-   options.has_sdot_4x8_sat = options.has_udot_4x8_sat = true;
+   /* Mesa lowers packed dot4 to ALU when the selected device lacks it. */
+   options.has_sdot_4x8 = options.has_udot_4x8 = (e.target->features & IR_TARGET_DOT4) != 0;
+   options.has_sdot_4x8_sat = options.has_udot_4x8_sat = options.has_sdot_4x8;
    options.lower_iadd_sat = options.lower_uadd_sat = true;
    options.lower_pack_unorm_2x16 = options.lower_pack_unorm_4x8 = true;
    options.lower_pack_snorm_2x16 = options.lower_pack_snorm_4x8 = true;
@@ -3169,12 +3184,13 @@ ir_nir_emit_with_null_descriptors(const struct nir_shader *shader, const char *n
        "const struct ir_shader_resources *resources, "
        "struct ir_draw_id draw_id, bool helper%s) {\nunsigned pred=~0u;\n"
        "bool demoted = false;\n",
-       /* Avoid gfx950 compiler failures when vertex variants are inlined
+       /* Avoid target compiler failures when vertex variants are inlined
         * into the fetch kernel or TES output stores into the domain kernel.
         * Keep the shared module and dispatch, with a call boundary per shader.
         */
-       (e.nir->info.stage == MESA_SHADER_VERTEX ||
-        e.nir->info.stage == MESA_SHADER_TESS_EVAL)
+       ((e.target->quirks & IR_TARGET_QUIRK_NOINLINE_VERTEX) &&
+        (e.nir->info.stage == MESA_SHADER_VERTEX ||
+         e.nir->info.stage == MESA_SHADER_TESS_EVAL))
            ? "__attribute__((noinline)) " : "",
        name,
        e.nir->info.stage == MESA_SHADER_COMPUTE
@@ -4017,7 +4033,7 @@ fail:
 char *
 ir_nir_generic_source(char **error)
 {
-   struct ir_nir_emitter e = {.generic = true};
+   struct ir_nir_emitter e = {.generic = true, .target = ir_target_conservative()};
    e.nir = nir_shader_create(NULL, MESA_SHADER_FRAGMENT, NULL);
    if (error) *error = NULL;
    ir_nir_printf(&e, "__device__ void ir_generic_wide(unsigned *regs, const ir_generic_instruction &ins) {\n"
@@ -4278,4 +4294,12 @@ ir_nir_generic_source(char **error)
       return NULL;
    }
    return e.text;
+}
+
+char *
+ir_nir_emit_with_null_descriptors(const struct nir_shader *shader, const char *name,
+            struct ir_nir_resources *resources, struct ir_generic_shader **generic,
+            bool enabled, char **error)
+{
+   return ir_nir_emit_for_target(shader, name, resources, generic, enabled, NULL, error);
 }

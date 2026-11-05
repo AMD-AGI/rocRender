@@ -234,7 +234,7 @@ ir_srgb_to_linear(float value)
           powf((value + 0.055f) / 1.055f, 2.4f);
 }
 
-/* Generated on gfx950 with ROCm 7.2.4 hipcc --offload-arch=gfx950 -O3
+/* Generated on the original CDNA target with ROCm 7.2.4 hipcc -O3
  * by evaluating the unchanged ir_srgb_to_linear((float)k * (1.f / 255.f))
  * on the GPU for every byte k. These are FP32 bits, not rounded literals.
  * Fractional inputs (including BC texels) retain the live transfer function. */

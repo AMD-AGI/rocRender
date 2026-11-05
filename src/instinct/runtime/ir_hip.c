@@ -6,6 +6,8 @@
  */
 
 #include "ir_hip.h"
+#include "ir_target.h"
+#include "ir_target_quirks_header.h"
 #include "ir_clear_source.h"
 #include "ir_transfer_source.h"
 #include "ir_texture.h"
@@ -127,6 +129,8 @@ struct ir_hip {
    atomic_uint_fast64_t raster_bytes;
    uint64_t max_kernel_scratch, scratch_lanes;
    unsigned compute_units;
+   struct ir_target target;
+   char architecture_option[96];
    struct disk_cache *cache;
    char device_lib_option[PATH_MAX];
    char compiler_path[PATH_MAX];
@@ -646,7 +650,9 @@ ir_hip_compiler_paths(struct ir_hip *hip)
    snprintf(hip->device_lib_option, sizeof(hip->device_lib_option), "--hip-device-lib-path=%s", path);
    if (!disk_cache_get_function_identifier(ir_hip_create, &hash)) goto out;
    _mesa_blake3_final(&hash, id); _mesa_blake3_format(driver_id, id);
-   hip->cache = disk_cache_create("instinct-gfx950", driver_id, 0);
+   char cache_name[96];
+   snprintf(cache_name, sizeof(cache_name), "instinct-%s", hip->target.id);
+   hip->cache = disk_cache_create(cache_name, driver_id, 0);
 out:
    globfree(&dirs); globfree(&files);
    return true;
@@ -927,7 +933,8 @@ ir_hip_get_device_info(int ordinal, struct ir_hip_device_info *info)
    *info = (struct ir_hip_device_info){.ordinal = ordinal};
    bool success = get_name && get_uuid && get_memory && get_attribute &&
                   ir_hip_kfd_device(&probe, &kfd) &&
-                  kfd.vendor_id == 0x1002 && kfd.gfx_target_version == 90500 &&
+                  ir_target_query(&probe.target, runtime, ordinal) &&
+                  ir_target_admitted(&probe.target, kfd.vendor_id, kfd.gfx_target_version) &&
                   !get_name(info->name, sizeof(info->name), ordinal) &&
                   !get_uuid(info->uuid, ordinal) && !get_memory(&memory, ordinal);
    const int attributes[] = {26, 27, 28, 29, 30, 31, 56, 74, 87, IR_HIP_WALL_CLOCK_RATE};
@@ -1225,13 +1232,16 @@ ir_hip_create_internal(int ordinal, float priority)
    }
    simple_mtx_unlock(&ir_hip_registry_mutex);
    struct ir_kfd_device selected;
-   if (!ir_hip_kfd_device(hip, &selected) || selected.vendor_id != 0x1002 ||
-       selected.gfx_target_version != 90500) {
-      fprintf(stderr, "instinct: gfx950 bridge requires verified AMD gfx950, got %s\n",
+   if (!ir_hip_kfd_device(hip, &selected) ||
+       !ir_target_query(&hip->target, hip->runtime, hip->device) ||
+       !ir_target_admitted(&hip->target, selected.vendor_id, selected.gfx_target_version)) {
+      fprintf(stderr, "instinct: bridge requires verified supported AMD CDNA wave64, got %s\n",
               device_name);
       goto fail;
    }
 
+   snprintf(hip->architecture_option, sizeof(hip->architecture_option),
+            "--gpu-architecture=%s", hip->target.id);
    if (!ir_hip_compiler_paths(hip))
       goto fail;
 
@@ -1390,7 +1400,7 @@ ir_compile_child(struct ir_hip *hip, const char *source, char **code, size_t *by
    }
    char parent[32];
    snprintf(parent, sizeof(parent), "%ld", (long)getpid());
-   char *argv[] = {hip->compiler_path, hip->rtc_path, hip->device_lib_option, hip->comgr_path, parent, low_priority ? "idle" : "normal", NULL};
+   char *argv[] = {hip->compiler_path, hip->rtc_path, hip->device_lib_option, hip->comgr_path, parent, low_priority ? "idle" : "normal", hip->architecture_option, NULL};
    /* A compiler child must not inherit application interposers or render DSOs. */
    unsigned env_count = 0;
    while (environ[env_count]) env_count++;
@@ -1744,7 +1754,7 @@ ir_hip_metadata_vgpr_spills(const uint8_t *data, size_t bytes, const char *kerne
 }
 
 /* Read ELF structures with memcpy: code objects need not be host-aligned.
- * gfx950 code objects are ELF64 little-endian; metadata lives in SHT_NOTE.
+ * CDNA code objects are ELF64 little-endian; metadata lives in SHT_NOTE.
  */
 static int
 ir_hip_code_vgpr_spills(const void *code, size_t bytes, const char *kernel)
@@ -1794,12 +1804,10 @@ ir_hip_code_vgpr_spills(const void *code, size_t bytes, const char *kernel)
 
 /* Retry spills well beyond what costs occupancy: Genesis has zero, while the
  * big SAPIEN raster has 750 under the two-wave cap. */
-#define IR_RASTER_SPILL_RETRY_THRESHOLD 64
-
 static struct ir_hip_module *
 ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error, bool low_priority, const atomic_bool *cancel)
 {
-   const char *options[] = {"--gpu-architecture=gfx950", "-O3", "-nogpuinc",
+   const char *options[] = {hip ? hip->architecture_option : NULL, "-O3", "-nogpuinc",
                             hip ? hip->device_lib_option : NULL};
    unsigned num_options = hip && hip->device_lib_option[0] ? 4 : 3;
    struct ir_hip_module *module = NULL;
@@ -1812,6 +1820,11 @@ ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error, 
    if (!source || (cancel && atomic_load(cancel)) || !ir_hip_select_device(hip))
       return NULL;
 
+   char *target_source = NULL;
+   if (asprintf(&target_source, "#define IR_TARGET_RASTER_WAVES %u\n%s\n%s",
+                ir_target_waves_per_eu(&hip->target, IR_KERNEL_RASTER),
+                ir_target_quirks_header, source) < 0) return NULL;
+   source = target_source;
    module = calloc(1, sizeof(*module));
    if (!module)
       goto fail;
@@ -1843,7 +1856,8 @@ ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error, 
       goto fail;
    if (strstr(source, "ir_raster_kernel(") &&
        !strstr(source, "#define IR_RASTER_UNCAPPED") &&
-       ir_hip_code_vgpr_spills(code, bytes, "ir_raster_kernel") > IR_RASTER_SPILL_RETRY_THRESHOLD) {
+       ir_hip_code_vgpr_spills(code, bytes, "ir_raster_kernel") >
+          (int)ir_target_tuning(&hip->target, IR_KERNEL_RASTER)->spill_retry_threshold) {
       static const char prefix[] = "#define IR_RASTER_UNCAPPED 1\n";
       size_t len = strlen(source);
       char *uncapped = len <= SIZE_MAX - sizeof(prefix) ? malloc(sizeof(prefix) + len) : NULL;
@@ -1885,6 +1899,7 @@ loaded:
       ir_hip_ok(hip, hip->module_unload(module->module), "hipModuleUnload(scratch admission)");
       goto fail;
    }
+   free(target_source);
    free(code);
    free(log);
    module->hip = hip;
@@ -1893,6 +1908,7 @@ loaded:
    return module;
 
 fail:
+   free(target_source);
    free(code);
    free(module);
    if (!log)
@@ -2433,7 +2449,7 @@ ir_hip_copy_buffer(struct ir_hip *hip, uint64_t dst, uint64_t src, uint64_t byte
    if (!bytes)
       return true;
    /* Large aligned transfers are bandwidth-bound. HIP's optimized copy path
-    * beats the portable vector kernel on gfx950; retain the kernel for small
+    * beats the portable vector kernel on the original CDNA target; retain the kernel for small
     * and byte-unaligned regions. The stream/lifetime contract is identical.
     */
    if (bytes >= 1 << 20 && !((dst | src | bytes) & 15))
@@ -3244,4 +3260,14 @@ ir_hip_external_stream(struct ir_hip *hip, void *stream, bool acquire)
    if (!ir_hip_device_reset(hip))
       ir_hip_ok(hip, hip->event_destroy(event), "hipEventDestroy");
    return ok;
+}
+
+const struct ir_target *ir_hip_target(const struct ir_hip *hip)
+{
+   return hip ? &hip->target : ir_target_conservative();
+}
+
+const char *ir_hip_target_string(const struct ir_hip *hip)
+{
+   return ir_hip_target(hip)->id;
 }

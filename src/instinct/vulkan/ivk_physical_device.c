@@ -581,7 +581,7 @@ ivk_enumerate_physical_devices(struct vk_instance *vk_instance)
       pdev->vk.supported_features.shaderStorageImageReadWithoutFormat = true;
       pdev->vk.supported_features.shaderStorageImageWriteWithoutFormat = true;
       pdev->vk.supported_features.shaderInt64 = true;
-      /* 64-bit buffer/shared/image atomics lower to native gfx950 _x2 ops. */
+      /* 64-bit buffer/shared/image atomics lower to native CDNA _x2 ops. */
       pdev->vk.supported_extensions.KHR_shader_atomic_int64 = true;
       pdev->vk.supported_features.shaderBufferInt64Atomics = true;
       pdev->vk.supported_features.shaderSharedInt64Atomics = true;

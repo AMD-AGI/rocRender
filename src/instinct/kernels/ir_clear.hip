@@ -1,4 +1,4 @@
-/* The gfx950 constant-rate counter, not the variable-frequency core clock. */
+/* The device constant-rate counter, not the variable-frequency core clock. */
 extern "C" __global__ void
 ir_timestamp(unsigned long long *ticks)
 {

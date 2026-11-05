@@ -1412,8 +1412,8 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
  * help non-spilling Genesis modules (128 VGPRs), but cap the big SAPIEN module
  * at 256 arch VGPRs and cause 750 spills versus 155 uncapped. The runtime
  * retries only heavily spilling modules without this occupancy cap. */
-#ifndef IR_RASTER_UNCAPPED
-#define IR_RASTER_OCCUPANCY __attribute__((amdgpu_waves_per_eu(2)))
+#if !defined(IR_RASTER_UNCAPPED) && IR_TARGET_RASTER_WAVES > 0
+#define IR_RASTER_OCCUPANCY __attribute__((amdgpu_waves_per_eu(IR_TARGET_RASTER_WAVES)))
 #else
 #define IR_RASTER_OCCUPANCY
 #endif
