@@ -96,8 +96,9 @@ struct ir_frame {
    const struct ir_command_stream *recorded;
    void *host, *device, *scratch;
    size_t capacity, scratch_capacity, scratch_bytes;
-   struct util_dynarray indirect_allocations, indirect_metadata;
+   struct util_dynarray indirect_allocations, indirect_metadata, indirect_retired;
    unsigned indirect_allocation_cursor;
+   uint64_t indirect_slot_grows;
    struct ir_fence *fence;
    struct ir_hip_module *module;
    unsigned char module_key[BLAKE3_OUT_LEN];

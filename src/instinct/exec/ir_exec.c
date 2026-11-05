@@ -294,6 +294,15 @@ ir_frame_recycle(struct ir_exec_device *screen, struct ir_frame *frame)
       frame->stream.relocations = (struct util_dynarray){0};
       frame->recorded = NULL;
    }
+   /* Replaced slots remain valid for kernels already issued in this frame.
+    * Its completion/retirement is the first point at which they may be freed. */
+   util_dynarray_foreach(&frame->indirect_retired, struct ir_indirect_allocation, a) {
+      ir_hip_free(screen->hip, a->pointer);
+      if (a->raster && a->pointer)
+         ir_hip_raster_account(screen->hip, a->size, false);
+   }
+   util_dynarray_clear(&frame->indirect_retired);
+   frame->indirect_slot_grows = 0;
    util_dynarray_foreach(&frame->indirect_metadata, void *, host) free(*host);
    util_dynarray_clear(&frame->indirect_metadata);
    frame->indirect_allocation_cursor = 0;
@@ -2049,12 +2058,18 @@ ir_device_draw_alloc(struct ir_exec_context *ctx, struct ir_frame *frame, size_t
    struct ir_indirect_allocation *allocation;
    if (index < util_dynarray_num_elements(&frame->indirect_allocations, struct ir_indirect_allocation)) {
       allocation = util_dynarray_element(&frame->indirect_allocations, struct ir_indirect_allocation, index);
-      if (allocation->pointer && allocation->size >= bytes &&
-          (allocation->size <= (size_t)1 << 30 || allocation->size / 2 <= bytes))
+      if (allocation->pointer && allocation->size >= bytes)
          return allocation->pointer;
-      ir_hip_free(ctx->screen->hip, allocation->pointer);
-      if (allocation->raster && allocation->pointer)
-         ir_hip_raster_account(ctx->screen->hip, allocation->size, false);
+      if (allocation->pointer) {
+         struct ir_indirect_allocation *retired = util_dynarray_grow(
+            &frame->indirect_retired, struct ir_indirect_allocation, 1);
+         if (!retired)
+            return NULL;
+         *retired = *allocation;
+         if (allocation->size <= SIZE_MAX / 2)
+            bytes = MAX2(bytes, allocation->size * 2);
+         frame->indirect_slot_grows++;
+      }
    } else {
       allocation = util_dynarray_grow(&frame->indirect_allocations, struct ir_indirect_allocation, 1);
       if (!allocation)
@@ -2153,7 +2168,8 @@ static bool
 ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
                        const struct ir_cmd *recorded, unsigned recorded_count,
                        struct util_dynarray *variants, void *decoded, unsigned count,
-                       unsigned gs_vertices, unsigned gs_invocations)
+                       unsigned gs_vertices, unsigned gs_invocations,
+                       void *prepared_blocks, const struct ir_device_draw_status *prepared_totals)
 {
    struct ir_hip *hip = ctx->screen->hip;
    const struct ir_cmd_draw *draw = &recorded[0].d;
@@ -2163,29 +2179,34 @@ ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
    unsigned metadata_start = util_dynarray_num_elements(&frame->indirect_metadata, void *);
    unsigned scan_count = DIV_ROUND_UP(count, 256);
    size_t scratch_bytes = 0;
-   void *blocks = ir_device_draw_alloc(ctx, frame, scan_count * sizeof(struct ir_device_draw_status));
-   void *status = ir_device_draw_alloc(ctx, frame, sizeof(struct ir_device_draw_status));
-   if (!blocks || !status) {
-      ir_draw_range_fail("scan allocation failed", count, NULL);
-      ctx->out_of_memory = !ir_hip_device_reset(hip);
-      return false;
-   }
-   uint64_t unlimited = UINT64_MAX;
-   void *scan_args[] = {&decoded, &count, &blocks};
-   void *prefix_args[] = {&blocks, &scan_count, &unlimited, &unlimited, &status};
+   void *blocks = prepared_blocks;
    struct ir_device_draw_status totals;
-   int64_t start = os_time_get_nano();
-   if (!ir_profile_launch(frame, frame->module, "ir_device_draw_scan", scan_count, 1, 1,
-                           1, 1, 1, 0, scan_args) ||
-       !ir_profile_launch(frame, frame->module, "ir_device_draw_prefix", 1, 1, 1,
-                           1, 1, 1, 0, prefix_args) ||
-       !ir_hip_copy_d2h(hip, &totals, status, sizeof(totals))) {
-      ir_draw_range_fail("scan launch or readback failed", count, NULL);
-      return false;
-   }
-   if (frame->stream.profile.enabled) {
-      frame->stream.profile.indirect_batches++;
-      frame->stream.profile.indirect_wait_ns += os_time_get_nano() - start;
+   if (prepared_totals) {
+      totals = *prepared_totals;
+   } else {
+      blocks = ir_device_draw_alloc(ctx, frame, scan_count * sizeof(totals));
+      void *status = ir_device_draw_alloc(ctx, frame, sizeof(totals));
+      if (!blocks || !status) {
+         ir_draw_range_fail("scan allocation failed", count, NULL);
+         ctx->out_of_memory = !ir_hip_device_reset(hip);
+         return false;
+      }
+      uint64_t unlimited = UINT64_MAX;
+      void *scan_args[] = {&decoded, &count, &blocks};
+      void *prefix_args[] = {&blocks, &scan_count, &unlimited, &unlimited, &status};
+      int64_t start = os_time_get_nano();
+      if (!ir_profile_launch(frame, frame->module, "ir_device_draw_scan", scan_count, 1, 1,
+                              1, 1, 1, 0, scan_args) ||
+          !ir_profile_launch(frame, frame->module, "ir_device_draw_prefix", 1, 1, 1,
+                              1, 1, 1, 0, prefix_args) ||
+          !ir_hip_copy_d2h(hip, &totals, status, sizeof(totals))) {
+         ir_draw_range_fail("scan launch or readback failed", count, NULL);
+         return false;
+      }
+      if (frame->stream.profile.enabled) {
+         frame->stream.profile.indirect_batches++;
+         frame->stream.profile.indirect_wait_ns += os_time_get_nano() - start;
+      }
    }
    if (totals.invalid) {
       ir_draw_range_fail("invalid indirect arguments", count, &totals);
@@ -2277,7 +2298,7 @@ split:
       }
       unsigned first = count / 2;
       if (!ir_device_draw_range(ctx, frame, recorded, recorded_count, variants,
-                                 decoded, first, gs_vertices, gs_invocations) ||
+                                 decoded, first, gs_vertices, gs_invocations, NULL, NULL) ||
           !ir_hip_synchronize(hip))
          return false;
       while (util_dynarray_num_elements(&frame->indirect_metadata, void *) > metadata_start)
@@ -2285,7 +2306,7 @@ split:
       frame->indirect_allocation_cursor = allocation_start;
       return ir_device_draw_range(ctx, frame, recorded, recorded_count, variants,
                (uint8_t *)decoded + (size_t)first * sizeof(struct ir_device_draw),
-               count - first, gs_vertices, gs_invocations);
+               count - first, gs_vertices, gs_invocations, NULL, NULL);
    }
    /* Leave room for both aligned allocations within the arena scratch share. */
    size_t setup_budget = scratch_budget - vs_bytes;
@@ -2507,9 +2528,15 @@ split:
    return success;
 }
 
+struct ir_device_draw_prepared {
+   void *decoded, *blocks;
+   unsigned count, gs_vertices, gs_invocations;
+};
+
 static bool
-ir_device_draw_submit(struct ir_exec_context *ctx, struct ir_frame *frame,
-                       const struct ir_cmd *recorded, unsigned recorded_count, struct util_dynarray *variants)
+ir_device_draw_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
+                       const struct ir_cmd *recorded, unsigned recorded_count,
+                       struct ir_device_draw_prepared *prepared, void *status)
 {
    struct ir_hip *hip = ctx->screen->hip;
    unsigned count = 0, gs_vertices = 0, gs_invocations = 0;
@@ -2528,8 +2555,11 @@ ir_device_draw_submit(struct ir_exec_context *ctx, struct ir_frame *frame,
          gs_invocations = MAX2(gs_invocations, recorded[i].d.program->gs->nir->info.gs.invocations);
       }
    }
+   prepared->count = count;
+   prepared->gs_vertices = gs_vertices;
+   prepared->gs_invocations = gs_invocations;
    if (!count)
-      return true;
+      return ir_hip_fill_buffer(hip, (uintptr_t)status, 0, sizeof(struct ir_device_draw_status));
    void *decoded = ir_device_draw_alloc(ctx, frame, (size_t)count * sizeof(struct ir_device_draw));
    if (!decoded) {
       fprintf(stderr, "instinct: device_draw_submit: decode allocation failed (count=%u)\n", count);
@@ -2560,8 +2590,73 @@ ir_device_draw_submit(struct ir_exec_context *ctx, struct ir_frame *frame,
       }
       base += maximum;
    }
-   return ir_device_draw_range(ctx, frame, recorded, recorded_count, variants,
-                                decoded, count, gs_vertices, gs_invocations);
+   unsigned scan_count = DIV_ROUND_UP(count, 256);
+   void *blocks = ir_device_draw_alloc(ctx, frame, scan_count * sizeof(struct ir_device_draw_status));
+   if (!blocks) {
+      ir_draw_range_fail("scan allocation failed", count, NULL);
+      ctx->out_of_memory = !ir_hip_device_reset(hip);
+      return false;
+   }
+   prepared->decoded = decoded;
+   prepared->blocks = blocks;
+   uint64_t unlimited = UINT64_MAX;
+   void *scan_args[] = {&decoded, &count, &blocks};
+   void *prefix_args[] = {&blocks, &scan_count, &unlimited, &unlimited, &status};
+   bool success = ir_profile_launch(frame, frame->module, "ir_device_draw_scan", scan_count, 1, 1,
+                                    1, 1, 1, 0, scan_args) &&
+                  ir_profile_launch(frame, frame->module, "ir_device_draw_prefix", 1, 1, 1,
+                                    1, 1, 1, 0, prefix_args);
+   if (!success)
+      ir_draw_range_fail("scan launch or readback failed", count, NULL);
+   return success;
+}
+
+/* Only consecutive device-draw epochs participate. Barriers and every other
+ * command remain run boundaries, so decode observes all preceding producers.
+ * Exact totals are read once, then attachment writes execute in draw order. */
+static bool
+ir_device_draw_run(struct ir_exec_context *ctx, struct ir_frame *frame,
+                   const struct ir_epoch *epochs, unsigned groups,
+                   struct util_dynarray *variants)
+{
+   struct ir_device_draw_prepared *prepared = calloc(groups, sizeof(*prepared));
+   struct ir_device_draw_status *totals = calloc(groups, sizeof(*totals));
+   void *statuses = ir_device_draw_alloc(ctx, frame, (size_t)groups * sizeof(*totals));
+   if (!prepared || !totals || !statuses) {
+      free(prepared);
+      free(totals);
+      ctx->out_of_memory = !ir_hip_device_reset(ctx->screen->hip);
+      return false;
+   }
+   bool success = true;
+   for (unsigned i = 0; i < groups && success; i++)
+      success = ir_device_draw_prepare(ctx, frame, epochs[i].transfer,
+         epochs[i].device_draw_count, &prepared[i],
+         (uint8_t *)statuses + (size_t)i * sizeof(*totals));
+   int64_t start = os_time_get_nano();
+   if (success) {
+      success = ir_hip_copy_d2h(ctx->screen->hip, totals, statuses,
+                              (size_t)groups * sizeof(*totals));
+      if (!success)
+         ir_draw_range_fail("scan launch or readback failed", groups, NULL);
+   }
+   if (frame->stream.profile.enabled) {
+      frame->stream.profile.indirect_batches++;
+      frame->stream.profile.indirect_wait_ns += os_time_get_nano() - start;
+   }
+   if (debug_get_bool_option("INSTINCT_RANGE_DEBUG", false))
+      fprintf(stderr, "ir-device-run groups=%u syncs=1 slot_grows=%" PRIu64 " slot_free_syncs=0\n",
+              groups, frame->indirect_slot_grows);
+   for (unsigned i = 0; i < groups && success; i++) {
+      const struct ir_device_draw_prepared *p = &prepared[i];
+      if (p->count)
+         success = ir_device_draw_range(ctx, frame, epochs[i].transfer,
+            epochs[i].device_draw_count, variants, p->decoded, p->count,
+            p->gs_vertices, p->gs_invocations, p->blocks, &totals[i]);
+   }
+   free(prepared);
+   free(totals);
+   return success;
 }
 
 /* Failure-only command context; HIP errors and guards supply the reason. */
@@ -2907,7 +3002,13 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                struct ir_cmd *cmd = epoch->transfer;
                bool success;
                if (cmd->type == IR_CMD_DRAW) {
-                  success = ir_device_draw_submit(ctx, frame, cmd, epoch->device_draw_count, &variants);
+                  unsigned groups = 1;
+                  const struct ir_epoch *end = (const struct ir_epoch *)epochs.data +
+                     util_dynarray_num_elements(&epochs, struct ir_epoch);
+                  while (epoch + groups < end && epoch[groups].device_draw_count)
+                     groups++;
+                  success = ir_device_draw_run(ctx, frame, epoch, groups, &variants);
+                  epoch += groups - 1;
                } else if (cmd->type == IR_CMD_COPY) {
                   ir_address src = cmd->copy.src_offset ?
                      (uintptr_t)frame->device + cmd->copy.src_offset : cmd->copy.src;
@@ -3653,6 +3754,7 @@ ir_exec_context_finish(struct ir_exec_context *ctx)
             ir_hip_raster_account(ctx->screen->hip, allocation->size, false);
       }
       util_dynarray_fini(&frame->indirect_allocations);
+      util_dynarray_fini(&frame->indirect_retired);
       util_dynarray_fini(&frame->indirect_metadata);
       ir_hip_module_destroy_complete(frame->module);
       ir_hip_free_pinned(ctx->screen->hip, frame->host);
