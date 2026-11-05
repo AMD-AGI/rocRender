@@ -1,6 +1,0 @@
-# Khronos VkDriverId registration pending; driverID=0 deliberately does not
-# impersonate another registered implementation.
-dEQP-VK.api.driver_properties.driver_id_match
-
-# Experimental driver has not completed conformance submission (0.0.0.0).
-dEQP-VK.api.driver_properties.conformance_version
