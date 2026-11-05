@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "ir_hip.h"
+#include "util/format/u_formats.h"
 #include "ir_nir.h"
 #include "ir_raster.h"
 #include "ir_vertex.h"
@@ -351,6 +352,7 @@ struct util_queue *ir_exec_device_background_queue(struct ir_exec_device *device
 void ir_exec_device_destroy(struct ir_exec_device *device);
 struct ir_command_stream *ir_command_stream_create(void);
 void ir_command_stream_destroy(struct ir_command_stream *stream);
+uint32_t ir_format_from_pipe(enum pipe_format format);
 bool ir_command_stream_begin(struct ir_command_stream *stream);
 ir_offset ir_command_stream_alloc(struct ir_command_stream *stream,
                                  const void *data, size_t bytes);

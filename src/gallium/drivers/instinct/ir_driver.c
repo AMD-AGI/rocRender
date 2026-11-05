@@ -397,36 +397,8 @@ ir_vertex_format_supported(enum pipe_format format)
 static unsigned
 ir_buffer_texture_format(enum pipe_format format)
 {
-   const struct util_format_description *desc = util_format_description(format);
-   if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
-       desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
-       !desc->nr_channels || desc->nr_channels > 4)
-      return 0;
-   const struct util_format_channel_description *ch = &desc->channel[0];
-   if ((ch->size != 8 && ch->size != 16 && ch->size != 32) ||
-       desc->block.bits != ch->size * desc->nr_channels)
-      return 0;
-   unsigned type;
-   if (ch->type == UTIL_FORMAT_TYPE_FLOAT && (ch->size == 16 || ch->size == 32))
-      type = IR_TEXTURE_BUFFER_FLOAT;
-   else if (ch->pure_integer && ch->type == UTIL_FORMAT_TYPE_UNSIGNED)
-      type = IR_TEXTURE_BUFFER_UINT;
-   else if (ch->pure_integer && ch->type == UTIL_FORMAT_TYPE_SIGNED)
-      type = IR_TEXTURE_BUFFER_SINT;
-   else if (ch->normalized && ch->type == UTIL_FORMAT_TYPE_UNSIGNED && ch->size <= 16)
-      type = 0;
-   else if (ch->normalized && ch->type == UTIL_FORMAT_TYPE_SIGNED && ch->size <= 16)
-      type = IR_TEXTURE_BUFFER_SNORM;
-   else
-      return 0;
-   for (unsigned c = 0; c < desc->nr_channels; c++) {
-      const struct util_format_channel_description *other = &desc->channel[c];
-      if (other->size != ch->size || other->type != ch->type ||
-          other->pure_integer != ch->pure_integer || other->normalized != ch->normalized ||
-          other->shift != c * ch->size)
-         return 0;
-   }
-   return IR_TEXTURE_BUFFER | type | (desc->nr_channels << 4) | (ch->size / 8);
+   uint32_t result = ir_format_from_pipe(format);
+   return result == UINT32_MAX ? 0 : result;
 }
 
 static unsigned

@@ -60,39 +60,14 @@ ivk_format_to_ir(VkFormat format)
    case VK_FORMAT_R64_SINT: return IR_FORMAT_R64I;
    default: break;
    }
+   uint32_t plain = ir_format_from_pipe(vk_format_to_pipe_format(format));
+   if (plain == UINT32_MAX)
+      return plain;
    const struct util_format_description *desc = vk_format_description(format);
-   if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
-       desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
-       !desc->nr_channels || desc->nr_channels > 4)
-      return UINT32_MAX;
-   const struct util_format_channel_description *ch = &desc->channel[0];
-   if ((ch->size != 8 && ch->size != 16 && ch->size != 32) ||
-       desc->block.bits != ch->size * desc->nr_channels)
-      return UINT32_MAX;
-   unsigned type;
-   if (ch->type == UTIL_FORMAT_TYPE_FLOAT && ch->size >= 16)
-      type = IR_TEXTURE_BUFFER_FLOAT;
-   else if (ch->pure_integer && ch->type == UTIL_FORMAT_TYPE_UNSIGNED)
-      type = IR_TEXTURE_BUFFER_UINT;
-   else if (ch->pure_integer && ch->type == UTIL_FORMAT_TYPE_SIGNED)
-      type = IR_TEXTURE_BUFFER_SINT;
-   else if (ch->normalized && ch->type == UTIL_FORMAT_TYPE_UNSIGNED && ch->size <= 16)
-      type = 0;
-   else if (ch->normalized && ch->type == UTIL_FORMAT_TYPE_SIGNED && ch->size <= 16)
-      type = IR_TEXTURE_BUFFER_SNORM;
-   else
-      return UINT32_MAX;
-   for (unsigned i = 0; i < desc->nr_channels; i++) {
-      const struct util_format_channel_description *c = &desc->channel[i];
-      if (c->size != ch->size || c->type != ch->type || c->shift != i * ch->size ||
-          c->pure_integer != ch->pure_integer || c->normalized != ch->normalized)
-         return UINT32_MAX;
-   }
    bool bgr = desc->nr_channels >= 3 && desc->swizzle[0] == PIPE_SWIZZLE_Z &&
       desc->swizzle[1] == PIPE_SWIZZLE_Y && desc->swizzle[2] == PIPE_SWIZZLE_X &&
       desc->swizzle[3] == (desc->nr_channels == 4 ? PIPE_SWIZZLE_W : PIPE_SWIZZLE_1);
-   return IR_TEXTURE_BUFFER | type | (bgr ? IR_TEXTURE_BUFFER_BGR : 0) |
-          (desc->nr_channels << 4) | (ch->size / 8);
+   return plain | (bgr ? IR_TEXTURE_BUFFER_BGR : 0);
 }
 
 VkFormatFeatureFlags2

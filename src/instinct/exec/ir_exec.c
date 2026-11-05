@@ -45,6 +45,41 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "util/format/u_format.h"
+
+uint32_t
+ir_format_from_pipe(enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
+       !desc->nr_channels || desc->nr_channels > 4)
+      return UINT32_MAX;
+   const struct util_format_channel_description *ch = &desc->channel[0];
+   if ((ch->size != 8 && ch->size != 16 && ch->size != 32) ||
+       desc->block.bits != ch->size * desc->nr_channels)
+      return UINT32_MAX;
+   unsigned type;
+   if (ch->type == UTIL_FORMAT_TYPE_FLOAT && ch->size >= 16)
+      type = IR_TEXTURE_BUFFER_FLOAT;
+   else if (ch->pure_integer && ch->type == UTIL_FORMAT_TYPE_UNSIGNED)
+      type = IR_TEXTURE_BUFFER_UINT;
+   else if (ch->pure_integer && ch->type == UTIL_FORMAT_TYPE_SIGNED)
+      type = IR_TEXTURE_BUFFER_SINT;
+   else if (ch->normalized && ch->type == UTIL_FORMAT_TYPE_UNSIGNED && ch->size <= 16)
+      type = 0;
+   else if (ch->normalized && ch->type == UTIL_FORMAT_TYPE_SIGNED && ch->size <= 16)
+      type = IR_TEXTURE_BUFFER_SNORM;
+   else
+      return UINT32_MAX;
+   for (unsigned i = 0; i < desc->nr_channels; i++) {
+      const struct util_format_channel_description *c = &desc->channel[i];
+      if (c->size != ch->size || c->type != ch->type || c->shift != i * ch->size ||
+          c->pure_integer != ch->pure_integer || c->normalized != ch->normalized)
+         return UINT32_MAX;
+   }
+   return IR_TEXTURE_BUFFER | type | (desc->nr_channels << 4) | (ch->size / 8);
+}
 
 static NORETURN void ir_reject(const char *what)
 {
