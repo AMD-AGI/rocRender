@@ -1540,7 +1540,7 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    struct ivk_sbt_entry raygen = ivk_load_sbt_entry(&b, NULL, offsetof(VkTraceRaysIndirectCommand2KHR, raygenShaderRecordAddress), 0);
    nir_store_var(&b, compiler.state.shader_record_ptr, raygen.shader_record_ptr, 1);
    nir_store_var(&b, compiler.next_pc, nir_imm_int(&b, 0), 1);
-   uint32_t pc = 1, max_frame = 0;
+   uint32_t pc = 1, raygen_frame = 0, nested_frame = 0;
    if (mode == 1 || mode == 4)
       for (unsigned i = 0; i < pipeline->stage_count; i++)
          pc = MAX2(pc, pipeline->stages[i].pc + 1);
@@ -1555,7 +1555,12 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
          stage->pc = pc++;
       stage->resume_base = pc;
       pc += stage->resume_count;
-      max_frame = MAX2(max_frame, stage->stack_size);
+      /* Raygen can only own depth zero. All other stages, including the
+       * synchronous intersection/any-hit shaders, may use a nested frame. */
+      if (stage->nir->info.stage == MESA_SHADER_RAYGEN)
+         raygen_frame = MAX2(raygen_frame, stage->stack_size);
+      else
+         nested_frame = MAX2(nested_frame, stage->stack_size);
    }
    compiler.traversal_pc = pc;
    for (uint32_t i = 0; i < pipeline->group_count; i++) {
@@ -1655,7 +1660,12 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    ivk_rt_specialize_lds(b.shader, &physical->info, wave2);
    nir_lower_vars_to_scratch(b.shader, 0, glsl_get_word_size_align_bytes, glsl_get_word_size_align_bytes);
    nir_inline_sysval(b.shader, nir_intrinsic_load_ray_tracing_stack_base_lvp, b.shader->scratch_size);
-   b.shader->scratch_size += stack_depth * align(max_frame, 16);
+   uint32_t stack_bytes = align(raygen_frame, 16) +
+                          (stack_depth - 1) * align(nested_frame, 16);
+   b.shader->scratch_size += stack_bytes;
+   if (getenv("IVK_RT_STACK_INFO"))
+      fprintf(stderr, "IVK_RT_STACK depth=%u raygen_frame=%u nested_frame=%u stack_bytes=%u scratch_size=%u\n",
+              stack_depth, raygen_frame, nested_frame, stack_bytes, b.shader->scratch_size);
    if (getenv("IVK_RT_DUMP_NIR")) nir_print_shader(b.shader, stderr);
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    struct vk_shader_compile_info ci = {.nir = b.shader, .stage = MESA_SHADER_COMPUTE};
