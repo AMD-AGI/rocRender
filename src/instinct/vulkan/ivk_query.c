@@ -6,11 +6,16 @@
 #include "util/os_time.h"
 #include <stdatomic.h>
 
+#define IVK_QUERY_RECORD_BYTES 16ull
+#define IVK_QUERY_XFB_RECORD_BYTES 24
+#define IVK_PIPELINE_STATISTICS_COUNT 11
+#define IVK_STATISTICS_BLOCK_BYTES (IVK_PIPELINE_STATISTICS_COUNT * 8ull)
+
 struct ivk_query_pool {
    struct vk_query_pool vk;
    _Atomic uint64_t *host;
    ir_address address;
-   uint32_t record_bytes, statistics_mask;
+   uint32_t record_bytes;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(ivk_query_pool, vk.base, VkQueryPool, VK_OBJECT_TYPE_QUERY_POOL)
 
@@ -30,10 +35,10 @@ ivk_CreateQueryPool(VkDevice _device, const VkQueryPoolCreateInfo *pInfo,
    struct ivk_query_pool *pool = vk_query_pool_create(&device->vk, pInfo, pAllocator, sizeof(*pool));
    if (!pool)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   pool->record_bytes = pInfo->queryType == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 24 : 16;
+   pool->record_bytes = pInfo->queryType == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ?
+                       IVK_QUERY_XFB_RECORD_BYTES : IVK_QUERY_RECORD_BYTES;
    if (pInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
-      pool->statistics_mask = pInfo->pipelineStatistics;
-      pool->record_bytes = (util_bitcount(pool->statistics_mask) + 1) * 8;
+      pool->record_bytes = (util_bitcount(pool->vk.pipeline_statistics) + 1) * 8;
    }
    void *address = NULL;
    pool->host = ir_hip_alloc_coherent(device->hip, (uint64_t)pInfo->queryCount * pool->record_bytes, &address);
@@ -85,7 +90,7 @@ ivk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t
 static ir_address
 ivk_query_alloc_counter(struct ivk_cmd_buffer *cmd, unsigned count)
 {
-   uint64_t bytes = count * 16ull;
+   uint64_t bytes = count * IVK_QUERY_RECORD_BYTES;
    struct ivk_query_slab *slab = cmd->query_slabs;
    while (slab && bytes > slab->size - slab->used)
       slab = slab->next;
@@ -112,15 +117,35 @@ ivk_query_alloc_counter(struct ivk_cmd_buffer *cmd, unsigned count)
    return address;
 }
 
-VKAPI_ATTR void VKAPI_CALL
-ivk_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t index,
-                  VkQueryControlFlags flags)
+static bool
+ivk_query_is_indexed(const struct ivk_query_pool *pool)
 {
-   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(ivk_query_pool, pool, _pool);
-   if (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||
-       pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
-      ivk_CmdBeginQueryIndexedEXT(commandBuffer, _pool, index, flags, 0);
+   return pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||
+          pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
+}
+
+static void
+ivk_begin_query(struct ivk_cmd_buffer *cmd, struct ivk_query_pool *pool, uint32_t query,
+                VkQueryControlFlags flags, uint32_t index)
+{
+   if (ivk_query_is_indexed(pool)) {
+      if (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT &&
+          !ivk_cmd_buffer_ensure_xfb_counters(cmd))
+         return;
+      ir_address address = pool->address + query * (uint64_t)pool->record_bytes;
+      struct ir_cmd reset = {.type = IR_CMD_FILL, .fill = {.dst = address, .size = pool->record_bytes}};
+      ivk_cmd_record(cmd, &reset);
+      if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+         cmd->xfb_written[index] = address;
+         cmd->xfb_needed[index] = address + 8;
+      } else {
+         /* The existing setup counter ABI is a four-wide stream block. Each
+          * indexed query owns one lane; ending it copies that lane to its pool. */
+         reset.fill.dst = cmd->xfb_counters + 32 + index * 8;
+         reset.fill.size = 8;
+         ivk_cmd_record(cmd, &reset);
+         cmd->generated_queries[index] = address;
+      }
       return;
    }
    unsigned count = MAX2(util_bitcount(cmd->rendering.view_mask), 1);
@@ -129,7 +154,7 @@ ivk_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t ind
       cmd->statistics_counter = ivk_query_alloc_counter(cmd, count * 6);
       if (!cmd->statistics_counter) return;
       struct ir_cmd reset = {.type = IR_CMD_FILL, .fill = {
-         .dst = cmd->statistics_counter, .size = count * 88ull,
+         .dst = cmd->statistics_counter, .size = count * IVK_STATISTICS_BLOCK_BYTES,
       }};
       ivk_cmd_record(cmd, &reset);
       return;
@@ -146,23 +171,53 @@ ivk_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t ind
 }
 
 VKAPI_ATTR void VKAPI_CALL
-ivk_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t index)
+ivk_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t index,
+                  VkQueryControlFlags flags)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(ivk_query_pool, pool, _pool);
-   if (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||
-       pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
-      ivk_CmdEndQueryIndexedEXT(commandBuffer, _pool, index, 0);
+   ivk_begin_query(cmd, pool, index, flags, 0);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ivk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool _pool,
+                           uint32_t query, VkQueryControlFlags flags, uint32_t index)
+{
+   VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(ivk_query_pool, pool, _pool);
+   ivk_begin_query(cmd, pool, query, flags, index);
+}
+
+static void
+ivk_end_query(struct ivk_cmd_buffer *cmd, struct ivk_query_pool *pool, uint32_t query, uint32_t index)
+{
+   if (ivk_query_is_indexed(pool)) {
+      if (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT) {
+         struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
+            .src = cmd->xfb_counters + 32 + index * 8,
+            .dst = pool->address + query * (uint64_t)pool->record_bytes, .size = 8}};
+         ivk_cmd_record(cmd, &copy);
+      }
+      struct ir_cmd end = {.type = IR_CMD_QUERY, .query = {
+         .op = IR_QUERY_END, .counter = pool->address + query * (uint64_t)pool->record_bytes,
+         .availability = pool->address + (query + 1) * (uint64_t)pool->record_bytes - 8,
+      }};
+      ivk_cmd_record(cmd, &end);
+      if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+         cmd->xfb_written[index] = cmd->xfb_needed[index] = 0;
+      } else {
+         cmd->generated_queries[index] = 0;
+      }
       return;
    }
    if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
       unsigned views = MAX2(util_bitcount(cmd->rendering.view_mask), 1);
       for (unsigned view = 0; view < views; view++) {
-         ir_address dst = pool->address + (index + view) * (uint64_t)pool->record_bytes;
+         ir_address dst = pool->address + (query + view) * (uint64_t)pool->record_bytes;
          unsigned value = 0;
-         u_foreach_bit(bit, pool->statistics_mask) {
+         u_foreach_bit(bit, pool->vk.pipeline_statistics) {
             struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
-               .src = cmd->statistics_counter + view * 88ull + bit * 8ull,
+               .src = cmd->statistics_counter + view * IVK_STATISTICS_BLOCK_BYTES + bit * 8ull,
                .dst = dst + value++ * 8ull, .size = 8,
             }};
             ivk_cmd_record(cmd, &copy);
@@ -178,13 +233,13 @@ ivk_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t index
    }
    struct ir_cmd end = {.type = IR_CMD_QUERY, .query = {
       .op = IR_QUERY_END, .type = IR_QUERY_OCCLUSION_PRECISE,
-      .counter = pool->address + index * 16ull,
+      .counter = pool->address + query * IVK_QUERY_RECORD_BYTES,
    }};
    unsigned count = MAX2(util_bitcount(cmd->rendering.view_mask), 1);
    for (unsigned i = 0; i < count; i++) {
-      end.query.counter = pool->address + (index + i) * 16ull;
+      end.query.counter = pool->address + (query + i) * IVK_QUERY_RECORD_BYTES;
       struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
-         .src = cmd->occlusion_counter + i * 16ull,
+         .src = cmd->occlusion_counter + i * IVK_QUERY_RECORD_BYTES,
          .dst = end.query.counter, .size = 8,
       }};
       /* Publish the result before the pool's availability word. */
@@ -200,10 +255,10 @@ ivk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stag
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(ivk_query_pool, pool, _pool);
    struct ir_cmd timestamp = {.type = IR_CMD_TIMESTAMP,
-                             .query = {.type = IR_QUERY_TIMESTAMP, .counter = pool->address + index * 16ull}};
+                             .query = {.type = IR_QUERY_TIMESTAMP, .counter = pool->address + index * IVK_QUERY_RECORD_BYTES}};
    unsigned count = MAX2(util_bitcount(cmd->rendering.view_mask), 1);
    for (unsigned i = 0; i < count; i++) {
-      timestamp.query.counter = pool->address + (index + i) * 16ull;
+      timestamp.query.counter = pool->address + (index + i) * IVK_QUERY_RECORD_BYTES;
       if (i) {
          struct ir_cmd zero = {.type = IR_CMD_QUERY, .query = {
             .op = IR_QUERY_BEGIN, .counter = timestamp.query.counter, .count = 1,
@@ -238,7 +293,7 @@ ivk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool _pool, ui
    struct ir_cmd copy = {.type = IR_CMD_QUERY, .query = {
       .op = IR_QUERY_COPY_RESULTS, .type = IR_QUERY_TIMESTAMP, .counter = pool->address + first * (uint64_t)pool->record_bytes,
       .source_stride = pool->record_bytes,
-      .value_count = pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS ? util_bitcount(pool->statistics_mask) : 0,
+      .value_count = pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS ? util_bitcount(pool->vk.pipeline_statistics) : 0,
       .second_offset = pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 8 : 0,
       .availability_offset = pool->record_bytes - 8,
       .result = buffer->vk.device_address + offset, .count = count, .stride = stride,
@@ -293,41 +348,20 @@ ivk_write_as_query(struct ivk_cmd_buffer *cmd, VkQueryPool handle, uint32_t inde
                    uint64_t source)
 {
    VK_FROM_HANDLE(ivk_query_pool, pool, handle);
-   struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {.src = source, .dst = pool->address + index * 16ull, .size = 4}};
+   struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {.src = source, .dst = pool->address + index * IVK_QUERY_RECORD_BYTES, .size = 4}};
    uint64_t one = 1;
-   struct ir_cmd available = {.type = IR_CMD_COPY, .copy = {.dst = pool->address + index * 16ull + 8, .size = 8,
+   struct ir_cmd available = {.type = IR_CMD_COPY, .copy = {.dst = pool->address + index * IVK_QUERY_RECORD_BYTES + 8, .size = 8,
       .src_offset = ir_command_stream_alloc(cmd->stream, &one, sizeof(one))}};
    if (ivk_cmd_record(cmd, &copy))
       ivk_cmd_record(cmd, &available);
 }
 
 VKAPI_ATTR void VKAPI_CALL
-ivk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool _pool,
-                           uint32_t query, VkQueryControlFlags flags, uint32_t index)
+ivk_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t index)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(ivk_query_pool, pool, _pool);
-   if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION) {
-      ivk_CmdBeginQuery(commandBuffer, _pool, query, flags);
-      return;
-   }
-   if (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT &&
-       !ivk_cmd_buffer_ensure_xfb_counters(cmd))
-      return;
-   ir_address address = pool->address + query * (uint64_t)pool->record_bytes;
-   struct ir_cmd reset = {.type = IR_CMD_FILL, .fill = {.dst = address, .size = pool->record_bytes}};
-   ivk_cmd_record(cmd, &reset);
-   if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
-      cmd->xfb_written[index] = address;
-      cmd->xfb_needed[index] = address + 8;
-   } else {
-      /* The existing setup counter ABI is a four-wide stream block. Each
-       * indexed query owns one lane; ending it copies that lane to its pool. */
-      reset.fill.dst = cmd->xfb_counters + 32 + index * 8;
-      reset.fill.size = 8;
-      ivk_cmd_record(cmd, &reset);
-      cmd->generated_queries[index] = address;
-   }
+   ivk_end_query(cmd, pool, index, 0);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -336,24 +370,5 @@ ivk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool _pool,
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(ivk_query_pool, pool, _pool);
-   if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION) {
-      ivk_CmdEndQuery(commandBuffer, _pool, query);
-      return;
-   }
-   if (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT) {
-      struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
-         .src = cmd->xfb_counters + 32 + index * 8,
-         .dst = pool->address + query * (uint64_t)pool->record_bytes, .size = 8}};
-      ivk_cmd_record(cmd, &copy);
-   }
-   struct ir_cmd end = {.type = IR_CMD_QUERY, .query = {
-      .op = IR_QUERY_END, .counter = pool->address + query * (uint64_t)pool->record_bytes,
-      .availability = pool->address + (query + 1) * (uint64_t)pool->record_bytes - 8,
-   }};
-   ivk_cmd_record(cmd, &end);
-   if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
-      cmd->xfb_written[index] = cmd->xfb_needed[index] = 0;
-   } else {
-      cmd->generated_queries[index] = 0;
-   }
+   ivk_end_query(cmd, pool, query, index);
 }

@@ -78,6 +78,22 @@ ivk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    return VK_SUCCESS;
 }
 
+static void
+ivk_device_finish_queues(struct ivk_device *device)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(device->queues); i++) {
+      struct ivk_queue *queue = &device->queues[i];
+      if (!device->has_queue[i])
+         continue;
+      vk_queue_finish(&queue->vk);
+      ir_submission_destroy(queue->submission);
+      if (i) {
+         ir_exec_device_destroy(queue->exec);
+         ir_hip_destroy(queue->hip);
+      }
+   }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCreateInfo,
                  const VkAllocationCallbacks *pAllocator, VkDevice *pDevice)
@@ -187,17 +203,7 @@ ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCre
    return VK_SUCCESS;
 
 fail_queue:
-   for (unsigned i = 0; i < ARRAY_SIZE(device->queues); i++) {
-      struct ivk_queue *queue = &device->queues[i];
-      if (!device->has_queue[i])
-         continue;
-      vk_queue_finish(&queue->vk);
-      ir_submission_destroy(queue->submission);
-      if (i) {
-         ir_exec_device_destroy(queue->exec);
-         ir_hip_destroy(queue->hip);
-      }
-   }
+   ivk_device_finish_queues(device);
    vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
 fail_exec:
    if (device->noop_fs)
@@ -218,17 +224,7 @@ ivk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    VK_FROM_HANDLE(ivk_device, device, _device);
    if (!device)
       return;
-   for (unsigned i = 0; i < ARRAY_SIZE(device->queues); i++) {
-      struct ivk_queue *queue = &device->queues[i];
-      if (!device->has_queue[i])
-         continue;
-      vk_queue_finish(&queue->vk);
-      ir_submission_destroy(queue->submission);
-      if (i) {
-         ir_exec_device_destroy(queue->exec);
-         ir_hip_destroy(queue->hip);
-      }
-   }
+   ivk_device_finish_queues(device);
    ivk_device_finish_accel_struct_state(device);
    vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
    ir_shader_release(device->noop_fs);
