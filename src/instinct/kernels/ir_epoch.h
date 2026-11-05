@@ -66,6 +66,18 @@ struct ir_epoch_command {
    /* Separate from clear payload: draw epochs may contain leading clears.
     * Removing the pointer from raster_state keeps total descriptor size fixed. */
    unsigned long long statistics;
+   /* Zero disables the proven single-primitive, two-phase fragment path. */
+   unsigned long long fs_split_queue;
+   unsigned fs_split_capacity;
+};
+
+/* Fixed transport budget shared with the FS compiler. Queue entries are
+ * invocation-private SSA bits, never interpolator/quad pointers. */
+struct ir_fs_split_record {
+   unsigned x, y, live[16];
+};
+struct ir_fs_split_queue {
+   unsigned count;
 };
 
 struct ir_epoch_continuation {

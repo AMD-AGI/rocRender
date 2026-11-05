@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "ir_hip.h"
+#include "ir_target.h"
 #include "ir_nir.h"
 #include "ir_generic.h"
 #include "ir_generic_header.h"
@@ -344,7 +345,7 @@ struct ir_epoch {
    bool tess_patch_group, tess_batched;
    size_t tess_batch_offset;
    struct ir_tess_batch tess_batch;
-   bool restart, line_stipple, depth_only;
+   bool restart, line_stipple, depth_only, fs_split;
    unsigned indirect;
    size_t primitive_offset, bin_offsets[7], bin_strides[7];
    unsigned bin_ranges;
@@ -584,8 +585,9 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
             "unsigned variant, const float4 *input, float4 *output, ");
       }
       ir_source_append(&source,
-         "const unsigned char *const *ubos, const ir_shader_resources *resources, "
-         "ir_draw_id ids, bool helper) { switch (variant) {\n");
+         "const unsigned char *const *ubos, const ir_shader_resources *resources, ");
+      ir_source_append(&source, stage ? "ir_draw_id ids, bool helper, ir_fs_split_queue *queue, unsigned capacity, unsigned x, unsigned y, unsigned *error) { switch (variant) {\n"
+               : "ir_draw_id ids, bool helper) { switch (variant) {\n");
       if (generic) {
          if (!stage) {
             ir_source_append(&source, "default: return ir_generic_eval(input, output, ubos, resources, ids, helper); } }\n");
@@ -655,7 +657,30 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
                   "bool keep = %s(input, output, ubos, resources, ids, helper, sample, &interp);\n",
                   VARYING_SLOT_POS, VARYING_SLOT_FACE,
                   VARYING_SLOT_PNTC, VARYING_SLOT_PNTC, v->name);
-         ir_source_append(&source, call);
+         if (v->resources.fs_split_words) {
+            /* The already generated input setup precedes its normal call. */
+            char *normal_call = strstr(call, "bool keep =");
+            *normal_call = 0;
+            ir_source_append(&source, call);
+            char split_call[2048];
+            snprintf(split_call, sizeof(split_call),
+               "bool keep = true; if (queue) { unsigned live[%u]; "
+               "bool heavy = %s_prefix(input, output, ubos, resources, ids, helper, sample, &interp, live); "
+               "unsigned long long heavy_lanes = __ballot(heavy && !helper); "
+               "unsigned base = 0; unsigned leader = __ffsll(heavy_lanes) - 1; "
+               "unsigned lane = threadIdx.x %% warpSize; "
+               "if (heavy_lanes && lane == leader) base = atomicAdd(&queue->count, __popcll(heavy_lanes)); "
+               "if (heavy_lanes) base = __shfl(base, leader, warpSize); "
+               "if (heavy && !helper) { unsigned index = base + __popcll(heavy_lanes & ((1ull << lane) - 1)); "
+               "if (index < capacity) { ir_fs_split_record &record = ((ir_fs_split_record *)(queue + 1))[index]; "
+               "record.x=x; record.y=y; for (unsigned i=0;i<%u;i++) record.live[i]=live[i]; } "
+               "else atomicOr(error, IR_RASTER_ERROR_RANGE); } "
+               "keep = !heavy; } else keep = %s(input, output, ubos, resources, ids, helper, sample, &interp);\n",
+               v->resources.fs_split_words, v->name, v->resources.fs_split_words, v->name);
+            ir_source_append(&source, split_call);
+         } else {
+            ir_source_append(&source, call);
+         }
          if (v->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) {
             snprintf(call, sizeof(call), "if (state.multisample && (state.sample_count > 1 || state.single_sample_coverage)) sample_mask &= __float_as_uint(output[%u].x);\n",
                      FRAG_RESULT_SAMPLE_MASK);
@@ -730,6 +755,26 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
       ir_source_append(&source, ir_geometry_source);
    ir_source_append(&source, ir_setup_source);
    ir_source_append(&source, ir_bin_source);
+   ir_source_append(&source,
+      "__device__ bool ir_run_fs_continuation(unsigned variant, unsigned *live, float4 *color, float4 &secondary, "
+      "const unsigned char *const *ubos, const ir_shader_resources *resources, ir_draw_id ids) { "
+      "float4 output[64] = {}; switch (variant) {\n");
+   for (unsigned i = 0; i < count; i++) {
+      struct ir_shader *v = *util_dynarray_element(variants, struct ir_shader *, i);
+      if (v->nir->info.stage != MESA_SHADER_FRAGMENT || !v->resources.fs_split_words)
+         continue;
+      char call[512];
+      snprintf(call, sizeof(call), "case %u: { %s_continuation(output, ubos, resources, ids, live);\n", i, v->name);
+      ir_source_append(&source, call);
+      bool broadcast = v->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR);
+      for (unsigned rt = 0; rt < IR_MAX_RENDER_TARGETS; rt++) {
+         snprintf(call, sizeof(call), "color[%u]=output[%u];\n", rt, broadcast ? FRAG_RESULT_COLOR : FRAG_RESULT_DATA0 + rt);
+         ir_source_append(&source, call);
+      }
+      snprintf(call, sizeof(call), "secondary=output[%u]; return true; }\n", FRAG_RESULT_DUAL_SRC_BLEND);
+      ir_source_append(&source, call);
+   }
+   ir_source_append(&source, "default: return false; } }\n");
    ir_source_append(&source, ir_raster_source);
    ir_source_append(&source, ir_device_draw_source);
    char *zero = util_dynarray_grow(&source, char, 1);
@@ -1490,7 +1535,7 @@ ir_epoch_instance_fits(const struct ir_epoch *epoch, bool first_in_draw,
 
 static bool
 ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
-                  struct util_dynarray *variants)
+                  struct util_dynarray *variants, bool allow_fs_split)
 {
    unsigned total = util_dynarray_num_elements(&frame->stream.commands, struct ir_cmd);
    for (unsigned first = 0, first_instance = 0; first < total;) {
@@ -1922,6 +1967,34 @@ epoch_complete:
          epoch->depth_only = commands.size != 0;
          util_dynarray_foreach(&commands, struct ir_epoch_command, command)
             epoch->depth_only &= !command->clear && command->state.depth_only;
+         /* A single filled direct primitive has disjoint clipped fan triangles.
+          * No other command may observe deferred heavy fragments. Depth/stencil,
+          * sample-rate, alpha coverage and queries conservatively use the old path. */
+         if (allow_fs_split && util_dynarray_num_elements(&commands, struct ir_epoch_command) == 1 &&
+             !frame->stream.statistics && !target->statistics && !target->indirect &&
+             !target->device_indirect && !target->restart && target->instances == 1 &&
+             !target->program->gs && !target->program->tes && !target->stream_output &&
+             target->state.triangle_count == 1 && target->input_vertices == 3 &&
+             target->state.primitive_kind == IR_PRIMITIVE_TRIANGLE &&
+             target->state.fill_front == IR_POLYGON_MODE_FILL &&
+             target->state.fill_back == IR_POLYGON_MODE_FILL &&
+             target->state.sample_count == 1 && target->state.layers == 1 &&
+             !target->state.depth_test && !target->state.stencil_enable &&
+             !target->state.occlusion && !target->state.alpha_enable &&
+             !target->state.alpha_to_coverage && !target->state.alpha_to_one &&
+             !target->state.per_sample && !target->state.depth_output &&
+             !target->state.writes_memory && !ir_epoch_dependency(frame, target, target) &&
+             target->program->fs->resources.fs_split_words) {
+            uint64_t pixels = (uint64_t)target->state.width * target->state.height;
+            if (pixels && pixels <= UINT_MAX &&
+                pixels <= (SIZE_MAX - sizeof(struct ir_fs_split_queue)) / sizeof(struct ir_fs_split_record)) {
+               struct ir_epoch_command *c = commands.data;
+               c->fs_split_queue = ir_scratch_alloc(&scratch, sizeof(struct ir_fs_split_queue) +
+                  (size_t)pixels * sizeof(struct ir_fs_split_record));
+               c->fs_split_capacity = pixels;
+               epoch->fs_split = true;
+            }
+         }
          epoch->commands = ir_frame_derived_alloc(frame, commands.data, commands.size);
          epoch->command_count = util_dynarray_num_elements(&commands, struct ir_epoch_command);
          epoch->vertex_groups = util_dynarray_num_elements(&vertex_work, struct ir_epoch_work);
@@ -2946,7 +3019,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
          ir_submission_fail(ctx->screen, "frame module preparation");
          goto device_lost;
       }
-      if (!ir_prepare_epochs(frame, &epochs, &variants)) {
+      if (!ir_prepare_epochs(frame, &epochs, &variants, !plane && frame->module != ir_generic_ready(ctx->screen))) {
          ctx->out_of_memory = true;
          ir_submission_fail(ctx->screen, "epoch preparation allocation");
          goto device_lost;
@@ -3191,6 +3264,11 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
             void *tess_work = (uint8_t *)frame->device + epoch->tess_work;
             void *geometry_work = (uint8_t *)frame->device + epoch->geometry_work;
             void *primitives = (uint8_t *)frame->scratch + epoch->primitive_offset;
+            if (epoch->fs_split) {
+               void *split_args[] = {&frame->scratch, &commands};
+               if (!ir_profile_launch(frame, frame->module, "ir_fs_split_reset", 1, 1, 1, 1, 1, 1, 0, split_args))
+                  IR_SUBMIT_FAIL("fragment queue reset");
+            }
             unsigned indirect_done = 0;
             do {
                if (epoch->indirect) {
@@ -3378,6 +3456,13 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                         }
                         first += bins.count;
                      }
+                  }
+                  if (epoch->fs_split) {
+                     void *split_args[] = {&frame->device, &frame->scratch, &commands, &error};
+                     const struct ir_target *target_info = ir_hip_target(hip);
+                     if (!ir_profile_launch(frame, frame->module, "ir_fs_split_finish",
+                           MAX2(target_info->cus * 4, 1), 1, 1, target_info->wave_size, 1, 1, 0, split_args))
+                        IR_SUBMIT_FAIL("fragment continuation submission");
                   }
                   window += epoch->tess_batched ? window_count : 1;
                }

@@ -1211,7 +1211,9 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
                                  (tri.top_left & IR_SETUP_FRONT) != 0, fragment_color, fragment_secondary, fragment_depth,
                                  ir_sample_info{invocation, state.multisample ? input_coverage : 1u,
                                                 invocation_pos.x, invocation_pos.y},
-                                 shader_mask, ubos, resources, ir_draw_id{0,0,0,0,0,state.view_index}, !covered);
+                                 shader_mask, ubos, resources, ir_draw_id{0,0,0,0,0,state.view_index}, !covered,
+                                 cmd.fs_split_queue ? (ir_fs_split_queue *)(scratch + cmd.fs_split_queue) : nullptr,
+                                 cmd.fs_split_capacity, x, y, error);
             /* Include helper invocations and shader-discarded fragments;
              * depth-rejected lanes never enter the shader call region. */
             if (Statistics) fs_count++;
@@ -1569,3 +1571,48 @@ ir_raster_depth_active_kernel(const ir_frame_plane *planes)
    }
 }
 #endif
+
+/* A preceding raster dispatch owns all destination updates for this epoch.
+ * Dense workers reuse the exact tile output conversion/blend helpers, and no
+ * later epoch is dispatched until this continuation kernel completes. */
+extern "C" __global__ void
+ir_fs_split_reset(unsigned char *scratch, const ir_epoch_command *commands)
+{
+   ((ir_fs_split_queue *)(scratch + commands[0].fs_split_queue))->count = 0;
+}
+
+extern "C" __global__ void
+ir_fs_split_finish(const unsigned char *arena, unsigned char *scratch,
+                   const ir_epoch_command *commands, unsigned *error)
+{
+   if (*error) return;
+   const ir_epoch_command &cmd = commands[0];
+   const ir_raster_state &state = cmd.state;
+   ir_fs_split_queue *queue = (ir_fs_split_queue *)(scratch + cmd.fs_split_queue);
+   unsigned count = min(queue->count, cmd.fs_split_capacity);
+   const unsigned char *const *ubos = (const unsigned char *const *)(arena + cmd.ubos[1]);
+   const ir_shader_resources *resources = cmd.resources[1] ?
+      (const ir_shader_resources *)(arena + cmd.resources[1]) : nullptr;
+   ir_fs_split_record *records = (ir_fs_split_record *)(queue + 1);
+   for (unsigned index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
+        index += gridDim.x * blockDim.x) {
+      ir_fs_split_record &record = records[index];
+      float4 color[IR_MAX_RENDER_TARGETS] = {}, secondary = {};
+      if (!ir_run_fs_continuation(cmd.fs, record.live, color, secondary, ubos, resources,
+                                 ir_draw_id{0,0,0,0,0,state.view_index})) {
+         atomicOr(error, IR_RASTER_ERROR_STATE);
+         return;
+      }
+      for (unsigned rt = 0; rt < state.nr_cbufs; rt++) {
+         if (!(state.color_outputs & (1u << rt))) continue;
+         const ir_color_state &target = state.cbufs[rt];
+         unsigned char *ptr = ir_color_pointer(target, record.x, record.y, 1, true, 0);
+         if (!ptr) continue;
+         ir_color_value value = ir_color_write(color[rt], secondary,
+            ir_color_load(ptr, target.bytes), target, state);
+         if (target.format == IR_COLOR_RGBX8 || target.format == IR_COLOR_BGRX8)
+            value.words[0] |= 0xff000000u;
+         ir_color_store(ptr, target.bytes, value);
+      }
+   }
+}
