@@ -841,6 +841,45 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                           "resources->buffers[index] : ir_shader_buffer{}; "
                           "unsigned long long offset = (unsigned long long)%s + %s;\n", y, x, e->generic ? "ins.imm[1]" : "0u");
       }
+      if (shared_op && (load || store) && bits == 32 && !e->generic &&
+          !(nir_intrinsic_access(in) & ACCESS_VOLATILE)) {
+         /* Shared storage is LDS in Vulkan and GL compute. Preserve AS3
+          * explicitly instead of passing its address through generic buffer
+          * helpers. Match their bounds, unaligned access and helper semantics.
+          * Non-volatile accesses rely on the existing NIR barrier emission:
+          * memoryBarrierShared uses __threadfence_block and barrier uses
+          * __syncthreads. Keep explicitly volatile accesses and the generic
+          * interpreter (which does not encode ACCESS) on its volatile path.
+          * Atomics and other widths also retain their existing helpers.
+          */
+         unsigned components = store ? in->num_components : n;
+         for (unsigned c = 0; c < components; c++) {
+            if (store && !(nir_intrinsic_write_mask(in) & (1u << c)))
+               continue;
+            ir_nir_printf(e, "{ unsigned long long o = offset + %u; "
+                             "bool ok = o <= buffer.size && 4 <= buffer.size - o;\n", c * 4);
+            if (load)
+               ir_nir_printf(e, "s%u[%u] = 0; if (ok) {\n", id, c);
+            else
+               ir_nir_printf(e, "if (ok && !(helper || demoted)) {\n");
+            ir_nir_printf(e, "unsigned char __attribute__((address_space(3))) *p = "
+                             "(unsigned char __attribute__((address_space(3))) *)ir_shared + o;\n");
+            if (load) {
+               ir_nir_printf(e, "if (!(o & 3u)) s%u[%u] = "
+                                "*(const unsigned __attribute__((address_space(3))) *)p; "
+                                "else s%u[%u] = (unsigned)p[0] | (unsigned)p[1] << 8 | "
+                                "(unsigned)p[2] << 16 | (unsigned)p[3] << 24;\n", id, c, id, c);
+            } else {
+               ir_nir_source(y, sizeof(y), in->src[0], c, 'u');
+               ir_nir_printf(e, "unsigned v = %s; if (!(o & 3u)) "
+                                "*(unsigned __attribute__((address_space(3))) *)p = v; "
+                                "else { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }\n", y);
+            }
+            ir_nir_printf(e, "} }\n");
+         }
+         ir_nir_printf(e, "}\n");
+         return;
+      }
       if (load) {
          for (unsigned c = 0; c < n; c++)
             ir_nir_printf(e, "s%u[%u] = ir_buffer_load%s%s(buffer, offset + %u);\n", id, c,
