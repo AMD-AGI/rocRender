@@ -201,11 +201,9 @@ ivk_record_dispatch(struct ivk_cmd_buffer *cmd, const uint32_t base[3],
          .result = indirect, .count = shader->block[0] * shader->block[1] * shader->block[2],
          .dispatch_grid = {grid[0], grid[1], grid[2]},
       }};
-      if (!ir_command_stream_record(cmd->stream, &add))
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      ivk_cmd_record(cmd, &add);
    }
-   if (!ir_command_stream_record(cmd->stream, &dispatch))
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   ivk_cmd_record(cmd, &dispatch);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -378,8 +376,7 @@ ivk_record_rt_launch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
    dispatch.cs.arguments.indirect_address = count;
    memcpy(dispatch.cs.arguments.block, dispatch.cs.block, sizeof(dispatch.cs.block));
    memcpy(dispatch.cs.arguments.grid, dispatch.cs.grid, sizeof(dispatch.cs.grid));
-   if (!ir_command_stream_record(cmd->stream, &dispatch))
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   ivk_cmd_record(cmd, &dispatch);
 }
 
 void
@@ -442,10 +439,8 @@ ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipel
    ir_offset offset = ir_command_stream_alloc(cmd->stream, reset, sizeof(reset));
    struct ir_cmd copy = {.type = IR_CMD_COPY,
       .copy = {.src_offset = offset, .dst = repair_count, .size = sizeof(reset)}};
-   if (!offset || !ir_command_stream_record(cmd->stream, &copy)) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (!ivk_cmd_record(cmd, &copy))
       return;
-   }
    struct ivk_rt_ss_args args = {
       .partial = (uintptr_t)entry->partial,
       .fix_list = (uintptr_t)entry->control,

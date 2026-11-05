@@ -57,6 +57,14 @@ struct ivk_cmd_buffer {
 };
 VK_DEFINE_HANDLE_CASTS(ivk_cmd_buffer, vk.base, VkCommandBuffer,
                       VK_OBJECT_TYPE_COMMAND_BUFFER)
+static inline bool
+ivk_cmd_record(struct ivk_cmd_buffer *cmd, const struct ir_cmd *c)
+{
+   if (ir_command_stream_record(cmd->stream, c))
+      return true;
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   return false;
+}
 bool ivk_cmd_buffer_ensure_xfb_counters(struct ivk_cmd_buffer *cmd);
 void ivk_write_as_query(struct ivk_cmd_buffer *cmd, VkQueryPool handle, uint32_t index, uint64_t source);
 void ivk_dispatch_unaligned(struct ivk_cmd_buffer *cmd, uint32_t x, uint32_t y, uint32_t z);

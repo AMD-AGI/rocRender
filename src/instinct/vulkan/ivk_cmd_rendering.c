@@ -107,8 +107,7 @@ ivk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *info
    vk_cmd_set_rendering_attachment_locations(&cmd->vk, locations ? locations : &identity);
    if (!(info->flags & VK_RENDERING_RESUMING_BIT)) {
       struct ir_cmd begin = {.type = IR_CMD_EPOCH_BEGIN, .rendering = cmd->rendering};
-      if (!ir_command_stream_record(cmd->stream, &begin))
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      ivk_cmd_record(cmd, &begin);
    }
 }
 
@@ -153,8 +152,7 @@ ivk_resolve_attachment(struct ivk_cmd_buffer *cmd, const VkRenderingAttachmentIn
          resolve.resolve.region.src_offset[2] = resolve.resolve.region.dst_offset[2] = view;
          resolve.resolve.region.extent[2] = 1;
       }
-      if (!ir_command_stream_record(cmd->stream, &resolve))
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      ivk_cmd_record(cmd, &resolve);
    } while (mask);
 }
 
@@ -163,9 +161,8 @@ ivk_CmdEndRendering(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    struct ir_cmd end = {.type = IR_CMD_EPOCH_END, .rendering = cmd->rendering};
-   if (!(cmd->rendering_flags & VK_RENDERING_SUSPENDING_BIT) &&
-       !ir_command_stream_record(cmd->stream, &end))
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (!(cmd->rendering_flags & VK_RENDERING_SUSPENDING_BIT))
+      ivk_cmd_record(cmd, &end);
    if (!(cmd->rendering_flags & VK_RENDERING_SUSPENDING_BIT)) {
       for (unsigned i = 0; i < cmd->rendering.color_count; i++)
          ivk_resolve_attachment(cmd, &cmd->attachments[i], IR_ASPECT_COLOR_BIT);

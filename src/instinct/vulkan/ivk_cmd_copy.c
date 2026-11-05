@@ -44,8 +44,7 @@ ivk_copy_buffer_image(struct ivk_cmd_buffer *cmd, const struct ivk_image *image,
       copy.copy.dst_stride = to_image ? packed_bytes : layout.element_size_B;
       copy.copy.byte_mask = BITFIELD_MASK(bytes);
    }
-   if (!ir_command_stream_record(cmd->stream, &copy))
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   ivk_cmd_record(cmd, &copy);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -118,8 +117,7 @@ ivk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
          copy.copy.dst_stride = dst_bytes;
          copy.copy.byte_mask = BITFIELD_MASK(bytes);
       }
-      if (!ir_command_stream_record(cmd->stream, &copy))
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      ivk_cmd_record(cmd, &copy);
    }
 }
 
@@ -155,8 +153,7 @@ ivk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image, VkImageLay
          clear.clear.region.extent[2] = MAX2(layers, extent.depth);
          memcpy(clear.clear.region.value, value, sizeof(value));
          memset(clear.clear.region.mask, 0xff, sizeof(clear.clear.region.mask));
-         if (!ir_command_stream_record(cmd->stream, &clear))
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         ivk_cmd_record(cmd, &clear);
       }
    }
 }
@@ -217,8 +214,7 @@ ivk_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pInfo)
          for (unsigned c = 0; c < 4; c++) blit.blit.dst_swizzle[c] = c;
       memcpy(blit.blit.src_offset, r->srcOffsets, sizeof(blit.blit.src_offset));
       memcpy(blit.blit.dst_offset, r->dstOffsets, sizeof(blit.blit.dst_offset));
-      if (!ir_command_stream_record(cmd->stream, &blit))
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      ivk_cmd_record(cmd, &blit);
    }
 }
 
@@ -250,8 +246,7 @@ ivk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage image, VkIm
          clear.clear.region.extent[2] = slices;
          ivk_pack_clear(src->vk.format, range->aspectMask, &value,
                          clear.clear.region.value, clear.clear.region.mask);
-         if (!ir_command_stream_record(cmd->stream, &clear))
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         ivk_cmd_record(cmd, &clear);
       }
    }
 }
@@ -300,8 +295,7 @@ ivk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
                clear.clear.region.offset[2] = u_bit_scan(&views);
                clear.clear.region.extent[2] = 1;
             }
-            if (!ir_command_stream_record(cmd->stream, &clear))
-               vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+            ivk_cmd_record(cmd, &clear);
          } while (views);
       }
    }
@@ -327,7 +321,6 @@ ivk_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *p
       memcpy(resolve.resolve.region.dst_offset, &r->dstOffset, sizeof(r->dstOffset));
       resolve.resolve.region.src_offset[2] = r->srcSubresource.baseArrayLayer;
       resolve.resolve.region.dst_offset[2] = r->dstSubresource.baseArrayLayer;
-      if (!ir_command_stream_record(cmd->stream, &resolve))
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      ivk_cmd_record(cmd, &resolve);
    }
 }

@@ -594,8 +594,7 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
       struct ir_vertex_state vertex = *(const struct ir_vertex_state *)ir_command_stream_map(cmd->stream, draw.d.vertex_state);
       vertex.view_index = view;
       draw.d.vertex_state = ir_command_stream_alloc(cmd->stream, &vertex, sizeof(vertex));
-      if (!ir_command_stream_record(cmd->stream, &draw))
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      ivk_cmd_record(cmd, &draw);
    } while (views);
    ir_program_release(program);
 }
@@ -686,16 +685,14 @@ ivk_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCo
    /* Initialize all buffers on the device timeline, including unlisted and
     * null counters. A command buffer can be submitted repeatedly. */
    struct ir_cmd zero = {.type = IR_CMD_FILL, .fill = {.dst = cmd->xfb_counters, .size = 32}};
-   if (!ir_command_stream_record(cmd->stream, &zero))
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   ivk_cmd_record(cmd, &zero);
    for (unsigned i = 0; i < counterBufferCount; i++) {
       VK_FROM_HANDLE(ivk_buffer, buffer, pCounterBuffers ? pCounterBuffers[i] : VK_NULL_HANDLE);
       if (!buffer) continue;
       struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
          .src = buffer->vk.device_address + (pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0),
          .dst = cmd->xfb_counters + (firstCounterBuffer + i) * 8ull, .size = 4}};
-      if (!ir_command_stream_record(cmd->stream, &copy))
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      ivk_cmd_record(cmd, &copy);
    }
    cmd->xfb_active = true;
 }
@@ -712,8 +709,7 @@ ivk_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCoun
       struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {
          .dst = buffer->vk.device_address + (pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0),
          .src = cmd->xfb_counters + (firstCounterBuffer + i) * 8ull, .size = 4}};
-      if (!ir_command_stream_record(cmd->stream, &copy))
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      ivk_cmd_record(cmd, &copy);
    }
    cmd->xfb_active = false;
 }

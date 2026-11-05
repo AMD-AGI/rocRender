@@ -259,8 +259,7 @@ ivk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *p
    /* One ordered stream, coherent host storage and linear images: no cache
     * flush/layout transition is needed. The core barrier closes tile epochs.
     */
-   if (!ir_command_stream_record(cmd->stream, &barrier))
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   ivk_cmd_record(cmd, &barrier);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -275,10 +274,8 @@ ivk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *pInfo
                             .copy = {.src = src->vk.device_address + region->srcOffset,
                                      .dst = dst->vk.device_address + region->dstOffset,
                                      .size = region->size}};
-      if (!ir_command_stream_record(cmd->stream, &copy)) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      if (!ivk_cmd_record(cmd, &copy))
          return;
-      }
    }
 }
 
@@ -292,8 +289,7 @@ ivk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                          .fill = {.dst = dst->vk.device_address + dstOffset,
                                   .size = vk_buffer_range(&dst->vk, dstOffset, size) & ~3ull,
                                   .value = data}};
-   if (!ir_command_stream_record(cmd->stream, &fill))
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   ivk_cmd_record(cmd, &fill);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -306,6 +302,5 @@ ivk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    struct ir_cmd copy = {.type = IR_CMD_COPY,
                          .copy = {.src_offset = offset,
                                   .dst = dst->vk.device_address + dstOffset, .size = dataSize}};
-   if (!ir_command_stream_record(cmd->stream, &copy))
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   ivk_cmd_record(cmd, &copy);
 }

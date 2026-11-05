@@ -92,8 +92,7 @@ ivk_write_buffer_cp(VkCommandBuffer buffer, VkDeviceAddress address, void *data,
    struct ir_cmd copy = {.type = IR_CMD_COPY,
       .copy = {.dst = address, .size = size,
                .src_offset = ir_command_stream_alloc(cmd->stream, data, size)}};
-   if (!copy.copy.src_offset || !ir_command_stream_record(cmd->stream, &copy))
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   ivk_cmd_record(cmd, &copy);
 }
 
 static void
@@ -107,8 +106,7 @@ ivk_cmd_fill_buffer_addr(VkCommandBuffer buffer, VkDeviceAddress address, VkDevi
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, buffer);
    struct ir_cmd fill = {.type = IR_CMD_FILL, .fill = {.dst = address, .size = size, .value = value}};
-   if (!ir_command_stream_record(cmd->stream, &fill))
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   ivk_cmd_record(cmd, &fill);
 }
 
 static void

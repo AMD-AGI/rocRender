@@ -75,8 +75,7 @@ ivk_cmd_event(struct ivk_cmd_buffer *cmd, struct ivk_event *event, uint32_t valu
 {
    struct ir_cmd command = {.type = IR_CMD_FILL,
                             .fill = {.dst = event->address, .size = 4, .value = value}};
-   if (!ir_command_stream_record(cmd->stream, &command))
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   ivk_cmd_record(cmd, &command);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -106,10 +105,8 @@ ivk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       struct ir_cmd wait = {.type = IR_CMD_WAIT_VALUE,
                             .value = {.address = event->address, .value = VK_EVENT_SET,
                                       .bits = 32, .compare = IR_VALUE_EQUAL}};
-      if (!ir_command_stream_record(cmd->stream, &wait)) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      if (!ivk_cmd_record(cmd, &wait))
          return;
-      }
       ivk_CmdPipelineBarrier2(commandBuffer, &pInfos[i]);
    }
 }
