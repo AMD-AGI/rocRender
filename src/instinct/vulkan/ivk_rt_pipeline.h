@@ -5,6 +5,7 @@
 #include "vk_pipeline.h"
 #include "util/mesa-blake3.h"
 #include "util/u_queue.h"
+#include "util/simple_mtx.h"
 struct ivk_ray_tracing_group_handle { uint32_t index, ahit, recursive; };
 struct ivk_ray_tracing_group {
    struct ivk_ray_tracing_group_handle handle;
@@ -31,6 +32,13 @@ struct ivk_rt_stage {
    uint32_t resume_count, pc, resume_base, stack_size, canonical;
    unsigned char hash[BLAKE3_OUT_LEN], lowered_hash[BLAKE3_OUT_LEN];
 };
+/* Keep old allocations alive: an earlier command buffer may reference them.
+ * Queue families use different HIP streams and therefore separate scratch. */
+struct ivk_rt_ss_cache {
+   struct ivk_rt_ss_cache *next;
+   void *partial, *control;
+   uint32_t capacity, S, family;
+};
 struct ivk_rt_pipeline {
    struct vk_pipeline vk;
    _Atomic(struct ivk_shader *) wave2_shader;
@@ -48,6 +56,8 @@ struct ivk_rt_pipeline {
    struct ivk_ray_tracing_group *groups;
    uint32_t stage_count, group_count, recursion_depth;
    uint32_t current_resume_base;
+   simple_mtx_t ss_mutex;
+   struct ivk_rt_ss_cache *ss_caches;
 };
 struct ivk_cmd_buffer;
 void ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipeline,
@@ -55,6 +65,9 @@ void ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *
 struct nir_builder;
 struct nir_def *ivk_ss_arg(struct nir_builder *b, unsigned offset, unsigned bits);
 void ivk_rt_ss_release(struct ivk_rt_pipeline *pipeline);
+ir_address ivk_rt_ss_repair_count(const struct ivk_rt_ss_cache *entry);
+struct ivk_rt_ss_cache *ivk_rt_ss_cache_get(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipeline,
+                                            uint32_t capacity, uint32_t S);
 /* Exact legacy fallback for pixels not repaired by the split variants. */
 VkResult ivk_rt_compile_ss_fix(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
                               const VkAllocationCallbacks *alloc);

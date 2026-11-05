@@ -2201,6 +2201,73 @@ ivk_rt_compile_wave2(void *data, void *global_data, int thread_index)
    vk_free(&pipeline->allocator, variant.groups);
 }
 
+ir_address
+ivk_rt_ss_repair_count(const struct ivk_rt_ss_cache *entry)
+{
+   return (uintptr_t)entry->control + (uint64_t)entry->capacity * 8;
+}
+
+void
+ivk_rt_ss_release(struct ivk_rt_pipeline *pipeline)
+{
+   struct ivk_device *device = container_of(pipeline->vk.base.device, struct ivk_device, vk);
+   simple_mtx_lock(&pipeline->ss_mutex);
+   struct ivk_rt_ss_cache **link = &pipeline->ss_caches;
+   while (*link) {
+      struct ivk_rt_ss_cache *entry = *link;
+      *link = entry->next;
+      struct ir_hip *hip = device->queues[entry->family].hip;
+      ir_hip_free(hip, entry->partial);
+      ir_hip_free(hip, entry->control);
+      free(entry);
+   }
+   simple_mtx_unlock(&pipeline->ss_mutex);
+   simple_mtx_destroy(&pipeline->ss_mutex);
+}
+
+struct ivk_rt_ss_cache *
+ivk_rt_ss_cache_get(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipeline,
+                    uint32_t capacity, uint32_t S)
+{
+   struct ivk_device *device = container_of(cmd->vk.base.device, struct ivk_device, vk);
+   uint32_t family = cmd->vk.pool->queue_family_index;
+   struct ir_hip *hip = device->queues[family].hip;
+   simple_mtx_lock(&pipeline->ss_mutex);
+   uint64_t record_bytes = (uint64_t)S * capacity * 4;
+   if (pipeline->ss_words > SIZE_MAX / record_bytes) {
+      simple_mtx_unlock(&pipeline->ss_mutex);
+      return NULL;
+   }
+   struct ivk_rt_ss_cache *entry = pipeline->ss_caches;
+   while (entry && (entry->family != family ||
+                    entry->capacity < capacity || entry->S < S ||
+                    !entry->partial || !entry->control))
+      entry = entry->next;
+   if (!entry) {
+      entry = calloc(1, sizeof(*entry));
+      if (entry) {
+         entry->capacity = capacity;
+         entry->S = S;
+         entry->family = family;
+         entry->partial = ir_hip_alloc(hip, (uint64_t)pipeline->ss_words * S * capacity * 4);
+         /* Two pixel lists and independent {count,1,1} dispatch triples.
+          * Every read follows an in-stream reset or a producing kernel; no
+          * GPU wait or allocation initialization belongs in the recorder. */
+         uint64_t control_size = (uint64_t)capacity * 8 + 24;
+         entry->control = ir_hip_alloc(hip, control_size);
+         /* ir_hip_free waits for completion too. Retain even incomplete
+          * allocations until pipeline destruction instead of freeing while
+          * recording when the second allocation fails. */
+         entry->next = pipeline->ss_caches;
+         pipeline->ss_caches = entry;
+         if (!entry->partial || !entry->control)
+            entry = NULL;
+      }
+   }
+   simple_mtx_unlock(&pipeline->ss_mutex);
+   return entry;
+}
+
 static void
 ivk_rt_destroy(struct vk_device *device, struct vk_pipeline *base, const VkAllocationCallbacks *alloc)
 {
@@ -2279,6 +2346,7 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
          VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, vk_rt_pipeline_create_flags(info), alloc, sizeof(*pipeline));
       if (!pipeline) { result = VK_ERROR_OUT_OF_HOST_MEMORY; break; }
       atomic_init(&pipeline->wave2_shader, NULL);
+      simple_mtx_init(&pipeline->ss_mutex, mtx_plain);
       util_queue_fence_init(&pipeline->variant_fence);
       pipeline->device = device;
       pipeline->allocator = alloc ? *alloc : device->vk.alloc;
