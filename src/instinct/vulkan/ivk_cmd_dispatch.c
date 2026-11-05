@@ -4,6 +4,7 @@
 #include "ivk_memory.h"
 #include "ivk_shader.h"
 #include "ivk_rt_pipeline.h"
+#include "ir_target.h"
 #include "vk_pipeline_layout.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_util.h"
@@ -241,6 +242,8 @@ ivk_dispatch_unaligned(struct ivk_cmd_buffer *cmd, uint32_t x, uint32_t y, uint3
    cmd->meta_dispatch = saved;
 }
 
+#define IVK_RT_SS_TARGET_WAVES 128
+
 /* Keep old allocations alive: an earlier command buffer may reference them.
  * Queue families use different HIP streams and therefore separate scratch. */
 struct ivk_rt_ss_cache {
@@ -398,9 +401,12 @@ ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipel
                    pipeline->ss_words && pipeline->ss_reduce_shader && pipeline->ss_repair_shader &&
                    pipeline->ss_reduce_list_shader && pipeline->ss_fix_shader && fits;
    if (eligible) {
-      /* Prefer sixteen independent sample groups when their partials fit.
-       * Bound the per-pipeline allocation on both small and large devices. */
-      S = 16;
+      /* Measurements favor S=32 until there is enough path work per SIMD;
+       * beyond that, extra partials cost more than the balance gains. */
+      const struct ir_target *target = ir_hip_target(device->hip);
+      uint64_t target_lanes = (uint64_t)IVK_RT_SS_TARGET_WAVES * simd_count * target->wave_size;
+      S = P * 16 < target_lanes ? 32 : 16;
+      /* Bound the per-pipeline allocation on both small and large devices. */
       uint64_t partial_limit = MIN2(4ull << 30, physical->info.memory_size / 32);
       while (S > 1 && (uint64_t)pipeline->ss_words * S * P * 4 > partial_limit)
          S /= 2;
