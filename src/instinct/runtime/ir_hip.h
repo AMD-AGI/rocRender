@@ -40,6 +40,8 @@ struct ir_hip_device_info {
    uint32_t block_size[3], grid_size[3];
    uint32_t max_threads, shared_size, subgroup_size, timestamp_khz;
    uint32_t simd_count;
+   /* Optional occupancy/LDS queries; zero means unavailable. */
+   uint32_t shared_size_per_cu, max_threads_per_cu, compute_units;
 };
 bool ir_hip_enumerate_devices(uint32_t *count);
 bool ir_hip_get_device_info(int ordinal, struct ir_hip_device_info *info);

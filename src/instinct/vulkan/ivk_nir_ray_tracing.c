@@ -487,20 +487,81 @@ ivk_build_aabb_case(nir_builder *b, const struct ivk_ray_traversal_args *args,
    nir_pop_if(b, NULL);
 }
 
+nir_variable *
+ivk_rt_create_lds_stack(nir_shader *shader)
+{
+   return nir_variable_create(shader, nir_var_mem_shared,
+      glsl_array_type(glsl_uint_type(), 32 * IVK_RT_WORKGROUP_LANES, 0),
+      IVK_RT_LDS_STACK_NAME);
+}
+
+static nir_def *
+ivk_rt_lds_entries(nir_builder *b, nir_deref_instr *stack)
+{
+   /* A private marker, replaced by the per-variant budget pass before IO
+    * lowering. This is not a run-time array-length query. */
+   return nir_deref_implicit_array_length(b, 32, &stack->def);
+}
+
+static nir_deref_instr *
+ivk_rt_lds_slot(nir_builder *b, nir_deref_instr *stack, nir_def *sp, nir_def *n)
+{
+   nir_def *slot = nir_iand(b, sp, nir_iadd_imm(b, n, -1));
+   nir_def *index = nir_iadd(b, nir_imul_imm(b, slot, IVK_RT_WORKGROUP_LANES),
+                            nir_load_local_invocation_index(b));
+   return nir_build_deref_array(b, stack, index);
+}
+
+/* Invariant: [max(0, sp-N), sp) is in LDS at i mod N; everything
+ * older is in scratch[i]. Push evicts sp-N before overwriting its slot.
+ * Pop reads sp-1 before refilling that same slot with sp-1-N. Thus every
+ * operation preserves the invariant, including alternating pushes/pops,
+ * without changing logical indices, BLAS markers, order, or the 128-entry
+ * scratch definition. Shallow push/pop needs only one LDS store/load.
+ * Slots are lane-interleaved dwords and owned by one invocation: no barrier.
+ */
 static void
 ivk_build_push_stack(nir_builder *b, const struct ivk_ray_traversal_args *args, nir_def *node)
 {
-   nir_def *stack_ptr = nir_load_deref(b, args->vars.stack_ptr);
-   nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, stack_ptr), node, 0x1);
-   nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, nir_load_deref(b, args->vars.stack_ptr), 1), 0x1);
+   nir_def *sp = nir_load_deref(b, args->vars.stack_ptr);
+   if (args->vars.lds_stack) {
+      nir_def *n = ivk_rt_lds_entries(b, args->vars.lds_stack);
+      nir_push_if(b, nir_ine(b, n, nir_imm_int(b, 0)));
+      nir_deref_instr *slot = ivk_rt_lds_slot(b, args->vars.lds_stack, sp, n);
+      nir_push_if(b, nir_uge(b, sp, n));
+      nir_def *old = nir_isub(b, sp, n);
+      nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, old),
+                      nir_load_deref(b, slot), 1);
+      nir_pop_if(b, NULL);
+      nir_store_deref(b, slot, node, 1);
+      nir_push_else(b, NULL);
+   }
+   nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, sp), node, 1);
+   if (args->vars.lds_stack)
+      nir_pop_if(b, NULL);
+   nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, sp, 1), 1);
 }
 
 static nir_def *
 ivk_build_pop_stack(nir_builder *b, const struct ivk_ray_traversal_args *args)
 {
-   nir_def *stack_ptr = nir_iadd_imm(b, nir_load_deref(b, args->vars.stack_ptr), -1);
-   nir_store_deref(b, args->vars.stack_ptr, stack_ptr, 0x1);
-   return nir_load_deref(b, nir_build_deref_array(b, args->vars.stack, stack_ptr));
+   nir_def *sp = nir_iadd_imm(b, nir_load_deref(b, args->vars.stack_ptr), -1);
+   nir_store_deref(b, args->vars.stack_ptr, sp, 1);
+   if (!args->vars.lds_stack)
+      return nir_load_deref(b, nir_build_deref_array(b, args->vars.stack, sp));
+   nir_def *n = ivk_rt_lds_entries(b, args->vars.lds_stack);
+   nir_push_if(b, nir_ine(b, n, nir_imm_int(b, 0)));
+   nir_deref_instr *slot = ivk_rt_lds_slot(b, args->vars.lds_stack, sp, n);
+   nir_def *node = nir_load_deref(b, slot);
+   nir_push_if(b, nir_uge(b, sp, n));
+   nir_def *old = nir_isub(b, sp, n);
+   nir_store_deref(b, slot,
+      nir_load_deref(b, nir_build_deref_array(b, args->vars.stack, old)), 1);
+   nir_pop_if(b, NULL);
+   nir_push_else(b, NULL);
+   nir_def *scratch = nir_load_deref(b, nir_build_deref_array(b, args->vars.stack, sp));
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, node, scratch);
 }
 
 nir_def *

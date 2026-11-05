@@ -70,6 +70,7 @@
 #define IR_HIP_FUNC_LOCAL_SIZE_BYTES 3
 #define IR_HIP_MAX_THREADS_PER_CU 57
 #define IR_HIP_CU_COUNT 63
+#define IR_HIP_SHARED_SIZE_PER_CU 10002 /* hipDeviceAttributeMaxSharedMemoryPerMultiprocessor */
 
 #define IR_HIP_CLEAR_BLOCK_SIZE 256
 #define IR_HIP_CLEAR_MAX_BLOCKS 65535
@@ -942,6 +943,19 @@ ir_hip_get_device_info(int ordinal, struct ir_hip_device_info *info)
    }
    info->memory_size = memory;
    info->simd_count = kfd.simd_count;
+   /* These optional queries must not prevent device discovery on older HIP.
+    * Without all of them RT retains its existing scratch-only stacks. */
+   const int optional_attributes[] = {
+      IR_HIP_SHARED_SIZE_PER_CU, IR_HIP_MAX_THREADS_PER_CU, IR_HIP_CU_COUNT,
+   };
+   uint32_t *optional_outputs[] = {
+      &info->shared_size_per_cu, &info->max_threads_per_cu, &info->compute_units,
+   };
+   for (unsigned i = 0; success && i < ARRAY_SIZE(optional_attributes); i++) {
+      int value = 0;
+      if (!get_attribute(&value, optional_attributes[i], ordinal) && value > 0)
+         *optional_outputs[i] = value;
+   }
    int (*get_pci)(char *, int, int) = dlsym(runtime, "hipDeviceGetPCIBusId");
    char pci[32], path[128];
    unsigned device_id = 0;

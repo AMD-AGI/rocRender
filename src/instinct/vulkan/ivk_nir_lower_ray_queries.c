@@ -118,6 +118,7 @@ struct ray_query_traversal_vars {
    rq_variable *stack_base;
    rq_variable *stack_ptr;
    rq_variable *stack;
+   nir_variable *lds_stack;
 };
 
 struct ray_query_intersection_vars {
@@ -173,6 +174,32 @@ init_ray_query_traversal_vars(void *ctx, nir_shader *shader, unsigned array_leng
    result.stack_ptr = rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_stack_ptr"));
    result.stack = rq_variable_create(ctx, shader, array_length,
                                      glsl_array_type(glsl_uint_type(), IVK_BVH_STACK_ENTRIES, 0), VAR_NAME("_stack"));
+   result.lds_stack = NULL;
+   /* Synchronous AH/IS execute inside pipeline traversal. Shader calls can
+    * suspend a query across recursion; multiple queries can be interleaved.
+    * Retain scratch in those cases rather than alias live LDS state. */
+   bool eligible = shader->info.stage == MESA_SHADER_RAYGEN ||
+                   shader->info.stage == MESA_SHADER_CLOSEST_HIT ||
+                   shader->info.stage == MESA_SHADER_MISS ||
+                   shader->info.stage == MESA_SHADER_CALLABLE;
+   unsigned queries = 0;
+   nir_foreach_variable_in_list(var, &shader->variables)
+      queries += var->data.ray_query;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_variable_in_list(var, &impl->locals)
+         queries += var->data.ray_query;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_trace_ray || op == nir_intrinsic_execute_callable)
+               eligible = false;
+         }
+      }
+   }
+   if (eligible && queries == 1 && array_length == 1)
+      result.lds_stack = ivk_rt_create_lds_stack(shader);
    return result;
 }
 
@@ -520,6 +547,9 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
       .instance_addr = rq_deref_var(b, index, vars->candidate.instance_addr),
       .sbt_offset_and_flags = rq_deref_var(b, index, vars->candidate.sbt_offset_and_flags),
    };
+
+   if (vars->trav.lds_stack)
+      trav_vars.lds_stack = nir_build_deref_var(b, vars->trav.lds_stack);
 
    struct traversal_data data = {
       .vars = vars,

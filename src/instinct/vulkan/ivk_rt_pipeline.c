@@ -159,6 +159,7 @@ struct ivk_ray_traversal_state {
    nir_variable *stack_base;
    nir_variable *stack_ptr;
    nir_variable *stack;
+   nir_variable *lds_stack;
    nir_variable *hit;
 
    nir_variable *instance_addr;
@@ -281,6 +282,7 @@ ivk_ray_traversal_state_init(nir_function_impl *impl, struct ivk_ray_traversal_s
    state->stack_base = nir_local_variable_create(impl, glsl_uint_type(), "traversal.stack_base");
    state->stack_ptr = nir_local_variable_create(impl, glsl_uint_type(), "traversal.stack_ptr");
    state->stack = nir_local_variable_create(impl, glsl_array_type(glsl_uint_type(), IVK_BVH_STACK_ENTRIES, 0), "traversal.stack");
+   state->lds_stack = ivk_rt_create_lds_stack(impl->function->shader);
    state->hit = nir_local_variable_create(impl, glsl_bool_type(), "traversal.hit");
 
    state->instance_addr = nir_local_variable_create(impl, glsl_uint64_t_type(), "traversal.instance_addr");
@@ -734,6 +736,7 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
       .stack_base = nir_build_deref_var(b, state->traversal.stack_base),
       .stack_ptr = nir_build_deref_var(b, state->traversal.stack_ptr),
       .stack = nir_build_deref_var(b, state->traversal.stack),
+      .lds_stack = nir_build_deref_var(b, state->traversal.lds_stack),
       .instance_addr = nir_build_deref_var(b, state->traversal.instance_addr),
       .sbt_offset_and_flags = nir_build_deref_var(b, state->traversal.sbt_offset_and_flags),
    };
@@ -1308,6 +1311,104 @@ ivk_rt_inline_stage(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *co
    ralloc_free(copy);
 }
 
+static bool
+ivk_rt_is_lds_tier(const nir_variable *var)
+{
+   return var && var->data.mode == nir_var_mem_shared && var->name &&
+          !strcmp(var->name, IVK_RT_LDS_STACK_NAME);
+}
+
+static void
+ivk_rt_specialize_lds(nir_shader *nir, const struct ir_hip_device_info *info, bool wave2)
+{
+   unsigned lanes = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
+                    nir->info.workgroup_size[2];
+   /* Include ordinary NIR shared memory plus the HIP wrapper's static
+    * uint3 counts (rounded up for its alignment). Dynamic LDS is align(16).
+    * Uncapped kernels conservatively budget the maximum thread occupancy,
+    * not an assumed VGPR count. KFD simd_count is the whole device's count. */
+   uint64_t existing = align(nir->info.shared_size, 16);
+   nir_variable *tier = NULL;
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared) {
+      if (ivk_rt_is_lds_tier(var)) {
+         if (!tier)
+            tier = var;
+      } else {
+         unsigned size, alignment;
+         glsl_get_natural_size_align_bytes(var->type, &size, &alignment);
+         existing = align(existing, MAX2(alignment, 16)) + align(size, 16);
+      }
+   }
+   existing = align(existing, 16) + 16; /* wrapper counts */
+   unsigned n = 0, resident = 0;
+   if (tier && lanes && info->shared_size_per_cu && info->shared_size &&
+       info->max_threads_per_cu && info->subgroup_size && info->compute_units && info->simd_count &&
+       !(info->simd_count % info->compute_units)) {
+      unsigned waves = info->max_threads_per_cu / info->subgroup_size;
+      if (wave2)
+         waves = MIN2(waves, 2 * (info->simd_count / info->compute_units));
+      unsigned waves_per_wg = DIV_ROUND_UP(lanes, info->subgroup_size);
+      /* Round up to avoid understating residency for a fractional WG target. */
+      resident = DIV_ROUND_UP(waves, waves_per_wg);
+      for (unsigned candidate = 32; resident && candidate >= 8; candidate >>= 1) {
+         uint64_t bytes = (uint64_t)candidate * 4 * lanes + existing;
+         if (bytes <= info->shared_size && bytes * resident <= info->shared_size_per_cu) {
+            n = candidate;
+            break;
+         }
+      }
+   }
+   /* Pipeline traversal finishes before CH/miss dispatch. Eligible RQ stages
+    * have a single scalar query and no trace/callable suspension; AH/IS are
+    * excluded because they run synchronously inside traversal. Different
+    * lanes own disjoint slots even when executing different stages. Hence
+    * all eligible tiers can alias one region without live-state overlap. */
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic != nir_intrinsic_deref_implicit_array_length)
+                  continue;
+               nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
+               if (!ivk_rt_is_lds_tier(nir_deref_instr_get_variable(deref)))
+                  continue;
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_def_replace(&in->def, nir_imm_int(&b, n));
+            } else if (instr->type == nir_instr_type_deref) {
+               nir_deref_instr *deref = nir_instr_as_deref(instr);
+               if (deref->deref_type == nir_deref_type_var && ivk_rt_is_lds_tier(deref->var))
+                  deref->var = tier;
+            }
+         }
+      }
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+   nir_foreach_variable_with_modes_safe(var, nir, nir_var_mem_shared) {
+      if (ivk_rt_is_lds_tier(var) && var != tier)
+         exec_node_remove(&var->node);
+   }
+   if (tier && n) {
+      tier->type = glsl_array_type(glsl_uint_type(), n * lanes, 0);
+      nir_fixup_deref_types(nir);
+      /* Define this lane's tier at kernel entry, just like the af435e61
+       * scratch definition. No cross-lane initialization/barrier is needed. */
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      for (unsigned i = 0; i < n; i++) {
+         nir_def *index = nir_iadd_imm(&b, lane, i * lanes);
+         nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, tier), index),
+                         nir_imm_int(&b, IVK_BVH_INVALID_NODE), 1);
+      }
+   }
+   ivk_rt_optimize(nir);
+   nir_remove_dead_variables(nir, nir_var_mem_shared, NULL);
+   if (getenv("IVK_RT_STACK_INFO"))
+      fprintf(stderr, "IVK_RT_STACK variant=%s lds_entries=%u lanes=%u resident_wg=%u lds_per_cu=%u existing_lds=%llu\n",
+              wave2 ? "wave2" : "uncapped", n, lanes, resident,
+              info->shared_size_per_cu, (unsigned long long)existing);
+}
+
 static VkResult
 ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
                        const VkAllocationCallbacks *alloc, unsigned mode, bool wave2,
@@ -1316,7 +1417,7 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    const nir_shader_compiler_options *options = device->vk.shader_ops->get_nir_options(device->vk.physical, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options, wave2 ?
       "software ray tracing pipeline wave2" : "software ray tracing pipeline");
-   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[0] = IVK_RT_WORKGROUP_LANES;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.first_ubo_is_default_ubo = true;
    struct ivk_ray_tracing_pipeline_compiler compiler = {.pipeline = pipeline, .flags = pipeline->vk.flags, .ss_mode = mode};
@@ -1470,6 +1571,8 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    nir_lower_returns(b.shader);
    nir_lower_global_vars_to_local(b.shader);
    ivk_rt_optimize(b.shader);
+   struct ivk_physical_device *physical = container_of(device->vk.physical, struct ivk_physical_device, vk);
+   ivk_rt_specialize_lds(b.shader, &physical->info, wave2);
    nir_lower_vars_to_scratch(b.shader, 0, glsl_get_word_size_align_bytes, glsl_get_word_size_align_bytes);
    nir_inline_sysval(b.shader, nir_intrinsic_load_ray_tracing_stack_base_lvp, b.shader->scratch_size);
    b.shader->scratch_size += stack_depth * align(max_frame, 16);
@@ -1504,11 +1607,13 @@ ivk_rt_compile_reduce(struct ivk_device *device, struct ivk_rt_pipeline *pipelin
    nir_foreach_block(block, b.impl) nir_foreach_instr_safe(instr, block)
       ivk_lower_ray_tracing_instr(&b, instr, &compiler);
    nir->info.stage = MESA_SHADER_COMPUTE;
-   nir->info.workgroup_size[0] = 64;
+   nir->info.workgroup_size[0] = IVK_RT_WORKGROUP_LANES;
    nir->info.workgroup_size[1] = nir->info.workgroup_size[2] = 1;
    nir_lower_returns(nir);
    nir_lower_global_vars_to_local(nir);
    ivk_rt_optimize(nir);
+   struct ivk_physical_device *physical = container_of(device->vk.physical, struct ivk_physical_device, vk);
+   ivk_rt_specialize_lds(nir, &physical->info, false);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    struct vk_shader_compile_info ci = {.nir = nir, .stage = MESA_SHADER_COMPUTE};
    struct vk_shader *shader = NULL;

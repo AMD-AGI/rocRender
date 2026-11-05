@@ -58,6 +58,12 @@ typedef void (*ivk_triangle_intersection_cb)(nir_builder *b,
                                              const struct ivk_ray_traversal_args *args,
                                              const struct ivk_ray_flags *ray_flags);
 
+/* All RT megakernel variants use this workgroup size (not a device limit). */
+#define IVK_RT_WORKGROUP_LANES 64
+#define IVK_RT_LDS_STACK_NAME "rt traversal LDS tier"
+/* Deferred tier size is resolved after stage inlining, separately per variant. */
+nir_variable *ivk_rt_create_lds_stack(nir_shader *shader);
+
 struct ivk_ray_traversal_vars {
    /* For each accepted hit, tmax will be set to the t value. This allows for automatic intersection
     * culling.
@@ -77,6 +83,7 @@ struct ivk_ray_traversal_vars {
    nir_deref_instr *stack_base;
    nir_deref_instr *stack_ptr;
    nir_deref_instr *stack;
+   nir_deref_instr *lds_stack;
 
    /* Information about the current instance used for culling. */
    nir_deref_instr *instance_addr;
