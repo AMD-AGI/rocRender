@@ -204,11 +204,15 @@ ivk_build_intersect_vertex(nir_builder *b, nir_def *v0_x, nir_def *v1_x, nir_def
    return nir_iand(b, nir_fle_imm(b, edge0, 0.0), nir_fgt_imm(b, edge1, 0.0));
 }
 
-static nir_def *
-ivk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tmax,
-                            nir_def *origin, nir_def *dir, nir_def *inv_dir)
+struct ivk_triangle_numerators {
+   nir_def *t, *det, *v, *w;
+   nir_def *valid;
+};
+
+static struct ivk_triangle_numerators
+ivk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data,
+                            nir_def *origin, nir_def *dir)
 {
-   const struct glsl_type *vec4_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
    nir_fp_math_control saved_fp = b->fp_math_ctrl;
    /* Shared edges must evaluate opposite products identically. Contracting
     * just one product of the difference destroys the watertight edge test. */
@@ -237,9 +241,6 @@ ivk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tm
          ivk_load_node_data(b, NULL, node_data, coord_offsets[2] + 8)
       ),
    };
-
-   nir_variable *result = nir_variable_create(b->shader, nir_var_shader_temp, vec4_type, "result");
-   nir_store_var(b, result, nir_imm_vec4(b, INFINITY, 1.0f, 0.0f, 0.0f), 0xf);
 
    /* Based on watertight Ray/Triangle intersection from
     * http://jcgt.org/published/0002/01/05/paper.pdf */
@@ -370,36 +371,20 @@ ivk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tm
    nir_pop_if(b, NULL);
    cond = nir_if_phi(b, intersect_edge, cond);
 
-   nir_push_if(b, cond);
-   {
-      nir_def *det = nir_fadd(b, u, nir_fadd(b, v, w));
+   nir_def *det = nir_fadd(b, u, nir_fadd(b, v, w));
 
-      nir_def *az = nir_fmul(b, sz, nir_vector_extract(b, v_a, kz));
-      nir_def *bz = nir_fmul(b, sz, nir_vector_extract(b, v_b, kz));
-      nir_def *cz = nir_fmul(b, sz, nir_vector_extract(b, v_c, kz));
+   nir_def *az = nir_fmul(b, sz, nir_vector_extract(b, v_a, kz));
+   nir_def *bz = nir_fmul(b, sz, nir_vector_extract(b, v_b, kz));
+   nir_def *cz = nir_fmul(b, sz, nir_vector_extract(b, v_c, kz));
 
-      nir_def *t =
-         nir_fadd(b, nir_fadd(b, nir_fmul(b, u, az), nir_fmul(b, v, bz)), nir_fmul(b, w, cz));
+   nir_def *t =
+      nir_fadd(b, nir_fadd(b, nir_fmul(b, u, az), nir_fmul(b, v, bz)), nir_fmul(b, w, cz));
+   nir_def *t_signed = nir_fmul(b, nir_fsign(b, det), t);
+   nir_def *valid = nir_iand(b, cond, nir_inot(b, nir_flt_imm(b, t_signed, 0.0f)));
 
-      nir_def *t_signed = nir_fmul(b, nir_fsign(b, det), t);
-
-      nir_def *det_cond_front = nir_inot(b, nir_flt_imm(b, t_signed, 0.0f));
-
-      nir_push_if(b, det_cond_front);
-      {
-         t = nir_fdiv(b, t, det);
-         v = nir_fdiv(b, v, det);
-         w = nir_fdiv(b, w, det);
-
-         nir_def *indices[4] = {t, det, v, w};
-         nir_store_var(b, result, nir_vec(b, indices, 4), 0xf);
-      }
-      nir_pop_if(b, NULL);
-   }
-   nir_pop_if(b, NULL);
-
+   /* Keep numerators in SSA; divide only at their uses, not across result phis. */
    b->fp_math_ctrl = saved_fp;
-   return nir_load_var(b, result);
+   return (struct ivk_triangle_numerators){t, det, v, w, valid};
 }
 
 static nir_def *
@@ -415,19 +400,23 @@ ivk_build_hit_is_opaque(nir_builder *b, nir_def *sbt_offset_and_flags,
 
 static void
 ivk_build_triangle_case(nir_builder *b, const struct ivk_ray_traversal_args *args,
-                        const struct ivk_ray_flags *ray_flags, nir_def *result,
+                        const struct ivk_ray_flags *ray_flags,
+                        const struct ivk_triangle_numerators *result,
                         nir_def *node_addr, nir_def **node_data)
 {
    if (!args->triangle_cb)
       return;
 
    struct ivk_triangle_intersection intersection;
-   intersection.t = nir_channel(b, result, 0);
-   intersection.barycentrics = nir_channels(b, result, 0xc);
+   nir_fp_math_control saved_fp = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
+   intersection.t = nir_bcsel(b, result->valid, nir_fdiv(b, result->t, result->det),
+                             nir_imm_float(b, INFINITY));
+   b->fp_math_ctrl = saved_fp;
 
    nir_push_if(b, nir_flt(b, intersection.t, nir_load_deref(b, args->vars.tmax)));
    {
-      intersection.frontface = nir_fgt_imm(b, nir_channel(b, result, 1), 0);
+      intersection.frontface = nir_fgt_imm(b, result->det, 0);
       nir_def *switch_ccw = nir_test_mask(b, nir_load_deref(b, args->vars.sbt_offset_and_flags),
                                               IVK_INSTANCE_TRIANGLE_FLIP_FACING);
       intersection.frontface = nir_ixor(b, intersection.frontface, switch_ccw);
@@ -457,6 +446,11 @@ ivk_build_triangle_case(nir_builder *b, const struct ivk_ray_traversal_args *arg
                               ray_flags->no_cull_no_opaque);
          nir_push_if(b, not_cull);
          {
+            /* Both RT and ray-query callbacks consume finalized barycentrics. */
+            b->fp_math_ctrl = nir_fp_exact;
+            intersection.barycentrics = nir_vec2(b, nir_fdiv(b, result->v, result->det),
+                                                 nir_fdiv(b, result->w, result->det));
+            b->fp_math_ctrl = saved_fp;
             args->triangle_cb(b, &intersection, args, ray_flags);
          }
          nir_pop_if(b, NULL);
@@ -647,11 +641,11 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *arg
       }
       nir_push_else(b, NULL);
       {
-         nir_def *result = ivk_build_intersect_ray_tri(
-            b, node_data, tmax, nir_load_deref(b, args->vars.origin),
-            nir_load_deref(b, args->vars.dir), nir_load_deref(b, args->vars.inv_dir));
+         struct ivk_triangle_numerators result = ivk_build_intersect_ray_tri(
+            b, node_data, nir_load_deref(b, args->vars.origin),
+            nir_load_deref(b, args->vars.dir));
 
-         ivk_build_triangle_case(b, args, &ray_flags, result, node_addr, node_data);
+         ivk_build_triangle_case(b, args, &ray_flags, &result, node_addr, node_data);
       }
       nir_pop_if(b, NULL);
    }
