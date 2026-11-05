@@ -1214,8 +1214,8 @@ static bool
 ivk_rt_payload_address(struct ivk_rt_stage *stage, nir_def *def)
 {
    def = nir_scalar_resolved(def, 0).def;
-   if (def->parent_instr->type == nir_instr_type_intrinsic) {
-      nir_intrinsic_instr *load = nir_instr_as_intrinsic(def->parent_instr);
+   if (nir_def_instr(def)->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *load = nir_instr_as_intrinsic(nir_def_instr(def));
       if (load->intrinsic == nir_intrinsic_load_shader_call_data_offset_lvp)
          return true;
       /* The payload base is itself spilled by shader-call lowering. Prove
@@ -1247,9 +1247,9 @@ ivk_rt_payload_address(struct ivk_rt_stage *stage, nir_def *def)
                      continue;
                   nir_scalar value = nir_scalar_resolved(store->src[0].ssa, c);
                   if (start + c * bytes != offset || bytes != def->bit_size / 8 ||
-                      value.def->parent_instr->type != nir_instr_type_intrinsic)
+                      nir_def_instr(value.def)->type != nir_instr_type_intrinsic)
                      return false;
-                  nir_intrinsic_instr *source = nir_instr_as_intrinsic(value.def->parent_instr);
+                  nir_intrinsic_instr *source = nir_instr_as_intrinsic(nir_def_instr(value.def));
                   if (source->intrinsic == nir_intrinsic_load_shader_call_data_offset_lvp)
                      root = true;
                   else if (source->intrinsic != nir_intrinsic_load_scratch ||
@@ -1262,9 +1262,9 @@ ivk_rt_payload_address(struct ivk_rt_stage *stage, nir_def *def)
       }
       return root;
    }
-   if (def->parent_instr->type != nir_instr_type_alu)
+   if (nir_def_instr(def)->type != nir_instr_type_alu)
       return false;
-   nir_alu_instr *alu = nir_instr_as_alu(def->parent_instr);
+   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
    if (alu->op != nir_op_iadd)
       return false;
    for (unsigned i = 0; i < 2; i++)
@@ -1422,7 +1422,7 @@ ivk_rt_pack_frames(struct ivk_rt_stage *stage, unsigned prefix)
                unsigned write_mask = nir_intrinsic_write_mask(intr);
                for (unsigned c = 0; c < intr->src[0].ssa->num_components; c++) {
                   nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, c);
-                  if (scalar.def->parent_instr->type == nir_instr_type_undef)
+                  if (nir_def_instr(scalar.def)->type == nir_instr_type_undef)
                      write_mask &= ~(1u << c);
                }
                if (!write_mask) {
@@ -1458,7 +1458,7 @@ ivk_rt_pack_frames(struct ivk_rt_stage *stage, unsigned prefix)
                      nir_undef(&b, 1, value->bit_size);
                } else if ((mask & (1u << c)) && live[start]) {
                   nir_scalar scalar = nir_scalar_resolved(value, c);
-                  if (scalar.def->parent_instr->type != nir_instr_type_undef)
+                  if (nir_def_instr(scalar.def)->type != nir_instr_type_undef)
                      nir_store_scratch(&b, nir_channel(&b, value, c),
                                        nir_imm_int(&b, map[start]),
                                        .write_mask = 1, .align_mul = bytes);
