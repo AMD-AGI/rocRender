@@ -5,9 +5,14 @@
 #include "ivk_descriptor_set.h"
 #include "nir_builder.h"
 #include "nir_control_flow.h"
+#include "c11/threads.h"
 #include "util/hash_table.h"
+#include "util/log.h"
 #include "util/u_math.h"
 #include <math.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #define SS_MAX_PHIS 31
 struct ss_phi {
@@ -31,7 +36,24 @@ struct ss_analysis {
    nir_intrinsic_instr *trace;
    nir_variable *payload;
    const char *reason;
+   bool canonical_shape;
 };
+
+static bool ss_stack_info;
+static once_flag ss_stack_info_once = ONCE_FLAG_INIT;
+
+static void
+ss_init_stack_info(void)
+{
+   ss_stack_info = getenv("IVK_RT_STACK_INFO") != NULL;
+}
+
+static bool
+ss_stack_info_enabled(void)
+{
+   call_once(&ss_stack_info_once, ss_init_stack_info);
+   return ss_stack_info;
+}
 
 static bool
 ss_inside(nir_cf_node *node, nir_loop *loop)
@@ -234,8 +256,29 @@ ss_effect(nir_intrinsic_instr *intr)
 static bool
 ss_reject(struct ss_analysis *a, const char *reason)
 {
-   a->reason = reason;
+   if (!a->reason) {
+      if (ss_stack_info_enabled())
+         fprintf(stderr, "IVK_RT_SSP rejected reason=%s\n", reason);
+      a->reason = reason;
+   }
    return false;
+}
+
+/* This diagnostics-only precheck must not change rejection order or lower NIR. */
+static bool
+ss_pipeline_shape(struct ivk_rt_pipeline *pipeline)
+{
+   unsigned raygens = 0;
+   for (unsigned s = 0; s < pipeline->stage_count; s++) {
+      nir_shader *nir = pipeline->stages[s].ss_front;
+      if (!nir)
+         return false;
+      if (nir->info.stage == MESA_SHADER_RAYGEN)
+         raygens++;
+      else if (nir->info.stage != MESA_SHADER_CLOSEST_HIT && nir->info.stage != MESA_SHADER_MISS)
+         return false;
+   }
+   return raygens == 1;
 }
 
 static bool
@@ -282,6 +325,8 @@ ss_analyze(struct ss_analysis *a)
    }
    if (traces != 1 || breaks != 1)
       return ss_reject(a, "requires one trace and one exit");
+   /* Shape is known; subsequent failures reject an SSP candidate. */
+   a->canonical_shape = true;
    a->induction = UINT_MAX;
    nir_foreach_instr(instr, header) {
       if (instr->type != nir_instr_type_phi)
@@ -1010,7 +1055,20 @@ ivk_rt_sample_split(struct ivk_rt_pipeline *pipeline, nir_shader *raygen, unsign
             if (instr->type != nir_instr_type_intrinsic) continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (intr->intrinsic == nir_intrinsic_trace_ray) { continue; }
-            if (ss_effect(intr)) { valid = ss_reject(&a, "hit/miss side effect"); break; }
+            if (ss_effect(intr)) {
+               if (!a.reason && ss_stack_info_enabled()) {
+                  fprintf(stderr, "IVK_RT_SSP side_effect stage_index=%u stage=%s intrinsic=%s",
+                          s, _mesa_shader_stage_to_string(nir->info.stage),
+                          nir_intrinsic_infos[intr->intrinsic].name);
+                  if (intr->intrinsic == nir_intrinsic_barrier)
+                     fprintf(stderr, " execution_scope=%u memory_scope=%u memory_semantics=0x%x memory_modes=0x%x",
+                             nir_intrinsic_execution_scope(intr), nir_intrinsic_memory_scope(intr),
+                             nir_intrinsic_memory_semantics(intr), nir_intrinsic_memory_modes(intr));
+                  fprintf(stderr, "\n");
+               }
+               valid = ss_reject(&a, "hit/miss side effect");
+               break;
+            }
             if (intr->intrinsic == nir_intrinsic_load_deref && nir_deref_mode_is(nir_src_as_deref(intr->src[0]), nir_var_shader_call_data)) {
                unsigned f; nir_variable *v;
                if (!ss_payload_path(nir_src_as_deref(intr->src[0]), &v, &f)) valid = ss_reject(&a, "unrecognized call-data alias");
@@ -1033,6 +1091,11 @@ ivk_rt_sample_split(struct ivk_rt_pipeline *pipeline, nir_shader *raygen, unsign
       }
    }
    if (valid && raygens != 1) valid = ss_reject(&a, "requires exactly one raygen stage");
+   if (!valid && a.canonical_shape && ss_pipeline_shape(pipeline)) {
+      static atomic_flag warned = ATOMIC_FLAG_INIT;
+      if (!atomic_flag_test_and_set_explicit(&warned, memory_order_relaxed))
+         mesa_logw("instinct: ray tracing pipeline not sample-split (%s); performance may be reduced", a.reason);
+   }
    if (valid) {
       pipeline->ss_carry_fields = 0;
       for (unsigned n = 0; n < a.count; n++) if (a.phis[n].carry) pipeline->ss_carry_fields |= 1u << a.phis[n].field;
