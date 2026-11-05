@@ -122,11 +122,17 @@ ir_check_frame(struct ir_frame *frame)
    }
 }
 
+static struct ir_exec_context **
+ir_exec_contexts(struct ir_hip *hip)
+{
+   return (struct ir_exec_context **)ir_hip_recorder_list(hip, IR_HIP_RECORDER_EXEC);
+}
+
 /* Caller holds the screen lock, so no upload/status storage can be recycled. */
 void
 ir_exec_check_completed(struct ir_exec_device *screen)
 {
-   for (struct ir_exec_context *ctx = *ir_hip_context_list(screen->hip); ctx; ctx = ctx->next) {
+   for (struct ir_exec_context *ctx = *ir_exec_contexts(screen->hip); ctx; ctx = ctx->next) {
       for (unsigned i = 0; i < ARRAY_SIZE(ctx->frames); i++)
          if (!ir_hip_device_reset(screen->hip))
             ir_check_frame(&ctx->frames[i]);
@@ -359,7 +365,7 @@ static void
 ir_reclaim_completed_frames(struct ir_exec_context *ctx, struct ir_frame *active)
 {
    struct ir_hip *hip = ctx->screen->hip;
-   for (struct ir_exec_context *owner = *ir_hip_context_list(hip); owner; owner = owner->next) {
+   for (struct ir_exec_context *owner = *ir_exec_contexts(hip); owner; owner = owner->next) {
       for (unsigned i = 0; i < ARRAY_SIZE(owner->frames); i++) {
          struct ir_frame *frame = &owner->frames[i];
          if (frame == active || frame->recorded ||
@@ -3545,7 +3551,7 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
       if (fence) ir_fence_reference(fence, NULL);
       return;
    }
-   for (struct ir_exec_context *other = *ir_hip_context_list(screen->hip); other && count < MAX_PLANES;
+   for (struct ir_exec_context *other = *ir_exec_contexts(screen->hip); other && count < MAX_PLANES;
         other = other->next) {
       struct ir_bins candidate;
       if (other == ctx || !ir_batch_eligible(other, &candidate) ||
@@ -3566,7 +3572,7 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
       /* Do not opportunistically advance a candidate past any other recorder's
        * pending resource users. Dependency/interop paths still use ir_submit.
        */
-      for (struct ir_exec_context *pending = *ir_hip_context_list(screen->hip); pending; pending = pending->next) {
+      for (struct ir_exec_context *pending = *ir_exec_contexts(screen->hip); pending; pending = pending->next) {
          if (pending == other || pending == ctx)
             continue;
          struct ir_frame *recorded = &pending->frames[pending->current_frame];
@@ -3793,13 +3799,13 @@ ir_exec_context_init(struct ir_exec_context *ctx, struct ir_exec_device *screen)
    ctx->screen = screen;
    ctx->submission.device = screen;
    ctx->submission.context = ctx;
-   ctx->next = *ir_hip_context_list(screen->hip);
-   *ir_hip_context_list(screen->hip) = ctx;
+   ctx->next = *ir_exec_contexts(screen->hip);
+   *ir_exec_contexts(screen->hip) = ctx;
 }
 void
 ir_exec_context_finish(struct ir_exec_context *ctx)
 {
-   struct ir_exec_context **link = ir_hip_context_list(ctx->screen->hip);
+   struct ir_exec_context **link = ir_exec_contexts(ctx->screen->hip);
    while (*link != ctx)
       link = &(*link)->next;
    *link = ctx->next;

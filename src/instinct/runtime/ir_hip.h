@@ -14,15 +14,82 @@ struct ir_hip_event;
 struct ir_hip_module;
 struct ir_hip_kernel;
 
+/** Device virtual address, never a frontend object or a CPU pointer. */
+typedef uint64_t ir_address;
+/** Byte offset within a recording arena. Zero denotes an absent block. */
+typedef uint32_t ir_offset;
+
+/** Linear subresource view; format is an IR format, strides are bytes. */
+struct ir_image_view {
+   ir_address address;
+   uint64_t row_stride, layer_stride;
+   uint32_t width, height, layers, samples, format, element_bytes;
+   uint32_t base_level, level_count;
+   /** Optional device ir_texture layout for multilevel operations; otherwise
+    * this view describes one level. Packed D/S views share the storage base and
+    * format; a separate stencil plane may have its own address/stride.
+    * Component masks preserve the other aspect during packed D/S stores.
+    */
+   ir_address layout_address;
+};
+
+struct ir_copy {
+   ir_address src, dst;
+   uint64_t size;
+   /* An arena source is uploaded with the recording (e.g. host updates).
+    * Exactly one of src/src_offset is nonzero for a nonempty copy.
+    */
+   ir_offset src_offset;
+   /* Optional packed-element copy. size is the element count; zero bytes
+    * retains the contiguous byte copy. Unselected destination bytes survive.
+    */
+   uint8_t element_bytes, src_stride, dst_stride;
+   uint16_t byte_mask;
+   /* Optional strided region: size is bytes (or elements) per row. rows == 0
+    * keeps the legacy 1D copy and ignores all row/layer fields.
+    */
+   uint32_t rows, layers;
+   uint64_t src_row_stride, dst_row_stride;
+   uint64_t src_layer_stride, dst_layer_stride;
+};
+
+struct ir_image_copy {
+   struct ir_image_view src, dst;
+   uint32_t src_offset[3], dst_offset[3], extent[3];
+};
+
+enum ir_resolve_mode {
+   IR_RESOLVE_AVERAGE,
+   IR_RESOLVE_SAMPLE_ZERO,
+   IR_RESOLVE_MIN,
+   IR_RESOLVE_MAX,
+};
+
+struct ir_cmd_blit {
+   struct ir_image_view src, dst;
+   int32_t src_offset[2][3], dst_offset[2][3];
+   uint32_t src_layer, dst_layer, layer_count;
+   uint8_t src_swizzle[4], dst_swizzle[4];
+   bool linear, src_srgb, dst_srgb, src_3d, dst_3d;
+};
+
+struct ir_cmd_resolve {
+   struct ir_image_copy region;
+   uint32_t aspects;
+   enum ir_resolve_mode mode;
+   bool srgb;
+};
+
 simple_mtx_t *
 ir_hip_submission_mutex(struct ir_hip *hip);
 
-struct ir_exec_context;
-struct ir_exec_context **
-ir_hip_context_list(struct ir_hip *hip);
-
-/* Opaque frontend recorder registry; only the frontend interprets it. */
-void *ir_hip_frontend_context_list(struct ir_hip *hip);
+enum ir_hip_recorder_kind {
+   IR_HIP_RECORDER_EXEC,
+   IR_HIP_RECORDER_FRONTEND,
+};
+/* Per-owner recorder lists; protected by the submission mutex, interpreted only by the caller. */
+void **
+ir_hip_recorder_list(struct ir_hip *hip, enum ir_hip_recorder_kind kind);
 
 struct ir_hip *
 ir_hip_create(void);
@@ -153,14 +220,11 @@ ir_hip_compile_priority(struct ir_hip *hip, const char *source, char **error, bo
  */
 bool ir_hip_prepare_transfers(struct ir_hip *hip);
 bool ir_hip_copy_buffer(struct ir_hip *hip, uint64_t dst, uint64_t src, uint64_t bytes);
-struct ir_copy;
 bool ir_hip_copy_elements(struct ir_hip *hip, const struct ir_copy *copy);
 bool ir_hip_copy_rows(struct ir_hip *hip, const struct ir_copy *copy);
 bool ir_hip_fill_buffer(struct ir_hip *hip, uint64_t dst, uint32_t value, uint64_t bytes);
 bool ir_hip_wait_value(struct ir_hip *hip, uint64_t address, uint64_t value, uint32_t bits);
-struct ir_cmd_resolve;
 bool ir_hip_resolve_image(struct ir_hip *hip, const struct ir_cmd_resolve *resolve);
-struct ir_cmd_blit;
 bool ir_hip_blit_image(struct ir_hip *hip, const struct ir_cmd_blit *blit);
 bool ir_hip_timestamp_write(struct ir_hip *hip, uint64_t address);
 bool ir_hip_query_copy(struct ir_hip *hip, uint64_t src, uint64_t dst, uint32_t count,

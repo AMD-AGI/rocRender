@@ -21,7 +21,6 @@
 #include "ir_texture_source.h"
 #include "ir_bptc_source.h"
 #include "ir_bc_source.h"
-#include "ir_exec.h"
 #include "util/disk_cache.h"
 #include "util/u_debug.h"
 #include "util/macros.h"
@@ -121,8 +120,7 @@ struct ir_hip {
    struct ir_hip *registry_next;
    bool registered, quarantined, private_owner;
    simple_mtx_t submit_mutex;
-   struct ir_exec_context *contexts;
-   void *frontend_contexts;
+   void *recorders[2];
    atomic_bool reset;
    atomic_int reset_status;
    atomic_uint_fast64_t timestamp_last;
@@ -315,16 +313,10 @@ ir_hip_submission_mutex(struct ir_hip *hip)
    return &hip->submit_mutex;
 }
 
-/* The driver accesses this head only while holding the submission mutex. */
-struct ir_exec_context **
-ir_hip_context_list(struct ir_hip *hip)
+void **
+ir_hip_recorder_list(struct ir_hip *hip, enum ir_hip_recorder_kind kind)
 {
-   return &hip->contexts;
-}
-
-void *ir_hip_frontend_context_list(struct ir_hip *hip)
-{
-   return &hip->frontend_contexts;
+   return &hip->recorders[kind];
 }
 
 static unsigned

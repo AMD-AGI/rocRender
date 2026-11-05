@@ -25,11 +25,6 @@ struct ir_vertex_state;
 struct ir_texture;
 struct ir_shader_resources;
 
-/** Device virtual address, never a frontend object or a CPU pointer. */
-typedef uint64_t ir_address;
-/** Byte offset within a recording arena. Zero denotes an absent block. */
-typedef uint32_t ir_offset;
-
 enum ir_load_op {
    IR_LOAD_OP_LOAD,
    IR_LOAD_OP_CLEAR,
@@ -101,20 +96,6 @@ struct ir_descriptor_table {
    ir_address device_address;
    const void *host_address;
    bool immutable_at_submit;
-};
-
-/** Linear subresource view; format is an IR format, strides are bytes. */
-struct ir_image_view {
-   ir_address address;
-   uint64_t row_stride, layer_stride;
-   uint32_t width, height, layers, samples, format, element_bytes;
-   uint32_t base_level, level_count;
-   /** Optional device ir_texture layout for multilevel operations; otherwise
-    * this view describes one level. Packed D/S views share the storage base and
-    * format; a separate stencil plane may have its own address/stride.
-    * Component masks preserve the other aspect during packed D/S stores.
-    */
-   ir_address layout_address;
 };
 
 struct ir_attachment {
@@ -252,57 +233,10 @@ struct ir_cmd_clear {
    uint32_t value[4], mask[4];
 };
 
-struct ir_copy {
-   ir_address src, dst;
-   uint64_t size;
-   /* An arena source is uploaded with the recording (e.g. host updates).
-    * Exactly one of src/src_offset is nonzero for a nonempty copy.
-    */
-   ir_offset src_offset;
-   /* Optional packed-element copy. size is the element count; zero bytes
-    * retains the contiguous byte copy. Unselected destination bytes survive.
-    */
-   uint8_t element_bytes, src_stride, dst_stride;
-   uint16_t byte_mask;
-   /* Optional strided region: size is bytes (or elements) per row. rows == 0
-    * keeps the legacy 1D copy and ignores all row/layer fields.
-    */
-   uint32_t rows, layers;
-   uint64_t src_row_stride, dst_row_stride;
-   uint64_t src_layer_stride, dst_layer_stride;
-};
-
 struct ir_fill {
    ir_address dst;
    uint64_t size;
    uint32_t value;
-};
-
-struct ir_image_copy {
-   struct ir_image_view src, dst;
-   uint32_t src_offset[3], dst_offset[3], extent[3];
-};
-
-enum ir_resolve_mode {
-   IR_RESOLVE_AVERAGE,
-   IR_RESOLVE_SAMPLE_ZERO,
-   IR_RESOLVE_MIN,
-   IR_RESOLVE_MAX,
-};
-
-struct ir_cmd_blit {
-   struct ir_image_view src, dst;
-   int32_t src_offset[2][3], dst_offset[2][3];
-   uint32_t src_layer, dst_layer, layer_count;
-   uint8_t src_swizzle[4], dst_swizzle[4];
-   bool linear, src_srgb, dst_srgb, src_3d, dst_3d;
-};
-
-struct ir_cmd_resolve {
-   struct ir_image_copy region;
-   uint32_t aspects;
-   enum ir_resolve_mode mode;
-   bool srgb;
 };
 
 enum ir_query_type {

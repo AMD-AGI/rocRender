@@ -282,7 +282,7 @@ ir_context(struct pipe_context *pipe)
  */
 static struct ir_context **ir_context_list(struct ir_screen *screen)
 {
-   return ir_hip_frontend_context_list(screen->hip);
+   return (struct ir_context **)ir_hip_recorder_list(screen->hip, IR_HIP_RECORDER_FRONTEND);
 }
 
 static inline struct ir_resource *
