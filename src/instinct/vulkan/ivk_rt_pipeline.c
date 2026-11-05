@@ -1207,6 +1207,277 @@ ivk_rt_compile_stage(struct ivk_device *device, struct ivk_rt_pipeline *pipeline
    return VK_SUCCESS;
 }
 
+/* Payload addressing is relative to the caller's frame, not this stage's
+ * continuation allocation. Only accept a payload base plus constant offsets;
+ * other indirect scratch addressing prevents compaction of the whole stage. */
+static bool
+ivk_rt_payload_address(struct ivk_rt_stage *stage, nir_def *def)
+{
+   def = nir_scalar_resolved(def, 0).def;
+   if (def->parent_instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *load = nir_instr_as_intrinsic(def->parent_instr);
+      if (load->intrinsic == nir_intrinsic_load_shader_call_data_offset_lvp)
+         return true;
+      /* The payload base is itself spilled by shader-call lowering. Prove
+       * that this slot only holds that base (or a respill of the same slot). */
+      if (load->intrinsic != nir_intrinsic_load_scratch ||
+          def->num_components != 1 || !nir_src_is_const(load->src[0]))
+         return false;
+      unsigned offset = nir_src_as_uint(load->src[0]);
+      bool root = false;
+      for (unsigned s = 0; s <= stage->resume_count; s++) {
+         nir_shader *nir = s ? stage->resumes[s - 1] : stage->nir;
+         nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+               if (store->intrinsic != nir_intrinsic_store_scratch)
+                  continue;
+               if (!nir_src_is_const(store->src[1]))
+                  continue; /* caller payload storage, not this frame */
+               unsigned start = nir_src_as_uint(store->src[1]);
+               if (start >= UINT32_MAX - 31)
+                  continue;
+               unsigned bytes = store->src[0].ssa->bit_size / 8;
+               for (unsigned c = 0; c < store->src[0].ssa->num_components; c++) {
+                  if (!(nir_intrinsic_write_mask(store) & (1u << c)) ||
+                      start + c * bytes > offset ||
+                      start + (c + 1) * bytes <= offset)
+                     continue;
+                  nir_scalar value = nir_scalar_resolved(store->src[0].ssa, c);
+                  if (start + c * bytes != offset || bytes != def->bit_size / 8 ||
+                      value.def->parent_instr->type != nir_instr_type_intrinsic)
+                     return false;
+                  nir_intrinsic_instr *source = nir_instr_as_intrinsic(value.def->parent_instr);
+                  if (source->intrinsic == nir_intrinsic_load_shader_call_data_offset_lvp)
+                     root = true;
+                  else if (source->intrinsic != nir_intrinsic_load_scratch ||
+                           !nir_src_is_const(source->src[0]) ||
+                           nir_src_as_uint(source->src[0]) != offset)
+                     return false;
+               }
+            }
+         }
+      }
+      return root;
+   }
+   if (def->parent_instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(def->parent_instr);
+   if (alu->op != nir_op_iadd)
+      return false;
+   for (unsigned i = 0; i < 2; i++)
+      if (nir_src_is_const(alu->src[i].src) &&
+          ivk_rt_payload_address(stage, alu->src[1 - i].src.ssa))
+         return true;
+   return false;
+}
+
+static bool
+ivk_rt_frame_access(nir_intrinsic_instr *intr, unsigned *offset,
+                    unsigned *bytes, unsigned *mask)
+{
+   bool load = intr->intrinsic == nir_intrinsic_load_scratch;
+   if (!load && intr->intrinsic != nir_intrinsic_store_scratch)
+      return false;
+   nir_src addr = intr->src[load ? 0 : 1];
+   if (!nir_src_is_const(addr))
+      return false;
+   *offset = nir_src_as_uint(addr);
+   /* Private sample-split fresh-field markers are not frame storage. */
+   if (*offset >= UINT32_MAX - 31)
+      return false;
+   nir_def *value = load ? &intr->def : intr->src[0].ssa;
+   *bytes = value->bit_size / 8;
+   *mask = load ? nir_def_components_read(value) : nir_intrinsic_write_mask(intr);
+   return true;
+}
+
+/* nir_lower_shader_calls has already lowered load/store_stack to constant
+ * load/store_scratch offsets here, and erased their call_idx/value_id tags.
+ * Use the union of resume live slots: it is safe even when different sites
+ * overlay different values. Keep the original explicit-variable/attribute
+ * prefix fixed because callees can address it through the payload ABI. */
+static void
+ivk_rt_pack_frames(struct ivk_rt_stage *stage, unsigned prefix)
+{
+   if (!stage->resume_count)
+      return;
+   unsigned old_size = stage->nir->scratch_size;
+   if (!old_size || prefix > old_size)
+      return;
+   void *mem_ctx = ralloc_context(NULL);
+   uint8_t *live = rzalloc_array(mem_ctx, uint8_t, old_size);
+   uint8_t *alignment = rzalloc_array(mem_ctx, uint8_t, old_size);
+   unsigned *map = ralloc_array(mem_ctx, unsigned, old_size);
+   if (!live || !alignment || !map)
+      goto out;
+
+   /* Validate before modifying anything. All shaders, including resumes that
+    * themselves call, must agree on the same offset mapping. */
+   for (unsigned s = 0; s <= stage->resume_count; s++) {
+      nir_shader *nir = s ? stage->resumes[s - 1] : stage->nir;
+      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            bool load = intr->intrinsic == nir_intrinsic_load_scratch;
+            if (!load && intr->intrinsic != nir_intrinsic_store_scratch)
+               continue;
+            nir_src addr = intr->src[load ? 0 : 1];
+            if (!nir_src_is_const(addr)) {
+               if (!ivk_rt_payload_address(stage, addr.ssa))
+                  goto out;
+               continue;
+            }
+            unsigned offset, bytes, mask;
+            if (!ivk_rt_frame_access(intr, &offset, &bytes, &mask))
+               continue;
+            nir_def *value = load ? &intr->def : intr->src[0].ssa;
+            if (!bytes || offset > old_size ||
+                bytes * value->num_components > old_size - offset)
+               goto out;
+            /* Only spilled SSA slots may move. Reads in the original stage
+             * also keep a slot live (e.g. explicit frame locals). */
+            if (load) {
+               for (unsigned c = 0; c < value->num_components; c++) {
+                  if (!(mask & (1u << c)))
+                     continue;
+                  unsigned start = offset + c * bytes;
+                  alignment[start] = MAX2(alignment[start], bytes);
+                  memset(live + start, 1, bytes);
+               }
+            }
+         }
+      }
+   }
+   for (unsigned i = 0; i < prefix; i++) {
+      live[i] = 1;
+      map[i] = i;
+   }
+   unsigned end = prefix;
+   for (unsigned i = prefix; i < old_size; i++) {
+      if (!live[i])
+         continue;
+      if (alignment[i])
+         end = align(end, alignment[i]);
+      map[i] = end++;
+   }
+   unsigned new_size = align(end, 16);
+   /* An overlapping access with a different width must remain contiguous.
+    * If the mapping cannot preserve it, keep this stage untouched. */
+   for (unsigned s = 0; s <= stage->resume_count; s++) {
+      nir_shader *nir = s ? stage->resumes[s - 1] : stage->nir;
+      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            unsigned offset, bytes, mask;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (!ivk_rt_frame_access(intr, &offset, &bytes, &mask))
+               continue;
+            nir_def *value = intr->intrinsic == nir_intrinsic_load_scratch ?
+                             &intr->def : intr->src[0].ssa;
+            for (unsigned c = 0; c < value->num_components; c++) {
+               unsigned start = offset + c * bytes;
+               if (!(mask & (1u << c)))
+                  continue;
+               unsigned count = 0;
+               for (unsigned j = 0; j < bytes; j++)
+                  count += live[start + j];
+               if (!count)
+                  continue;
+               if (count != bytes || map[start] % bytes)
+                  goto out;
+               for (unsigned j = 1; j < bytes; j++)
+                  if (map[start + j] != map[start] + j)
+                     goto out;
+            }
+         }
+      }
+   }
+   if (new_size > old_size)
+      goto out;
+
+   for (unsigned s = 0; s <= stage->resume_count; s++) {
+      nir_shader *nir = s ? stage->resumes[s - 1] : stage->nir;
+      nir_builder b = nir_builder_create(nir_shader_get_entrypoint(nir));
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_rt_trace_ray ||
+                intr->intrinsic == nir_intrinsic_rt_execute_callable ||
+                intr->intrinsic == nir_intrinsic_rt_resume) {
+               nir_intrinsic_set_stack_size(intr, new_size);
+               continue;
+            }
+            /* Undef stores are useless even in the ABI-fixed payload prefix.
+             * Do not remove defined payload inputs just because this stage's
+             * resumes never read them: a callee may do so. */
+            if (intr->intrinsic == nir_intrinsic_store_scratch) {
+               unsigned write_mask = nir_intrinsic_write_mask(intr);
+               for (unsigned c = 0; c < intr->src[0].ssa->num_components; c++) {
+                  nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, c);
+                  if (scalar.def->parent_instr->type == nir_instr_type_undef)
+                     write_mask &= ~(1u << c);
+               }
+               if (!write_mask) {
+                  nir_instr_remove(instr);
+                  continue;
+               }
+               nir_intrinsic_set_write_mask(intr, write_mask);
+            }
+            unsigned offset, bytes, mask;
+            if (!ivk_rt_frame_access(intr, &offset, &bytes, &mask))
+               continue;
+            bool load = intr->intrinsic == nir_intrinsic_load_scratch;
+            nir_def *value = load ? &intr->def : intr->src[0].ssa;
+            b.cursor = nir_before_instr(instr);
+            /* Keep vector accesses when all their bytes survived contiguously.
+             * Only accesses spanning a removed hole need scalarization. */
+            bool contiguous = live[offset];
+            for (unsigned j = 0; j < bytes * value->num_components; j++)
+               contiguous &= live[offset + j] && map[offset + j] == map[offset] + j;
+            if (contiguous) {
+               nir_src_rewrite(&intr->src[load ? 0 : 1], nir_imm_int(&b, map[offset]));
+               nir_intrinsic_set_align_mul(intr, bytes);
+               nir_intrinsic_set_align_offset(intr, 0);
+               continue;
+            }
+            nir_def *components[NIR_MAX_VEC_COMPONENTS];
+            for (unsigned c = 0; c < value->num_components; c++) {
+               unsigned start = offset + c * bytes;
+               if (load) {
+                  components[c] = (mask & (1u << c)) ?
+                     nir_load_scratch(&b, 1, value->bit_size,
+                                      nir_imm_int(&b, map[start]), .align_mul = bytes) :
+                     nir_undef(&b, 1, value->bit_size);
+               } else if ((mask & (1u << c)) && live[start]) {
+                  nir_scalar scalar = nir_scalar_resolved(value, c);
+                  if (scalar.def->parent_instr->type != nir_instr_type_undef)
+                     nir_store_scratch(&b, nir_channel(&b, value, c),
+                                       nir_imm_int(&b, map[start]),
+                                       .write_mask = 1, .align_mul = bytes);
+               }
+            }
+            if (load)
+               nir_def_rewrite_uses(value, nir_vec(&b, components, value->num_components));
+            nir_instr_remove(instr);
+         }
+      }
+      nir->scratch_size = new_size;
+      nir_progress(true, b.impl, nir_metadata_control_flow);
+      nir_opt_dce(nir);
+      nir_validate_shader(nir, "after ivk_rt_pack_frames");
+   }
+out:
+   ralloc_free(mem_ctx);
+}
+
 static VkResult
 ivk_rt_lower_stage(struct ivk_rt_stage *stage)
 {
@@ -1241,15 +1512,18 @@ ivk_rt_lower_stage(struct ivk_rt_stage *stage)
    nir_lower_explicit_io(nir, temps | nir_var_shader_temp, nir_address_format_32bit_offset);
    nir_shader_intrinsics_pass(nir, ivk_move_ray_tracing_intrinsic, nir_metadata_control_flow, NULL);
    ivk_rt_optimize(nir);
+   unsigned frame_prefix = nir->scratch_size;
    if (nir->info.stage != MESA_SHADER_ANY_HIT && nir->info.stage != MESA_SHADER_INTERSECTION) {
       const nir_lower_shader_calls_options calls = {.address_format = nir_address_format_32bit_offset, .stack_alignment = 16};
       nir_lower_shader_calls(nir, &calls, &stage->resumes, &stage->resume_count, nir);
    }
+   unsigned frame_before = nir->scratch_size;
+   ivk_rt_pack_frames(stage, frame_prefix);
    stage->stack_size = nir->scratch_size;
    if (getenv("IVK_RT_STACK_INFO"))
-      fprintf(stderr, "IVK_RT_STAGE stage=%s stack_size=%u frame_vars=%u local_vars=%u\n",
+      fprintf(stderr, "IVK_RT_STAGE stage=%s stack_size=%u frame_before=%u frame_after=%u frame_vars=%u local_vars=%u\n",
               _mesa_shader_stage_to_string(nir->info.stage), stage->stack_size,
-              frame_vars, local_vars);
+              frame_before, stage->stack_size, frame_vars, local_vars);
    struct blob blob;
    blob_init(&blob);
    nir_serialize(&blob, nir, true);
