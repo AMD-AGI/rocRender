@@ -2864,9 +2864,8 @@ ir_hip_event_wait(struct ir_hip_event *event, uint64_t timeout_ns)
          return false;
 
       /* Short waits (readbacks, small submissions) dominate interactive
-       * frames: a fixed 100 us sleep added up to ~150 us of wake latency per
-       * fence. Poll without sleeping for the first 200 us, then back off
-       * exponentially to at most 100 us between polls. */
+       * frames, so a fixed sleep would add wake latency per fence. Poll
+       * without sleeping at first, then back off exponentially. */
       if (elapsed < 200000) {
          sched_yield();
          continue;

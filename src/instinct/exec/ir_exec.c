@@ -1502,8 +1502,8 @@ ir_epoch_storage(struct ir_frame *frame, struct ir_epoch *epoch, size_t *scratch
       sizeof(struct ir_frame_plane));
 }
 
-/* Old soft scratch target at draw boundaries; mid-draw splits only where the
- * old code would abort (32-bit primitive overflow) or where a single draw's own
+/* Soft scratch target at draw boundaries; mid-draw splits only where the
+ * draw would otherwise abort (32-bit primitive overflow) or where a single draw's own
  * instances exceed the budget. Clears do not count as other draws. */
 static bool
 ir_epoch_instance_fits(const struct ir_epoch *epoch, bool first_in_draw,
@@ -1623,8 +1623,8 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                break;
             unsigned start_instance = end == first ? first_instance : 0;
             /* Evaluate over the complete draw, not a single instance or epoch
-             * fragment. One worst-case patch fits the 8192-point arena. Legacy
-             * indirect draws retain their GPU decode/continuation path. */
+             * fragment. One worst-case patch fits the 8192-point arena.
+             * Indirect draws retain their GPU decode/continuation path. */
             unsigned tess_width = !d->program->tes ? 1 :
                d->program->tes->nir->info.tess.point_mode ? 1 :
                d->program->tes->nir->info.tess._primitive_mode ==

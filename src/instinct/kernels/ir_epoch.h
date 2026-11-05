@@ -82,8 +82,7 @@ struct ir_epoch_continuation {
 };
 
 #define IR_TESS_WINDOW 4096
-/* Small draws keep the legacy per-patch path to avoid a host sync and retain
- * graph eligibility. Above this all-instance threshold, launches dominate. */
+/* Small draws keep the per-patch path to avoid a host sync. Above this all-instance threshold, launches dominate. */
 #define IR_TESS_BATCH_MIN_PATCHES 64
 
 /* Elements are consecutive (instance command, per-instance patch) pairs.

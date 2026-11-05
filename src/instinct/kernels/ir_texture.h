@@ -131,7 +131,7 @@ struct ir_shader_buffer {
    unsigned size, reserved;
 };
 
-/* V1 GL descriptor tables are copied from bound state into the recording arena
+/* GL descriptor tables are copied from bound state into the recording arena
  * and uploaded unchanged with the submission. Dynamic format/filter dispatch
  * remains exactly the baseline path. Shader descriptor-index loads address these
  * fixed arrays; future set-base/byte-offset lowering can point at the same ABI.

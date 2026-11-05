@@ -86,8 +86,8 @@ struct ir_barrier {
  * memory. Exactly one of arena_offset/device_address is nonzero. host_address
  * is an optional coherent CPU alias, borrowed until submit has consumed it.
  * immutable_at_submit reserves permission for future specialization on submit
- * contents, never on the table address. V1 always preserves runtime-format
- * sampling; it adds no specialization. Without that guarantee shaders use runtime
+ * contents, never on the table address. Runtime-format sampling is always
+ * preserved; no specialization is added. Without that guarantee shaders use runtime
  * descriptor loads. GPU-written/update-after-bind tables cannot be specialized.
  * Set bases and byte offsets are deliberately independent of API binding models.
  */
@@ -130,8 +130,8 @@ enum ir_draw_type {
  * max_draw_count. Indexedness determines the argument layout (4 or 5 uint32_t
  * words), not a frontend token. Each draw carries its own state, shader and
  * descriptor blocks; indirect execution must not mutate the recorded stream.
- * V1 retains GL's bounded continuation executor. Fully device-resident count
- * execution is V3; reserving these fields does not advertise that capability.
+ * GL's bounded continuation executor is retained. Fully device-resident count
+ * execution is not implemented; reserving these fields does not advertise it.
  */
 struct ir_draw_arguments {
    enum ir_draw_type type;
@@ -158,8 +158,8 @@ struct ir_resource_use {
  */
 struct ir_cmd_draw {
    struct ir_program *program;
-   /* API arguments plus the lowered V1 work bounds below. V3 will derive
-    * indirect work bounds entirely on device rather than host continuation. */
+   /* API arguments plus the lowered work bounds below. Indirect work bounds
+    * are derived by host continuation. */
    struct ir_draw_arguments arguments;
    union {
       struct { ir_offset constants; uint32_t constant_bytes; };
@@ -172,21 +172,21 @@ struct ir_cmd_draw {
    unsigned ubos[IR_NUM_STAGES], resources[IR_NUM_STAGES];
    /* Submit visibility for the per-stage table records. resources[] is the
     * lowered table binding currently consumed by HIP; visibility metadata is
-    * kept separately so it adds no device descriptor loads in V1.
+    * kept separately so it adds no device descriptor loads.
     */
    struct ir_descriptor_table descriptor_tables[IR_NUM_STAGES];
    /** Arena sample table resolved into derived immutable epoch state. */
    ir_offset sample_locations;
    unsigned instances, input_vertices, input_primitives;
    bool restart;
-   /** Require the exact shader module, without the legacy table-based fallback. */
+   /** Require the exact shader module, without the table-based fallback. */
    bool exact;
    /** Secondary draws inherit attachment views/render area at composition. */
    bool inherit_rendering;
    /** One-based physical color attachment per output location; zero is unused. */
    uint8_t color_attachment_map[IR_MAX_RENDER_TARGETS];
    bool remap_color_attachments;
-   /** Opt-in device argument expansion; legacy GL continuation stays separate. */
+   /** Opt-in device argument expansion; GL continuation stays separate. */
    bool device_indirect;
    uint32_t draw_id_offset;
    unsigned tess_input;
@@ -275,7 +275,7 @@ struct ir_query_command {
    /* Zero defaults: 16-byte source records, value at 0, availability at 8.
     * second_offset == 0 means a single result value. */
    uint32_t source_stride, value_offset, second_offset, availability_offset;
-   /* Zero preserves the legacy one/two-value layout. */
+   /* Zero selects the one/two-value layout. */
    uint32_t value_count, dispatch_grid[3];
    bool wait;
 };
@@ -452,8 +452,8 @@ void ir_exec_device_check_completed(struct ir_exec_device *device);
  * completes. Secondary streams may be flattened by copying arena blocks and
  * adjusting offsets; no Gallium callback replay is required.
  *
- * V1 implements the existing GL draw/compute/clear executor and explicit epoch-
- * breaking barriers. Remaining command classes are reserved for V2/V3 and must
+ * The GL draw/compute/clear executor and explicit epoch-breaking barriers are
+ * implemented. Remaining command classes are reserved and must
  * be rejected explicitly until
  * implemented. Support is not implied by an opcode's presence in this contract.
  * The execution representation is private, not a serialized or stable ABI.

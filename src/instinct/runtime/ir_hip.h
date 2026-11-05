@@ -46,7 +46,7 @@ struct ir_copy {
    uint8_t element_bytes, src_stride, dst_stride;
    uint16_t byte_mask;
    /* Optional strided region: size is bytes (or elements) per row. rows == 0
-    * keeps the legacy 1D copy and ignores all row/layer fields.
+    * keeps the 1D copy and ignores all row/layer fields.
     */
    uint32_t rows, layers;
    uint64_t src_row_stride, dst_row_stride;
@@ -119,7 +119,7 @@ bool ir_hip_get_memory_info(int ordinal, uint64_t *free_bytes, uint64_t *total_b
 bool ir_hip_owner_memory_info(struct ir_hip *hip, uint64_t *free_bytes,
                               uint64_t *reserve_bytes);
 unsigned ir_hip_compute_units(struct ir_hip *hip);
-/* Cached device limits; querying them does not disturb graph capture. */
+/* Cached device limits. */
 void ir_hip_block_limits(struct ir_hip *hip, unsigned *threads, unsigned *shared_bytes);
 struct ir_hip *ir_hip_module_owner(struct ir_hip_module *module);
 void ir_hip_raster_account(struct ir_hip *hip, size_t bytes, bool allocate);
@@ -127,7 +127,7 @@ void ir_hip_raster_account(struct ir_hip *hip, size_t bytes, bool allocate);
 /* Explicit device owner with one ordered stream. Shares HIP's primary context
  * and on-disk compiler cache with other owners, but not GL's recorder registry
  * or stream. Queue submission is externally serialized using submission_mutex;
- * allocations and compilation may run concurrently. Legacy create retains its
+ * allocations and compilation may run concurrently. Plain create retains its
  * current-device, process-wide GL deduplication policy.
  */
 /* Two scheduling bands: priorities below .5 use HIP least priority, otherwise

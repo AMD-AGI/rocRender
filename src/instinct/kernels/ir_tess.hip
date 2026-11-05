@@ -197,7 +197,7 @@ extern "C" __global__ void ir_tess_kernel(const unsigned char *arena,
                element->indices = element->points = 0;
             }
          }
-         /* COUNT now exposes points too. Only the materialization statistic
+         /* COUNT exposes points too. Only the materialization statistic
           * is retained on the old path, avoiding double accounting. */
          domain_count = 0;
          tp.statistic = &domain_count;
