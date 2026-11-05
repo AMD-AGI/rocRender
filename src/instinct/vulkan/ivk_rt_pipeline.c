@@ -1434,6 +1434,7 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
                nir_ieq_imm(&b, current_pc, compiler.traversal_pc));
    ivk_rt_traverse(&b, &compiler);
    nir_pop_if(&b, NULL);
+   unsigned dispatch_ifs = 0;
    for (uint32_t i = 0; i < pipeline->stage_count; i++) {
       struct ivk_rt_stage *stage = pipeline->stages + i;
       if (stage->canonical != i || stage->nir->info.stage == MESA_SHADER_ANY_HIT || stage->nir->info.stage == MESA_SHADER_INTERSECTION)
@@ -1442,9 +1443,14 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
          uint32_t entry_pc = j ? stage->resume_base + j - 1 : stage->pc;
          nir_push_if(&b, nir_ieq_imm(&b, current_pc, entry_pc));
          ivk_rt_inline_stage(&b, &compiler, j ? stage->resumes[j - 1] : stage->nir, stage->resume_base);
-         nir_pop_if(&b, NULL);
+         /* Entries are mutually exclusive for the immutable dispatch PC.
+          * Remove selected lanes from the remaining compare chain. */
+         nir_push_else(&b, NULL);
+         dispatch_ifs++;
       }
    }
+   for (unsigned i = 0; i < dispatch_ifs; i++)
+      nir_pop_if(&b, NULL);
    nir_push_if(&b, nir_ieq_imm(&b, nir_load_var(&b, compiler.next_pc), 0));
    nir_def *depth = nir_load_var(&b, compiler.call_depth);
    nir_break_if(&b, nir_ieq_imm(&b, depth, 0));
