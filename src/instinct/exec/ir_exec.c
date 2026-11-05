@@ -2015,10 +2015,14 @@ ir_bins_build(struct ir_frame *frame, void *device_planes,
    if (!ir_profile_launch(frame, frame->module, "ir_bin_coarse_kernel", chunks, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args))
       return false;
+   bool sparse = planes[0].bins.sparse;
+   if (sparse && !ir_profile_launch(frame, frame->module, "ir_bin_active_regions",
+                                   DIV_ROUND_UP(regions, 256), 1, 1, 256, 1, 1, 0, bounds_args))
+      return false;
    scatter = false;
    if (!ir_profile_launch(frame, frame->module, "ir_bin_fine_kernel", regions, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args) ||
-       !ir_bins_prefix(frame, device_planes, count, tiles, true))
+       (!sparse && !ir_bins_prefix(frame, device_planes, count, tiles, true)))
       return false;
    scatter = true;
    if (!ir_profile_launch(frame, frame->module, "ir_bin_fine_kernel", regions, 1, count,
@@ -2390,12 +2394,13 @@ split:
    bins->tiles_y = DIV_ROUND_UP(draw->state.height, bins->tile_height);
    bins->regions_x = DIV_ROUND_UP(bins->tiles_x, 8);
    bins->regions_y = DIV_ROUND_UP(bins->tiles_y, 8);
+   bins->sparse = 1;
    bins->count = MIN2(window_capacity, IR_BIN_BATCH); bins->chunks = DIV_ROUND_UP(bins->count, IR_BIN_CHUNK);
    size_t tiles = (size_t)bins->tiles_x * bins->tiles_y;
    size_t histogram = (bins->regions_x * bins->regions_y + 1) * bins->chunks;
    size_t sizes[] = {
       bins->count * sizeof(*bins->bounds), histogram * 4, (histogram + 1) * 8,
-      (tiles + 1) * 8, (size_t)bins->count * (IR_BIN_MAX_REGIONS + 1) * 4,
+      tiles * 2 * 8, (size_t)bins->count * (IR_BIN_MAX_REGIONS + 1) * 4,
       (size_t)bins->count * MIN2(tiles, IR_BIN_MAX_REGIONS * 64u) * 4,
       DIV_ROUND_UP(MAX2(tiles, histogram), IR_BIN_SCAN_BLOCK) * 8,
    };
@@ -2407,7 +2412,9 @@ split:
    /* Each layer below rebins and rasterizes its own wave of planes, so
     * layered draws batch ranges exactly like single-layer ones. */
    unsigned ranges = MIN2(DIV_ROUND_UP(window_capacity, IR_BIN_BATCH), IR_BIN_MAX_RANGES);
-   size_t active_bytes = ir_device_draw_allocation_bytes(tiles * sizeof(unsigned));
+   size_t regions = (size_t)bins->regions_x * bins->regions_y;
+   size_t active_bytes = ir_device_draw_allocation_bytes(align64(tiles * sizeof(unsigned), 8) +
+      regions * 2 * sizeof(unsigned) + 16 + (size_t)ranges * sizeof(uint64_t));
    size_t budget = bin_budget - MIN2(bin_budget, active_bytes);
    if (range_bytes > budget) {
       fprintf(stderr, "instinct: device draw bins need %zu bytes, budget %zu\n", range_bytes, budget);
@@ -2453,13 +2460,17 @@ split:
          return false;
       }
    }
-   plane.active_tiles = ir_device_draw_arena_alloc(ctx, 8, tiles * sizeof(unsigned));
+   plane.active_tiles = ir_device_draw_arena_alloc(ctx, 8, active_bytes);
    plane.active_tile_count = ir_device_draw_alloc(ctx, frame, sizeof(unsigned));
    void *device_plane = ir_device_draw_alloc(ctx, frame, ranges * sizeof(plane));
    if (!plane.active_tiles || !plane.active_tile_count || !device_plane) {
       ctx->out_of_memory = !ir_hip_device_reset(hip);
       return false;
    }
+   plane.active_regions = (unsigned *)((uint8_t *)plane.active_tiles + align64(tiles * sizeof(unsigned), 8));
+   plane.active_region_marks = plane.active_regions + regions;
+   plane.active_region_count = plane.active_region_marks + regions;
+   plane.fine_count = (unsigned long long *)((uint8_t *)plane.active_region_count + 16);
    if (debug_get_bool_option("INSTINCT_RANGE_DEBUG", false)) {
       size_t frame_slots = 0;
       for (unsigned f = 0; f < ARRAY_SIZE(ctx->frames); f++)
@@ -2496,6 +2507,7 @@ split:
                planes[i] = plane;
                planes[i].layer = layer;
                planes[i].raster_ranges = wave - i;
+               planes[i].fine_count = plane.fine_count + i;
                struct ir_bins *b = &planes[i].bins;
                b->first = first + i * IR_BIN_BATCH;
                b->count = MIN2(window_count - b->first, IR_BIN_BATCH);
@@ -2512,10 +2524,12 @@ split:
              * own layer), never on the plane layer: build them once per wave and
              * rasterize every layer from the same lists. */
             success = ir_device_draw_upload(ctx, frame, device_plane, planes, wave * sizeof(*planes)) &&
-               (layer || ir_bins_build(frame, device_plane, planes, wave)) &&
+               (layer || (ir_hip_fill_buffer(hip, (uintptr_t)plane.active_region_count, 0,
+                                             16 + (size_t)wave * sizeof(uint64_t)) &&
+                          ir_bins_build(frame, device_plane, planes, wave))) &&
                ir_hip_fill_buffer(hip, (uintptr_t)plane.active_tile_count, 0, 4) &&
-               ir_profile_launch(frame, frame->module, "ir_bin_active_tiles", DIV_ROUND_UP(tiles, 256), 1, 1,
-                                 256, 1, 1, 0, setup_args) &&
+               ir_profile_launch(frame, frame->module, "ir_bin_sparse_active_tiles", regions, 1, 1,
+                                 64, 1, 1, 0, setup_args) &&
                ir_profile_launch(frame, frame->module, depth_only ? "ir_raster_depth_active_kernel" :
                                  bins->tile_height <= 4 ? "ir_raster_active_small_kernel" : "ir_raster_active_kernel", raster_grid, 1, 1,
                                  16 * bins->tile_height, 1, 1,
@@ -3000,6 +3014,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                continue;
             if (epoch->transfer) {
                struct ir_cmd *cmd = epoch->transfer;
+               unsigned transfer_draw_count = epoch->device_draw_count;
                bool success;
                if (cmd->type == IR_CMD_DRAW) {
                   unsigned groups = 1;
@@ -3032,7 +3047,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                }
                if (!success) {
                   if (!atomic_load_explicit(&ctx->screen->submission_failure_reported, memory_order_relaxed))
-                     ir_transfer_fail(frame, cmd, epoch->device_draw_count);
+                     ir_transfer_fail(frame, cmd, transfer_draw_count);
                   IR_SUBMIT_FAIL("transfer submission");
                }
                if (frame->stream.profile.enabled)

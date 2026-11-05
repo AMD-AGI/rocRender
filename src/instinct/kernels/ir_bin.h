@@ -22,6 +22,8 @@ struct ir_bins {
    unsigned first, count, chunks;
    unsigned regions_x, regions_y, tiles_x, tiles_y;
    unsigned tile_height, tile_words;
+   /* Device draws store independent [begin,end) pairs per tile. */
+   unsigned sparse;
 };
 
 /* One independently ordered frame/tile plane. Immutable until its frame fence. */
@@ -41,6 +43,8 @@ struct ir_frame_plane {
    unsigned long long window_triangles;
    unsigned raster_ranges;
    const unsigned *active_tiles, *active_tile_count;
+   unsigned *active_regions, *active_region_count, *active_region_marks;
+   unsigned long long *fine_count;
 };
 
 #endif

@@ -271,6 +271,11 @@ ir_bin_fine_kernel(const ir_frame_plane *planes, bool scatter)
    __shared__ unsigned long long written[64];
    unsigned thread = threadIdx.x, lane = thread & 63, wave = thread / 64;
    unsigned region = blockIdx.x;
+   if (bins.sparse) {
+      if (blockIdx.x >= *plane.active_region_count)
+         return;
+      region = plane.active_regions[blockIdx.x];
+   }
    unsigned rx = (region % bins.regions_x) * 8;
    unsigned ry = (region / bins.regions_x) * 8;
    unsigned long long begin = bins.offsets[region * bins.chunks];
@@ -299,7 +304,7 @@ ir_bin_fine_kernel(const ir_frame_plane *planes, bool scatter)
                for (unsigned w = 0; w < wave; w++)
                   rank += __popcll(hits[local][w]);
                unsigned tile = y * bins.tiles_x + x;
-               bins.fine[bins.tiles[tile] + written[local] + rank] = id;
+               bins.fine[bins.tiles[bins.sparse ? (size_t)tile * 2 : tile] + written[local] + rank] = id;
             }
          }
       }
@@ -311,7 +316,22 @@ ir_bin_fine_kernel(const ir_frame_plane *planes, bool scatter)
    }
    if (!scatter && thread < 64) {
       unsigned x = rx + thread % 8, y = ry + thread / 8;
-      if (x < bins.tiles_x && y < bins.tiles_y)
-         bins.tiles[y * bins.tiles_x + x] = written[thread];
+      if (x < bins.tiles_x && y < bins.tiles_y) {
+         unsigned tile = y * bins.tiles_x + x;
+         if (bins.sparse) {
+            unsigned long long count = written[thread];
+            unsigned long long capacity = (unsigned long long)bins.count *
+               min(bins.tiles_x * bins.tiles_y, IR_BIN_MAX_REGIONS * 64u);
+            unsigned long long first = count ? atomicAdd(plane.fine_count, count) : 0;
+            if (first > capacity || count > capacity - min(first, capacity)) {
+               atomicOr(plane.error, IR_RASTER_ERROR_RANGE);
+               first = count = 0;
+            }
+            bins.tiles[(size_t)tile * 2] = first;
+            bins.tiles[(size_t)tile * 2 + 1] = first + count;
+         } else {
+            bins.tiles[tile] = written[thread];
+         }
+      }
    }
 }

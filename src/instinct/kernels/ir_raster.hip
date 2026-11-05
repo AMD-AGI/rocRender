@@ -643,7 +643,11 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
       const ir_bins &bins = planes[range].bins;
       unsigned tile = tile_y * bins.tiles_x + tile_x;
       unsigned regions = bins.regions_x * bins.regions_y;
-      if (bins.tiles[tile] != bins.tiles[tile + 1] ||
+      if (bins.sparse && !planes[range].active_region_marks[
+             (tile_y / 8) * bins.regions_x + tile_x / 8])
+         continue;
+      size_t tile_slot = bins.sparse ? (size_t)tile * 2 : tile;
+      if (bins.tiles[tile_slot] != bins.tiles[tile_slot + 1] ||
           bins.offsets[regions * bins.chunks] != bins.offsets[(regions + 1) * bins.chunks]) {
          empty = false;
          break;
@@ -705,7 +709,11 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
    ir_bins bins = initial_bins;
    do {
    unsigned tile = tile_y * bins.tiles_x + tile_x;
-   unsigned long long at = bins.tiles[tile], end = bins.tiles[tile + 1];
+   bool region_live = !bins.sparse || range_plane->active_region_marks[
+      (tile_y / 8) * bins.regions_x + tile_x / 8];
+   size_t tile_slot = bins.sparse ? (size_t)tile * 2 : tile;
+   unsigned long long at = region_live ? bins.tiles[tile_slot] : 0;
+   unsigned long long end = region_live ? bins.tiles[tile_slot + 1] : 0;
    unsigned regions = bins.regions_x * bins.regions_y;
    unsigned long long large = bins.offsets[regions * bins.chunks];
    unsigned long long large_end = bins.offsets[(regions + 1) * bins.chunks];
@@ -1449,7 +1457,11 @@ ir_raster_depth_execute(const ir_frame_plane *planes, unsigned tile_x, unsigned 
       const ir_bins &bins = r.bins;
       unsigned tile = tile_y * bins.tiles_x + tile_x;
       unsigned regions = bins.regions_x * bins.regions_y;
-      unsigned long long at = bins.tiles[tile], end = bins.tiles[tile + 1];
+      bool region_live = !bins.sparse || r.active_region_marks[
+         (tile_y / 8) * bins.regions_x + tile_x / 8];
+      size_t tile_slot = bins.sparse ? (size_t)tile * 2 : tile;
+      unsigned long long at = region_live ? bins.tiles[tile_slot] : 0;
+      unsigned long long end = region_live ? bins.tiles[tile_slot + 1] : 0;
       unsigned long long large = bins.offsets[regions * bins.chunks];
       unsigned long long large_end = bins.offsets[(regions + 1) * bins.chunks];
       while (at < end || large < large_end) {
