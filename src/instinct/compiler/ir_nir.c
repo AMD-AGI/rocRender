@@ -15,6 +15,7 @@
 #include "compiler/glsl_types.h"
 #include "util/ralloc.h"
 #include "util/set.h"
+#include "util/u_debug.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2723,6 +2724,251 @@ ir_nir_hoist_derivatives(nir_shader *nir)
 }
 
 
+#define IR_FS_SPLIT_MAX_WORDS 16
+#define IR_FS_SPLIT_MAX_GUARDS 8
+
+struct ir_fs_split {
+   nir_shader *nir;
+   nir_block *prefix;
+   nir_if *guards[IR_FS_SPLIT_MAX_GUARDS];
+   bool heavy_then[IR_FS_SPLIT_MAX_GUARDS];
+   unsigned guard_count, words;
+   struct set *live;
+   const char *reason;
+};
+
+static void
+ir_fs_region_cost(struct exec_list *list, unsigned *textures, unsigned *alus,
+                  bool *loops)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            *textures += instr->type == nir_instr_type_tex;
+            *alus += instr->type == nir_instr_type_alu;
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         ir_fs_region_cost(&nif->then_list, textures, alus, loops);
+         ir_fs_region_cost(&nif->else_list, textures, alus, loops);
+      } else if (node->type == nir_cf_node_loop) {
+         *loops = true;
+      }
+   }
+}
+
+/* An allowlist deliberately excludes memory writes, helper dependence,
+ * framebuffer fetch, subgroup/quad operations, and sample-rate execution.
+ * New NIR intrinsics cannot silently make a shader eligible. */
+static bool
+ir_fs_split_intrinsic(nir_intrinsic_instr *in, bool prefix)
+{
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ubo_vec4:
+      return !(nir_intrinsic_access(in) & (ACCESS_VOLATILE | ACCESS_COHERENT));
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+   case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_centroid:
+   case nir_intrinsic_load_frag_coord:
+   case nir_intrinsic_load_front_face:
+   case nir_intrinsic_load_point_coord:
+   case nir_intrinsic_load_view_index:
+      return prefix;
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddy:
+   case nir_intrinsic_ddx_fine:
+   case nir_intrinsic_ddy_fine:
+   case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddy_coarse:
+      return prefix;
+   case nir_intrinsic_store_output: {
+      unsigned slot = nir_intrinsic_io_semantics(in).location;
+      return !prefix && nir_src_is_const(in->src[1]) &&
+         (slot == FRAG_RESULT_COLOR || slot == FRAG_RESULT_DUAL_SRC_BLEND ||
+          (slot >= FRAG_RESULT_DATA0 && slot < FRAG_RESULT_DATA0 + IR_MAX_RENDER_TARGETS));
+   }
+   default:
+      return false;
+   }
+}
+
+/* Work on a private candidate. Rejection leaves today's emitter NIR untouched,
+ * including the placement/rounding of texture reads and derivatives. */
+static struct ir_fs_split
+ir_fs_split_analyze(nir_shader *nir)
+{
+   struct ir_fs_split split = {.reason = "no guarded expensive regions"};
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return split;
+   if (nir->scratch_size || nir->info.fs.uses_sample_shading) {
+      split.reason = "scratch or sample-rate execution";
+      return split;
+   }
+   split.nir = nir_shader_clone(NULL, nir);
+   if (!split.nir) {
+      split.reason = "candidate allocation failed";
+      return split;
+   }
+   nir_function_impl *impl = nir_shader_get_entrypoint(split.nir);
+   split.prefix = nir_start_block(impl);
+   nir_metadata_require(impl, nir_metadata_dominance);
+   nir_divergence_analysis(split.nir);
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_block)
+         continue;
+      if (node->type != nir_cf_node_if) {
+         split.reason = "unguarded top-level loop";
+         goto reject;
+      }
+      nir_if *nif = nir_cf_node_as_if(node);
+      unsigned tex[2] = {0}, alu[2] = {0};
+      bool loops[2] = {false};
+      ir_fs_region_cost(&nif->then_list, &tex[0], &alu[0], &loops[0]);
+      ir_fs_region_cost(&nif->else_list, &tex[1], &alu[1], &loops[1]);
+      bool heavy[2] = {loops[0] || tex[0] >= 4, loops[1] || tex[1] >= 4};
+      if (heavy[0] == heavy[1] || tex[heavy[0] ? 1 : 0] || loops[heavy[0] ? 1 : 0] || alu[heavy[0] ? 1 : 0] > 32) {
+         split.reason = "guard lacks one trivial branch";
+         goto reject;
+      }
+      if (!nif->condition.ssa->divergent || split.guard_count == IR_FS_SPLIT_MAX_GUARDS) {
+         split.reason = "uniform guard or too many guards";
+         goto reject;
+      }
+      struct ir_derivative_hoist state = {
+         .target = split.prefix, .eligible = _mesa_pointer_set_create(NULL),
+      };
+      bool safe = state.eligible && ir_derivative_check_src(&nif->condition, &state);
+      if (safe)
+         ir_derivative_move_src(&nif->condition, &state);
+      if (state.eligible)
+         _mesa_set_destroy(state.eligible, NULL);
+      if (!safe) {
+         split.reason = "guard depends on continuation";
+         goto reject;
+      }
+      split.guards[split.guard_count] = nif;
+      split.heavy_then[split.guard_count++] = heavy[0];
+   }
+   if (!split.guard_count)
+      goto reject;
+   /* Immutable inputs and derivatives may have been left in later uniform
+    * blocks. Speculate only their proven immutable dependencies, never samples. */
+   nir_foreach_block(block, impl) nir_foreach_instr_safe(instr, block) {
+      if (block == split.prefix || instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+      if (!ir_fs_split_intrinsic(in, true) || ir_fs_split_intrinsic(in, false))
+         continue;
+      struct ir_derivative_hoist state = {
+         .target = split.prefix, .eligible = _mesa_pointer_set_create(NULL),
+      };
+      if (state.eligible && nir_instr_can_speculate(instr) &&
+          nir_foreach_src(instr, ir_derivative_check_src, &state)) {
+         nir_foreach_src(instr, ir_derivative_move_src, &state);
+         nir_instr_move(nir_after_block_before_jump(split.prefix), instr);
+      }
+      if (state.eligible)
+         _mesa_set_destroy(state.eligible, NULL);
+   }
+   nir_foreach_block(block, impl) nir_foreach_instr(instr, block) {
+      bool prefix = block == split.prefix;
+      if (instr->type == nir_instr_type_intrinsic &&
+          !ir_fs_split_intrinsic(nir_instr_as_intrinsic(instr), prefix)) {
+         split.reason = "side effect, lane dependence, or unsupported intrinsic";
+         goto reject;
+      }
+      if (instr->type == nir_instr_type_tex) {
+         nir_texop op = nir_instr_as_tex(instr)->op;
+         if (op == nir_texop_lod || op == nir_texop_txb || (!prefix && op == nir_texop_tex)) {
+            split.reason = "continuation requires texture derivatives";
+            goto reject;
+         }
+         if (!prefix && block->cf_node.parent == &impl->cf_node) {
+            split.reason = "unguarded continuation texture read";
+            goto reject;
+         }
+      }
+      if (instr->type == nir_instr_type_jump &&
+          nir_instr_as_jump(instr)->type == nir_jump_halt) {
+         split.reason = "discard or invocation halt";
+         goto reject;
+      }
+      if (instr->type != nir_instr_type_alu && instr->type != nir_instr_type_load_const &&
+          instr->type != nir_instr_type_undef && instr->type != nir_instr_type_phi &&
+          instr->type != nir_instr_type_jump && instr->type != nir_instr_type_tex &&
+          instr->type != nir_instr_type_intrinsic) {
+         split.reason = "unsupported instruction";
+         goto reject;
+      }
+   }
+   split.live = _mesa_pointer_set_create(split.nir);
+   if (!split.live) {
+      split.reason = "live-state allocation failed";
+      goto reject;
+   }
+   nir_foreach_instr(instr, split.prefix) {
+      nir_def *def = nir_instr_def(instr);
+      if (!def || instr->type == nir_instr_type_load_const || instr->type == nir_instr_type_undef)
+         continue;
+      bool crosses = false;
+      nir_foreach_use_including_if(src, def) {
+         crosses |= nir_src_is_if(src) || nir_src_use_instr(src)->block != split.prefix;
+      }
+      if (!crosses)
+         continue;
+      if (!_mesa_set_add(split.live, def)) {
+         split.reason = "live-state allocation failed";
+         goto reject;
+      }
+      split.words += def->num_components * (def->bit_size == 64 ? 2 : 1);
+   }
+   if (split.words > IR_FS_SPLIT_MAX_WORDS) {
+      split.reason = "live state exceeds 16 dwords";
+      goto reject;
+   }
+   /* Nonzero resources metadata denotes eligibility, including a no-live case. */
+   split.words = MAX2(split.words, 1);
+   split.reason = "qualified";
+   return split;
+reject:
+   ralloc_free(split.nir);
+   split.nir = NULL;
+   split.live = NULL;
+   return split;
+}
+
+static void
+ir_fs_split_transport(struct ir_nir_emitter *e, const struct ir_fs_split *split,
+                      bool store)
+{
+   unsigned word = 0;
+   nir_foreach_instr(instr, split->prefix) {
+      nir_def *def = nir_instr_def(instr);
+      if (!def || !_mesa_set_search(split->live, def))
+         continue;
+      for (unsigned c = 0; c < def->num_components; c++) {
+         if (def->bit_size == 64) {
+            if (store)
+               ir_nir_printf(e, "live[%u]=(unsigned)s%u[%u]; live[%u]=(unsigned)(s%u[%u]>>32);\n",
+                             word, def->index, c, word + 1, def->index, c);
+            else
+               ir_nir_printf(e, "s%u[%u]=(unsigned long long)live[%u] | ((unsigned long long)live[%u]<<32);\n",
+                             def->index, c, word, word + 1);
+            word += 2;
+         } else {
+            if (store)
+               ir_nir_printf(e, "live[%u]=s%u[%u];\n", word, def->index, c);
+            else
+               ir_nir_printf(e, "s%u[%u]=live[%u];\n", def->index, c, word);
+            word++;
+         }
+      }
+   }
+}
+
+
 /* Polygon tessellation lowering adds backend-specific intrinsics unsupported
  * by generic divergence analysis. Record only exact uniform descriptor sources
  * before that lowering; changed/new sources retain conservative rejection.
@@ -3176,6 +3422,21 @@ ir_nir_emit_for_target(const struct nir_shader *shader, const char *name,
       e.generic_descriptors = _mesa_pointer_hash_table_create(e.nir);
       if (!e.generic_descriptors) { ir_nir_fail(&e, "generic descriptor table allocation failed"); goto done; }
    }
+   struct ir_fs_split split = ir_fs_split_analyze(e.nir);
+   if (e.nir->info.stage == MESA_SHADER_FRAGMENT &&
+       debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false))
+      fprintf(stderr, "instinct FS split %s: %s (%u guards, %u dwords)\n",
+              name, split.reason, split.guard_count, split.words);
+   if (split.nir) {
+      /* Pointer-keyed descriptor proofs below are populated only during emission. */
+      ralloc_free(e.nir);
+      e.nir = split.nir;
+      e.descriptor_ranges = _mesa_pointer_hash_table_create(e.nir);
+      if (e.generic_output)
+         e.generic_descriptors = _mesa_pointer_hash_table_create(e.nir);
+      impl = nir_shader_get_entrypoint(e.nir);
+      e.resources.fs_split_words = split.words;
+   }
    nir_index_ssa_defs(impl);
    nir_index_blocks(impl);
    ir_nir_printf(
@@ -3192,9 +3453,10 @@ ir_nir_emit_for_target(const struct nir_shader *shader, const char *name,
        ((e.target->quirks & IR_TARGET_QUIRK_NOINLINE_VERTEX) &&
         (e.nir->info.stage == MESA_SHADER_VERTEX ||
          e.nir->info.stage == MESA_SHADER_TESS_EVAL))
-           ? "__attribute__((noinline)) " : "",
-       name,
-       e.nir->info.stage == MESA_SHADER_COMPUTE
+           ? "__attribute__((noinline)) " : split.nir ? "__forceinline__ " : "",
+       split.nir ? ralloc_asprintf(e.nir, "%s_split", name) : name,
+       split.nir ? ", struct ir_sample_info sample, const struct ir_fragment_interp *interp, unsigned *live, bool resume"
+       : e.nir->info.stage == MESA_SHADER_COMPUTE
            ? ", uint3 group_id, uint3 group_count"
        : e.nir->info.stage == MESA_SHADER_GEOMETRY
            ? ", float4 *emitted, unsigned *indices, unsigned *streams, unsigned primitive_id, unsigned invocation_id, "
@@ -3233,6 +3495,15 @@ ir_nir_emit_for_target(const struct nir_shader *shader, const char *name,
                           d->num_components);
       }
    }
+   if (split.nir) {
+      ir_nir_printf(&e, "if (resume) {\n");
+      ir_fs_split_transport(&e, &split, false);
+      nir_foreach_instr(instr, split.prefix) {
+         if (instr->type == nir_instr_type_load_const || instr->type == nir_instr_type_undef)
+            ir_nir_emit_instruction(&e, instr);
+      }
+      ir_nir_printf(&e, "goto split_branch; }\n");
+   }
    ir_nir_printf(&e, "goto b%u;\n", nir_start_block(impl)->index);
    nir_foreach_block(block, impl)
    {
@@ -3261,6 +3532,18 @@ ir_nir_emit_for_target(const struct nir_shader *shader, const char *name,
                           phi->def.index, c);
       }
       nir_foreach_instr(instr, block) ir_nir_emit_instruction(&e, instr);
+      if (split.nir && block == split.prefix) {
+         ir_nir_printf(&e, "if (");
+         for (unsigned i = 0; i < split.guard_count; i++) {
+            char guard[128];
+            ir_nir_source(guard, sizeof(guard), split.guards[i]->condition, 0, 'u');
+            ir_nir_printf(&e, "%s%s(%s)", i ? " || " : "",
+                          split.heavy_then[i] ? "" : "!", guard);
+         }
+         ir_nir_printf(&e, ") {\n");
+         ir_fs_split_transport(&e, &split, true);
+         ir_nir_printf(&e, "return true; }\nsplit_branch:;\n");
+      }
       if (block->successors[1]) {
          nir_cf_node *next = nir_cf_node_next(&block->cf_node);
          if (!next || next->type != nir_cf_node_if) {
@@ -3278,9 +3561,29 @@ ir_nir_emit_for_target(const struct nir_shader *shader, const char *name,
       } else if (block->successors[0])
          ir_nir_emit_branch(&e, block, block->successors[0]);
       else
-         ir_nir_printf(&e, "return !demoted;\n");
+         ir_nir_printf(&e, split.nir ? "return resume;\n" : "return !demoted;\n");
    }
-   ir_nir_printf(&e, "b%u:; return !demoted;\n}\n", impl->end_block->index);
+   ir_nir_printf(&e, "b%u:; return %s;\n}\n", impl->end_block->index,
+                 split.nir ? "resume" : "!demoted");
+   if (split.nir) {
+      const char *args = "const float4 *inputs, float4 *outputs, const unsigned char *const *ubos, "
+                         "const struct ir_shader_resources *resources, struct ir_draw_id draw_id, bool helper, "
+                         "struct ir_sample_info sample, const struct ir_fragment_interp *interp";
+      const char *call = "inputs, outputs, ubos, resources, draw_id, helper, sample, interp";
+      ir_nir_printf(&e, "__device__ bool %s_prefix(%s, unsigned *live) { return %s_split(%s, live, false); }\n",
+                    name, args, name, call);
+      ir_nir_printf(&e, "__device__ bool %s_continuation(float4 *outputs, const unsigned char *const *ubos, "
+                       "const struct ir_shader_resources *resources, struct ir_draw_id draw_id, unsigned *live) { "
+                       "return %s_split(nullptr, outputs, ubos, resources, draw_id, false, {}, nullptr, live, true); }\n",
+                    name, name);
+      ir_nir_printf(&e, "__device__ bool %s(%s, struct ir_sample_info sample = {}, "
+                       "const struct ir_fragment_interp *interp = nullptr) { unsigned live[%u]; "
+                       "if (%s_prefix(%s, live)) %s_continuation(outputs, ubos, resources, draw_id, live); "
+                       "return true; }\n", name,
+                    "const float4 *inputs, float4 *outputs, const unsigned char *const *ubos, "
+                    "const struct ir_shader_resources *resources, struct ir_draw_id draw_id, bool helper",
+                    split.words, name, call, name);
+   }
    if (e.nir->info.stage == MESA_SHADER_COMPUTE)
       ir_nir_emit_compute_kernel(&e, name, name);
 done:
