@@ -13,8 +13,6 @@
 #endif
 #include "vulkan/runtime/bvh/vk_bvh_defines.h"
 
-#define IVK_GEOMETRY_OPAQUE (1u << 31)
-
 #define IVK_SBVH_BUDGET 2u
 #define IVK_SBVH_THRESHOLD 10.0
 #define IVK_SBVH_MIN_PRIMITIVES 1024u
@@ -91,17 +89,6 @@ struct ivk_bvh_header {
    uint32_t serialization_size;
    uint32_t instance_count;
    uint32_t leaf_nodes_offset;
-};
-
-struct ivk_accel_struct_serialization_header {
-   uint8_t driver_uuid[VK_UUID_SIZE];
-   uint8_t accel_struct_compat[VK_UUID_SIZE];
-   uint64_t serialization_size;
-   uint64_t compacted_size;
-   uint64_t instance_count;
-#ifndef VULKAN
-   uint64_t instances[];
-#endif
 };
 
 /* The root node is the first node after the header. */

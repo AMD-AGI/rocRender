@@ -36,8 +36,6 @@ struct ir_nir_resources {
    uint32_t cube_samplers;
    uint32_t volume_samplers;
    uint32_t needs_quads;
-   /* Only these implicit samplers need quad reconvergence if mipmapped. */
-   uint32_t divergent_implicit_samplers;
    uint32_t per_sample;
    /* Proven all-cheap guard predicate, with full original-FS quad replay. */
    bool fs_quad_split;

@@ -3913,8 +3913,6 @@ ir_record_shader_resources(struct ir_context *ctx, struct ir_command_stream *fra
                             &resources.images[i]);
       }
    }
-   if (resources.needs_texture_gradients & shader->resources.divergent_implicit_samplers)
-      ir_reject("implicit texture derivatives in control flow");
    *needs_quads |= resources.needs_texture_gradients;
    return ir_command_stream_resources(frame, stage, &resources, shader->generic);
 }

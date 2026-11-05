@@ -7,7 +7,6 @@
 
 #include "ir_hip.h"
 #include "ir_target.h"
-#include "ir_target_quirks_header.h"
 #include "ir_clear_source.h"
 #include "ir_transfer_source.h"
 #include "ir_texture.h"
@@ -679,7 +678,7 @@ ir_hip_timestamp_ticks(struct ir_hip *hip, uint64_t *ticks)
    return false;
 #endif
 }
-bool
+static bool
 ir_hip_timestamp_now(struct ir_hip *hip, uint64_t *nanoseconds)
 {
    uint64_t ticks;
@@ -1057,26 +1056,6 @@ ir_hip_owner_memory_info(struct ir_hip *hip, uint64_t *free_bytes,
    return true;
 }
 
-/* Bounded scratch allowance for resident ordered raster ranges. Leave most
- * currently free memory to frontend resources and other queue owners. */
-size_t
-ir_hip_raster_budget(struct ir_hip *hip, size_t reusable)
-{
-   uint64_t available, total;
-   if (!ir_hip_get_memory_info(hip->device, &available, &total))
-      return (size_t)1 << 30;
-   available -= MIN2(available, ir_hip_memory_reserve(hip->device));
-   uint64_t retained = 0;
-   simple_mtx_lock(&ir_hip_registry_mutex);
-   for (struct ir_hip *owner = ir_hip_registry; owner; owner = owner->registry_next)
-      if (owner->runtime_id == hip->runtime_id && owner->device == hip->device)
-         retained += atomic_load(&owner->raster_bytes);
-   simple_mtx_unlock(&ir_hip_registry_mutex);
-   retained -= MIN2(retained, reusable);
-   uint64_t room = available / 4 > retained ? available / 4 - retained : 0;
-   return MAX2((uint64_t)1 << 30, MIN3(available / 16, (uint64_t)16 << 30, room));
-}
-
 void
 ir_hip_raster_account(struct ir_hip *hip, size_t bytes, bool allocate)
 {
@@ -1342,12 +1321,6 @@ ir_hip_create_device_priority(int ordinal, float priority)
    }
    dlclose(runtime);
    return hip;
-}
-
-struct ir_hip *
-ir_hip_create_device(int ordinal)
-{
-   return ir_hip_create_device_priority(ordinal, 0.0f);
 }
 
 static simple_mtx_t ir_rtc_mutex = SIMPLE_MTX_INITIALIZER;
@@ -1829,9 +1802,9 @@ ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error, 
       return NULL;
 
    char *target_source = NULL;
-   if (asprintf(&target_source, "#define IR_TARGET_RASTER_WAVES %u\n%s\n%s",
+   if (asprintf(&target_source, "#define IR_TARGET_RASTER_WAVES %u\n%s",
                 ir_target_waves_per_eu(&hip->target, IR_KERNEL_RASTER),
-                ir_target_quirks_header, source) < 0) return NULL;
+                source) < 0) return NULL;
    source = target_source;
    module = calloc(1, sizeof(*module));
    if (!module)
@@ -2026,14 +1999,6 @@ ir_hip_kernel_launch_on(struct ir_hip *hip, struct ir_hip_kernel *kernel,
    return ir_hip_ok(hip, hip->launch(kernel->function, grid[0], grid[1], grid[2],
                                     block[0], block[1], block[2], shared_bytes,
                                     hip->stream, args, NULL), "hipModuleLaunchKernel");
-}
-
-bool
-ir_hip_kernel_launch(struct ir_hip_kernel *kernel, const uint32_t grid[3],
-                     const uint32_t block[3], uint32_t shared_bytes, void **args)
-{
-   return kernel && ir_hip_kernel_launch_on(kernel->module->hip, kernel, grid,
-                                           block, shared_bytes, args);
 }
 
 void
@@ -2464,6 +2429,9 @@ ir_hip_resolve_image(struct ir_hip *hip, const struct ir_cmd_resolve *resolve)
                                     hip->stream, args, NULL), "hipModuleLaunchKernel(resolve)");
 }
 
+static bool
+ir_hip_copy_d2d_async(struct ir_hip *hip, void *dst, const void *src, size_t bytes);
+
 bool
 ir_hip_copy_buffer(struct ir_hip *hip, uint64_t dst, uint64_t src, uint64_t bytes)
 {
@@ -2610,7 +2578,7 @@ ir_hip_wait_value(struct ir_hip *hip, uint64_t address, uint64_t value, uint32_t
                                     hip->stream, args, NULL), "hipModuleLaunchKernel(wait)");
 }
 
-bool
+static bool
 ir_hip_copy_d2d_async(struct ir_hip *hip, void *dst, const void *src,
                       size_t bytes)
 {
@@ -3284,9 +3252,4 @@ ir_hip_external_stream(struct ir_hip *hip, void *stream, bool acquire)
 const struct ir_target *ir_hip_target(const struct ir_hip *hip)
 {
    return hip ? &hip->target : ir_target_conservative();
-}
-
-const char *ir_hip_target_string(const struct ir_hip *hip)
-{
-   return ir_hip_target(hip)->id;
 }

@@ -10,7 +10,6 @@
 struct ir_hip;
 struct ir_target;
 const struct ir_target *ir_hip_target(const struct ir_hip *hip);
-const char *ir_hip_target_string(const struct ir_hip *hip);
 struct ir_hip_event;
 struct ir_hip_module;
 struct ir_hip_graph;
@@ -57,7 +56,6 @@ unsigned ir_hip_compute_units(struct ir_hip *hip);
 /* Cached device limits; querying them does not disturb graph capture. */
 void ir_hip_block_limits(struct ir_hip *hip, unsigned *threads, unsigned *shared_bytes);
 struct ir_hip *ir_hip_module_owner(struct ir_hip_module *module);
-size_t ir_hip_raster_budget(struct ir_hip *hip, size_t reusable);
 void ir_hip_raster_account(struct ir_hip *hip, size_t bytes, bool allocate);
 
 /* Explicit device owner with one ordered stream. Shares HIP's primary context
@@ -66,7 +64,6 @@ void ir_hip_raster_account(struct ir_hip *hip, size_t bytes, bool allocate);
  * allocations and compilation may run concurrently. Legacy create retains its
  * current-device, process-wide GL deduplication policy.
  */
-struct ir_hip *ir_hip_create_device(int ordinal);
 /* Two scheduling bands: priorities below .5 use HIP least priority, otherwise
  * HIP greatest priority. Existing GL/default owners remain unchanged. */
 struct ir_hip *ir_hip_create_device_priority(int ordinal, float priority);
@@ -108,10 +105,6 @@ ir_hip_copy_h2d(struct ir_hip *hip, void *dst, const void *src, size_t bytes);
 
 bool
 ir_hip_copy_d2h(struct ir_hip *hip, void *dst, const void *src, size_t bytes);
-
-bool
-ir_hip_copy_d2d_async(struct ir_hip *hip, void *dst, const void *src,
-                      size_t bytes);
 
 void *
 ir_hip_alloc_pinned(struct ir_hip *hip, size_t bytes);
@@ -188,8 +181,6 @@ ir_hip_kernel_admitted(struct ir_hip_module *module, const char *name,
  */
 struct ir_hip_kernel *ir_hip_kernel_create(struct ir_hip_module *module, const char *name);
 void ir_hip_kernel_destroy(struct ir_hip_kernel *kernel);
-bool ir_hip_kernel_launch(struct ir_hip_kernel *kernel, const uint32_t grid[3],
-                          const uint32_t block[3], uint32_t shared_bytes, void **args);
 
 bool
 ir_hip_launch(struct ir_hip_module *module, const char *name,
@@ -277,9 +268,6 @@ ir_hip_event_record(struct ir_hip *hip);
 /* Optional KFD/GPU steady clock in nanoseconds; now never waits for GPU. */
 bool
 ir_hip_timestamp_supported(struct ir_hip *hip);
-
-bool
-ir_hip_timestamp_now(struct ir_hip *hip, uint64_t *nanoseconds);
 
 uint64_t *
 ir_hip_timestamp_alloc(struct ir_hip *hip);

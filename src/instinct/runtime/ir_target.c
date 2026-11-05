@@ -111,7 +111,7 @@ struct ir_hip_props_r0600 {
    char gcnArchName[256];
 };
 
-#define ALL_QUIRKS (IR_TARGET_QUIRK_PACKED_DECODE | IR_TARGET_QUIRK_NOINLINE_VERTEX | IR_TARGET_QUIRK_UBO_GUARDED_LOAD)
+#define ALL_QUIRKS (IR_TARGET_QUIRK_NOINLINE_VERTEX | IR_TARGET_QUIRK_UBO_GUARDED_LOAD)
 struct target_row {
    const char *processor;
    unsigned kfd, simds, vgprs;
@@ -121,13 +121,13 @@ struct target_row {
 /* Pool sizes include the unified accumulator allocation: do not add another
  * AGPR pool to these limits. Unmeasured targets retain uncapped codegen. */
 static const struct target_row targets[] = {
-   {"gfx90a", 90010, 4, 512, IR_TARGET_DOT4 | IR_TARGET_ATOMIC64_GLOBAL | IR_TARGET_ATOMIC_F64,
-    {{3,0,64},{3,0,64},{3,0,64},{3,0,64},{3,0,64},{3,0,64}}},
-   {"gfx942", 90402, 4, 512, IR_TARGET_DOT4 | IR_TARGET_ATOMIC64_GLOBAL | IR_TARGET_ATOMIC_F64,
-    {{3,0,64},{3,0,64},{3,0,64},{3,0,64},{3,0,64},{3,0,64}}},
-   {"gfx950", 90500, 4, 512, IR_TARGET_DOT4 | IR_TARGET_PACKED_FP32 | IR_TARGET_ATOMIC64_GLOBAL | IR_TARGET_ATOMIC_F64,
+   {"gfx90a", 90010, 4, 512, IR_TARGET_DOT4,
+    {{0,64},{0,64},{0,64},{0,64},{0,64},{0,64}}},
+   {"gfx942", 90402, 4, 512, IR_TARGET_DOT4,
+    {{0,64},{0,64},{0,64},{0,64},{0,64},{0,64}}},
+   {"gfx950", 90500, 4, 512, IR_TARGET_DOT4,
     /* Only IR_KERNEL_RASTER (ir_raster_kernel) and RT carry occupancy attributes. */
-    {{3,256,64},{3,0,64},{3,0,64},{3,0,64},{3,256,64},{3,0,64}}},
+    {{256,64},{0,64},{0,64},{0,64},{256,64},{0,64}}},
 };
 static const struct target_row *row_for(const struct ir_target *t)
 {
@@ -141,7 +141,7 @@ const struct ir_target *ir_target_conservative(void)
    static const struct ir_target fallback = {
       .wave_size = IR_TARGET_WAVE_SIZE, .simds_per_cu = 4,
       .max_vgprs_per_simd = 256, .lds_per_cu = 65536,
-      .max_scratch_per_lane = 65536, .quirks = ALL_QUIRKS,
+      .quirks = ALL_QUIRKS,
    };
    return &fallback;
 }
@@ -164,12 +164,9 @@ bool ir_target_query(struct ir_target *t, void *runtime, int ordinal)
    for (size_t i = 3; i < n; i++)
       if (!isxdigit((unsigned char)t->processor[i])) return false;
    /* CDNA processor spelling has a decimal generation and hex stepping. */
-   t->gfx_major = 9;
    if (n != 6 || t->processor[3] != '9') return false;
    t->minor = t->processor[4] - '0';
    if (t->minor > 9) return false;
-   char c = t->processor[5];
-   t->stepping = isdigit((unsigned char)c) ? c - '0' : tolower((unsigned char)c) - 'a' + 10;
    t->cus = h->multiProcessorCount;
    t->lds_per_cu = h->sharedMemPerMultiprocessor;
    const struct target_row *row = row_for(t);
@@ -191,7 +188,7 @@ bool ir_target_admitted(const struct ir_target *t, unsigned vendor, unsigned kfd
 }
 const struct ir_target_tuning *ir_target_tuning(const struct ir_target *t, enum ir_kernel_kind kind)
 {
-   static const struct ir_target_tuning fallback = {3, 0, 64};
+   static const struct ir_target_tuning fallback = {0, 64};
    const struct target_row *row = row_for(t);
    return row && (unsigned)kind < IR_KERNEL_KIND_COUNT ? &row->tuning[kind] : &fallback;
 }

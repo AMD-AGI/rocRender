@@ -54,12 +54,7 @@ enum ir_command_type {
    IR_CMD_BLIT,
    IR_CMD_QUERY,
    IR_CMD_TIMESTAMP,
-   IR_CMD_WRITE_VALUE,
    IR_CMD_WAIT_VALUE,
-   IR_CMD_CONDITIONAL_BEGIN,
-   IR_CMD_CONDITIONAL_END,
-   IR_CMD_TRANSFORM_FEEDBACK_BEGIN,
-   IR_CMD_TRANSFORM_FEEDBACK_END,
 };
 
 /** Stages/accesses describe execution dependencies, not frontend enum values.
@@ -460,7 +455,6 @@ void ir_command_stream_finish_clears(struct ir_command_stream *stream);
 ir_offset ir_command_stream_resources(struct ir_command_stream *stream, unsigned stage,
                                      struct ir_shader_resources *resources,
                                      const struct ir_generic_shader *generic);
-void ir_command_stream_profile(struct ir_command_stream *stream, bool enabled, const void *context);
 int64_t ir_command_stream_record_begin(struct ir_command_stream *stream);
 void ir_command_stream_record_end(struct ir_command_stream *stream, int64_t start);
 bool ir_command_stream_pending(const struct ir_command_stream *stream);

@@ -76,8 +76,6 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
    uint64_t immutable_bytes = 0;
    const VkDescriptorSetLayoutBindingFlagsCreateInfo *binding_flags =
       vk_find_struct_const(pInfo->pNext, DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO);
-   const VkMutableDescriptorTypeCreateInfoEXT *mutable =
-      vk_find_struct_const(pInfo->pNext, MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT);
    for (unsigned i = 0; i < pInfo->bindingCount; i++) {
       const VkDescriptorSetLayoutBinding *b = &pInfo->pBindings[i];
       if (b->pImmutableSamplers && (b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
@@ -113,14 +111,6 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
                              (b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
                               b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
       };
-      if (b->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
-         const VkMutableDescriptorTypeListEXT *types = &mutable->pMutableDescriptorTypeLists[i];
-         for (unsigned j = 0; j < types->descriptorTypeCount; j++) {
-            VkDescriptorType type = types->pDescriptorTypes[j];
-            if (type <= VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-               layout->bindings[b->binding].mutable_types |= 1u << type;
-         }
-      }
       if (!layout->bindings[b->binding].stride) {
          vk_descriptor_set_layout_unref(&device->vk, &layout->vk);
          return VK_ERROR_FEATURE_NOT_PRESENT;

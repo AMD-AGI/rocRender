@@ -4506,12 +4506,6 @@ ir_offset ir_command_stream_resources(struct ir_command_stream *stream, unsigned
       ir_command_stream_relocate(stream, offset + offsetof(struct ir_shader_resources, generic_shader), code);
    return offset;
 }
-void
-ir_command_stream_profile(struct ir_command_stream *stream, bool enabled, const void *context)
-{
-   stream->profile.enabled = enabled;
-   stream->profile.context = context;
-}
 int64_t
 ir_command_stream_record_begin(struct ir_command_stream *stream)
 {

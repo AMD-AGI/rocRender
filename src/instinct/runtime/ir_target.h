@@ -14,14 +14,10 @@ _Static_assert(IR_TARGET_WAVE_SIZE == 64, "software raster ABI requires wave64")
 
 enum ir_target_feature {
    IR_TARGET_DOT4 = 1u << 0,
-   IR_TARGET_PACKED_FP32 = 1u << 1,
-   IR_TARGET_ATOMIC64_GLOBAL = 1u << 2,
-   IR_TARGET_ATOMIC_F64 = 1u << 3,
 };
 enum ir_target_quirk {
-   IR_TARGET_QUIRK_PACKED_DECODE = 1u << 0,
-   IR_TARGET_QUIRK_NOINLINE_VERTEX = 1u << 1,
-   IR_TARGET_QUIRK_UBO_GUARDED_LOAD = 1u << 2,
+   IR_TARGET_QUIRK_NOINLINE_VERTEX = 1u << 0,
+   IR_TARGET_QUIRK_UBO_GUARDED_LOAD = 1u << 1,
 };
 enum ir_kernel_kind {
    IR_KERNEL_RASTER, IR_KERNEL_RASTER_ACTIVE, IR_KERNEL_DEPTH,
@@ -29,15 +25,15 @@ enum ir_kernel_kind {
 };
 struct ir_target {
    char id[64], processor[32];
-   unsigned gfx_major, minor, stepping;
+   unsigned minor;
    unsigned wave_size, simds_per_cu, cus;
    /* Unified VGPR/AGPR pool, in wave-sized registers per SIMD. AGPR usage
     * consumes this same pool; it must not be counted as extra occupancy. */
-   unsigned max_vgprs_per_simd, lds_per_cu, max_scratch_per_lane;
+   unsigned max_vgprs_per_simd, lds_per_cu;
    uint32_t features, quirks;
 };
 struct ir_target_tuning {
-   unsigned opt_level, vgprs_per_wave, spill_retry_threshold;
+   unsigned vgprs_per_wave, spill_retry_threshold;
 };
 
 /* No ROCm link/build dependency. Reads the versioned HIP device-properties ABI

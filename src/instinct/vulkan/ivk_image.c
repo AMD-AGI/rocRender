@@ -568,8 +568,3 @@ ivk_image_plane_address(const struct ivk_image *image, unsigned plane, unsigned 
           (uint64_t)(offset->x / desc->block.width) * image->vk.samples * (desc->block.bits / 8);
 }
 
-ir_address
-ivk_image_address(const struct ivk_image *image, unsigned level, unsigned layer, const VkOffset3D *offset)
-{
-   return ivk_image_plane_address(image, 0, level, layer, offset);
-}
