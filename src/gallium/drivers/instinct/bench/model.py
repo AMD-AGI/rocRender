@@ -36,7 +36,7 @@ not interchangeable with bytes/FP32 operations. Count conversions belong in the
 measured input, not guessed constants here. Missing input fails closed. Export
 measurements using rocprofv3/rocprof-compute/rocprof-sys and existing application
 metrics; this module deliberately does not reimplement their metric parsers.
-INSTINCT_PROFILE completion_observed_ns is not GPU time. Prior CPU record/flush/
+INSTINCT_DEBUG=profile completion_observed_ns is not GPU time. Prior CPU record/flush/
 wait measurements and dispatch traces do not calibrate HBM/LDS/VALU ceilings.
 The 2x investigation threshold is PLAN policy, not a calibrated hardware value.
 A model ratio alone does not establish the other performance gates. Durations

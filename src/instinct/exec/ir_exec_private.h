@@ -47,7 +47,7 @@ struct ir_exec_device {
    size_t compile_bytes;
    struct ir_hip_module *generic_module;
    atomic_bool generic_done, generic_started, generic_used, generic_cancel;
-   bool generic_debug, generic_low_priority, generic_draw_trigger;
+   bool generic_debug;
    mtx_t completion_mutex;
    struct u_cnd_monotonic completion;
    uint64_t completion_serial, generic_frames, exact_frames, generic_draws, generic_full_draws;

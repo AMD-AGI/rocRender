@@ -71,11 +71,7 @@ int main(int argc, char **argv)
    if (!dladdr((void *)compile, &actual) || !realpath(argv[1], expected_path) ||
        !realpath(actual.dli_fname, actual_path) || strcmp(expected_path, actual_path)) goto done;
    const char *options[] = {IR_HIPRTC_OPTIONS(argv[6], argv[2])};
-   bool profile = getenv("INSTINCT_COMPILE_PROFILE") != NULL;
-   struct timespec start, end;
-   if (profile) clock_gettime(CLOCK_MONOTONIC, &start);
    int result = compile(program, IR_HIPRTC_OPTION_COUNT(argv[2]), options);
-   if (profile) clock_gettime(CLOCK_MONOTONIC, &end);
    size_t bytes = 0;
    if (!log_size(program, &bytes) && bytes && bytes <= LOG_LIMIT) {
       log = calloc(bytes + 1, 1);
@@ -85,10 +81,6 @@ int main(int argc, char **argv)
       code = malloc(bytes);
       if (code && !get_code(program, code)) { reply.code_size = bytes; reply.status = 0; }
    }
-   if (profile)
-      fprintf(stderr, "instinct compile profile: source_bytes=%llu code_bytes=%llu hiprtc_ns=%lld status=%d\n",
-              (unsigned long long)size, (unsigned long long)reply.code_size,
-              (long long)(end.tv_sec - start.tv_sec) * 1000000000ll + end.tv_nsec - start.tv_nsec, result);
    destroy(&program);
 done:
    if (reply.status && !reply.log_size) {

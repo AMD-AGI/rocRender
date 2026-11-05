@@ -9,6 +9,7 @@
 
 #include "ir_public.h"
 #include "ir_exec.h"
+#include "ir_debug.h"
 #include "instinct_interop.h"
 #include "frontend/winsys_handle.h"
 #include "ir_texture.h"
@@ -4599,7 +4600,7 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    struct ir_screen *screen = ir_screen(pscreen);
    simple_mtx_lock(screen->submit_mutex);
    ctx->exec = ir_exec_context_create(screen->exec, ctx->robust,
-      debug_get_bool_option("INSTINCT_PROFILE", false),
+      ir_debug(IR_DEBUG_PROFILE),
       debug_get_bool_option("INSTINCT_GRAPH", false));
    if (!ctx->exec)
       ir_reject("executor context allocation");

@@ -3,6 +3,7 @@
  * All analysis runs on a clone before continuation and payload lowering. */
 #include "ivk_rt_pipeline.h"
 #include "ivk_descriptor_set.h"
+#include "ir_debug.h"
 #include "nir_builder.h"
 #include "nir_control_flow.h"
 #include "c11/threads.h"
@@ -38,22 +39,6 @@ struct ss_analysis {
    const char *reason;
    bool canonical_shape;
 };
-
-static bool ss_stack_info;
-static once_flag ss_stack_info_once = ONCE_FLAG_INIT;
-
-static void
-ss_init_stack_info(void)
-{
-   ss_stack_info = getenv("IVK_RT_STACK_INFO") != NULL;
-}
-
-static bool
-ss_stack_info_enabled(void)
-{
-   call_once(&ss_stack_info_once, ss_init_stack_info);
-   return ss_stack_info;
-}
 
 static bool
 ss_inside(nir_cf_node *node, nir_loop *loop)
@@ -257,7 +242,7 @@ static bool
 ss_reject(struct ss_analysis *a, const char *reason)
 {
    if (!a->reason) {
-      if (ss_stack_info_enabled())
+      if (ir_debug(IR_DEBUG_RT))
          fprintf(stderr, "IVK_RT_SSP rejected reason=%s\n", reason);
       a->reason = reason;
    }
@@ -1056,7 +1041,7 @@ ivk_rt_sample_split(struct ivk_rt_pipeline *pipeline, nir_shader *raygen, unsign
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (intr->intrinsic == nir_intrinsic_trace_ray) { continue; }
             if (ss_effect(intr)) {
-               if (!a.reason && ss_stack_info_enabled()) {
+               if (!a.reason && ir_debug(IR_DEBUG_RT)) {
                   fprintf(stderr, "IVK_RT_SSP side_effect stage_index=%u stage=%s intrinsic=%s",
                           s, _mesa_shader_stage_to_string(nir->info.stage),
                           nir_intrinsic_infos[intr->intrinsic].name);

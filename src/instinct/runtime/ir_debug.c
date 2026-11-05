@@ -1,0 +1,20 @@
+/* SPDX-License-Identifier: MIT */
+#include "ir_debug.h"
+#include "util/u_debug.h"
+
+static const struct debug_named_value ir_debug_options[] = {
+   {"compile", IR_DEBUG_COMPILE, "Log compiler and module activity"},
+   {"profile", IR_DEBUG_PROFILE, "Print per-frame profile"},
+   {"generic", IR_DEBUG_GENERIC, "Report generic-module usage"},
+   {"rt", IR_DEBUG_RT, "Report RT stack, LDS and sample-split decisions"},
+   {"nir", IR_DEBUG_NIR, "Print the RT megakernel NIR"},
+   DEBUG_NAMED_VALUE_END
+};
+
+DEBUG_GET_ONCE_FLAGS_OPTION(ir_debug, "INSTINCT_DEBUG", ir_debug_options, 0)
+
+uint32_t
+ir_debug_flags(void)
+{
+   return debug_get_option_ir_debug();
+}

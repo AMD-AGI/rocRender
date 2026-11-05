@@ -1,6 +1,7 @@
 /* Emit the supported NIR subset as HIP device functions. */
 #include "ir_nir.h"
 #include "ir_target.h"
+#include "ir_debug.h"
 #include "ir_generic.h"
 #include "util/u_dynarray.h"
 #include "ir_texture.h"
@@ -3373,7 +3374,7 @@ ir_nir_emit_for_target(const struct nir_shader *shader, const char *name,
    }
    struct ir_fs_quad_split quad_split = ir_fs_quad_analyze(e.nir);
    if (e.nir->info.stage == MESA_SHADER_FRAGMENT &&
-       debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false))
+       ir_debug(IR_DEBUG_COMPILE))
       fprintf(stderr, "instinct FS split %s: %s (%u guards)\n",
               name, quad_split.reason, quad_split.guards);
    if (quad_split.predicate) {

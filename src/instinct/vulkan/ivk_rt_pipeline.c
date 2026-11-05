@@ -8,6 +8,7 @@
 #include "ivk_cmd_buffer.h"
 #include "ivk_descriptor_set.h"
 #include "ivk_entrypoints.h"
+#include "ir_debug.h"
 #include "vk_pipeline_layout.h"
 #include "compiler/spirv/spirv.h"
 #include "util/hash_table.h"
@@ -1398,7 +1399,7 @@ ivk_rt_pack_frames(struct ivk_rt_stage *stage, unsigned prefix)
             nir_src addr = intr->src[load ? 0 : 1];
             if (!nir_src_is_const(addr)) {
                if (!ivk_rt_payload_address(stage, addr.ssa)) {
-                  if (getenv("IVK_RT_STACK_INFO")) {
+                  if (ir_debug(IR_DEBUG_RT)) {
                      fprintf(stderr, "IVK_RT_PACK_SKIP stage=%s shader=%u prefix=%u address_ssa=%u\n",
                              _mesa_shader_stage_to_string(nir->info.stage), s, prefix, addr.ssa->index);
                      nir_print_instr(instr, stderr);
@@ -1611,7 +1612,7 @@ ivk_rt_lower_stage(struct ivk_rt_stage *stage)
    unsigned frame_before = nir->scratch_size;
    const char *pack_skip = ivk_rt_pack_frames(stage, frame_prefix);
    stage->stack_size = nir->scratch_size;
-   if (getenv("IVK_RT_STACK_INFO"))
+   if (ir_debug(IR_DEBUG_RT))
       fprintf(stderr, "IVK_RT_STAGE stage=%s stack_size=%u frame_before=%u frame_after=%u frame_prefix=%u pack_skip=%s frame_vars=%u local_vars=%u\n",
               _mesa_shader_stage_to_string(nir->info.stage), stage->stack_size,
               frame_before, stage->stack_size, frame_prefix, pack_skip, frame_vars, local_vars);
@@ -1768,7 +1769,7 @@ ivk_rt_specialize_lds(nir_shader *nir, const struct ir_hip_device_info *info, bo
    }
    ivk_rt_optimize(nir);
    nir_remove_dead_variables(nir, nir_var_mem_shared, NULL);
-   if (getenv("IVK_RT_STACK_INFO"))
+   if (ir_debug(IR_DEBUG_RT))
       fprintf(stderr, "IVK_RT_STACK variant=%s lds_entries=%u lanes=%u resident_wg=%u lds_per_cu=%u existing_lds=%llu\n",
               wave2 ? "wave2" : "uncapped", n, lanes, resident,
               info->shared_size_per_cu, (unsigned long long)existing);
@@ -1941,37 +1942,29 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
       nir_store_var(&b, compiler.next_pc, nir_imm_int(&b, pipeline->stages[group->recursive_index].pc), 1);
       nir_pop_if(&b, NULL);
    }
-   bool park_traversal = !getenv("IVK_RT_NO_PARK");
-   nir_variable *park_wait = NULL;
-   if (park_traversal) {
-      park_wait = nir_local_variable_create(nir_shader_get_entrypoint(b.shader),
-                                           glsl_uint_type(), "traversal park wait");
-      nir_store_var(&b, park_wait, nir_imm_int(&b, 0), 1);
-   }
+   nir_variable *park_wait = nir_local_variable_create(nir_shader_get_entrypoint(b.shader),
+                                                       glsl_uint_type(), "traversal park wait");
+   nir_store_var(&b, park_wait, nir_imm_int(&b, 0), 1);
    nir_push_loop(&b);
    nir_def *current_pc = nir_load_var(&b, compiler.next_pc);
-   nir_def *run_trav = NULL;
-   if (park_traversal) {
-      /* Park traversal lanes until all live lanes are ready, or the bounded
-       * wait expires. Other lanes keep running their own stages meanwhile.
-       * The vote uses the active lanes, excluding lanes which already broke.
-       */
-      nir_def *wants_trav = nir_ieq_imm(&b, current_pc, compiler.traversal_pc);
-      nir_def *all_ready = nir_vote_all(&b, 1, wants_trav);
-      nir_def *wait_ct = nir_load_var(&b, park_wait);
-      run_trav = nir_iand(&b, wants_trav,
-                         nir_ior(&b, all_ready, nir_uge_imm(&b, wait_ct, IVK_RT_PARK_MAX)));
-      nir_def *park = nir_iand(&b, wants_trav, nir_inot(&b, run_trav));
-      nir_push_if(&b, park);
-      nir_store_var(&b, park_wait, nir_iadd_imm(&b, wait_ct, 1), 1);
-      nir_pop_if(&b, NULL);
-      /* A parked lane retains next_pc and executes none of the dispatch body. */
-      nir_push_if(&b, nir_inot(&b, park));
-      nir_store_var(&b, park_wait, nir_imm_int(&b, 0), 1);
-   }
+   /* Park traversal lanes until all live lanes are ready, or the bounded
+    * wait expires. Other lanes keep running their own stages meanwhile.
+    * The vote uses the active lanes, excluding lanes which already broke.
+    */
+   nir_def *wants_trav = nir_ieq_imm(&b, current_pc, compiler.traversal_pc);
+   nir_def *all_ready = nir_vote_all(&b, 1, wants_trav);
+   nir_def *wait_ct = nir_load_var(&b, park_wait);
+   nir_def *run_trav = nir_iand(&b, wants_trav,
+                                nir_ior(&b, all_ready, nir_uge_imm(&b, wait_ct, IVK_RT_PARK_MAX)));
+   nir_def *park = nir_iand(&b, wants_trav, nir_inot(&b, run_trav));
+   nir_push_if(&b, park);
+   nir_store_var(&b, park_wait, nir_iadd_imm(&b, wait_ct, 1), 1);
+   nir_pop_if(&b, NULL);
+   /* A parked lane retains next_pc and executes none of the dispatch body. */
+   nir_push_if(&b, nir_inot(&b, park));
+   nir_store_var(&b, park_wait, nir_imm_int(&b, 0), 1);
    nir_store_var(&b, compiler.next_pc, nir_imm_int(&b, 0), 1);
-   nir_push_if(&b, park_traversal ? run_trav :
-               nir_ieq_imm(&b, current_pc, compiler.traversal_pc));
+   nir_push_if(&b, run_trav);
    ivk_rt_stage_entry(&b);
    ivk_rt_traverse(&b, &compiler);
    nir_pop_if(&b, NULL);
@@ -2010,8 +2003,7 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    nir_store_var(&b, compiler.state.stack_ptr, nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, compiler.return_sp), depth)), 1);
    nir_store_var(&b, compiler.state.shader_call_data_offset, nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, compiler.return_payload), depth)), 1);
    nir_pop_if(&b, NULL);
-   if (park_traversal)
-      nir_pop_if(&b, NULL);
+   nir_pop_if(&b, NULL);
    nir_pop_loop(&b, NULL);
    nir_lower_continue_constructs(b.shader);
    nir_lower_returns(b.shader);
@@ -2028,10 +2020,10 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    uint32_t stack_bytes = align(raygen_frame, 16) +
                           (stack_depth - 1) * align(nested_frame, 16);
    b.shader->scratch_size += stack_bytes;
-   if (getenv("IVK_RT_STACK_INFO"))
+   if (ir_debug(IR_DEBUG_RT))
       fprintf(stderr, "IVK_RT_STACK depth=%u raygen_frame=%u nested_frame=%u stack_bytes=%u scratch_size=%u\n",
               stack_depth, raygen_frame, nested_frame, stack_bytes, b.shader->scratch_size);
-   if (getenv("IVK_RT_DUMP_NIR")) nir_print_shader(b.shader, stderr);
+   if (ir_debug(IR_DEBUG_NIR)) nir_print_shader(b.shader, stderr);
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    struct vk_shader_compile_info ci = {.nir = b.shader, .stage = MESA_SHADER_COMPUTE};
    struct vk_shader *shader = NULL;

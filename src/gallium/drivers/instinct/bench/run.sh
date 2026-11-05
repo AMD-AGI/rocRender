@@ -46,7 +46,7 @@ case $mode in
     rocprof)
         : "${IR_RESULTS_DIR:?set external existing results directory}"
         [[ -d $IR_RESULTS_DIR ]] || exit 2
-        export INSTINCT_PROFILE=1
+        export INSTINCT_DEBUG=profile
         exec rocprofv3 --hip-runtime-trace --kernel-trace --memory-copy-trace \
             --output-format csv --output-directory "$IR_RESULTS_DIR" \
             --output-file workload -- "$@"

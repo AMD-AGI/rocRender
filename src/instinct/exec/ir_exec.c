@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "ir_hip.h"
 #include "ir_target.h"
+#include "ir_debug.h"
 #include "ir_nir.h"
 #include "ir_generic.h"
 #include "ir_generic_header.h"
@@ -794,7 +795,7 @@ ir_generic_execute(void *data, void *gdata, int index)
       struct util_dynarray empty = UTIL_DYNARRAY_INIT;
       size_t bytes;
       char *source = ir_module_source(screen, &empty, &bytes, generic, true, true, true, true, true);
-      screen->generic_module = ir_hip_compile_priority(screen->hip, source, &error, screen->generic_low_priority, &screen->generic_cancel);
+      screen->generic_module = ir_hip_compile_priority(screen->hip, source, &error, true, &screen->generic_cancel);
       free(source);
       free(generic);
    }
@@ -868,7 +869,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
       return module;
    }
    struct ir_module_job *job = NULL;
-   bool debug = debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false);
+   bool debug = ir_debug(IR_DEBUG_COMPILE);
    unsigned empty = IR_MODULE_CACHE_ENTRIES, victim = IR_MODULE_CACHE_ENTRIES;
    unsigned pending = 0;
    uint64_t oldest = UINT64_MAX;
@@ -1083,7 +1084,7 @@ ir_exec_prewarm(struct ir_exec_device *screen, struct ir_shader *const shaders[3
    if (!shaders[0] ||
        (shaders[0]->nir->info.stage != MESA_SHADER_COMPUTE && !shaders[1]))
       return;
-   if (shaders[0]->nir->info.stage != MESA_SHADER_COMPUTE && !screen->generic_draw_trigger)
+   if (shaders[0]->nir->info.stage != MESA_SHADER_COMPUTE)
       ir_generic_start(screen);
    unsigned pending = atomic_load(&screen->shader_jobs);
    while (pending < IR_COMPILE_JOBS && util_queue_is_initialized(&screen->shader_queue)) {
@@ -1277,7 +1278,7 @@ ir_frame_module(struct ir_exec_context *ctx, struct ir_frame *frame,
          module = generic;
          atomic_store(&screen->generic_used, true);
          ir_hip_module_reference(module);
-         if (debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false))
+         if (ir_debug(IR_DEBUG_COMPILE))
             fprintf(stderr, "instinct compile: generic cold-demand execution\n");
          break;
       }
@@ -2014,14 +2015,6 @@ epoch_complete:
    return true;
 }
 
-static atomic_uint_fast64_t ir_depth_fast_launches;
-static void
-ir_depth_fast_report(void)
-{
-   fprintf(stderr, "instinct: depth fast-path launches=%" PRIuFAST64 "\n",
-           atomic_load_explicit(&ir_depth_fast_launches, memory_order_relaxed));
-}
-
 static bool
 ir_profile_launch(struct ir_frame *frame, struct ir_hip_module *module,
                   const char *name, unsigned gx, unsigned gy, unsigned gz,
@@ -2029,12 +2022,6 @@ ir_profile_launch(struct ir_frame *frame, struct ir_hip_module *module,
                   void **args)
 {
    bool ok = ir_hip_launch(module, name, gx, gy, gz, bx, by, bz, shared_bytes, args);
-   if (ok && (!strcmp(name, "ir_raster_depth_kernel") ||
-              !strcmp(name, "ir_raster_depth_active_kernel")) &&
-       getenv("INSTINCT_DEBUG_DEPTH_FASTPATH")) {
-      if (!atomic_fetch_add_explicit(&ir_depth_fast_launches, 1, memory_order_relaxed))
-         atexit(ir_depth_fast_report);
-   }
    if (ok && frame->stream.profile.enabled)
       frame->stream.profile.launches++;
    return ok;
@@ -2201,7 +2188,7 @@ ir_bins_build(struct ir_frame *frame, void *device_planes,
                                       1, 1, count, MIN2(threads, IR_BIN_CHUNK), 1, 1,
                                       length * 2 * sizeof(unsigned long long), args) :
                     ir_bins_build_general(frame, device_planes, planes, count, true);
-   if (ok && debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false))
+   if (ok && ir_debug(IR_DEBUG_COMPILE))
       ok = ir_bins_crosscheck(frame, device_planes, planes, count);
    return ok;
 }
@@ -3159,7 +3146,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
       bool transfer_frame = false;
       util_dynarray_foreach(&epochs, struct ir_epoch, e)
          transfer_frame |= e->transfer != NULL;
-      if (!plane && ctx->graph_enabled && !debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false) && !indirect_frame && !transfer_frame && !tess_batch_frame && ir_hip_graph_supported(hip)) {
+      if (!plane && ctx->graph_enabled && !ir_debug(IR_DEBUG_COMPILE) && !indirect_frame && !transfer_frame && !tess_batch_frame && ir_hip_graph_supported(hip)) {
          ir_frame_graph_key(frame, &epochs, graph_key);
          bool same = frame->graph_seen &&
             !memcmp(graph_key, frame->graph_key, sizeof(graph_key));
@@ -3646,8 +3633,7 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
    }
    unsigned count = 1;
    uint64_t tiles = 0;
-   if (!debug_get_bool_option("INSTINCT_BATCH", true) ||
-       !ir_batch_eligible(ctx, &shape)) {
+   if (!ir_batch_eligible(ctx, &shape)) {
       ir_exec_submit(ctx, fence);
       return;
    }
@@ -3881,20 +3867,15 @@ ir_exec_device_init(struct ir_exec_device *screen, struct ir_hip *hip)
    atomic_init(&screen->generic_started, false);
    atomic_init(&screen->generic_used, false);
    atomic_init(&screen->generic_cancel, false);
-   screen->generic_low_priority = debug_get_bool_option("INSTINCT_GENERIC_LOW_PRIORITY", true);
-   screen->generic_draw_trigger = debug_get_bool_option("INSTINCT_GENERIC_DRAW_TRIGGER", false);
-   screen->generic_debug = debug_get_bool_option("INSTINCT_GENERIC_DEBUG", false);
+   screen->generic_debug = ir_debug(IR_DEBUG_GENERIC);
    util_queue_init(&screen->generic_queue, "ir_generic", 1, 1,
                    UTIL_QUEUE_INIT_RESIZE_IF_FULL |
-                   (screen->generic_low_priority ? UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY : 0), NULL);
+                   UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY, NULL);
    char *error = NULL;
    screen->blend_source = ir_nir_blend_source(&error);
    if (!screen->blend_source)
       ir_reject(error ? error : "advanced blend source allocation");
    free(error);
-   /* Diagnostic trigger comparison only; production waits for GL graphics. */
-   if (debug_get_bool_option("INSTINCT_GENERIC_DEVICE_TRIGGER", false))
-      ir_generic_start(screen);
 }
 void
 ir_exec_device_finish(struct ir_exec_device *screen)

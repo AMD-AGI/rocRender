@@ -7,6 +7,7 @@
 
 #include "ir_hip.h"
 #include "ir_target.h"
+#include "ir_debug.h"
 #include "ir_clear_source.h"
 #include "ir_transfer_source.h"
 #include "ir_texture.h"
@@ -1469,7 +1470,7 @@ ir_hip_module_scratch(struct ir_hip *hip, void *module, const char *source)
    if (!ir_hip_ok(hip, hip->module_function_count(&expected, module),
                   "hipModuleGetFunctionCount(scratch)"))
       goto fail;
-   bool debug = debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false);
+   bool debug = ir_debug(IR_DEBUG_COMPILE);
    struct {
       bool parent;
       int flag;
