@@ -384,12 +384,10 @@ ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipel
                    pipeline->ss_words && pipeline->ss_reduce_shader && pipeline->ss_repair_shader &&
                    pipeline->ss_reduce_list_shader && pipeline->ss_fix_shader && fits;
    if (eligible) {
-      /* Target 64 waves per SIMD, rounded down to a power-of-two split. */
-      uint64_t target = (uint64_t)64 * simd_count * 64;
-      while (S < 16 && P * (S * 2) <= target)
-         S *= 2;
-      /* Reserve at most 1/64 of device memory, bounded to 1 GiB. */
-      uint64_t partial_limit = MIN2(1ull << 30, physical->info.memory_size / 64);
+      /* Prefer sixteen independent sample groups when their partials fit.
+       * Bound the per-pipeline allocation on both small and large devices. */
+      S = 16;
+      uint64_t partial_limit = MIN2(4ull << 30, physical->info.memory_size / 32);
       while (S > 1 && (uint64_t)pipeline->ss_words * S * P * 4 > partial_limit)
          S /= 2;
    }
