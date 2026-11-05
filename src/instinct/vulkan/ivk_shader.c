@@ -3,6 +3,7 @@
 #include "ivk_nir.h"
 #include "ivk_cmd_buffer.h"
 #include "ivk_descriptor_set.h"
+#include "ivk_rt_pipeline.h"
 #include "nir.h"
 #include "nir_serialize.h"
 #include "nir_builder.h"
@@ -120,8 +121,14 @@ ivk_compile_core(struct ivk_device *device, nir_shader *nir,
    if (!nir->xfb_info && (nir->info.stage == MESA_SHADER_VERTEX ||
        nir->info.stage == MESA_SHADER_TESS_EVAL || nir->info.stage == MESA_SHADER_GEOMETRY))
       nir_shader_gather_xfb_info(nir);
-   shader->core = ir_shader_create_with_null_descriptors(device->exec, nir,
-                                                         device->vk.enabled_features.nullDescriptor);
+   const struct ir_shader_options core_options = {
+      .null_descriptors = device->vk.enabled_features.nullDescriptor,
+      .rt_megakernel = nir->info.name &&
+         (!strcmp(nir->info.name, IVK_RT_MEGAKERNEL_NAME) ||
+          !strcmp(nir->info.name, IVK_RT_MEGAKERNEL_WAVE2_NAME)),
+      .rt_occupancy = nir->info.name && !strcmp(nir->info.name, IVK_RT_MEGAKERNEL_WAVE2_NAME),
+   };
+   shader->core = ir_shader_create(device->exec, nir, &core_options);
    if (!shader->core) {
       vk_shader_free(&device->vk, alloc, &shader->vk);
       return VK_ERROR_OUT_OF_HOST_MEMORY;

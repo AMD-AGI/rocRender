@@ -2698,7 +2698,7 @@ ir_create_shader_state(struct pipe_context *pipe,
       return NULL;
    const struct pipe_caps image_caps = {0};
    gl_nir_lower_images(nir, &image_caps, false);
-   shader = ir_shader_create(ir_screen(pipe->screen)->exec, nir);
+   shader = ir_shader_create(ir_screen(pipe->screen)->exec, nir, NULL);
    if (!shader)
       return NULL;
    shader->stream_output.num_outputs = templ->stream_output.num_outputs;

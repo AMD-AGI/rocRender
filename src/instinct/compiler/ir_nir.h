@@ -54,6 +54,7 @@ struct ir_shader {
    atomic_bool emitted;
    bool emit_queued;
    bool null_descriptors;
+   bool rt_megakernel, rt_occupancy;
    char *emit_error;
    struct ir_exec_device *emit_screen;
    struct nir_shader *nir;
@@ -83,9 +84,13 @@ struct ir_program {
  * No frontend state objects are accepted by these entry points.
  */
 struct ir_exec_device;
-struct ir_shader *ir_shader_create(struct ir_exec_device *device, struct nir_shader *nir);
-struct ir_shader *ir_shader_create_with_null_descriptors(struct ir_exec_device *device,
-                                                        struct nir_shader *nir, bool enabled);
+struct ir_shader_options {
+   bool null_descriptors;
+   bool rt_megakernel;
+   bool rt_occupancy;
+};
+struct ir_shader *ir_shader_create(struct ir_exec_device *device, struct nir_shader *nir,
+                                   const struct ir_shader_options *opts);
 bool ir_shader_compile(struct ir_shader *shader, char **error);
 void ir_shader_release(struct ir_shader *shader);
 /** Build a graphics shader group from emitted core shaders. Array order is
@@ -101,6 +106,16 @@ void ir_shader_prewarm(struct ir_exec_device *device, struct ir_shader *const sh
  */
 bool ir_shader_prepare_compute(struct ir_exec_device *device, struct ir_shader *shader);
 
+struct ir_nir_emit_options {
+   const struct ir_target *target;      /* NULL = conservative */
+   /* Optional generic bytecode is derived from the same lowered/validated NIR.
+    * NULL bytecode means non-admission, not failure of specialized compilation. */
+   struct ir_generic_shader **generic;
+   bool null_descriptors;
+   bool rt_megakernel;  /* software RT megakernel: stage-entry root laundering */
+   bool rt_occupancy;   /* apply IR_KERNEL_RT waves_per_eu */
+};
+
 /* Returns malloc-owned HIP source, or NULL and a malloc-owned diagnostic.
  * Does not modify the input shader. Generated ABI:
  *   __device__ bool NAME(const float4 *inputs, float4 *outputs,
@@ -112,20 +127,8 @@ bool ir_shader_prepare_compute(struct ir_exec_device *device, struct ir_shader *
  * UBO offsets are bytes. true = completed, false = discarded fragment.
  */
 char *ir_nir_emit(const struct nir_shader *shader, const char *name,
-                  struct ir_nir_resources *resources, char **error);
-
-/* Optional generic bytecode is derived from the same lowered/validated NIR.
- * NULL bytecode means non-admission, not failure of specialized compilation. */
-char *ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
                   struct ir_nir_resources *resources,
-                  struct ir_generic_shader **generic, char **error);
-char *ir_nir_emit_with_null_descriptors(const struct nir_shader *shader, const char *name,
-                  struct ir_nir_resources *resources,
-                  struct ir_generic_shader **generic, bool enabled, char **error);
-char *ir_nir_emit_for_target(const struct nir_shader *shader, const char *name,
-                  struct ir_nir_resources *resources,
-                  struct ir_generic_shader **generic, bool enabled,
-                  const struct ir_target *target, char **error);
+                  const struct ir_nir_emit_options *options, char **error);
 char *ir_nir_generic_source(char **error);
 
 /* Mesa's shared advanced-blend equations emitted for the existing tile executor. */

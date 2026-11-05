@@ -1825,7 +1825,7 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
 {
    const nir_shader_compiler_options *options = device->vk.shader_ops->get_nir_options(device->vk.physical, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options, wave2 ?
-      "software ray tracing pipeline wave2" : "software ray tracing pipeline");
+      IVK_RT_MEGAKERNEL_WAVE2_NAME : IVK_RT_MEGAKERNEL_NAME);
    b.shader->info.workgroup_size[0] = IVK_RT_WORKGROUP_LANES;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.first_ubo_is_default_ubo = true;

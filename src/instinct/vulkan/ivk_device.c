@@ -148,7 +148,7 @@ ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCre
    ir_exec_device_enable_bc(device->exec);
    static const nir_shader_compiler_options options = {0};
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "ivk_noop_fs");
-   device->noop_fs = ir_shader_create(device->exec, b.shader);
+   device->noop_fs = ir_shader_create(device->exec, b.shader, NULL);
    if (!device->noop_fs || !ir_shader_compile(device->noop_fs, NULL)) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail_exec;

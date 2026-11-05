@@ -35,6 +35,7 @@ struct ir_nir_emitter {
    bool failed;
    bool derivatives;
    bool null_descriptors;
+   bool rt_megakernel, rt_occupancy;
    nir_shader *nir;
    const struct ir_target *target;
    unsigned scratch_pad;
@@ -1145,9 +1146,7 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       ir_nir_printf(e, "s%u[0] = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);\n", id);
       return;
    case nir_intrinsic_barrier:
-      if (e->nir->info.stage == MESA_SHADER_COMPUTE && e->nir->info.name &&
-          (!strcmp(e->nir->info.name, "software ray tracing pipeline") ||
-           !strcmp(e->nir->info.name, "software ray tracing pipeline wave2")) &&
+      if (e->nir->info.stage == MESA_SHADER_COMPUTE && e->rt_megakernel &&
           nir_intrinsic_execution_scope(in) == SCOPE_NONE &&
           nir_intrinsic_memory_scope(in) == SCOPE_NONE &&
           nir_intrinsic_memory_semantics(in) == 0 &&
@@ -2969,8 +2968,7 @@ ir_nir_emit_compute_kernel(struct ir_nir_emitter *e, const char *kernel, const c
    char bounds[128] = "";
    char occupancy[96] = "";
    unsigned waves = ir_target_waves_per_eu(e->target, IR_KERNEL_RT);
-   if (waves && e->nir->info.name &&
-       !strcmp(e->nir->info.name, "software ray tracing pipeline wave2"))
+   if (waves && e->rt_occupancy)
       snprintf(occupancy, sizeof(occupancy), "__attribute__((amdgpu_waves_per_eu(%u))) ", waves);
    if (threads)
       snprintf(bounds, sizeof(bounds), "__launch_bounds__(%u) %s", threads,
@@ -3060,13 +3058,6 @@ ir_nir_preserve_discard_helpers(nir_shader *nir)
    }
 }
 
-char *
-ir_nir_emit_with_generic(const struct nir_shader *shader, const char *name,
-            struct ir_nir_resources *resources, struct ir_generic_shader **generic, char **error)
-{
-   return ir_nir_emit_with_null_descriptors(shader, name, resources, generic, false, error);
-}
-
 /* Run before terminate/demote lowering: an elidable result must not hide a
  * killed invocation, a memory side effect, or a non-color output. Unknown
  * intrinsics are rejected unless NIR explicitly permits their elimination.
@@ -3119,16 +3110,22 @@ ir_nir_depth_elidable(nir_shader *nir)
 }
 
 char *
-ir_nir_emit_for_target(const struct nir_shader *shader, const char *name,
-            struct ir_nir_resources *resources, struct ir_generic_shader **generic,
-            bool enabled, const struct ir_target *target, char **error)
+ir_nir_emit(const struct nir_shader *shader, const char *name,
+            struct ir_nir_resources *resources,
+            const struct ir_nir_emit_options *options_in, char **error)
 {
+   const struct ir_nir_emit_options no_options = {0};
+   const struct ir_nir_emit_options *emit_options = options_in ? options_in : &no_options;
+   struct ir_generic_shader **generic = emit_options->generic;
    if (resources)
       *resources = (struct ir_nir_resources){0};
    if (error)
       *error = NULL;
-   struct ir_nir_emitter e = { .generic_output = generic, .null_descriptors = enabled,
-                              .target = target ? target : ir_target_conservative() };
+   struct ir_nir_emitter e = { .generic_output = generic,
+                              .null_descriptors = emit_options->null_descriptors,
+                              .rt_megakernel = emit_options->rt_megakernel,
+                              .rt_occupancy = emit_options->rt_occupancy,
+                              .target = emit_options->target ? emit_options->target : ir_target_conservative() };
    if (generic)
       *generic = NULL;
    nir_shader_compiler_options options = shader && shader->options ? *shader->options : (nir_shader_compiler_options){0};
@@ -3380,8 +3377,11 @@ ir_nir_emit_for_target(const struct nir_shader *shader, const char *name,
    if (quad_split.predicate) {
       char *predicate_name = ralloc_asprintf(quad_split.predicate, "%s_predicate", name);
       char *diagnostic = NULL;
-      char *predicate = ir_nir_emit_for_target(quad_split.predicate, predicate_name, NULL,
-                                             NULL, enabled, e.target, &diagnostic);
+      struct ir_nir_emit_options predicate_options = *emit_options;
+      predicate_options.target = e.target;
+      predicate_options.generic = NULL;
+      char *predicate = ir_nir_emit(quad_split.predicate, predicate_name, NULL,
+                                    &predicate_options, &diagnostic);
       if (predicate) {
          ir_nir_printf(&e, "%s\n", predicate);
          e.resources.fs_quad_split = true;
@@ -3516,13 +3516,6 @@ done:
    return e.text;
 }
 
-char *
-ir_nir_emit(const struct nir_shader *shader, const char *name,
-            struct ir_nir_resources *resources, char **error)
-{
-   return ir_nir_emit_with_generic(shader, name, resources, NULL, error);
-}
-
 /* Mesa NIR blend lowering uses util/blend.h enum types (named PIPE_* for
  * historical reasons); these are compiler utilities, not Gallium dependencies.
  * Core/kernel state still uses IR enums, checked in the frontend adapter.
@@ -3558,7 +3551,7 @@ ir_nir_blend_source(char **error)
       char name[48];
       snprintf(name, sizeof(name), "ir_advanced_blend_%u", mode);
       char *diagnostic = NULL;
-      char *source = ir_nir_emit(b.shader, name, NULL, &diagnostic);
+      char *source = ir_nir_emit(b.shader, name, NULL, NULL, &diagnostic);
       ralloc_free(b.shader);
       if (!source) {
          free(text.text);
@@ -4510,12 +4503,4 @@ ir_nir_generic_source(char **error)
       return NULL;
    }
    return e.text;
-}
-
-char *
-ir_nir_emit_with_null_descriptors(const struct nir_shader *shader, const char *name,
-            struct ir_nir_resources *resources, struct ir_generic_shader **generic,
-            bool enabled, char **error)
-{
-   return ir_nir_emit_for_target(shader, name, resources, generic, enabled, NULL, error);
 }

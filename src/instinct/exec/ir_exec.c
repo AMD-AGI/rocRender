@@ -276,9 +276,13 @@ ir_shader_emit_execute(void *data, void *gdata, int index)
        : shader->nir->info.stage == MESA_SHADER_TESS_CTRL ? "ir_tcs"
        : shader->nir->info.stage == MESA_SHADER_TESS_EVAL ? "ir_tes"
                                                           : "ir_cs";
-   shader->source = ir_nir_emit_for_target(shader->nir, name, &shader->resources,
-                         NULL, shader->null_descriptors,
-                         ir_hip_target(shader->emit_screen->hip), &shader->emit_error);
+   struct ir_nir_emit_options options = {
+      .target = ir_hip_target(shader->emit_screen->hip),
+      .null_descriptors = shader->null_descriptors,
+      .rt_megakernel = shader->rt_megakernel,
+      .rt_occupancy = shader->rt_occupancy,
+   };
+   shader->source = ir_nir_emit(shader->nir, name, &shader->resources, &options, &shader->emit_error);
    if (shader->source) {
       unsigned char digest[BLAKE3_OUT_LEN];
       char hex[BLAKE3_HEX_LEN];
@@ -286,9 +290,9 @@ ir_shader_emit_execute(void *data, void *gdata, int index)
       _mesa_blake3_format(hex, digest);
       snprintf(shader->name, sizeof(shader->name), "%s_%s", name, hex);
       free(shader->source);
-      shader->source = ir_nir_emit_for_target(shader->nir, shader->name, &shader->resources,
-                            &shader->generic, shader->null_descriptors,
-                            ir_hip_target(shader->emit_screen->hip), &shader->emit_error);
+      options.generic = &shader->generic;
+      shader->source = ir_nir_emit(shader->nir, shader->name, &shader->resources, &options,
+                                   &shader->emit_error);
    }
    atomic_store_explicit(&shader->emitted, true, memory_order_release);
 }
@@ -4506,19 +4510,18 @@ ir_exec_device_check_completed(struct ir_exec_device *screen)
 {
    ir_exec_check_completed(screen);
 }
-struct ir_shader *ir_shader_create(struct ir_exec_device *device, struct nir_shader *nir)
-{
-   return ir_shader_create_with_null_descriptors(device, nir, false);
-}
-
-struct ir_shader *ir_shader_create_with_null_descriptors(struct ir_exec_device *device,
-                                                        struct nir_shader *nir, bool enabled)
+struct ir_shader *ir_shader_create(struct ir_exec_device *device, struct nir_shader *nir,
+                                   const struct ir_shader_options *opts)
 {
    struct ir_shader *shader = calloc(1, sizeof(*shader));
    if (!shader) { ralloc_free(nir); return NULL; }
    shader->nir = nir;
    shader->emit_screen = device;
-   shader->null_descriptors = enabled;
+   if (opts) {
+      shader->null_descriptors = opts->null_descriptors;
+      shader->rt_megakernel = opts->rt_megakernel;
+      shader->rt_occupancy = opts->rt_occupancy;
+   }
    atomic_init(&shader->refs, 1);
    atomic_init(&shader->emitted, false);
    util_queue_fence_init(&shader->emit_fence);
