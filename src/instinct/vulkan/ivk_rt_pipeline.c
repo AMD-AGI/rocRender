@@ -514,11 +514,11 @@ ivk_handle_aabb_intersection(nir_builder *b, struct ivk_leaf_intersection *inter
    nir_store_var(b, state->primitive_id, intersection->primitive_id, 0x1);
    nir_store_var(b, state->geometry_id_and_flags, intersection->geometry_id_and_flags, 0x1);
 
-   nir_def *geometry_id = nir_iand_imm(b, intersection->geometry_id_and_flags, 0xfffffff);
+   nir_def *geometry_id = nir_iand_imm(b, intersection->geometry_id_and_flags, IVK_GEOMETRY_INDEX_MASK);
    nir_def *sbt_index =
       nir_iadd(b,
                nir_iadd(b, nir_load_var(b, state->sbt_offset),
-                        nir_iand_imm(b, nir_load_var(b, state->traversal.sbt_offset_and_flags), 0xffffff)),
+                        nir_iand_imm(b, nir_load_var(b, state->traversal.sbt_offset_and_flags), IVK_INSTANCE_SBT_OFFSET_MASK)),
                nir_imul(b, nir_load_var(b, state->sbt_stride), geometry_id));
 
    struct ivk_sbt_entry isec_entry = ivk_load_sbt_entry(
@@ -603,11 +603,11 @@ ivk_handle_triangle_intersection(nir_builder *b,
 
    nir_store_scratch(b, intersection->barycentrics, barycentrics_offset);
 
-   nir_def *geometry_id = nir_iand_imm(b, intersection->base.geometry_id_and_flags, 0xfffffff);
+   nir_def *geometry_id = nir_iand_imm(b, intersection->base.geometry_id_and_flags, IVK_GEOMETRY_INDEX_MASK);
    nir_def *sbt_index =
       nir_iadd(b,
                nir_iadd(b, nir_load_var(b, state->sbt_offset),
-                        nir_iand_imm(b, nir_load_var(b, state->traversal.sbt_offset_and_flags), 0xffffff)),
+                        nir_iand_imm(b, nir_load_var(b, state->traversal.sbt_offset_and_flags), IVK_INSTANCE_SBT_OFFSET_MASK)),
                nir_imul(b, nir_load_var(b, state->sbt_stride), geometry_id));
 
    nir_push_if(b, nir_inot(b, intersection->base.opaque));
@@ -909,57 +909,31 @@ ivk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
    case nir_intrinsic_load_ray_world_direction:
       def = nir_load_var(b, state->dir);
       break;
-   case nir_intrinsic_load_ray_instance_custom_index: {
-      nir_def *instance_node_addr = nir_load_var(b, state->instance_addr);
-      nir_def *custom_instance_and_mask = nir_load_global(
-         b, 1, 32,
-         nir_iadd_imm(b, instance_node_addr, offsetof(struct ivk_bvh_instance_node, custom_instance_and_mask)));
-      def = nir_iand_imm(b, custom_instance_and_mask, 0xFFFFFF);
+   case nir_intrinsic_load_ray_instance_custom_index:
+      def = ivk_load_instance_custom_index(b, nir_load_var(b, state->instance_addr));
       break;
-   }
    case nir_intrinsic_load_primitive_id:
       def = nir_load_var(b, state->primitive_id);
       break;
    case nir_intrinsic_load_ray_geometry_index:
       def = nir_load_var(b, state->geometry_id_and_flags);
-      def = nir_iand_imm(b, def, 0xFFFFFFF);
+      def = nir_iand_imm(b, def, IVK_GEOMETRY_INDEX_MASK);
       break;
-   case nir_intrinsic_load_instance_id: {
-      nir_def *instance_node_addr = nir_load_var(b, state->instance_addr);
-      def = nir_load_global(
-         b, 1, 32, nir_iadd_imm(b, instance_node_addr, offsetof(struct ivk_bvh_instance_node, instance_id)));
+   case nir_intrinsic_load_instance_id:
+      def = ivk_load_instance_id(b, nir_load_var(b, state->instance_addr));
       break;
-   }
    case nir_intrinsic_load_ray_flags:
       def = nir_load_var(b, state->flags);
       break;
    case nir_intrinsic_load_ray_hit_kind:
       def = nir_load_var(b, state->hit_kind);
       break;
-   case nir_intrinsic_load_ray_world_to_object: {
-      unsigned c = nir_intrinsic_column(intr);
-      nir_def *instance_node_addr = nir_load_var(b, state->instance_addr);
-      nir_def *wto_matrix[3];
-      ivk_load_wto_matrix(b, instance_node_addr, NULL, wto_matrix);
-
-      nir_def *vals[3];
-      for (unsigned i = 0; i < 3; ++i)
-         vals[i] = nir_channel(b, wto_matrix[i], c);
-
-      def = nir_vec(b, vals, 3);
+   case nir_intrinsic_load_ray_world_to_object:
+      def = ivk_load_instance_wto_column(b, nir_load_var(b, state->instance_addr), nir_intrinsic_column(intr));
       break;
-   }
-   case nir_intrinsic_load_ray_object_to_world: {
-      unsigned c = nir_intrinsic_column(intr);
-      nir_def *instance_node_addr = nir_load_var(b, state->instance_addr);
-      nir_def *rows[3];
-      for (unsigned r = 0; r < 3; ++r)
-         rows[r] = nir_load_global(
-            b, 4, 32,
-            nir_iadd_imm(b, instance_node_addr, offsetof(struct ivk_bvh_instance_node, otw_matrix) + r * 16));
-      def = nir_vec3(b, nir_channel(b, rows[0], c), nir_channel(b, rows[1], c), nir_channel(b, rows[2], c));
+   case nir_intrinsic_load_ray_object_to_world:
+      def = ivk_load_instance_otw_column(b, nir_load_var(b, state->instance_addr), nir_intrinsic_column(intr));
       break;
-   }
    case nir_intrinsic_load_ray_object_origin: {
       nir_def *instance_node_addr = nir_load_var(b, state->instance_addr);
       nir_def *wto_matrix[3];

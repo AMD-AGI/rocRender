@@ -57,6 +57,10 @@ struct ivk_bvh_aabb_node {
 };
 
 /* 120 bytes */
+#define IVK_GEOMETRY_INDEX_MASK        0xffffffu
+#define IVK_INSTANCE_SBT_OFFSET_MASK   0xffffffu
+#define IVK_INSTANCE_CUSTOM_INDEX_MASK 0xffffffu
+
 struct ivk_bvh_instance_node {
    uint64_t bvh_ptr;
 

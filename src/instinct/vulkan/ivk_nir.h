@@ -18,6 +18,14 @@ nir_def *ivk_mul_vec3_mat(nir_builder *b, nir_def *vec, nir_def *matrix[], bool 
 
 void ivk_load_wto_matrix(nir_builder *b, nir_def *instance_addr, nir_def **node_data, nir_def **out);
 
+nir_def *ivk_load_instance_custom_index(nir_builder *b, nir_def *instance_addr);
+
+nir_def *ivk_load_instance_id(nir_builder *b, nir_def *instance_addr);
+
+nir_def *ivk_load_instance_otw_column(nir_builder *b, nir_def *instance_addr, unsigned column);
+
+nir_def *ivk_load_instance_wto_column(nir_builder *b, nir_def *instance_addr, unsigned column);
+
 nir_def *ivk_load_vertex_position(nir_builder *b, nir_def *primitive_addr, uint32_t index);
 
 struct ivk_ray_traversal_args;

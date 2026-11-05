@@ -363,24 +363,13 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    case nir_ray_query_value_intersection_front_face:
       return rq_load_var(b, index, intersection->frontface);
    case nir_ray_query_value_intersection_geometry_index:
-      return nir_iand_imm(b, rq_load_var(b, index, intersection->geometry_id_and_flags), 0xFFFFFF);
-   case nir_ray_query_value_intersection_instance_custom_index: {
-      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
-      return nir_iand_imm(b,
-                          nir_load_global(b, 1, 32,
-                                                nir_iadd_imm(b, instance_node_addr,
-                                                             offsetof(struct ivk_bvh_instance_node,
-                                                                      custom_instance_and_mask))),
-                          0xFFFFFF);
-   }
-   case nir_ray_query_value_intersection_instance_id: {
-      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
-      return nir_load_global(
-         b, 1, 32,
-         nir_iadd_imm(b, instance_node_addr, offsetof(struct ivk_bvh_instance_node, instance_id)));
-   }
+      return nir_iand_imm(b, rq_load_var(b, index, intersection->geometry_id_and_flags), IVK_GEOMETRY_INDEX_MASK);
+   case nir_ray_query_value_intersection_instance_custom_index:
+      return ivk_load_instance_custom_index(b, rq_load_var(b, index, intersection->instance_addr));
+   case nir_ray_query_value_intersection_instance_id:
+      return ivk_load_instance_id(b, rq_load_var(b, index, intersection->instance_addr));
    case nir_ray_query_value_intersection_instance_sbt_index:
-      return nir_iand_imm(b, rq_load_var(b, index, intersection->sbt_offset_and_flags), 0xFFFFFF);
+      return nir_iand_imm(b, rq_load_var(b, index, intersection->sbt_offset_and_flags), IVK_INSTANCE_SBT_OFFSET_MASK);
    case nir_ray_query_value_intersection_object_ray_direction: {
       nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
       nir_def *wto_matrix[3];
@@ -393,18 +382,8 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
       ivk_load_wto_matrix(b, instance_node_addr, NULL, wto_matrix);
       return ivk_mul_vec3_mat(b, rq_load_var(b, index, vars->origin), wto_matrix, true);
    }
-   case nir_ray_query_value_intersection_object_to_world: {
-      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
-      nir_def *rows[3];
-      for (unsigned r = 0; r < 3; ++r)
-         rows[r] = nir_load_global(
-            b, 4, 32,
-            nir_iadd_imm(b, instance_node_addr,
-                         offsetof(struct ivk_bvh_instance_node, otw_matrix) + r * 16));
-
-      return nir_vec3(b, nir_channel(b, rows[0], column), nir_channel(b, rows[1], column),
-                      nir_channel(b, rows[2], column));
-   }
+   case nir_ray_query_value_intersection_object_to_world:
+      return ivk_load_instance_otw_column(b, rq_load_var(b, index, intersection->instance_addr), column);
    case nir_ray_query_value_intersection_primitive_index:
       return rq_load_var(b, index, intersection->primitive_id);
    case nir_ray_query_value_intersection_t:
@@ -416,18 +395,8 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
 
       return intersection_type;
    }
-   case nir_ray_query_value_intersection_world_to_object: {
-      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
-
-      nir_def *wto_matrix[3];
-      ivk_load_wto_matrix(b, instance_node_addr, NULL, wto_matrix);
-
-      nir_def *vals[3];
-      for (unsigned i = 0; i < 3; ++i)
-         vals[i] = nir_channel(b, wto_matrix[i], column);
-
-      return nir_vec(b, vals, 3);
-   }
+   case nir_ray_query_value_intersection_world_to_object:
+      return ivk_load_instance_wto_column(b, rq_load_var(b, index, intersection->instance_addr), column);
    case nir_ray_query_value_tmin:
       return rq_load_var(b, index, vars->tmin);
    case nir_ray_query_value_world_ray_direction:

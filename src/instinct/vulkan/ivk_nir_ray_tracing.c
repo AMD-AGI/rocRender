@@ -38,6 +38,45 @@ ivk_mul_vec3_mat(nir_builder *b, nir_def *vec, nir_def *matrix[], bool translati
    return nir_vec(b, result_components, 3);
 }
 
+nir_def *
+ivk_load_instance_custom_index(nir_builder *b, nir_def *instance_addr)
+{
+   nir_def *custom_instance_and_mask = nir_load_global(
+      b, 1, 32,
+      nir_iadd_imm(b, instance_addr, offsetof(struct ivk_bvh_instance_node, custom_instance_and_mask)));
+   return nir_iand_imm(b, custom_instance_and_mask, IVK_INSTANCE_CUSTOM_INDEX_MASK);
+}
+
+nir_def *
+ivk_load_instance_id(nir_builder *b, nir_def *instance_addr)
+{
+   return nir_load_global(
+      b, 1, 32, nir_iadd_imm(b, instance_addr, offsetof(struct ivk_bvh_instance_node, instance_id)));
+}
+
+nir_def *
+ivk_load_instance_otw_column(nir_builder *b, nir_def *instance_addr, unsigned column)
+{
+   nir_def *rows[3];
+   for (unsigned r = 0; r < 3; ++r)
+      rows[r] = nir_load_global(
+         b, 4, 32,
+         nir_iadd_imm(b, instance_addr, offsetof(struct ivk_bvh_instance_node, otw_matrix) + r * 16));
+   return nir_vec3(b, nir_channel(b, rows[0], column), nir_channel(b, rows[1], column),
+                   nir_channel(b, rows[2], column));
+}
+
+nir_def *
+ivk_load_instance_wto_column(nir_builder *b, nir_def *instance_addr, unsigned column)
+{
+   nir_def *wto_matrix[3];
+   ivk_load_wto_matrix(b, instance_addr, NULL, wto_matrix);
+   nir_def *vals[3];
+   for (unsigned i = 0; i < 3; ++i)
+      vals[i] = nir_channel(b, wto_matrix[i], column);
+   return nir_vec(b, vals, 3);
+}
+
 static nir_def *
 ivk_load_node_data(nir_builder *b, nir_def *addr, nir_def **node_data, uint32_t offset)
 {
