@@ -547,11 +547,7 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
       }
    }
    ir_offset push_offsets[IVK_MAX_SETS] = {0};
-   for (unsigned i = 0; i < IVK_MAX_SETS; i++) {
-      struct ivk_descriptor_set *push = &cmd->descriptors[0].push[i];
-      if (push->host && cmd->descriptors[0].sets[i] == push)
-         push_offsets[i] = ir_command_stream_alloc(cmd->stream, push->host, push->size);
-   }
+   ivk_upload_push_sets(cmd, 0, push_offsets);
    struct {
       struct ir_descriptor_root descriptors;
       uint32_t draw_id, first_vertex, view_index;
@@ -563,15 +559,8 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
       /* Each replay owns its root, including indirect continuations which copy
        * the root and update only draw_id/first_vertex on the device. */
       root.view_index = view;
-      ir_offset root_offset = ir_command_stream_alloc(cmd->stream, &root, sizeof(root));
-      struct ir_ubo_table ubos = {0};
-      ubos.sizes[0] = sizeof(root);
-      ir_offset uniform_offset = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
-      ir_command_stream_relocate(cmd->stream, uniform_offset, root_offset);
-      for (unsigned i = 0; i < IVK_MAX_SETS; i++)
-         if (push_offsets[i])
-            ir_command_stream_relocate(cmd->stream, root_offset + offsetof(struct ir_descriptor_root, sets) + i * 8,
-                                       push_offsets[i]);
+      ir_offset uniform_offset;
+      ivk_upload_root(cmd, 0, &root, sizeof(root), push_offsets, &uniform_offset);
       for (unsigned i = 0; i < IR_NUM_STAGES; i++)
          if (stages[i])
             draw.d.ubos[i] = uniform_offset;

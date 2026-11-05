@@ -65,6 +65,9 @@ ivk_cmd_record(struct ivk_cmd_buffer *cmd, const struct ir_cmd *c)
    vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    return false;
 }
+bool ivk_upload_push_sets(struct ivk_cmd_buffer *cmd, unsigned bind, ir_offset offsets[IVK_MAX_SETS]);
+ir_offset ivk_upload_root(struct ivk_cmd_buffer *cmd, unsigned bind, const void *data, uint32_t size,
+                          const ir_offset push_offsets[IVK_MAX_SETS], ir_offset *ubo_offset);
 bool ivk_cmd_buffer_ensure_xfb_counters(struct ivk_cmd_buffer *cmd);
 void ivk_write_as_query(struct ivk_cmd_buffer *cmd, VkQueryPool handle, uint32_t index, uint64_t source);
 void ivk_dispatch_unaligned(struct ivk_cmd_buffer *cmd, uint32_t x, uint32_t y, uint32_t z);

@@ -133,33 +133,53 @@ ivk_CmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer commandBuffer,
    }
 }
 
+bool
+ivk_upload_push_sets(struct ivk_cmd_buffer *cmd, unsigned bind, ir_offset offsets[IVK_MAX_SETS])
+{
+   bool has_push = false;
+   for (unsigned i = 0; i < IVK_MAX_SETS; i++) {
+      struct ivk_descriptor_set *push = &cmd->descriptors[bind].push[i];
+      if (push->host && cmd->descriptors[bind].sets[i] == push) {
+         offsets[i] = ir_command_stream_alloc(cmd->stream, push->host, push->size);
+         has_push = true;
+      }
+   }
+   return has_push;
+}
+
+ir_offset
+ivk_upload_root(struct ivk_cmd_buffer *cmd, unsigned bind, const void *data, uint32_t size,
+                const ir_offset push_offsets[IVK_MAX_SETS], ir_offset *ubo_offset)
+{
+   ir_offset root = ir_command_stream_alloc(cmd->stream, data, size);
+   ir_offset late_offsets[IVK_MAX_SETS] = {0};
+   if (!push_offsets) {
+      ivk_upload_push_sets(cmd, bind, late_offsets);
+      push_offsets = late_offsets;
+   }
+   struct ir_ubo_table ubos = {0};
+   ubos.sizes[0] = size;
+   *ubo_offset = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
+   ir_command_stream_relocate(cmd->stream, *ubo_offset, root);
+   for (unsigned i = 0; i < IVK_MAX_SETS; i++)
+      if (push_offsets[i])
+         ir_command_stream_relocate(cmd->stream, root + offsetof(struct ir_descriptor_root, sets) +
+                                    i * sizeof(((struct ir_descriptor_root *)0)->sets[0]), push_offsets[i]);
+   return root;
+}
+
 static void
 ivk_record_dispatch(struct ivk_cmd_buffer *cmd, const uint32_t base[3],
                      const uint32_t grid[3], ir_address indirect, const uint32_t *limit)
 {
    struct ivk_shader *shader = container_of(cmd->shaders[MESA_SHADER_COMPUTE], struct ivk_shader, vk);
    ir_offset push_offsets[IVK_MAX_SETS] = {0};
-   bool has_push = false;
-   for (unsigned i = 0; i < IVK_MAX_SETS; i++) {
-      struct ivk_descriptor_set *push = &cmd->descriptors[1].push[i];
-      if (push->host && cmd->descriptors[1].sets[i] == push) {
-         push_offsets[i] = ir_command_stream_alloc(cmd->stream, push->host, push->size);
-         has_push = true;
-      }
-   }
+   bool has_push = ivk_upload_push_sets(cmd, 1, push_offsets);
    if (has_push || !cmd->compute_root ||
        memcmp(&cmd->compute_snapshot, &cmd->descriptors[1].root, sizeof(cmd->compute_snapshot))) {
       cmd->compute_snapshot = cmd->descriptors[1].root;
-      cmd->compute_root = ir_command_stream_alloc(cmd->stream, &cmd->compute_snapshot,
-                                                 sizeof(cmd->compute_snapshot));
-      struct ir_ubo_table ubos = {0};
-      ubos.sizes[0] = sizeof(struct ir_descriptor_root);
-      cmd->compute_ubos = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
-      ir_command_stream_relocate(cmd->stream, cmd->compute_ubos, cmd->compute_root);
-      for (unsigned i = 0; i < IVK_MAX_SETS; i++)
-         if (push_offsets[i])
-            ir_command_stream_relocate(cmd->stream, cmd->compute_root +
-                                      offsetof(struct ir_descriptor_root, sets) + i * 8, push_offsets[i]);
+      cmd->compute_root = ivk_upload_root(cmd, 1, &cmd->compute_snapshot, sizeof(cmd->compute_snapshot),
+                                          push_offsets, &cmd->compute_ubos);
    }
    ir_offset root = cmd->compute_root, ubo_offset = cmd->compute_ubos;
    if (limit) {
@@ -167,11 +187,8 @@ ivk_record_dispatch(struct ivk_cmd_buffer *cmd, const uint32_t base[3],
          .root = cmd->descriptors[1].root,
       };
       memcpy(bounded.limit, limit, sizeof(bounded.limit));
-      root = ir_command_stream_alloc(cmd->stream, &bounded, sizeof(bounded));
-      struct ir_ubo_table ubos = {0};
-      ubos.sizes[0] = sizeof(bounded);
-      ubo_offset = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
-      ir_command_stream_relocate(cmd->stream, ubo_offset, root);
+      const ir_offset no_push[IVK_MAX_SETS] = {0};
+      root = ivk_upload_root(cmd, 1, &bounded, sizeof(bounded), no_push, &ubo_offset);
    }
    struct ir_compute_resources resources = {0};
    memcpy(resources.grid_base, base, sizeof(resources.grid_base));
@@ -345,19 +362,8 @@ ivk_record_rt_launch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
       data.ss = *ss;
    /* Preserve the legacy UBO byte-for-byte when split is disabled. */
    uint32_t data_size = ss ? sizeof(data) : offsetof(struct ivk_rt_dispatch_data, ss);
-   ir_offset root = ir_command_stream_alloc(cmd->stream, &data, data_size);
-   for (unsigned i = 0; i < IVK_MAX_SETS; i++) {
-      struct ivk_descriptor_set *push = &cmd->descriptors[2].push[i];
-      if (push->host && cmd->descriptors[2].sets[i] == push) {
-         ir_offset offset = ir_command_stream_alloc(cmd->stream, push->host, push->size);
-         ir_command_stream_relocate(cmd->stream, root +
-            offsetof(struct ir_descriptor_root, sets) + i * 8, offset);
-      }
-   }
-   struct ir_ubo_table ubos = {0};
-   ubos.sizes[0] = data_size;
-   ir_offset ubo_offset = ir_command_stream_alloc(cmd->stream, &ubos, sizeof(ubos));
-   ir_command_stream_relocate(cmd->stream, ubo_offset, root);
+   ir_offset ubo_offset;
+   ir_offset root = ivk_upload_root(cmd, 2, &data, data_size, NULL, &ubo_offset);
    struct ir_compute_resources resources = {
       .indirect_grid = {.address = count, .size = count ? 12 : 0},
       .indirect_x_divisor = count ? shader->block[0] / S : 0,
