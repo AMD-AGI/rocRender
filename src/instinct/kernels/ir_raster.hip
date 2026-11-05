@@ -1388,6 +1388,7 @@ ir_raster_kernel(const ir_frame_plane *planes)
                      planes + blockIdx.z, max(p.raster_ranges, 1u), blockIdx.x, blockIdx.y);
 }
 
+#if IR_DEVICE_INDIRECT_RASTER
 template<unsigned MaxThreads>
 __device__ __forceinline__ void
 ir_raster_active_execute(const ir_frame_plane *planes)
@@ -1414,6 +1415,7 @@ ir_raster_active_kernel(const ir_frame_plane *planes)
 {
    ir_raster_active_execute<IR_RASTER_MAX_THREADS>(planes);
 }
+#endif
 
 /* Single-sample depth-only raster keeps each pixel resident in a register.
  * Each wave owns a 16x4 strip and independently merges the stable fine and
@@ -1507,6 +1509,7 @@ ir_raster_depth_kernel(const ir_frame_plane *planes)
    ir_raster_depth_execute(planes + blockIdx.z, blockIdx.x, blockIdx.y);
 }
 
+#if IR_DEVICE_INDIRECT_RASTER
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
 ir_raster_depth_active_kernel(const ir_frame_plane *planes)
 {
@@ -1518,3 +1521,4 @@ ir_raster_depth_active_kernel(const ir_frame_plane *planes)
    unsigned tile = p.active_tiles[blockIdx.x];
    ir_raster_depth_execute(planes + blockIdx.z, tile % p.bins.tiles_x, tile / p.bins.tiles_x);
 }
+#endif

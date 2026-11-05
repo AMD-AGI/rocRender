@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#if IR_DEVICE_INDIRECT_RASTER
 extern "C" __global__ void
 ir_bin_active_tiles(ir_frame_plane *planes)
 {
@@ -17,3 +18,4 @@ ir_bin_active_tiles(ir_frame_plane *planes)
       }
    }
 }
+#endif

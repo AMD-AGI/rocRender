@@ -1405,6 +1405,33 @@ out:
    return ok;
 }
 
+/* Only driver-emitted boolean IR_* flags affect kernel presence. Other
+ * preprocessor conditions select helpers/attributes, not entry points. Leave
+ * those arms visible and let the strict module count catch unsupported cases.
+ */
+static int
+ir_hip_source_flag(const char *source, const char *name, size_t len)
+{
+   if (len < 3 || strncmp(name, "IR_", 3))
+      return -1;
+   const char *line = source;
+   while ((line = strstr(line, "#define"))) {
+      const char *p = line + strlen("#define");
+      line = p;
+      if (*p != ' ' && *p != '\t')
+         continue;
+      while (*p == ' ' || *p == '\t') p++;
+      if (strncmp(p, name, len) || (p[len] != ' ' && p[len] != '\t'))
+         continue;
+      p += len;
+      while (*p == ' ' || *p == '\t') p++;
+      if ((*p == '0' || *p == '1') &&
+          (!p[1] || isspace((unsigned char)p[1])))
+         return *p - '0';
+   }
+   return -1;
+}
+
 /* All modules come from driver-generated source: each exported kernel has a
  * __global__ declaration returning void. Inspect once at load (including cache
  * hits), before pipeline creation returns, not on the per-launch hot path.
@@ -1419,21 +1446,67 @@ ir_hip_module_scratch(struct ir_hip *hip, void *module, const char *source)
                   "hipModuleGetFunctionCount(scratch)"))
       goto fail;
    bool debug = debug_get_bool_option("INSTINCT_COMPILE_DEBUG", false);
-   const char *tess = strstr(source, "#define IR_TESSELLATION 0") ?
-                      strstr(source, "#if IR_TESSELLATION") : NULL;
-   const char *tess_end = tess ? strstr(tess, "#endif") : NULL;
-   const char *decl = source;
+   struct {
+      bool parent;
+      int flag;
+   } arms[64];
+   unsigned depth = 0;
+   bool enabled = true;
+   const char *line = source, *decl = source;
    while ((decl = strstr(decl, "__global__"))) {
+      /* Consume directives in source order, including nesting inside disabled
+       * arms. A known flag selects its #if/#else arm; unknown conditions keep
+       * both arms visible (none currently contain conditional kernels).
+       */
+      while (line && line <= decl) {
+         const char *p = line;
+         line = strchr(line, '\n');
+         if (line) line++;
+         while (*p == ' ' || *p == '\t') p++;
+         if (*p++ != '#')
+            continue;
+         while (*p == ' ' || *p == '\t') p++;
+         const char *directive = p;
+         while (isalpha((unsigned char)*p)) p++;
+         size_t n = p - directive;
+         while (*p == ' ' || *p == '\t') p++;
+         if ((n == 2 && !strncmp(directive, "if", n)) ||
+             (n == 5 && !strncmp(directive, "ifdef", n)) ||
+             (n == 6 && !strncmp(directive, "ifndef", n))) {
+            if (depth == ARRAY_SIZE(arms))
+               goto fail;
+            const char *name = p;
+            while (isalnum((unsigned char)*p) || *p == '_') p++;
+            size_t len = p - name;
+            while (*p == ' ' || *p == '\t') p++;
+            int flag = n == 2 && (!*p || *p == '\n') ?
+                       ir_hip_source_flag(source, name, len) : -1;
+            arms[depth].parent = enabled;
+            arms[depth++].flag = flag;
+            enabled &= flag != 0;
+         } else if (n == 4 && !strncmp(directive, "else", n)) {
+            if (!depth)
+               goto fail;
+            enabled = arms[depth - 1].parent && arms[depth - 1].flag != 1;
+         } else if (n == 4 && !strncmp(directive, "elif", n)) {
+            /* No kernel guards use #elif. Do not silently miscount if a
+             * boolean guard grows an expression this walk cannot evaluate.
+             */
+            if (!depth || arms[depth - 1].flag >= 0)
+               goto fail;
+         } else if (n == 5 && !strncmp(directive, "endif", n)) {
+            if (!depth)
+               goto fail;
+            enabled = arms[--depth].parent;
+         }
+      }
+      if (!enabled) {
+         decl += strlen("__global__");
+         continue;
+      }
       const char *name = strstr(decl + strlen("__global__"), "void");
       if (!name)
          goto fail;
-      /* These two generated vertex helpers are omitted by the compiler when
-       * tessellation is disabled. Do not count declarations in that #if arm.
-       */
-      if (tess && tess_end && decl > tess && decl < tess_end) {
-         decl = tess_end;
-         continue;
-      }
       name += strlen("void");
       while (isspace((unsigned char)*name)) name++;
       size_t len = 0;

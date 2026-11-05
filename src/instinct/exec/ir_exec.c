@@ -453,7 +453,7 @@ ir_variant_id(struct util_dynarray *variants, struct ir_shader *shader)
 
 static char *
 ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
-                 size_t *bytes, const char *generic, bool dynamic_samples, bool advanced_blend, bool depth_bounds)
+                 size_t *bytes, const char *generic, bool dynamic_samples, bool advanced_blend, bool depth_bounds, bool device_indirect)
 {
    struct util_dynarray source = UTIL_DYNARRAY_INIT;
    unsigned count = util_dynarray_num_elements(variants, struct ir_shader *);
@@ -528,6 +528,7 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
    }
    ir_source_append(&source, advanced_blend ? "#define IR_ADVANCED_BLEND 1\n" : "#define IR_ADVANCED_BLEND 0\n");
    ir_source_append(&source, depth_bounds ? "#define IR_DEPTH_BOUNDS 1\n" : "#define IR_DEPTH_BOUNDS 0\n");
+   ir_source_append(&source, device_indirect ? "#define IR_DEVICE_INDIRECT_RASTER 1\n" : "#define IR_DEVICE_INDIRECT_RASTER 0\n");
    ir_source_append(&source, tess ? "#define IR_TESSELLATION 1\n" : "#define IR_TESSELLATION 0\n");
    ir_source_append(&source, dynamic_samples ? "#define IR_DYNAMIC_SAMPLE_LOCATIONS 1\n" : "#define IR_DYNAMIC_SAMPLE_LOCATIONS 0\n");
    ir_source_append(&source, ir_state_header);
@@ -750,7 +751,7 @@ ir_generic_execute(void *data, void *gdata, int index)
    if (generic) {
       struct util_dynarray empty = UTIL_DYNARRAY_INIT;
       size_t bytes;
-      char *source = ir_module_source(screen, &empty, &bytes, generic, true, true, true);
+      char *source = ir_module_source(screen, &empty, &bytes, generic, true, true, true, true);
       screen->generic_module = ir_hip_compile_priority(screen->hip, source, &error, screen->generic_low_priority, &screen->generic_cancel);
       free(source);
       free(generic);
@@ -802,7 +803,7 @@ ir_module_job_destroy(struct ir_module_job *job)
  * reference only after completion and graph destruction, even on eviction. */
 static struct ir_hip_module *
 ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
-              const unsigned char key[BLAKE3_OUT_LEN], bool wait, bool dynamic_samples, bool advanced_blend, bool depth_bounds, bool fatal)
+              const unsigned char key[BLAKE3_OUT_LEN], bool wait, bool dynamic_samples, bool advanced_blend, bool depth_bounds, bool device_indirect, bool fatal)
 {
    struct ir_hip_module *module = NULL;
    if (wait)
@@ -850,7 +851,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
    if (!job && slot < IR_MODULE_CACHE_ENTRIES && pending < IR_COMPILE_JOBS &&
        util_queue_is_initialized(&screen->compile_queue)) {
       size_t bytes;
-      char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples, advanced_blend, depth_bounds);
+      char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples, advanced_blend, depth_bounds, device_indirect);
       bool evict[IR_MODULE_CACHE_ENTRIES] = {false};
       size_t retained = screen->compile_bytes;
       if (screen->modules[slot]) {
@@ -948,7 +949,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
          fprintf(stderr, "instinct compile: synchronous admission fallback\n");
       /* Admission failure is not a rendering fallback. Compile the real source. */
       size_t bytes;
-      char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples, advanced_blend, depth_bounds), *error = NULL;
+      char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples, advanced_blend, depth_bounds, device_indirect), *error = NULL;
       module = ir_hip_compile(screen->hip, source, &error);
       free(source);
       if (!module) {
@@ -973,7 +974,7 @@ struct ir_prewarm_job {
  * screening. Screening never admits a compile job or touches module ownership.
  */
 static void
-ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN], bool dynamic_samples, bool advanced_blend, bool depth_bounds)
+ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN], bool dynamic_samples, bool advanced_blend, bool depth_bounds, bool device_indirect)
 {
    unsigned n = util_dynarray_num_elements(variants, struct ir_shader *);
    qsort(variants->data, n, sizeof(struct ir_shader *), ir_variant_compare);
@@ -990,6 +991,7 @@ ir_variants_key(struct util_dynarray *variants, unsigned char key[BLAKE3_OUT_LEN
    _mesa_blake3_update(&hash, &dynamic_samples, sizeof(dynamic_samples));
    _mesa_blake3_update(&hash, &advanced_blend, sizeof(advanced_blend));
    _mesa_blake3_update(&hash, &depth_bounds, sizeof(depth_bounds));
+   _mesa_blake3_update(&hash, &device_indirect, sizeof(device_indirect));
    util_dynarray_foreach(variants, struct ir_shader *, v)
       _mesa_blake3_update(&hash, (*v)->name, strlen((*v)->name) + 1);
    _mesa_blake3_final(&hash, key);
@@ -1014,8 +1016,8 @@ ir_prewarm_execute(void *data, void *gdata, int index)
       util_dynarray_append(&variants, job->shaders[i]);
    }
    unsigned char key[BLAKE3_OUT_LEN];
-   ir_variants_key(&variants, key, false, false, false);
-   ir_hip_module_destroy_complete(ir_module_get(job->screen, &variants, key, false, false, false, false, true));
+   ir_variants_key(&variants, key, false, false, false, false);
+   ir_hip_module_destroy_complete(ir_module_get(job->screen, &variants, key, false, false, false, false, false, true));
    util_dynarray_fini(&variants);
 }
 
@@ -1122,6 +1124,15 @@ ir_frame_depth_bounds(const struct ir_frame *frame)
    return false;
 }
 
+static bool
+ir_frame_device_indirect(const struct ir_frame *frame)
+{
+   util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, cmd)
+      if (cmd->type == IR_CMD_DRAW && cmd->d.device_indirect)
+         return true;
+   return false;
+}
+
 /* Compute preparation publishes these fields before returning the pipeline
  * handle to the app, so they are stable by command recording time. */
 static bool
@@ -1158,7 +1169,7 @@ ir_frame_variants(struct ir_frame *frame, struct util_dynarray *variants,
          *v = shaders[s];
       }
    }
-   ir_variants_key(variants, key, ir_frame_dynamic_samples(frame), ir_frame_advanced_blend(frame), ir_frame_depth_bounds(frame));
+   ir_variants_key(variants, key, ir_frame_dynamic_samples(frame), ir_frame_advanced_blend(frame), ir_frame_depth_bounds(frame), ir_frame_device_indirect(frame));
 }
 
 static void
@@ -1211,7 +1222,7 @@ ir_frame_module(struct ir_exec_context *ctx, struct ir_frame *frame,
       bool pending_generic = admitted && atomic_load(&screen->generic_started) &&
          !atomic_load_explicit(&screen->generic_done, memory_order_acquire);
       module = ir_module_get(screen, variants, key, !admitted || (!usable && !pending_generic),
-                             ir_frame_dynamic_samples(frame), ir_frame_advanced_blend(frame), ir_frame_depth_bounds(frame), true);
+                             ir_frame_dynamic_samples(frame), ir_frame_advanced_blend(frame), ir_frame_depth_bounds(frame), ir_frame_device_indirect(frame), true);
       if (module) break;
       if (admitted && usable) {
          module = generic;
@@ -3298,14 +3309,15 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
       util_dynarray_fini(&candidate_variants);
    }
    if (mixed) {
-      bool dynamic_samples = false, advanced_blend = false, depth_bounds = false;
+      bool dynamic_samples = false, advanced_blend = false, depth_bounds = false, device_indirect = false;
       for (unsigned i = 0; i < count; i++) {
          dynamic_samples |= ir_frame_dynamic_samples(frames[i]);
          advanced_blend |= ir_frame_advanced_blend(frames[i]);
          depth_bounds |= ir_frame_depth_bounds(frames[i]);
+         device_indirect |= ir_frame_device_indirect(frames[i]);
       }
-      ir_variants_key(&aggregate_variants, plan.key, dynamic_samples, advanced_blend, depth_bounds);
-      plan.module = ir_module_get(screen, &aggregate_variants, plan.key, false, dynamic_samples, advanced_blend, depth_bounds, true);
+      ir_variants_key(&aggregate_variants, plan.key, dynamic_samples, advanced_blend, depth_bounds, device_indirect);
+      plan.module = ir_module_get(screen, &aggregate_variants, plan.key, false, dynamic_samples, advanced_blend, depth_bounds, device_indirect, true);
       if (ir_hip_device_reset(hip)) {
          ir_submission_fail(screen, "batch module preparation");
          goto device_lost;
@@ -4176,8 +4188,8 @@ ir_shader_prepare_compute(struct ir_exec_device *device, struct ir_shader *shade
       return false;
    *(struct ir_shader **)variants.data = shader;
    unsigned char key[BLAKE3_OUT_LEN];
-   ir_variants_key(&variants, key, false, false, false);
-   struct ir_hip_module *module = ir_module_get(device, &variants, key, true, false, false, false, false);
+   ir_variants_key(&variants, key, false, false, false, false);
+   struct ir_hip_module *module = ir_module_get(device, &variants, key, true, false, false, false, false, false);
    mtx_lock(&device->compile_mutex);
    if (module && !shader->compute_kernel && !shader->compute_indirect_kernel) {
       char entry[sizeof(shader->name) + 8];
