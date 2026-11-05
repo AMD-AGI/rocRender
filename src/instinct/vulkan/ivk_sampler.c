@@ -32,7 +32,7 @@ ivk_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pInfo,
    VK_FROM_HANDLE(ivk_device, device, _device);
    struct ivk_sampler *sampler = vk_sampler_create(&device->vk, pInfo, pAllocator, sizeof(*sampler));
    if (!sampler)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    sampler->descriptor = (struct ir_sampler){
       .wrap_s = ivk_wrap(pInfo->addressModeU), .wrap_t = ivk_wrap(pInfo->addressModeV),
       .wrap_r = ivk_wrap(pInfo->addressModeW),

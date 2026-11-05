@@ -15,9 +15,9 @@ ivk_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pInfo,
    uint64_t available = 0;
    if (pInfo->memoryTypeIndex == 1 && os_get_available_system_memory(&available) &&
        pInfo->allocationSize > available / 2)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    if (pInfo->allocationSize > device->vk.physical->properties.maxMemoryAllocationSize)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    const VkImportMemoryFdInfoKHR *import = vk_find_struct_const(pInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
    /* Imported storage already exists; host allocations do not consume this
     * device-local allowance. Both plain and exported new storage must leave
@@ -27,12 +27,12 @@ ivk_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pInfo,
       uint64_t total, reserve = ir_hip_memory_reserve(pdev->info.ordinal);
       if (!ir_hip_get_memory_info(pdev->info.ordinal, &available, &total) ||
           pInfo->allocationSize > available - MIN2(available, reserve))
-         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         return vk_error(&device->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
    struct ivk_device_memory *memory = vk_device_memory_create(&device->vk, pInfo,
                                                              pAllocator, sizeof(*memory));
    if (!memory)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    if (import && import->handleType) {
       if (import->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT || pInfo->memoryTypeIndex != 0)
          goto invalid_import;
@@ -66,16 +66,16 @@ ivk_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pInfo,
       vk_device_memory_destroy(&device->vk, pAllocator, &memory->vk);
       if (ir_hip_device_reset(device->hip)) {
          ivk_device_report_lost(device, "ivk_AllocateMemory", "HIP memory allocation failed");
-         return VK_ERROR_DEVICE_LOST;
+         return vk_error(&device->vk, VK_ERROR_DEVICE_LOST);
       }
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
    *pMemory = ivk_device_memory_to_handle(memory);
    return VK_SUCCESS;
 
 invalid_import:
    vk_device_memory_destroy(&device->vk, pAllocator, &memory->vk);
-   return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   return vk_error(&device->vk, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -119,7 +119,7 @@ ivk_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pInfo, void **ppDa
 {
    VK_FROM_HANDLE(ivk_device_memory, memory, pInfo->memory);
    if (!memory->host || memory->mapped)
-      return VK_ERROR_MEMORY_MAP_FAILED;
+      return vk_error(&memory->vk.base, VK_ERROR_MEMORY_MAP_FAILED);
    memory->mapped = true;
    *ppData = (uint8_t *)memory->host + pInfo->offset;
    return VK_SUCCESS;

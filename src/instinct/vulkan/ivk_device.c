@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#define MESA_LOG_TAG "instinct"
 #include "ivk_private.h"
-#include <stdio.h>
+#include "util/log.h"
 #include "ivk_entrypoints.h"
 #include "ivk_sync.h"
 #include "ivk_cmd_buffer.h"
@@ -24,10 +25,10 @@ ivk_device_report_lost(struct ivk_device *device, const char *where, const char 
       }
    }
    if (ir_hip_device_reset(hip))
-      fprintf(stderr, "instinct: device lost: %s (%s; HIP device reset, HIP status %d)\n",
-              where, reason, ir_hip_device_reset_status(hip));
+      mesa_loge("device lost: %s (%s; HIP device reset, HIP status %d)",
+                where, reason, ir_hip_device_reset_status(hip));
    else
-      fprintf(stderr, "instinct: device lost: %s (%s)\n", where, reason);
+      mesa_loge("device lost: %s (%s)", where, reason);
 }
 
 static VkResult
@@ -111,8 +112,6 @@ ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCre
    VkResult result = vk_device_init(&device->vk, &pdev->vk, &dispatch, pCreateInfo, pAllocator);
    if (result != VK_SUCCESS)
       goto fail_alloc;
-   /* Unimplemented V3 entrypoints reject object creation before applications
-    * can reach absent command/shader callbacks. */
    device->vk.shader_ops = &ivk_device_shader_ops;
    device->vk.command_buffer_ops = &ivk_cmd_buffer_ops;
    device->vk.command_dispatch_table = &device->vk.dispatch_table;

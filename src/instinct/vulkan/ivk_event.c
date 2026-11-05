@@ -18,12 +18,12 @@ ivk_CreateEvent(VkDevice _device, const VkEventCreateInfo *pInfo,
    VK_FROM_HANDLE(ivk_device, device, _device);
    struct ivk_event *event = vk_object_zalloc(&device->vk, pAllocator, sizeof(*event), VK_OBJECT_TYPE_EVENT);
    if (!event)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    void *address = NULL;
    event->host = ir_hip_alloc_coherent(device->hip, sizeof(*event->host), &address);
    if (!event->host) {
       vk_object_free(&device->vk, pAllocator, event);
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
    event->address = (uintptr_t)address;
    atomic_init(event->host, VK_EVENT_RESET);
@@ -49,7 +49,7 @@ ivk_GetEventStatus(VkDevice _device, VkEvent _event)
    VK_FROM_HANDLE(ivk_event, event, _event);
    if (ir_hip_device_reset(device->hip)) {
       ivk_device_report_lost(device, "ivk_GetEventStatus", "event status device reset");
-      return VK_ERROR_DEVICE_LOST;
+      return vk_error(&device->vk, VK_ERROR_DEVICE_LOST);
    }
    return atomic_load_explicit(event->host, memory_order_acquire);
 }

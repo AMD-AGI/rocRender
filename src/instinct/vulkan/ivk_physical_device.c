@@ -352,8 +352,7 @@ ivk_get_properties(struct ivk_physical_device *pdev, struct ivk_instance *instan
       .pciDomain = pdev->info.pci_domain, .pciBus = pdev->info.pci_bus,
       .pciDevice = pdev->info.pci_device, .pciFunction = pdev->info.pci_function,
       /* No Khronos-registered Instinct driver ID yet; do not impersonate a
-       * registered implementation. See the V2 ledger registration TODO.
-       */
+       * registered implementation. */
       .driverID = 0,
       .deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
       .maxImageDimension1D = 16384,

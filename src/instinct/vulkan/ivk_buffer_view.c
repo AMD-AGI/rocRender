@@ -12,10 +12,10 @@ ivk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pInfo,
    VK_FROM_HANDLE(ivk_device, device, _device);
    uint32_t format = ivk_format_to_ir(pInfo->format);
    if (format == UINT32_MAX)
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      return vk_error(&device->vk, VK_ERROR_FORMAT_NOT_SUPPORTED);
    struct ivk_buffer_view *view = vk_buffer_view_create(&device->vk, pInfo, pAllocator, sizeof(*view));
    if (!view)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    view->texture = (struct ir_texture){
       .levels[0] = {.address = view->vk.buffer->device_address + view->vk.offset,
                     .width = view->vk.elements, .height = 1, .depth = 1},

@@ -86,18 +86,18 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
             immutable_bytes += (uint64_t)b->descriptorCount * sizeof(struct vk_ycbcr_conversion_state);
       }
       if (pInfo->pBindings[i].binding == UINT32_MAX)
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+         return vk_error(&device->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       count = MAX2(count, pInfo->pBindings[i].binding + 1);
    }
    uint64_t header_bytes = sizeof(struct ivk_descriptor_set_layout) +
                            (uint64_t)count * sizeof(struct ivk_descriptor_binding);
    if (header_bytes + immutable_bytes > UINT32_MAX)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    size_t bytes = header_bytes + immutable_bytes;
    struct ivk_descriptor_set_layout *layout = vk_descriptor_set_layout_zalloc(&device->vk,
                                                                              bytes, pInfo);
    if (!layout)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    layout->vk.destroy = ivk_descriptor_set_layout_destroy;
    layout->binding_count = count;
    for (unsigned i = 0; i < pInfo->bindingCount; i++) {
@@ -113,7 +113,7 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
       };
       if (!layout->bindings[b->binding].stride) {
          vk_descriptor_set_layout_unref(&device->vk, &layout->vk);
-         return VK_ERROR_FEATURE_NOT_PRESENT;
+         return vk_error(&device->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       }
    }
    uint64_t size = 0;
@@ -132,13 +132,13 @@ ivk_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCreat
       size += (uint64_t)b->count * b->stride;
       if (size > UINT32_MAX - 15) {
          vk_descriptor_set_layout_unref(&device->vk, &layout->vk);
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+         return vk_error(&device->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
       if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
           b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
          if (b->count > IVK_MAX_DYNAMIC_BUFFERS - layout->vk.dynamic_descriptor_count) {
             vk_descriptor_set_layout_unref(&device->vk, &layout->vk);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
+            return vk_error(&device->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          }
          b->dynamic_index = layout->vk.dynamic_descriptor_count;
          layout->vk.dynamic_descriptor_count += b->count;

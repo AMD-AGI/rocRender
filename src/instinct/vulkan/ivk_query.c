@@ -31,10 +31,10 @@ ivk_CreateQueryPool(VkDevice _device, const VkQueryPoolCreateInfo *pInfo,
        pInfo->queryType != VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT &&
        pInfo->queryType != VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR &&
        pInfo->queryType != VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR)
-      return VK_ERROR_FEATURE_NOT_PRESENT;
+      return vk_error(&device->vk, VK_ERROR_FEATURE_NOT_PRESENT);
    struct ivk_query_pool *pool = vk_query_pool_create(&device->vk, pInfo, pAllocator, sizeof(*pool));
    if (!pool)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    pool->record_bytes = pInfo->queryType == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ?
                        IVK_QUERY_XFB_RECORD_BYTES : IVK_QUERY_RECORD_BYTES;
    if (pInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
@@ -44,7 +44,7 @@ ivk_CreateQueryPool(VkDevice _device, const VkQueryPoolCreateInfo *pInfo,
    pool->host = ir_hip_alloc_coherent(device->hip, (uint64_t)pInfo->queryCount * pool->record_bytes, &address);
    if (!pool->host) {
       vk_query_pool_destroy(&device->vk, pAllocator, &pool->vk);
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
    memset(pool->host, 0, (uint64_t)pInfo->queryCount * pool->record_bytes);
    pool->address = (uintptr_t)address;
@@ -317,7 +317,7 @@ ivk_GetQueryPoolResults(VkDevice _device, VkQueryPool _pool, uint32_t first, uin
       while (!available && (flags & VK_QUERY_RESULT_WAIT_BIT)) {
          if (ir_hip_poll_reset(device->hip)) {
             ivk_device_report_lost(device, "ivk_GetQueryPoolResults", "wait for query availability");
-            return VK_ERROR_DEVICE_LOST;
+            return vk_error(&device->vk, VK_ERROR_DEVICE_LOST);
          }
          os_time_sleep(50);
          available = atomic_load_explicit(query + values, memory_order_acquire);
@@ -338,7 +338,7 @@ ivk_GetQueryPoolResults(VkDevice _device, VkQueryPool _pool, uint32_t first, uin
    }
    if (ir_hip_device_reset(device->hip)) {
       ivk_device_report_lost(device, "ivk_GetQueryPoolResults", "query result device reset");
-      return VK_ERROR_DEVICE_LOST;
+      return vk_error(&device->vk, VK_ERROR_DEVICE_LOST);
    }
    return result;
 }

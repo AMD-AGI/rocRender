@@ -29,20 +29,20 @@ ivk_CreateDescriptorPool(VkDevice _device, const VkDescriptorPoolCreateInfo *pIn
    for (unsigned i = 0; i < pInfo->poolSizeCount; i++) {
       uint32_t stride = ivk_descriptor_stride(pInfo->pPoolSizes[i].type);
       if (!stride)
-         return VK_ERROR_FEATURE_NOT_PRESENT;
+         return vk_error(&device->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       size += (uint64_t)pInfo->pPoolSizes[i].descriptorCount * MAX2(stride, 16);
    }
    if (size > UINT32_MAX)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    struct ivk_descriptor_pool *pool = vk_object_zalloc(&device->vk, pAllocator,
                                                        sizeof(*pool), VK_OBJECT_TYPE_DESCRIPTOR_POOL);
    if (!pool)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    void *address = NULL;
    pool->host = ir_hip_alloc_coherent(device->hip, MAX2(size, 16), &address);
    if (!pool->host) {
       vk_object_free(&device->vk, pAllocator, pool);
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
    pool->address = (uintptr_t)address;
    pool->max_sets = pInfo->maxSets;

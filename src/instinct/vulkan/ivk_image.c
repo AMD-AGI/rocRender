@@ -234,10 +234,10 @@ ivk_CreateImage(VkDevice _device, const VkImageCreateInfo *pInfo,
       return wsi_common_create_swapchain_image(device->vk.physical->wsi_device, pInfo, pImage);
    struct ivk_image *image = vk_image_create(&device->vk, pInfo, pAllocator, sizeof(*image));
    if (!image)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    if (!ivk_image_layout(image) || !ivk_image_usage_supported(image->vk.format, image->vk.usage, image->vk.create_flags, pInfo->pNext)) {
       vk_image_destroy(&device->vk, pAllocator, &image->vk);
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      return vk_error(&device->vk, VK_ERROR_FORMAT_NOT_SUPPORTED);
    }
    *pImage = ivk_image_to_handle(image);
    return VK_SUCCESS;
@@ -273,7 +273,7 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
    VK_FROM_HANDLE(ivk_device, device, _device);
    struct ivk_image_view *view = vk_image_view_create(&device->vk, pInfo, pAllocator, sizeof(*view));
    if (!view)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+      return vk_error(&device->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    struct ivk_image *image = container_of(view->vk.image, struct ivk_image, vk);
    unsigned image_planes = vk_format_get_plane_count(image->vk.format);
    unsigned base_plane = image_planes > 1 ?
@@ -286,7 +286,7 @@ ivk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pInfo,
        (image_planes == 1 && vk_format_get_blocksize(view->vk.format) !=
                              vk_format_get_blocksize(image->vk.format))) {
       vk_image_view_destroy(&device->vk, pAllocator, &view->vk);
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      return vk_error(&device->vk, VK_ERROR_FORMAT_NOT_SUPPORTED);
    }
    if (view->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT) {
       unsigned offset = image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 :
