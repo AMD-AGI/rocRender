@@ -2469,11 +2469,9 @@ ir_hip_copy_buffer(struct ir_hip *hip, uint64_t dst, uint64_t src, uint64_t byte
 {
    if (!bytes)
       return true;
-   /* Large aligned transfers are bandwidth-bound. HIP's optimized copy path
-    * beats the portable vector kernel on the original CDNA target; retain the kernel for small
-    * and byte-unaligned regions. The stream/lifetime contract is identical.
-    */
-   if (bytes >= 1 << 20 && !((dst | src | bytes) & 15))
+   /* Host submission latency dominates below this size. */
+   const uint64_t hip_copy_min_bytes = 1u << 24;
+   if (bytes >= hip_copy_min_bytes && !((dst | src | bytes) & 15))
       return ir_hip_copy_d2d_async(hip, (void *)(uintptr_t)dst, (const void *)(uintptr_t)src, bytes);
    if (!ir_hip_select_device(hip)) {
       fprintf(stderr, "instinct: copy_buffer: device selection failed\n");
