@@ -42,6 +42,8 @@ struct ir_frame_plane {
    unsigned window_first, window_count;
    unsigned long long window_triangles;
    unsigned raster_ranges;
+   /* Null retains ordered legacy rasterization. */
+   unsigned long long *vb_keys;
    const unsigned *active_tiles, *active_tile_count;
    unsigned *active_regions, *active_region_count, *active_region_marks;
    unsigned long long *fine_count;

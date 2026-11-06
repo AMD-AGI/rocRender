@@ -3112,6 +3112,66 @@ ir_nir_depth_elidable(nir_shader *nir)
    return true;
 }
 
+/* Whitelist lane-local operations: helper values may be evaluated with a
+ * different active mask in the visibility replay. Unknown intrinsics fail shut. */
+static bool
+ir_nir_vb_safe(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+   nir_foreach_function_impl(impl, nir) nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_call)
+            return false;
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (nir_intrinsic_has_access(in) &&
+             (nir_intrinsic_access(in) & ACCESS_VOLATILE))
+            return false;
+         switch (in->intrinsic) {
+         case nir_intrinsic_load_input:
+         case nir_intrinsic_load_interpolated_input:
+         case nir_intrinsic_load_barycentric_pixel:
+         case nir_intrinsic_load_barycentric_centroid:
+         case nir_intrinsic_load_barycentric_sample:
+         case nir_intrinsic_load_frag_coord:
+         case nir_intrinsic_load_front_face:
+         case nir_intrinsic_load_point_coord:
+         case nir_intrinsic_load_view_index:
+         case nir_intrinsic_load_primitive_id:
+         case nir_intrinsic_load_sample_id:
+         case nir_intrinsic_load_sample_pos:
+         case nir_intrinsic_load_ubo:
+         case nir_intrinsic_load_ubo_vec4:
+         case nir_intrinsic_load_ssbo:
+         case nir_intrinsic_load_global:
+         case nir_intrinsic_load_global_constant:
+         case nir_intrinsic_load_uniform:
+         case nir_intrinsic_load_push_constant:
+         case nir_intrinsic_load_deref:
+         case nir_intrinsic_load_output:
+         case nir_intrinsic_discard:
+         case nir_intrinsic_discard_if:
+         case nir_intrinsic_demote:
+         case nir_intrinsic_demote_if:
+         case nir_intrinsic_terminate:
+         case nir_intrinsic_terminate_if:
+         case nir_intrinsic_store_output:
+            break;
+         case nir_intrinsic_store_deref:
+            if (!nir_deref_mode_is(nir_src_as_deref(in->src[0]),
+                                  nir_var_shader_out | nir_var_function_temp | nir_var_shader_temp))
+               return false;
+            break;
+         default:
+            return false;
+         }
+      }
+   }
+   return true;
+}
+
 char *
 ir_nir_emit(const struct nir_shader *shader, const char *name,
             struct ir_nir_resources *resources,
@@ -3200,6 +3260,7 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
          progress |= nir_opt_dce(e.nir);
       } while (progress);
       e.resources.depth_elidable = ir_nir_depth_elidable(e.nir);
+      e.resources.vb_safe = ir_nir_vb_safe(e.nir);
    }
    ir_nir_preserve_discard_helpers(e.nir);
    nir_lower_terminate_to_demote(e.nir);

@@ -622,7 +622,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
                  ir_bins initial_bins, unsigned char *depth,
                  const ir_raster_state &initial_state, unsigned *error, unsigned layer,
                  const ir_frame_plane *planes, unsigned range_count,
-                 unsigned tile_x, unsigned tile_y)
+                 unsigned tile_x, unsigned tile_y, bool vb_mode = false)
 {
    /* Each frameplane owns distinct attachment slices. Bins remain spatial and
     * stable; their flat layer key selects the primitives consumed by this tile.
@@ -672,6 +672,20 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
       ir_tile_color_offset(state, state.nr_cbufs) * samples * blockDim.x) + threadIdx.x;
    unsigned *dst_stencil = (unsigned *)(dst_z + samples * blockDim.x);
    unsigned *color_dirty = dst_stencil + samples * blockDim.x;
+   __shared__ unsigned vb_fallback;
+   if (vb_mode) {
+      if (threadIdx.x == 0) vb_fallback = 0;
+      __syncthreads();
+   }
+   bool replay = false;
+   unsigned winner = ~0u;
+   if (vb_mode && live) {
+      unsigned long long key = planes->vb_keys[(size_t)y * state.width + x];
+      if (key != ~0ull)
+         winner = state.depth_func == IR_FUNC_LESS ? (unsigned)key : ~(unsigned)key;
+   }
+   bool winner_done = winner == ~0u;
+   do {
    for (unsigned rt = 0; rt < state.nr_cbufs; rt++) {
       const ir_color_state &color = state.cbufs[rt];
       color_dirty[rt * blockDim.x] = 0;
@@ -703,7 +717,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
       dst_stencil[sample * blockDim.x] = stencil_ptr ? stencil_ptr[sample * state.stencil_bytes] : 0;
    }
 
-   if (*error)
+   if (!vb_mode && *error)
       return;
    /* Ranges are contiguous immutable descriptors from one epoch. Tile state
     * remains resident while their individually stable bins run in range order.
@@ -737,6 +751,15 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
    unsigned long long pending = 0;
    unsigned candidate = 0;
    while (true) {
+      unsigned t = ~0u;
+      unsigned fast_coverage = ~0u;
+      if (vb_mode) {
+         unsigned long long owners = __ballot(!winner_done) & wave_lanes;
+         if (!owners) break;
+         unsigned leader = __ffsll(owners) - 1;
+         t = __shfl(winner, leader, 64);
+         winner_done |= winner == t;
+      } else {
       if (!pending) {
          if ((__ballot(at >= end && large >= large_end) & wave_lanes) == wave_lanes)
             break;
@@ -787,8 +810,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
       }
       unsigned source = __ffsll(pending) - 1;
       pending &= pending - 1;
-      unsigned t = __shfl(candidate, source, 64);
-      unsigned fast_coverage = ~0u;
+      t = __shfl(candidate, source, 64);
       if (fast[source].flags & 1) {
          const ir_fast_tri &f = fast[source];
          bool ms = samples > 1 && (f.flags & 64);
@@ -826,6 +848,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
             }
             busy |= lanes;
          }
+      }
       }
       const ir_primitive &primitive = primitives[t];
       /* Packed triangles share one draw, so its state stays wave-uniform. */
@@ -960,6 +983,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
                }
             }
          }
+         if (vb_mode && winner != t) geometric = 0;
          float smooth_coverage = 1.f;
          if (draw_live && state.line_stipple_factor && state.line_stipple_pattern != 0xffffu &&
              kind == IR_PRIMITIVE_LINE) {
@@ -1218,6 +1242,8 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
              * depth-rejected lanes never enter the shader call region. */
             if (Statistics) fs_count++;
             coverage &= shader_mask;
+            if (vb_mode && covered && winner == t && (!keep || !coverage))
+               atomicOr(&vb_fallback, 1u);
             if (!covered || !keep)
                continue;
 
@@ -1366,6 +1392,16 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
          break;
       bins = (++range_plane)->bins;
    } while (true);
+   if (vb_mode) {
+      __syncthreads();
+      if (vb_fallback) {
+         /* Nothing has left LDS: all lanes replay the complete ordered tile. */
+         vb_mode = false;
+         replay = true;
+         continue;
+      }
+   }
+   replay = false;
    if (Statistics)
       ir_statistics_add(commands[0].statistics, 7, fs_count);
    for (unsigned rt = 0; rt < state.nr_cbufs; rt++) {
@@ -1388,6 +1424,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
       if (stencil_ptr && (stencil_dirty & (1u << sample)))
          stencil_ptr[sample * state.stencil_bytes] = dst_stencil[sample * blockDim.x];
    }
+   } while (replay);
 }
 
 /* Select once per tile, before the inner raster loops. The uncounted
@@ -1404,11 +1441,11 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
 #if IR_PIPELINE_STATISTICS
    if (commands[0].statistics)
       ir_raster_execute_counted<MaxThreads, true>(arena, scratch, commands, primitives,
-         bins, depth, state, error, layer, planes, ranges, tile_x, tile_y);
+         bins, depth, state, error, layer, planes, ranges, tile_x, tile_y, planes->vb_keys != nullptr);
    else
 #endif
       ir_raster_execute_counted<MaxThreads, false>(arena, scratch, commands, primitives,
-         bins, depth, state, error, layer, planes, ranges, tile_x, tile_y);
+         bins, depth, state, error, layer, planes, ranges, tile_x, tile_y, planes->vb_keys != nullptr);
 }
 
 /* Host tile selection only reduces this shared maximum. Two waves per SIMD
@@ -1420,6 +1457,59 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
 #else
 #define IR_RASTER_OCCUPANCY
 #endif
+/* Independent candidate slices remove the single-wave hot-tile tail. Each
+ * lane keeps the same pixel; no fragment shader executes in this pass. */
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
+ir_raster_vb_kernel(const ir_frame_plane *planes)
+{
+   const ir_frame_plane &p = planes[0];
+   const ir_raster_state &initial = p.state;
+   unsigned tx = blockIdx.x, ty = blockIdx.y;
+   unsigned x = tx * 16 + threadIdx.x % 16;
+   unsigned y = ty * p.bins.tile_height + threadIdx.x / 16;
+   if (!ir_state_valid(initial)) {
+      atomicOr(p.error, IR_RASTER_ERROR_STATE);
+      return;
+   }
+   if (x >= initial.width || y >= initial.height) return;
+   const unsigned char *depth = p.depth + (size_t)y * initial.depth_stride +
+      (size_t)x * ir_depth_bytes(initial.depth_format);
+   float z0 = ir_load_depth(depth, initial.depth_format);
+   unsigned long long best = ~0ull;
+   for (unsigned range = 0; range < p.raster_ranges; range++) {
+      const ir_bins &bins = planes[range].bins;
+      unsigned tile = ty * bins.tiles_x + tx;
+      unsigned regions = bins.regions_x * bins.regions_y;
+      unsigned long long begin = bins.tiles[tile], end = bins.tiles[tile + 1];
+      unsigned long long large = bins.offsets[regions * bins.chunks];
+      unsigned long long large_end = bins.offsets[(regions + 1) * bins.chunks];
+      unsigned long long fine_count = end - begin;
+      for (unsigned long long at = blockIdx.z; at < fine_count + large_end - large; at += gridDim.z) {
+         unsigned t = at < fine_count ? bins.fine[begin + at] : bins.coarse[large + at - fine_count];
+         if (!ir_raster_candidate(bins, p.primitives, p.commands, t, p.layer,
+                tx * 16, ty * bins.tile_height, bins.tile_height, tx, ty)) continue;
+         const ir_primitive &primitive = p.primitives[t];
+         const ir_epoch_command &cmd = p.commands[primitive.command];
+         if (cmd.clear || primitive.raster_kind != IR_PRIMITIVE_TRIANGLE) continue;
+         const ir_raster_state &state = cmd.state;
+         const ir_viewport_state &viewport = ((const ir_viewport_state *)(p.arena + cmd.viewports))[primitive.viewport];
+         if (state.scissor_enable && (x < viewport.minx || y < viewport.miny ||
+             x >= viewport.maxx || y >= viewport.maxy)) continue;
+         for (unsigned k = 0; k < primitive.count; k++) {
+            const ir_setup_triangle &tri = primitive.triangles[k];
+            if (!ir_sample_covered(tri, IR_PRIMITIVE_TRIANGLE, x * 256 + 128, y * 256 + 128)) continue;
+            float3 bary = ir_pixel_barycentric(tri, state, IR_PRIMITIVE_TRIANGLE, x + .5f, y + .5f);
+            float z = ir_fragment_depth(ir_triangle_depth(tri, bary), state, viewport);
+            if (!ir_depth_compare(z, z0, state.depth_func)) continue;
+            unsigned order = state.depth_func == IR_FUNC_LESS ? t : ~t;
+            unsigned long long key = ((unsigned long long)(z == 0.f ? 0u : __float_as_uint(z)) << 32) | order;
+            best = min(best, key);
+         }
+      }
+   }
+   if (best != ~0ull) atomicMin(p.vb_keys + (size_t)y * initial.width + x, best);
+}
+
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) IR_RASTER_OCCUPANCY void
 ir_raster_kernel(const ir_frame_plane *planes)
 {

@@ -376,7 +376,8 @@ struct ir_epoch {
    bool tess_patch_group, tess_batched;
    size_t tess_batch_offset;
    struct ir_tess_batch tess_batch;
-   bool restart, line_stipple, depth_only, fs_split;
+   bool restart, line_stipple, depth_only, fs_split, vb;
+   size_t vb_offset;
    unsigned indirect;
    size_t primitive_offset, bin_offsets[7], bin_strides[7];
    unsigned bin_ranges;
@@ -1500,9 +1501,43 @@ ir_epoch_instance_fits(const struct ir_epoch *epoch, bool first_in_draw,
    return true; /* Later draw: never split mid-draw. */
 }
 
+/* A single depth winner must also replace every color component any earlier
+ * fragment could have written. Keep the epoch's effective write set identical. */
+static bool
+ir_vb_draw_safe(const struct ir_cmd_draw *d, const struct ir_cmd_draw *target)
+{
+   const struct ir_raster_state *s = &d->state;
+   if (!d->program->fs || !d->program->fs->resources.vb_safe ||
+       d->program->gs || d->program->tes || d->program->tcs ||
+       d->indirect || d->device_indirect || d->stream_output || d->statistics ||
+       !d->depth || !s->depth_layers || s->rasterizer_discard ||
+       s->primitive_kind != IR_PRIMITIVE_TRIANGLE ||
+       s->fill_front != IR_POLYGON_MODE_FILL || s->fill_back != IR_POLYGON_MODE_FILL ||
+       s->sample_count != 1 || s->per_sample || !(s->sample_mask & 1) || s->layers != 1 ||
+       !s->depth_format || !s->depth_test || !s->depth_write ||
+       (s->depth_func != IR_FUNC_LESS && s->depth_func != IR_FUNC_LEQUAL) ||
+       s->depth_func != target->state.depth_func ||
+       (s->stencil_enable && s->stencil_bytes) || s->occlusion ||
+       s->alpha_enable || s->alpha_to_coverage || s->alpha_to_one ||
+       s->depth_output || s->writes_memory || s->early_fragment_tests ||
+       (s->clip_plane_enable & IR_DEPTH_BOUNDS_ENABLE) ||
+       s->polygon_stipple_enable || s->line_stipple_factor ||
+       (s->logicop_enable & 1) || s->width > 32768 || s->height > 32768)
+      return false;
+   for (unsigned rt = 0; rt < s->nr_cbufs; rt++) {
+      const struct ir_color_state *c = &s->cbufs[rt];
+      const struct ir_color_state *tc = &target->state.cbufs[rt];
+      unsigned mask = (s->color_outputs & (1u << rt)) && c->address ? c->mask : 0;
+      unsigned target_mask = (target->state.color_outputs & (1u << rt)) && tc->address ? tc->mask : 0;
+      if (mask != target_mask || (mask && (c->blend_enable || c->advanced_blend)))
+         return false;
+   }
+   return true;
+}
+
 static bool
 ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
-                  struct util_dynarray *variants, bool allow_fs_split)
+                  struct util_dynarray *variants, bool allow_fs_split, bool allow_vb)
 {
    unsigned total = util_dynarray_num_elements(&frame->stream.commands, struct ir_cmd);
    for (unsigned first = 0, first_instance = 0; first < total;) {
@@ -1518,7 +1553,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
       struct ir_epoch *epoch = util_dynarray_grow(epochs, struct ir_epoch, 1);
       if (!epoch)
          ir_reject("epoch allocation");
-      *epoch = (struct ir_epoch){.target = target};
+      *epoch = (struct ir_epoch){.target = target, .vb = allow_vb && !frame->stream.statistics};
       if (head->type == IR_CMD_BARRIER) {
          epoch->barrier = true;
          first++;
@@ -1598,6 +1633,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
              */
             if (end != first && d->program->tes)
                break;
+            epoch->vb &= ir_vb_draw_safe(d, target);
             unsigned start_instance = end == first ? first_instance : 0;
             /* Evaluate over the complete draw, not a single instance or epoch
              * fragment. One worst-case patch fits the 8192-point arena.
@@ -1977,6 +2013,17 @@ epoch_complete:
          epoch->tess_work = ir_frame_derived_alloc(frame, tess_work.data, tess_work.size);
          epoch->setup_work = ir_frame_derived_alloc(frame, setup_work.data, setup_work.size);
          ir_epoch_storage(frame, epoch, &scratch);
+         epoch->vb &= !epoch->fs_split && !epoch->depth_only && !epoch->indirect &&
+            !epoch->tess_groups && !epoch->geometry_groups && !epoch->device_draw_count &&
+            !epoch->bins.sparse && epoch->bin_ranges >= DIV_ROUND_UP(epoch->primitives, IR_BIN_BATCH);
+         struct ir_epoch_command *vb_commands = ir_frame_data(frame, epoch->commands);
+         for (unsigned i = 0; i < epoch->command_count; i++)
+            epoch->vb &= !vb_commands[i].clear;
+         if (epoch->vb) {
+            epoch->vb_offset = ir_scratch_alloc(&scratch,
+               (size_t)target->state.width * target->state.height * sizeof(uint64_t));
+            frame->scratch_bytes = MAX2(frame->scratch_bytes, scratch);
+         }
       }
       util_dynarray_fini(&commands);
       util_dynarray_fini(&vertex_work);
@@ -2922,7 +2969,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
          ir_submission_fail(ctx->screen, "frame module preparation");
          goto device_lost;
       }
-      if (!ir_prepare_epochs(frame, &epochs, &variants, !plane && frame->module != ir_generic_ready(ctx->screen))) {
+      if (!ir_prepare_epochs(frame, &epochs, &variants, !plane && frame->module != ir_generic_ready(ctx->screen), !plane && ctx->screen->enable_vb)) {
          ctx->out_of_memory = true;
          ir_submission_fail(ctx->screen, "epoch preparation allocation");
          goto device_lost;
@@ -2983,6 +3030,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                size_t scratch = epoch->primitive_offset +
                   (size_t)epoch->primitives * sizeof(struct ir_primitive);
                epoch->bin_ranges = 1;
+               epoch->vb = false;
                for (unsigned i = 0; i < ARRAY_SIZE(epoch->bin_offsets); i++)
                   epoch->bin_offsets[i] = ir_scratch_alloc(&scratch, epoch->bin_strides[i]);
                scratch_bytes = MAX2(scratch_bytes, scratch);
@@ -3031,6 +3079,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                   .state = epoch->target->state, .error = frame->device, .layer = layer,
                   .setup_work = (void *)((uint8_t *)frame->device + epoch->setup_work),
                   .setup_groups = epoch->setup_groups,
+                  .vb_keys = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_offset) : NULL,
                   .raster_ranges = epoch->target->state.layers == 1 ?
                      MIN2(epoch->bin_ranges - slot,
                         DIV_ROUND_UP(epoch->primitives - first, IR_BIN_BATCH)) : 1,
@@ -3303,6 +3352,15 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                         } else {
                            first += bins.count;
                            continue;
+                        }
+                        if (epoch->vb) {
+                           uintptr_t keys = (uintptr_t)frame->scratch + epoch->vb_offset;
+                           if (!ir_hip_fill_buffer(hip, keys, ~0u,
+                                  (size_t)target->state.width * target->state.height * sizeof(uint64_t)) ||
+                               !ir_hip_launch(frame->module, "ir_raster_vb_kernel",
+                                  bins.tiles_x, bins.tiles_y, 16, 16 * bins.tile_height,
+                                  1, 1, 0, fs_args))
+                              IR_SUBMIT_FAIL("visibility raster submission");
                         }
                         if (!ir_hip_launch(frame->module, epoch->depth_only ? "ir_raster_depth_kernel" : "ir_raster_kernel",
                                 bins.tiles_x, bins.tiles_y,
@@ -3699,6 +3757,8 @@ void
 ir_exec_device_init(struct ir_exec_device *screen, struct ir_hip *hip)
 {
    screen->hip = hip;
+   const char *vb = getenv("INSTINCT_VB");
+   screen->enable_vb = !vb || strcmp(vb, "0");
    screen->submit_mutex = ir_hip_submission_mutex(hip);
    mtx_init(&screen->compile_mutex, mtx_plain);
    mtx_init(&screen->ready_mutex, mtx_plain);

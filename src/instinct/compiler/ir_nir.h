@@ -41,6 +41,8 @@ struct ir_nir_resources {
    bool fs_quad_split;
    /* Fragment execution has no effect when all color writes are disabled. */
    bool depth_elidable;
+   /* Lane-local fragment execution, safe for visibility replay helpers. */
+   bool vb_safe;
 };
 
 struct ir_stream_output_info {

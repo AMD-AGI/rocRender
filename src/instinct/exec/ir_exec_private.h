@@ -52,6 +52,7 @@ struct ir_exec_device {
    uint64_t completion_serial;
    char *blend_source;
    bool enable_bc;
+   bool enable_vb;
 };
 /* Allocation identity describes imported aliases without frontend objects. */
 struct ir_fence {
