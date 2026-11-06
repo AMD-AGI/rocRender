@@ -3394,6 +3394,9 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                                   1, 1, 0, fs_args))
                               IR_SUBMIT_FAIL("visibility raster submission");
                         }
+                        /* VB winners always use dedicated shading; the legacy
+                         * raster is only used for ordinary or ordered replay. */
+                        assert(!epoch->vb || epoch->vb_shade);
                         bool vb_shade = epoch->vb && epoch->vb_shade;
                         if (!ir_hip_launch(frame->module, vb_shade ? "ir_vb_shade_kernel" :
                                 epoch->depth_only ? "ir_raster_depth_kernel" : "ir_raster_kernel",
