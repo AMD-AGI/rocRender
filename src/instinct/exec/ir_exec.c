@@ -1527,6 +1527,7 @@ ir_vb_draw_safe(const struct ir_cmd_draw *d, const struct ir_cmd_draw *target)
        s->polygon_stipple_enable || s->line_stipple_factor ||
        s->logicop_enable || s->width > 32768 || s->height > 32768)
       return false;
+   bool color_write = false;
    for (unsigned rt = 0; rt < s->nr_cbufs; rt++) {
       const struct ir_color_state *c = &s->cbufs[rt];
       const struct ir_color_state *tc = &target->state.cbufs[rt];
@@ -1534,8 +1535,13 @@ ir_vb_draw_safe(const struct ir_cmd_draw *d, const struct ir_cmd_draw *target)
       unsigned target_mask = (target->state.color_outputs & (1u << rt)) && tc->address ? tc->mask : 0;
       if (mask != target_mask || (mask && (c->blend_enable || c->advanced_blend)))
          return false;
+      color_write |= mask != 0;
    }
-   return true;
+   /* Visibility keys cover the entire target. Without effective color writes,
+    * deferred shading saves no color work to offset that extra raster pass.
+    * Shader outputs alone do not suffice: shadow shaders can export a color
+    * even when the framebuffer has no color attachments. */
+   return color_write;
 }
 
 static bool
