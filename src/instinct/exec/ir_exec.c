@@ -1409,12 +1409,12 @@ ir_raster_tile_bytes(unsigned words, unsigned th)
 }
 
 /* Largest tile within the LDS budget that still leaves enough tiles to fill
- * the device; small targets go down to 16x1 so dense tiles spread over more waves. */
+ * the device; small or multisampled targets keep 16x2 tiles. */
 static unsigned
 ir_raster_tile_height(unsigned width, unsigned height, unsigned words)
 {
    unsigned th = IR_RASTER_TILE_HEIGHT;
-   while (th > 1 && (ir_raster_tile_bytes(words, th) > IR_RASTER_TILE_LDS_BYTES ||
+   while (th > 2 && (ir_raster_tile_bytes(words, th) > IR_RASTER_TILE_LDS_BYTES ||
                      (size_t)DIV_ROUND_UP(width, 16) * DIV_ROUND_UP(height, th) < 8192))
       th /= 2;
    while (th > 1 && ir_raster_tile_bytes(words, th) > IR_RASTER_TILE_LDS_BYTES)
