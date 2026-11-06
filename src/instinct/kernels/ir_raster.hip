@@ -454,10 +454,12 @@ ir_quad_depth_reject(float source, float dest, bool covered, unsigned func)
 }
 
 /* Conservative: false only when no triangle can cover a sample in the tile. */
-static __device__ bool
+template<bool Compact = false>
+static __device__ __forceinline__ bool
 ir_raster_candidate(const ir_bins &bins, const ir_primitive *primitives,
                     const ir_epoch_command *commands, unsigned t, unsigned layer,
-                    unsigned tx, unsigned ty, unsigned th, unsigned tile_x, unsigned tile_y)
+                    unsigned tx, unsigned ty, unsigned th, unsigned tile_x, unsigned tile_y,
+                    const unsigned *ids = nullptr)
 {
    /* Fine/large-list merge lanes may carry the ~0u end sentinel. Keep the
     * address safe even when the compiler predicates/speculates this helper
@@ -468,7 +470,7 @@ ir_raster_candidate(const ir_bins &bins, const ir_primitive *primitives,
    const ir_bin_bounds &bounds = bins.bounds[relative];
    if (!valid || bounds.layer != layer || !ir_bin_contains(bounds, tile_x, tile_y))
       return false;
-   const ir_primitive &primitive = primitives[t];
+   const ir_primitive &primitive = primitives[ir_bin_original_id<Compact>(ids, t)];
    const ir_epoch_command &cmd = commands[primitive.command];
    if (cmd.clear || primitive.raster_kind != IR_PRIMITIVE_TRIANGLE)
       return true;
@@ -615,15 +617,16 @@ ir_pass_lanes(unsigned long long hits, unsigned flags)
    return hits | ((hits & 0x0000ffff0000ffffull) << 16) | ((hits >> 16) & 0x0000ffff0000ffffull);
 }
 
-template<unsigned MaxThreads, bool Statistics>
+template<unsigned MaxThreads, bool Statistics, bool Compact = false>
 __device__ __forceinline__ void
 ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scratch,
                  const ir_epoch_command *commands, const ir_primitive *primitives,
                  ir_bins initial_bins, unsigned char *depth,
                  const ir_raster_state &initial_state, unsigned *error, unsigned layer,
-                 const ir_frame_plane *planes, unsigned range_count,
+                 const typename ir_bin_policy<Compact>::Plane *planes, unsigned range_count,
                  unsigned tile_x, unsigned tile_y)
 {
+   using Policy = ir_bin_policy<Compact>;
    /* Each frameplane owns distinct attachment slices. Bins remain spatial and
     * stable; their flat layer key selects the primitives consumed by this tile.
     * Missing slices in valid mismatched-count layered FBOs have no storage.
@@ -647,10 +650,10 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
     * Large primitives and clears live in the separate coarse list. */
    bool empty = true;
    for (unsigned range = 0; range < range_count; range++) {
-      const ir_bins &bins = planes[range].bins;
+      const ir_bins &bins = Policy::bins(planes[range]);
       unsigned tile = tile_y * bins.tiles_x + tile_x;
       unsigned regions = bins.regions_x * bins.regions_y;
-      if (bins.sparse && !planes[range].active_region_marks[
+      if (bins.sparse && !Policy::parent(planes[range]).active_region_marks[
              (tile_y / 8) * bins.regions_x + tile_x / 8])
          continue;
       size_t tile_slot = bins.sparse ? (size_t)tile * 2 : tile;
@@ -712,12 +715,12 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
    for (unsigned rt = 0; rt < state.nr_cbufs; rt++)
       if (state.cbufs[rt].format == IR_COLOR_RGBX8 || state.cbufs[rt].format == IR_COLOR_BGRX8)
          rgbx_targets |= 1u << rt;
-   const ir_frame_plane *range_plane = planes;
+   const typename Policy::Plane *range_plane = planes;
    unsigned remaining_ranges = range_count;
    ir_bins bins = initial_bins;
    do {
    unsigned tile = tile_y * bins.tiles_x + tile_x;
-   bool region_live = !bins.sparse || range_plane->active_region_marks[
+   bool region_live = !bins.sparse || Policy::parent(*range_plane).active_region_marks[
       (tile_y / 8) * bins.regions_x + tile_x / 8];
    size_t tile_slot = bins.sparse ? (size_t)tile * 2 : tile;
    unsigned long long at = region_live ? bins.tiles[tile_slot] : 0;
@@ -752,12 +755,12 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
             take = lane == 0;
             large++;
          }
-         pending = __ballot(take && ir_raster_candidate(bins, primitives, commands, candidate, layer,
+         pending = __ballot(take && ir_raster_candidate<Compact>(bins, primitives, commands, candidate, layer,
                                                         tile_x * 16,
                                                         tile_y * bins.tile_height + wave_row,
-                                                        wave_rows, tile_x, tile_y)) & wave_lanes;
+                                                        wave_rows, tile_x, tile_y, Policy::ids(*range_plane))) & wave_lanes;
          if (pending & (1ull << lane))
-            ir_fast_fill(fast[lane], primitives, commands, candidate,
+            ir_fast_fill(fast[lane], primitives, commands, ir_bin_original_id<Compact>(Policy::ids(*range_plane), candidate),
                          depth && state.depth_format);
          __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
          __builtin_amdgcn_wave_barrier();
@@ -827,6 +830,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
             busy |= lanes;
          }
       }
+      t = ir_bin_original_id<Compact>(Policy::ids(*range_plane), t);
       const ir_primitive &primitive = primitives[t];
       /* Packed triangles share one draw, so its state stays wave-uniform. */
       const ir_epoch_command &cmd =
@@ -1364,7 +1368,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
       }
       if (--remaining_ranges == 0)
          break;
-      bins = (++range_plane)->bins;
+      bins = Policy::bins(*++range_plane);
    } while (true);
    if (Statistics)
       ir_statistics_add(commands[0].statistics, 7, fs_count);
@@ -1422,10 +1426,17 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
 #endif
 /* Independent candidate slices remove the single-wave hot-tile tail. Each
  * lane keeps the same pixel; no fragment shader executes in this pass. */
-extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
-ir_raster_vb_kernel(const ir_frame_plane *planes)
+template<bool Compact>
+static __device__ __forceinline__ void
+ir_raster_vb_body(const typename ir_bin_policy<Compact>::Plane *planes)
 {
-   const ir_frame_plane &p = planes[0];
+   using Policy = ir_bin_policy<Compact>;
+   const ir_frame_plane &p = Policy::parent(planes[0]);
+   unsigned ranges;
+   if constexpr (Compact)
+      ranges = ir_compact_ranges(planes[0]);
+   else
+      ranges = p.raster_ranges;
    const ir_raster_state &initial = p.state;
    unsigned tx = blockIdx.x, ty = blockIdx.y;
    unsigned x = tx * 16 + threadIdx.x % 16;
@@ -1440,8 +1451,8 @@ ir_raster_vb_kernel(const ir_frame_plane *planes)
       z0 = ir_load_depth(p.depth + (size_t)y * initial.depth_stride +
          (size_t)x * ir_depth_bytes(initial.depth_format), initial.depth_format);
    unsigned long long best = ~0ull;
-   for (unsigned range = 0; range < p.raster_ranges; range++) {
-      const ir_bins &bins = planes[range].bins;
+   for (unsigned range = 0; range < ranges; range++) {
+      const ir_bins &bins = Policy::bins(planes[range]);
       unsigned tile = ty * bins.tiles_x + tx;
       unsigned regions = bins.regions_x * bins.regions_y;
       unsigned long long begin = bins.tiles[tile], end = bins.tiles[tile + 1];
@@ -1450,8 +1461,9 @@ ir_raster_vb_kernel(const ir_frame_plane *planes)
       unsigned long long fine_count = end - begin;
       for (unsigned long long at = blockIdx.z; at < fine_count + large_end - large; at += gridDim.z) {
          unsigned t = at < fine_count ? bins.fine[begin + at] : bins.coarse[large + at - fine_count];
-         if (!ir_raster_candidate(bins, p.primitives, p.commands, t, p.layer,
-                tx * 16, ty * bins.tile_height, bins.tile_height, tx, ty)) continue;
+         if (!ir_raster_candidate<Compact>(bins, p.primitives, p.commands, t, p.layer,
+                tx * 16, ty * bins.tile_height, bins.tile_height, tx, ty, Policy::ids(planes[range]))) continue;
+         t = ir_bin_original_id<Compact>(Policy::ids(planes[range]), t);
          const ir_primitive &primitive = p.primitives[t];
          const ir_epoch_command &cmd = p.commands[primitive.command];
          if (cmd.clear || primitive.raster_kind != IR_PRIMITIVE_TRIANGLE) continue;
@@ -1479,6 +1491,13 @@ ir_raster_vb_kernel(const ir_frame_plane *planes)
    }
    if (best != ~0ull) atomicMin(p.vb_keys + (size_t)y * initial.width + x, best);
 }
+
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
+ir_raster_vb_kernel(const ir_frame_plane *planes)
+{
+   ir_raster_vb_body<false>(planes);
+}
+
 
 /* Single-sample VB shading has no tile storage or legacy replay live set.
  * Keep all 64 lanes resident: each 16x4 block contains sixteen derivative quads.
@@ -1592,15 +1611,28 @@ ir_vb_commit_kernel(const ir_frame_plane *planes)
          (size_t)x * ir_depth_bytes(state.depth_format), state.depth_format, p.vb_depth[pixel]);
 }
 
+template<bool Compact>
+static __device__ __forceinline__ void
+ir_vb_replay_body(const typename ir_bin_policy<Compact>::Plane *planes)
+{
+   using Policy = ir_bin_policy<Compact>;
+   const ir_frame_plane &p = Policy::parent(planes[0]);
+   unsigned tile = blockIdx.y * p.bins.tiles_x + blockIdx.x;
+   if (!p.vb_fallback[tile]) return;
+   unsigned ranges;
+   if constexpr (Compact)
+      ranges = ir_compact_ranges(planes[0]);
+   else
+      ranges = max(p.raster_ranges, 1u);
+   ir_raster_execute_counted<IR_RASTER_MAX_THREADS, false, Compact>(p.arena, p.scratch,
+      p.commands, p.primitives, Policy::bins(planes[0]), p.depth, p.state, p.error, p.layer,
+      planes, ranges, blockIdx.x, blockIdx.y);
+}
+
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) IR_RASTER_OCCUPANCY void
 ir_vb_replay_kernel(const ir_frame_plane *planes)
 {
-   const ir_frame_plane &p = planes[0];
-   unsigned tile = blockIdx.y * p.bins.tiles_x + blockIdx.x;
-   if (!p.vb_fallback[tile]) return;
-   ir_raster_execute_counted<IR_RASTER_MAX_THREADS, false>(p.arena, p.scratch,
-      p.commands, p.primitives, p.bins, p.depth, p.state, p.error, p.layer,
-      planes, max(p.raster_ranges, 1u), blockIdx.x, blockIdx.y);
+   ir_vb_replay_body<false>(planes);
 }
 
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) IR_RASTER_OCCUPANCY void
@@ -1818,3 +1850,17 @@ ir_fs_split_finish(const unsigned char *arena, unsigned char *scratch,
       }
    }
 }
+
+#if IR_COMPACT_BIN_VARIANTS
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
+ir_raster_vb_kernel_compact(const ir_compact_plane *planes)
+{
+   ir_raster_vb_body<true>(planes);
+}
+
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) IR_RASTER_OCCUPANCY void
+ir_vb_replay_kernel_compact(const ir_compact_plane *planes)
+{
+   ir_vb_replay_body<true>(planes);
+}
+#endif

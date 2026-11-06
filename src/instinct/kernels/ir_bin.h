@@ -52,4 +52,44 @@ struct ir_frame_plane {
    unsigned long long *fine_count;
 };
 
+/* Compact metadata is separate: legacy descriptors and primitive slots retain
+ * their ABI. Only admitted resident single-layer VB epochs use this sidecar. */
+struct ir_compact_plane {
+   struct ir_frame_plane plane;
+   unsigned compact_capacity;
+   unsigned *compact_ids, *compact_counts, *compact_offsets, *compact_total;
+   struct ir_bins *compact_bins;
+};
+
+#ifdef __HIP_DEVICE_COMPILE__
+template<bool Compact> struct ir_bin_policy;
+template<> struct ir_bin_policy<false> {
+   using Plane = ir_frame_plane;
+   static __device__ __forceinline__ const ir_frame_plane &parent(const Plane &p) { return p; }
+   static __device__ __forceinline__ const ir_bins &bins(const Plane &p) { return p.bins; }
+   static __device__ __forceinline__ const unsigned *ids(const Plane &) { return nullptr; }
+};
+template<> struct ir_bin_policy<true> {
+   using Plane = ir_compact_plane;
+   static __device__ __forceinline__ const ir_frame_plane &parent(const Plane &p) { return p.plane; }
+   static __device__ __forceinline__ const ir_bins &bins(const Plane &p) { return *p.compact_bins; }
+   static __device__ __forceinline__ const unsigned *ids(const Plane &p) { return p.compact_ids; }
+};
+/* Bin references are stable compact ordinals; visibility keys and fragment
+ * state always retain original primitive IDs. The false policy adds no loads. */
+template<bool Compact>
+static __device__ __forceinline__ unsigned
+ir_bin_original_id(const unsigned *ids, unsigned ordinal)
+{
+   if constexpr (Compact)
+      return ids[ordinal];
+   return ordinal;
+}
+static __device__ __forceinline__ unsigned
+ir_compact_ranges(const ir_compact_plane &p)
+{
+   return (*p.compact_total + IR_BIN_BATCH - 1) / IR_BIN_BATCH;
+}
+#endif
+
 #endif

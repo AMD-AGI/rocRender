@@ -384,6 +384,9 @@ struct ir_epoch {
    unsigned indirect;
    size_t primitive_offset, bin_offsets[7], bin_strides[7];
    unsigned bin_ranges;
+   size_t compact_ids, compact_counts, compact_offsets, compact_total, compact_bins;
+   bool compact;
+   unsigned compact_planes;
    struct ir_bins bins;
 };
 
@@ -742,6 +745,8 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
    if (geometry)
       ir_source_append(&source, ir_geometry_source);
    ir_source_append(&source, ir_setup_source);
+   ir_source_append(&source, ir_debug(IR_DEBUG_NO_COMPACT_BINS) ?
+      "#define IR_COMPACT_BIN_VARIANTS 0\n" : "#define IR_COMPACT_BIN_VARIANTS 1\n");
    ir_source_append(&source, ir_bin_source);
    ir_source_append(&source, ir_raster_source);
    ir_source_append(&source, ir_device_draw_source);
@@ -2049,6 +2054,31 @@ epoch_complete:
             epoch->vb_color_offset = ir_scratch_alloc(&scratch,
                pixels * epoch->bins.tile_words * sizeof(uint32_t));
             epoch->vb_depth_offset = ir_scratch_alloc(&scratch, pixels * sizeof(float));
+            /* Only resident static single-layer VB epochs: no sparse/device
+             * windows, clears, or deferred geometry can rewrite slot counts.
+             * Tiny epochs already use one fused small-bin launch. Admission
+             * includes extra capacity storage in the existing scratch budget. */
+            size_t groups = DIV_ROUND_UP(epoch->primitives, IR_BIN_CHUNK);
+            size_t extra = (size_t)epoch->primitives * sizeof(uint32_t) +
+               groups * 2 * sizeof(uint32_t) + sizeof(uint32_t) +
+               (size_t)epoch->bin_ranges * sizeof(struct ir_bins) + 5 * IR_EXEC_SCRATCH_ALIGN;
+            epoch->compact = epoch->primitives > IR_BIN_BATCH &&
+               epoch->primitives <= UINT_MAX - IR_BIN_BATCH &&
+               !ir_debug(IR_DEBUG_NO_COMPACT_BINS) &&
+               scratch <= IR_EPOCH_SCRATCH_BUDGET &&
+               extra <= IR_EPOCH_SCRATCH_BUDGET - scratch;
+            if (epoch->compact) {
+               epoch->compact_ids = ir_scratch_alloc(&scratch,
+                  (size_t)epoch->primitives * sizeof(uint32_t));
+               epoch->compact_counts = ir_scratch_alloc(&scratch, groups * sizeof(uint32_t));
+               epoch->compact_offsets = ir_scratch_alloc(&scratch, groups * sizeof(uint32_t));
+               epoch->compact_total = ir_scratch_alloc(&scratch, sizeof(uint32_t));
+               epoch->compact_bins = ir_scratch_alloc(&scratch,
+                  (size_t)epoch->bin_ranges * sizeof(struct ir_bins));
+            }
+            if (epoch->compact)
+               epoch->compact_planes = ir_frame_derived_alloc(frame, NULL,
+                  (size_t)epoch->bin_ranges * sizeof(struct ir_compact_plane));
             frame->scratch_bytes = MAX2(frame->scratch_bytes, scratch);
          }
       }
@@ -2071,23 +2101,23 @@ epoch_complete:
  */
 static bool
 ir_bins_prefix(struct ir_frame *frame, void *device_planes,
-               unsigned count, unsigned length, bool fine)
+               unsigned count, unsigned length, bool fine, bool compact)
 {
    unsigned blocks = DIV_ROUND_UP(length, IR_BIN_SCAN_BLOCK);
    if (blocks > IR_BIN_SCAN_BLOCK)
       return false;
    bool totals = false;
    void *args[] = {&device_planes, &fine, &totals};
-   if (!ir_hip_launch(frame->module, "ir_bin_prefix_kernel", MAX2(blocks, 1), 1, count,
+   if (!ir_hip_launch(frame->module, compact ? "ir_bin_prefix_kernel_compact" : "ir_bin_prefix_kernel", MAX2(blocks, 1), 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args))
       return false;
    if (blocks <= 1)
       return true;
    totals = true;
    void *add_args[] = {&device_planes, &fine};
-   return ir_hip_launch(frame->module, "ir_bin_prefix_kernel", 1, 1, count,
+   return ir_hip_launch(frame->module, compact ? "ir_bin_prefix_kernel_compact" : "ir_bin_prefix_kernel", 1, 1, count,
                             IR_BIN_CHUNK, 1, 1, 0, args) &&
-          ir_hip_launch(frame->module, "ir_bin_prefix_add_kernel",
+          ir_hip_launch(frame->module, compact ? "ir_bin_prefix_add_kernel_compact" : "ir_bin_prefix_add_kernel",
                             DIV_ROUND_UP(length, IR_BIN_CHUNK), 1, count,
                             IR_BIN_CHUNK, 1, 1, 0, add_args);
 }
@@ -2095,7 +2125,7 @@ ir_bins_prefix(struct ir_frame *frame, void *device_planes,
 static bool
 ir_bins_build_general(struct ir_frame *frame, void *device_planes,
                       const struct ir_frame_plane *planes, unsigned count,
-                      bool fused_bounds)
+                      bool fused_bounds, bool compact)
 {
    unsigned chunks = 0, histogram = 0, tiles = 0, regions = 0;
    for (unsigned i = 0; i < count; i++) {
@@ -2110,18 +2140,19 @@ ir_bins_build_general(struct ir_frame *frame, void *device_planes,
    void *args[] = {&device_planes, &scatter};
    unsigned clear_groups = DIV_ROUND_UP(histogram, IR_BIN_CHUNK);
    if (!ir_hip_launch(frame->module,
+                          compact ? "ir_bin_bounds_clear_kernel_compact" :
                           fused_bounds ? "ir_bin_bounds_clear_kernel" : "ir_bin_bounds_kernel",
                           fused_bounds ? MAX2(chunks, clear_groups) : chunks, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, bounds_args) ||
        (!fused_bounds && !ir_hip_launch(frame->module, "ir_bin_count_clear_kernel",
                                            clear_groups, 1, count,
                                            IR_BIN_CHUNK, 1, 1, 0, bounds_args)) ||
-       !ir_hip_launch(frame->module, "ir_bin_coarse_kernel", chunks, 1, count,
+       !ir_hip_launch(frame->module, compact ? "ir_bin_coarse_kernel_compact" : "ir_bin_coarse_kernel", chunks, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args) ||
-       !ir_bins_prefix(frame, device_planes, count, histogram, false))
+       !ir_bins_prefix(frame, device_planes, count, histogram, false, compact))
       return false;
    scatter = true;
-   if (!ir_hip_launch(frame->module, "ir_bin_coarse_kernel", chunks, 1, count,
+   if (!ir_hip_launch(frame->module, compact ? "ir_bin_coarse_kernel_compact" : "ir_bin_coarse_kernel", chunks, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args))
       return false;
    bool sparse = planes[0].bins.sparse;
@@ -2129,12 +2160,12 @@ ir_bins_build_general(struct ir_frame *frame, void *device_planes,
                                    DIV_ROUND_UP(regions, IR_EXEC_BLOCK_THREADS), 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, bounds_args))
       return false;
    scatter = false;
-   if (!ir_hip_launch(frame->module, "ir_bin_fine_kernel", regions, 1, count,
+   if (!ir_hip_launch(frame->module, compact ? "ir_bin_fine_kernel_compact" : "ir_bin_fine_kernel", regions, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args) ||
-       (!sparse && !ir_bins_prefix(frame, device_planes, count, tiles, true)))
+       (!sparse && !ir_bins_prefix(frame, device_planes, count, tiles, true, compact)))
       return false;
    scatter = true;
-   if (!ir_hip_launch(frame->module, "ir_bin_fine_kernel", regions, 1, count,
+   if (!ir_hip_launch(frame->module, compact ? "ir_bin_fine_kernel_compact" : "ir_bin_fine_kernel", regions, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args))
       return false;
    return true;
@@ -2182,7 +2213,7 @@ ir_bins_crosscheck(struct ir_frame *frame, void *device_planes,
       }
    }
    void *reference = ok ? malloc(MAX2(largest, 1)) : NULL;
-   ok = ok && reference && ir_bins_build_general(frame, device_planes, planes, count, false);
+   ok = ok && reference && ir_bins_build_general(frame, device_planes, planes, count, false, false);
    for (unsigned i = 0; ok && i < count * 7; i++) {
       struct ir_bin_snapshot *snapshot = &snapshots[i];
       ok = ir_hip_copy_d2h(hip, reference, snapshot->device, snapshot->bytes);
@@ -2201,17 +2232,17 @@ ir_bins_crosscheck(struct ir_frame *frame, void *device_planes,
 
 static bool
 ir_bins_build(struct ir_frame *frame, void *device_planes,
-              const struct ir_frame_plane *planes, unsigned count)
+              const struct ir_frame_plane *planes, unsigned count, bool compact)
 {
    if (planes[0].bins.sparse)
-      return ir_bins_build_general(frame, device_planes, planes, count, false);
+      return ir_bins_build_general(frame, device_planes, planes, count, false, false);
    unsigned threads, shared_bytes;
    ir_hip_block_limits(ir_hip_module_owner(frame->module), &threads, &shared_bytes);
    /* Bound per-thread membership work to one device block's primitive range,
     * and both scan arrays to its queried LDS budget. No architecture constants.
     * The scan itself is wave-size independent and uses the existing scan range.
     */
-   bool small = threads != 0;
+   bool small = !compact && threads != 0;
    unsigned length = 0;
    for (unsigned i = 0; i < count; i++) {
       const struct ir_bins *b = &planes[i].bins;
@@ -2226,8 +2257,8 @@ ir_bins_build(struct ir_frame *frame, void *device_planes,
    bool ok = small ? ir_hip_launch(frame->module, "ir_bin_small_kernel",
                                       1, 1, count, MIN2(threads, IR_BIN_CHUNK), 1, 1,
                                       length * 2 * sizeof(unsigned long long), args) :
-                    ir_bins_build_general(frame, device_planes, planes, count, true);
-   if (ok && ir_debug(IR_DEBUG_COMPILE))
+                    ir_bins_build_general(frame, device_planes, planes, count, true, compact);
+   if (ok && !compact && ir_debug(IR_DEBUG_COMPILE))
       ok = ir_bins_crosscheck(frame, device_planes, planes, count);
    return ok;
 }
@@ -2710,7 +2741,7 @@ split:
             success = ir_device_draw_upload(ctx, frame, device_plane, planes, wave * sizeof(*planes)) &&
                (layer || (ir_hip_fill_buffer(hip, (uintptr_t)plane.active_region_count, 0,
                                              16 + (size_t)wave * sizeof(uint64_t)) &&
-                          ir_bins_build(frame, device_plane, planes, wave))) &&
+                          ir_bins_build(frame, device_plane, planes, wave, false))) &&
                ir_hip_fill_buffer(hip, (uintptr_t)plane.active_tile_count, 0, 4) &&
                ir_hip_launch(frame->module, "ir_bin_sparse_active_tiles", regions, 1, 1,
                                  64, 1, 1, 0, setup_args) &&
@@ -3058,6 +3089,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                   (size_t)epoch->primitives * sizeof(struct ir_primitive);
                epoch->bin_ranges = 1;
                epoch->vb = false;
+               epoch->compact = false;
                for (unsigned i = 0; i < ARRAY_SIZE(epoch->bin_offsets); i++)
                   epoch->bin_offsets[i] = ir_scratch_alloc(&scratch, epoch->bin_strides[i]);
                scratch_bytes = MAX2(scratch_bytes, scratch);
@@ -3114,6 +3146,20 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                      MIN2(epoch->bin_ranges - slot,
                         DIV_ROUND_UP(epoch->primitives - first, IR_BIN_BATCH)) : 1,
                };
+            if (epoch->compact) {
+               const struct ir_frame_plane *p = descriptors - 1;
+               struct ir_compact_plane *c = ir_frame_data(frame,
+                  epoch->compact_planes + slot * sizeof(*c));
+               *c = (struct ir_compact_plane){
+                  .plane = *p,
+                  .compact_capacity = epoch->primitives,
+                  .compact_ids = (void *)((uint8_t *)frame->scratch + epoch->compact_ids),
+                  .compact_counts = (void *)((uint8_t *)frame->scratch + epoch->compact_counts),
+                  .compact_offsets = (void *)((uint8_t *)frame->scratch + epoch->compact_offsets),
+                  .compact_total = (void *)((uint8_t *)frame->scratch + epoch->compact_total),
+                  .compact_bins = (void *)((uint8_t *)frame->scratch + epoch->compact_bins + slot * sizeof(struct ir_bins)),
+               };
+            }
             first += bins.count;
          }
       }
@@ -3321,6 +3367,18 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                                          epoch->setup_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0,
                                          setup_args))
                      IR_SUBMIT_FAIL("line stipple prefix");
+                  if (epoch->compact) {
+                     void *compact_planes = (uint8_t *)frame->device + epoch->compact_planes;
+                     void *compact_args[] = {&compact_planes};
+                     unsigned groups = DIV_ROUND_UP(epoch->primitives, IR_BIN_CHUNK);
+                     if (!ir_hip_launch(frame->module, "ir_bin_compact_count_compact", groups, 1, 1,
+                                       256, 1, 1, 0, compact_args) ||
+                         !ir_hip_launch(frame->module, "ir_bin_compact_prefix_compact", 1, 1, 1,
+                                       256, 1, 1, 0, compact_args) ||
+                         !ir_hip_launch(frame->module, "ir_bin_compact_scatter_compact", groups, 1, 1,
+                                       256, 1, 1, 0, compact_args))
+                        IR_SUBMIT_FAIL("stable bin compaction");
+                  }
                   struct ir_bins bins = epoch->bins;
                   bins.bounds = (void *)((uint8_t *)frame->scratch +
                                          epoch->bin_offsets[0]);
@@ -3345,9 +3403,11 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                          epoch->planes + (size_t)(first / IR_BIN_BATCH) *
                                              target->state.layers *
                                              sizeof(struct ir_frame_plane);
-                     void *device_planes =
-                         (uint8_t *)frame->device + descriptor_offset;
+                     void *device_planes = (uint8_t *)frame->device +
+                         (epoch->compact ? epoch->compact_planes : descriptor_offset);
                      void *fs_args[] = {&device_planes};
+                     void *original_planes = (uint8_t *)frame->device + descriptor_offset;
+                     void *shade_args[] = {&original_planes};
                      if (plane) {
                         *plane = (struct ir_frame_plane){
                             .arena = frame->device,
@@ -3375,7 +3435,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                            for (unsigned i = 0; i < ranges; i++)
                               bin_planes[i] = host_plane[i * target->state.layers];
                            /* Multilayer epochs retain one range slot. */
-                           bool built = ir_bins_build(frame, device_planes, bin_planes, ranges);
+                           bool built = ir_bins_build(frame, device_planes, bin_planes, ranges, epoch->compact);
                            free(bin_planes);
                            if (!built)
                               IR_SUBMIT_FAIL("bin submission");
@@ -3389,7 +3449,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                                   (size_t)target->state.width * target->state.height * sizeof(uint64_t)) ||
                                !ir_hip_fill_buffer(hip, (uintptr_t)frame->scratch + epoch->vb_fallback_offset, 0,
                                   (size_t)bins.tiles_x * bins.tiles_y * sizeof(uint32_t)) ||
-                               !ir_hip_launch(frame->module, "ir_raster_vb_kernel",
+                               !ir_hip_launch(frame->module, epoch->compact ? "ir_raster_vb_kernel_compact" : "ir_raster_vb_kernel",
                                   bins.tiles_x, bins.tiles_y, 16, 16 * bins.tile_height,
                                   1, 1, 0, fs_args))
                               IR_SUBMIT_FAIL("visibility raster submission");
@@ -3405,12 +3465,12 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                                 1,
                                 vb_shade ? 0 : ir_raster_tile_bytes(bins.tile_words,
                                                      bins.tile_height),
-                                fs_args))
+                                vb_shade ? shade_args : fs_args))
                            IR_SUBMIT_FAIL("epoch raster submission");
                         if (vb_shade &&
                             (!ir_hip_launch(frame->module, "ir_vb_commit_kernel", bins.tiles_x,
-                               DIV_ROUND_UP(target->state.height, 4), 1, 64, 1, 1, 0, fs_args) ||
-                             !ir_hip_launch(frame->module, "ir_vb_replay_kernel", bins.tiles_x,
+                               DIV_ROUND_UP(target->state.height, 4), 1, 64, 1, 1, 0, shade_args) ||
+                             !ir_hip_launch(frame->module, epoch->compact ? "ir_vb_replay_kernel_compact" : "ir_vb_replay_kernel", bins.tiles_x,
                                bins.tiles_y, 1, 16 * bins.tile_height, 1, 1,
                                ir_raster_tile_bytes(bins.tile_words, bins.tile_height), fs_args)))
                            IR_SUBMIT_FAIL("visibility commit/replay submission");
@@ -3751,7 +3811,7 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
    if (line_stipple && !ir_hip_launch(frames[0]->module, "ir_line_stipple_prefix",
                           setup_groups, 1, count, IR_EXEC_BLOCK_THREADS, 1, 1, 0, args))
       IR_BATCH_FAIL("batch line stipple prefix");
-   if (!ir_bins_build(frames[0], device_planes, planes, count))
+   if (!ir_bins_build(frames[0], device_planes, planes, count, false))
       IR_BATCH_FAIL("batch bin submission");
    if (!ir_hip_launch(frames[0]->module, "ir_raster_kernel",
                           shape.tiles_x, shape.tiles_y, count,

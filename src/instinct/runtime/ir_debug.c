@@ -8,6 +8,7 @@ static const struct debug_named_value ir_debug_options[] = {
    {"nir", IR_DEBUG_NIR, "Print the RT megakernel NIR"},
    {"novb", IR_DEBUG_NO_VB, "Disable visibility-buffer rasterization"},
    {"novbdepthless", IR_DEBUG_NO_VB_DEPTHLESS, "Disable depth-less visibility-buffer draws"},
+   {"nocompactbins", IR_DEBUG_NO_COMPACT_BINS, "Disable stable post-setup bin compaction"},
    DEBUG_NAMED_VALUE_END
 };
 

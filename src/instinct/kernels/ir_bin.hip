@@ -4,16 +4,19 @@ ir_bin_contains(const ir_bin_bounds &b, unsigned x, unsigned y)
    return x >= b.minx && x < b.maxx && y >= b.miny && y < b.maxy;
 }
 
-static __device__ void
-ir_bin_compute_bounds(const ir_frame_plane &plane, unsigned i)
+template<bool Compact>
+static __device__ __forceinline__ void
+ir_bin_compute_bounds(const typename ir_bin_policy<Compact>::Plane &entry, unsigned i)
 {
+   using Policy = ir_bin_policy<Compact>;
+   const ir_frame_plane &plane = Policy::parent(entry);
    const unsigned char *arena = plane.arena;
    const ir_primitive *primitives = plane.primitives;
    const ir_epoch_command *commands = plane.commands;
-   const ir_bins &bins = plane.bins;
+   const ir_bins &bins = Policy::bins(entry);
    if (i >= bins.count)
       return;
-   const ir_primitive &p = primitives[bins.first + i];
+   const ir_primitive &p = primitives[ir_bin_original_id<Compact>(Policy::ids(entry), bins.first + i)];
    const ir_epoch_command &cmd = commands[p.command];
    const ir_raster_state &state = cmd.state;
    if (cmd.clear) {
@@ -60,22 +63,41 @@ ir_bin_compute_bounds(const ir_frame_plane &plane, unsigned i)
    bins.bounds[i] = b;
 }
 
+template<bool Compact>
+static __device__ __forceinline__ void
+ir_bin_bounds_kernel_body(const typename ir_bin_policy<Compact>::Plane *planes)
+{
+   ir_bin_compute_bounds<Compact>(planes[blockIdx.z], blockIdx.x * blockDim.x + threadIdx.x);
+}
+
 extern "C" __global__ void
 ir_bin_bounds_kernel(const ir_frame_plane *planes)
 {
-   ir_bin_compute_bounds(planes[blockIdx.z], blockIdx.x * blockDim.x + threadIdx.x);
+   ir_bin_bounds_kernel_body<false>(planes);
 }
 
 /* Bounds and histogram initialization have no dependency on one another. */
+template<bool Compact>
+static __device__ __forceinline__ void
+ir_bin_bounds_clear_kernel_body(const typename ir_bin_policy<Compact>::Plane *planes)
+{
+   if constexpr (Compact) {
+      if (!ir_bin_policy<Compact>::bins(planes[blockIdx.z]).count) return;
+   }
+   using Policy = ir_bin_policy<Compact>;
+   const auto &entry = planes[blockIdx.z];
+   const ir_frame_plane &plane = Policy::parent(entry);
+   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+   ir_bin_compute_bounds<Compact>(entry, i);
+   const ir_bins &bins = Policy::bins(entry);
+   if (!*plane.error && i < (bins.regions_x * bins.regions_y + 1) * bins.chunks)
+      bins.counts[i] = 0;
+}
+
 extern "C" __global__ void
 ir_bin_bounds_clear_kernel(const ir_frame_plane *planes)
 {
-   const ir_frame_plane &plane = planes[blockIdx.z];
-   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-   ir_bin_compute_bounds(plane, i);
-   const ir_bins &bins = plane.bins;
-   if (!*plane.error && i < (bins.regions_x * bins.regions_y + 1) * bins.chunks)
-      bins.counts[i] = 0;
+   ir_bin_bounds_clear_kernel_body<false>(planes);
 }
 
 /* The histogram remains region-major, including zero entries in empty regions. */
@@ -93,11 +115,17 @@ ir_bin_count_clear_kernel(const ir_frame_plane *planes)
  * scatter stable independently of atomic arrival order in the count pass.
  * Compact the pairs first so tiny primitives need only a small LDS sort.
  */
-extern "C" __global__ void
-ir_bin_coarse_kernel(const ir_frame_plane *planes, bool scatter)
+template<bool Compact>
+static __device__ __forceinline__ void
+ir_bin_coarse_kernel_body(const typename ir_bin_policy<Compact>::Plane *planes, bool scatter)
 {
-   const ir_frame_plane &plane = planes[blockIdx.z];
-   const ir_bins &bins = plane.bins;
+   if constexpr (Compact) {
+      if (!ir_bin_policy<Compact>::bins(planes[blockIdx.z]).count) return;
+   }
+   using Policy = ir_bin_policy<Compact>;
+   const auto &entry = planes[blockIdx.z];
+   const ir_frame_plane &plane = Policy::parent(entry);
+   const ir_bins &bins = Policy::bins(entry);
    if (blockIdx.x >= bins.chunks || *plane.error)
       return;
    __shared__ unsigned long long pairs[IR_BIN_CHUNK * IR_BIN_MAX_REGIONS];
@@ -177,6 +205,12 @@ ir_bin_coarse_kernel(const ir_frame_plane *planes, bool scatter)
    }
 }
 
+extern "C" __global__ void
+ir_bin_coarse_kernel(const ir_frame_plane *planes, bool scatter)
+{
+   ir_bin_coarse_kernel_body<false>(planes, scatter);
+}
+
 /* Counts above capacity saturate, so malformed inputs cannot wrap a prefix. */
 static __device__ unsigned long long
 ir_bin_scan_add(unsigned long long a, unsigned long long b,
@@ -185,11 +219,17 @@ ir_bin_scan_add(unsigned long long a, unsigned long long b,
    return a >= limit || b >= limit - a ? limit : a + b;
 }
 
-extern "C" __global__ void
-ir_bin_prefix_kernel(const ir_frame_plane *planes, bool fine, bool totals)
+template<bool Compact>
+static __device__ __forceinline__ void
+ir_bin_prefix_kernel_body(const typename ir_bin_policy<Compact>::Plane *planes, bool fine, bool totals)
 {
-   const ir_frame_plane &plane = planes[blockIdx.z];
-   const ir_bins &bins = plane.bins;
+   if constexpr (Compact) {
+      if (!ir_bin_policy<Compact>::bins(planes[blockIdx.z]).count) return;
+   }
+   using Policy = ir_bin_policy<Compact>;
+   const auto &entry = planes[blockIdx.z];
+   const ir_frame_plane &plane = Policy::parent(entry);
+   const ir_bins &bins = Policy::bins(entry);
    unsigned *error = plane.error;
    __shared__ unsigned long long waves[4];
    /* Do not branch on the shared error flag here: another block may set it. */
@@ -255,10 +295,22 @@ ir_bin_prefix_kernel(const ir_frame_plane *planes, bool fine, bool totals)
 }
 
 extern "C" __global__ void
-ir_bin_prefix_add_kernel(const ir_frame_plane *planes, bool fine)
+ir_bin_prefix_kernel(const ir_frame_plane *planes, bool fine, bool totals)
 {
-   const ir_frame_plane &plane = planes[blockIdx.z];
-   const ir_bins &bins = plane.bins;
+   ir_bin_prefix_kernel_body<false>(planes, fine, totals);
+}
+
+template<bool Compact>
+static __device__ __forceinline__ void
+ir_bin_prefix_add_kernel_body(const typename ir_bin_policy<Compact>::Plane *planes, bool fine)
+{
+   if constexpr (Compact) {
+      if (!ir_bin_policy<Compact>::bins(planes[blockIdx.z]).count) return;
+   }
+   using Policy = ir_bin_policy<Compact>;
+   const auto &entry = planes[blockIdx.z];
+   const ir_frame_plane &plane = Policy::parent(entry);
+   const ir_bins &bins = Policy::bins(entry);
    const unsigned *error = plane.error;
    if (*error)
       return;
@@ -273,14 +325,26 @@ ir_bin_prefix_add_kernel(const ir_frame_plane *planes, bool fine)
    }
 }
 
+extern "C" __global__ void
+ir_bin_prefix_add_kernel(const ir_frame_plane *planes, bool fine)
+{
+   ir_bin_prefix_add_kernel_body<false>(planes, fine);
+}
+
 /* Tile membership bitmaps encode input positions, not atomic arrival order.
  * Each coarse entry is loaded once per chunk and emits only covered tiles.
  */
-extern "C" __global__ void
-ir_bin_fine_kernel(const ir_frame_plane *planes, bool scatter)
+template<bool Compact>
+static __device__ __forceinline__ void
+ir_bin_fine_kernel_body(const typename ir_bin_policy<Compact>::Plane *planes, bool scatter)
 {
-   const ir_frame_plane &plane = planes[blockIdx.z];
-   const ir_bins &bins = plane.bins;
+   if constexpr (Compact) {
+      if (!ir_bin_policy<Compact>::bins(planes[blockIdx.z]).count) return;
+   }
+   using Policy = ir_bin_policy<Compact>;
+   const auto &entry = planes[blockIdx.z];
+   const ir_frame_plane &plane = Policy::parent(entry);
+   const ir_bins &bins = Policy::bins(entry);
    if (blockIdx.x >= bins.regions_x * bins.regions_y || *plane.error)
       return;
    __shared__ unsigned long long hits[64][4];
@@ -352,6 +416,12 @@ ir_bin_fine_kernel(const ir_frame_plane *planes, bool scatter)
    }
 }
 
+extern "C" __global__ void
+ir_bin_fine_kernel(const ir_frame_plane *planes, bool scatter)
+{
+   ir_bin_fine_kernel_body<false>(planes, scatter);
+}
+
 /* One workgroup owns an entire bounded epoch. Histogram entries retain the
  * region-major/chunk-minor layout; scatter walks ids in increasing order, just
  * like the sorted coarse pairs and fine membership ranks in the general path.
@@ -403,7 +473,7 @@ ir_bin_small_kernel(const ir_frame_plane *planes)
    unsigned tiles = bins.tiles_x * bins.tiles_y;
    unsigned long long *scratch = storage + max(histogram, tiles);
    for (unsigned i = threadIdx.x; i < bins.count; i += blockDim.x)
-      ir_bin_compute_bounds(plane, i);
+      ir_bin_compute_bounds<false>(plane, i);
    __syncthreads();
    if (*plane.error)
       return;
@@ -452,3 +522,116 @@ ir_bin_small_kernel(const ir_frame_plane *planes)
       }
    }
 }
+
+#if IR_COMPACT_BIN_VARIANTS
+extern "C" __global__ void
+ir_bin_bounds_kernel_compact(const ir_compact_plane *planes)
+{
+   ir_bin_bounds_kernel_body<true>(planes);
+}
+
+extern "C" __global__ void
+ir_bin_bounds_clear_kernel_compact(const ir_compact_plane *planes)
+{
+   ir_bin_bounds_clear_kernel_body<true>(planes);
+}
+
+extern "C" __global__ void
+ir_bin_coarse_kernel_compact(const ir_compact_plane *planes, bool scatter)
+{
+   ir_bin_coarse_kernel_body<true>(planes, scatter);
+}
+
+extern "C" __global__ void
+ir_bin_prefix_kernel_compact(const ir_compact_plane *planes, bool fine, bool totals)
+{
+   ir_bin_prefix_kernel_body<true>(planes, fine, totals);
+}
+
+extern "C" __global__ void
+ir_bin_prefix_add_kernel_compact(const ir_compact_plane *planes, bool fine)
+{
+   ir_bin_prefix_add_kernel_body<true>(planes, fine);
+}
+
+extern "C" __global__ void
+ir_bin_fine_kernel_compact(const ir_compact_plane *planes, bool scatter)
+{
+   ir_bin_fine_kernel_body<true>(planes, scatter);
+}
+/* Four wave64 summaries below require exactly 256 lanes per launch. */
+static_assert(IR_BIN_CHUNK == 256, "compaction requires four wave64 chunks");
+
+/* Count original slots after setup has completed in the same stream. No
+ * geometry/state is copied, and padded lanes never read a primitive slot. */
+extern "C" __global__ void
+ir_bin_compact_count_compact(const ir_compact_plane *planes)
+{
+   const ir_compact_plane &p = planes[0];
+   unsigned i = blockIdx.x * 256 + threadIdx.x;
+   bool live = i < p.compact_capacity && p.plane.primitives[i].count != 0;
+   __shared__ unsigned waves[4];
+   unsigned lane = threadIdx.x & 63, wave = threadIdx.x / 64;
+   unsigned n = __popcll(__ballot(live));
+   if (!lane) waves[wave] = n;
+   __syncthreads();
+   if (!threadIdx.x)
+      p.compact_counts[blockIdx.x] = waves[0] + waves[1] + waves[2] + waves[3];
+}
+
+/* One block scans group totals in contiguous lane segments, not atomically
+ * assigned output ranges. The scan is stable at original primitive order. */
+extern "C" __global__ void
+ir_bin_compact_prefix_compact(const ir_compact_plane *planes)
+{
+   const ir_compact_plane &p = planes[0];
+   unsigned groups = (p.compact_capacity + 255) / 256;
+   unsigned span = (groups + 255) / 256;
+   unsigned first = threadIdx.x * span, end = min(first + span, groups);
+   unsigned sum = 0;
+   for (unsigned i = first; i < end; i++) sum += p.compact_counts[i];
+   __shared__ unsigned sums[256];
+   sums[threadIdx.x] = sum;
+   __syncthreads();
+   for (unsigned stride = 1; stride < 256; stride *= 2) {
+      unsigned other = threadIdx.x >= stride ? sums[threadIdx.x - stride] : 0;
+      __syncthreads();
+      sums[threadIdx.x] += other;
+      __syncthreads();
+   }
+   unsigned prefix = threadIdx.x ? sums[threadIdx.x - 1] : 0;
+   for (unsigned i = first; i < end; i++) {
+      p.compact_offsets[i] = prefix;
+      prefix += p.compact_counts[i];
+   }
+   if (!threadIdx.x) *p.compact_total = sums[255];
+}
+
+extern "C" __global__ void
+ir_bin_compact_scatter_compact(const ir_compact_plane *planes)
+{
+   const ir_compact_plane &p = planes[0];
+   unsigned i = blockIdx.x * 256 + threadIdx.x;
+   bool live = i < p.compact_capacity && p.plane.primitives[i].count != 0;
+   unsigned lane = threadIdx.x & 63, wave = threadIdx.x / 64;
+   unsigned long long mask = __ballot(live);
+   __shared__ unsigned waves[4];
+   if (!lane) waves[wave] = __popcll(mask);
+   __syncthreads();
+   unsigned rank = __popcll(mask & ((1ull << lane) - 1));
+   for (unsigned w = 0; w < wave; w++) rank += waves[w];
+   if (live) p.compact_ids[p.compact_offsets[blockIdx.x] + rank] = i;
+
+   /* Descriptor finalization and ID writes share a launch, NOT an in-kernel
+    * global barrier. The next stream kernel waits for every scatter block. */
+   unsigned ranges = (p.compact_capacity + IR_BIN_BATCH - 1) / IR_BIN_BATCH;
+   if (i < ranges) {
+      ir_bins bins = planes[i].plane.bins;
+      unsigned total = *p.compact_total;
+      bins.count = min(total - min(total, bins.first), IR_BIN_BATCH);
+      bins.chunks = (bins.count + IR_BIN_CHUNK - 1) / IR_BIN_CHUNK;
+      *planes[i].compact_bins = bins;
+   }
+}
+
+#endif

@@ -15,6 +15,7 @@ enum ir_debug_flags {
    IR_DEBUG_NIR     = 1u << 2,  /* print RT megakernel NIR */
    IR_DEBUG_NO_VB   = 1u << 3,  /* disable visibility-buffer rasterization */
    IR_DEBUG_NO_VB_DEPTHLESS = 1u << 4, /* retain legacy depth-less draws */
+   IR_DEBUG_NO_COMPACT_BINS = 1u << 5, /* retain capacity-sized static bins */
 };
 
 uint32_t ir_debug_flags(void);
