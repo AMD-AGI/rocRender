@@ -92,6 +92,8 @@ ivk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event, VkPipelineStag
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(ivk_event, event, _event);
+   /* Wait for stageMask like SetEvent2; the barrier records no memory dependency. */
+   ivk_CmdPipelineBarrier2(commandBuffer, &(VkDependencyInfo){.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO});
    ivk_cmd_event(cmd, event, VK_EVENT_RESET);
 }
 
