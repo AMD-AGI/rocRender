@@ -1520,7 +1520,7 @@ ir_raster_vb_kernel(const ir_frame_plane *planes)
    if (best != ~0ull) atomicMin(p.vb_keys + (size_t)y * initial.width + x, best);
 }
 
-/* No-discard, single-sample VB epochs need no tile storage or legacy replay.
+/* Single-sample VB shading has no tile storage or legacy replay live set.
  * Keep all 64 lanes resident: each 16x4 block contains sixteen derivative quads.
  * Draw selection is wave-uniform, while each quad can shade a different winner.
  */
@@ -1582,7 +1582,9 @@ ir_vb_shade_kernel(const ir_frame_plane *planes)
             (tri.top_left & IR_SETUP_FRONT) != 0, color, secondary, shader_depth,
             ir_sample_info{0, state.multisample ? (covered ? 1u : 0u) : 1u, .5f, .5f}, mask, ubos, resources,
             ir_draw_id{0,0,0,0,0,state.view_index}, !covered, nullptr, 0, x, y, p.error);
-         if (!covered || !keep) continue;
+         if (covered && (!keep || !(mask & 1u)))
+            atomicOr(p.vb_fallback + (y / p.bins.tile_height) * p.bins.tiles_x + x / 16, 1u);
+         if (!covered || !keep || !(mask & 1u)) continue;
          for (unsigned rt = 0; rt < state.nr_cbufs; rt++) {
             const ir_color_state &target = state.cbufs[rt];
             if (!(state.color_outputs & (1u << rt))) continue;
@@ -1590,13 +1592,53 @@ ir_vb_shade_kernel(const ir_frame_plane *planes)
             if (!ptr) continue;
             ir_color_value value = ir_color_load(ptr, target.bytes);
             value = ir_color_write(color[rt], secondary, value, target, state);
-            ir_color_store(ptr, target.bytes, value);
+            unsigned offset = ir_tile_color_offset(state, rt);
+            size_t pixel = (size_t)y * state.width + x;
+            for (unsigned w = 0; w < (target.bytes + 3) / 4; w++)
+               p.vb_colors[pixel * p.bins.tile_words + offset + w] = value.words[w];
          }
-         unsigned char *depth = p.depth + (size_t)y * state.depth_stride +
-            (size_t)x * ir_depth_bytes(state.depth_format);
-         ir_store_depth(depth, state.depth_format, ir_fragment_depth(frag_z, state, viewport));
+         p.vb_depth[(size_t)y * state.width + x] = ir_fragment_depth(frag_z, state, viewport);
       }
    }
+}
+
+/* Publish only complete legacy tiles. A discarded winner needs the next
+ * closest primitive, so the replay launch must see the original attachments. */
+extern "C" __global__ __launch_bounds__(64) void
+ir_vb_commit_kernel(const ir_frame_plane *planes)
+{
+   const ir_frame_plane &p = planes[0];
+   unsigned x = blockIdx.x * 16 + threadIdx.x % 16;
+   unsigned y = blockIdx.y * 4 + threadIdx.x / 16;
+   if (x >= p.state.width || y >= p.state.height) return;
+   unsigned tile = (y / p.bins.tile_height) * p.bins.tiles_x + x / 16;
+   size_t pixel = (size_t)y * p.state.width + x;
+   if (p.vb_fallback[tile] || p.vb_keys[pixel] == ~0ull) return;
+   const ir_raster_state &state = p.state;
+   for (unsigned rt = 0; rt < state.nr_cbufs; rt++) {
+      if (!(state.color_outputs & (1u << rt))) continue;
+      const ir_color_state &target = state.cbufs[rt];
+      unsigned char *ptr = ir_color_pointer(target, x, y, 1, true, p.layer);
+      if (!ptr) continue;
+      ir_color_value value = {};
+      unsigned offset = ir_tile_color_offset(state, rt);
+      for (unsigned w = 0; w < (target.bytes + 3) / 4; w++)
+         value.words[w] = p.vb_colors[pixel * p.bins.tile_words + offset + w];
+      ir_color_store(ptr, target.bytes, value);
+   }
+   ir_store_depth(p.depth + (size_t)y * state.depth_stride +
+      (size_t)x * ir_depth_bytes(state.depth_format), state.depth_format, p.vb_depth[pixel]);
+}
+
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) IR_RASTER_OCCUPANCY void
+ir_vb_replay_kernel(const ir_frame_plane *planes)
+{
+   const ir_frame_plane &p = planes[0];
+   unsigned tile = blockIdx.y * p.bins.tiles_x + blockIdx.x;
+   if (!p.vb_fallback[tile]) return;
+   ir_raster_execute_counted<IR_RASTER_MAX_THREADS, false>(p.arena, p.scratch,
+      p.commands, p.primitives, p.bins, p.depth, p.state, p.error, p.layer,
+      planes, max(p.raster_ranges, 1u), blockIdx.x, blockIdx.y, false);
 }
 
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) IR_RASTER_OCCUPANCY void

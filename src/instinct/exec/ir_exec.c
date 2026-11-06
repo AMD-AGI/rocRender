@@ -380,7 +380,7 @@ struct ir_epoch {
    size_t tess_batch_offset;
    struct ir_tess_batch tess_batch;
    bool restart, line_stipple, depth_only, fs_split, vb, vb_shade;
-   size_t vb_offset;
+   size_t vb_offset, vb_fallback_offset, vb_color_offset, vb_depth_offset;
    unsigned indirect;
    size_t primitive_offset, bin_offsets[7], bin_strides[7];
    unsigned bin_ranges;
@@ -1559,7 +1559,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
          ir_reject("epoch allocation");
       *epoch = (struct ir_epoch){.target = target,
          .vb = allow_vb && !frame->stream.statistics && target && ir_vb_draw_safe(target, target),
-         .vb_shade = target && target->program->fs && !target->program->fs->nir->info.fs.uses_discard};
+         .vb_shade = target && target->program->fs};
       if (head->type == IR_CMD_BARRIER) {
          epoch->barrier = true;
          first++;
@@ -1640,8 +1640,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
             if (end != first && d->program->tes)
                break;
             epoch->vb &= ir_vb_draw_safe(d, target);
-            epoch->vb_shade &= d->program->fs && !d->program->fs->nir->info.fs.uses_discard &&
-               !(d->program->fs->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
+            epoch->vb_shade &= d->program->fs != NULL;
             unsigned start_instance = end == first ? first_instance : 0;
             /* Evaluate over the complete draw, not a single instance or epoch
              * fragment. One worst-case patch fits the 8192-point arena.
@@ -2029,8 +2028,13 @@ epoch_complete:
          for (unsigned i = 0; i < epoch->command_count; i++)
             epoch->vb &= !vb_commands[i].clear;
          if (epoch->vb) {
-            epoch->vb_offset = ir_scratch_alloc(&scratch,
-               (size_t)target->state.width * target->state.height * sizeof(uint64_t));
+            size_t pixels = (size_t)target->state.width * target->state.height;
+            epoch->vb_offset = ir_scratch_alloc(&scratch, pixels * sizeof(uint64_t));
+            epoch->vb_fallback_offset = ir_scratch_alloc(&scratch,
+               (size_t)epoch->bins.tiles_x * epoch->bins.tiles_y * sizeof(uint32_t));
+            epoch->vb_color_offset = ir_scratch_alloc(&scratch,
+               pixels * epoch->bins.tile_words * sizeof(uint32_t));
+            epoch->vb_depth_offset = ir_scratch_alloc(&scratch, pixels * sizeof(float));
             frame->scratch_bytes = MAX2(frame->scratch_bytes, scratch);
          }
       }
@@ -3089,6 +3093,9 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                   .setup_work = (void *)((uint8_t *)frame->device + epoch->setup_work),
                   .setup_groups = epoch->setup_groups,
                   .vb_keys = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_offset) : NULL,
+                  .vb_fallback = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_fallback_offset) : NULL,
+                  .vb_colors = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_color_offset) : NULL,
+                  .vb_depth = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_depth_offset) : NULL,
                   .raster_ranges = epoch->target->state.layers == 1 ?
                      MIN2(epoch->bin_ranges - slot,
                         DIV_ROUND_UP(epoch->primitives - first, IR_BIN_BATCH)) : 1,
@@ -3366,6 +3373,8 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                            uintptr_t keys = (uintptr_t)frame->scratch + epoch->vb_offset;
                            if (!ir_hip_fill_buffer(hip, keys, ~0u,
                                   (size_t)target->state.width * target->state.height * sizeof(uint64_t)) ||
+                               !ir_hip_fill_buffer(hip, (uintptr_t)frame->scratch + epoch->vb_fallback_offset, 0,
+                                  (size_t)bins.tiles_x * bins.tiles_y * sizeof(uint32_t)) ||
                                !ir_hip_launch(frame->module, "ir_raster_vb_kernel",
                                   bins.tiles_x, bins.tiles_y, 16, 16 * bins.tile_height,
                                   1, 1, 0, fs_args))
@@ -3381,6 +3390,13 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                                                      bins.tile_height),
                                 fs_args))
                            IR_SUBMIT_FAIL("epoch raster submission");
+                        if (vb_shade &&
+                            (!ir_hip_launch(frame->module, "ir_vb_commit_kernel", bins.tiles_x,
+                               DIV_ROUND_UP(target->state.height, 4), 1, 64, 1, 1, 0, fs_args) ||
+                             !ir_hip_launch(frame->module, "ir_vb_replay_kernel", bins.tiles_x,
+                               bins.tiles_y, 1, 16 * bins.tile_height, 1, 1,
+                               ir_raster_tile_bytes(bins.tile_words, bins.tile_height), fs_args)))
+                           IR_SUBMIT_FAIL("visibility commit/replay submission");
                      }
                      first += bins.count;
                   }

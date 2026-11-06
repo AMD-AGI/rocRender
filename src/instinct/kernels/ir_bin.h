@@ -44,6 +44,9 @@ struct ir_frame_plane {
    unsigned raster_ranges;
    /* Null retains ordered legacy rasterization. */
    unsigned long long *vb_keys;
+   /* Transactional shade output: flagged legacy tiles retain original storage. */
+   unsigned *vb_fallback, *vb_colors;
+   float *vb_depth;
    const unsigned *active_tiles, *active_tile_count;
    unsigned *active_regions, *active_region_count, *active_region_marks;
    unsigned long long *fine_count;
