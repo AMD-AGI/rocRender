@@ -70,8 +70,42 @@ ir_blit_stencil(ir_stencil_blit cmd)
 
 extern "C" __global__ void
 ir_clear_batch(const ir_clear_record *records, unsigned resources,
-               unsigned commands, unsigned long long pixels)
+               unsigned commands, unsigned long long pixels, unsigned vectorized)
 {
+   if (vectorized) {
+      const ir_clear_record &res = records[blockIdx.y];
+      unsigned v[4], m[4];
+      #pragma unroll
+      for (unsigned w = 0; w < 4; w++) {
+         v[w] = m[w] = 0;
+         #pragma unroll
+         for (unsigned b = 0; b < 4; b++) {
+            v[w] |= (unsigned)res.value[4 * w + b] << (8 * b);
+            m[w] |= (unsigned)res.mask[4 * w + b] << (8 * b);
+         }
+      }
+      uint4 value = make_uint4(v[0], v[1], v[2], v[3]);
+      uint4 mask = make_uint4(m[0], m[1], m[2], m[3]);
+      uint4 *dst = (uint4 *)res.dst;
+      unsigned long long count = res.first; /* Host-computed vector count. */
+      unsigned long long step = (unsigned long long)gridDim.x * blockDim.x;
+      bool full = (m[0] & m[1] & m[2] & m[3]) == ~0u;
+      if (!(m[0] | m[1] | m[2] | m[3]))
+         return;
+      for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x +
+                                  threadIdx.x; i < count; i += step) {
+         uint4 out = value;
+         if (!full) {
+            uint4 old = dst[i];
+            out.x |= old.x & ~mask.x;
+            out.y |= old.y & ~mask.y;
+            out.z |= old.z & ~mask.z;
+            out.w |= old.w & ~mask.w;
+         }
+         dst[i] = out;
+      }
+      return;
+   }
    unsigned long long step = (unsigned long long)gridDim.x * blockDim.x;
    unsigned long long start =
       (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;

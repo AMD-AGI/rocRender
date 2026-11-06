@@ -2718,7 +2718,52 @@ ir_hip_pack_clears(const struct ir_hip_clear_cmd *commands, unsigned count,
       pixels += records[i].pixels;
    }
    memmove(records + resources, cmds, active * sizeof(*cmds));
-   *batch = (struct ir_hip_clear_batch){resources, active, pixels};
+   *batch = (struct ir_hip_clear_batch){resources, active, pixels, 0};
+
+   /* Reuse the already format-converted command bytes, in API order. Only
+    * packed, complete extents can be written linearly without touching gaps.
+    * Rectangles and non-power-of-two elements retain the ordered pixel path.
+    */
+   uint64_t vectors = 0;
+   bool packed = resources && resources <= 65535;
+   for (unsigned r = 0; r < resources && packed; r++) {
+      struct ir_hip_clear_record *res = &records[r];
+      unsigned bytes = res->element_bytes;
+      uint64_t row = (uint64_t)res->width * bytes * res->sample_count;
+      packed = !(res->dst & 15) && !(bytes & (bytes - 1)) &&
+               res->row_stride == row &&
+               res->layer_stride == row * res->height &&
+               !(res->pixels & (16 / bytes - 1));
+      for (unsigned j = 0; j < active && packed; j++) {
+         const struct ir_hip_clear_record *cmd = &records[resources + j];
+         if (cmd->resource != r)
+            continue;
+         packed = !cmd->x && !cmd->y && !cmd->z &&
+                  cmd->width == res->width && cmd->height == res->height &&
+                  cmd->depth == res->depth;
+         for (unsigned b = 0; b < bytes && packed; b++) {
+            res->value[b] = (res->value[b] & ~cmd->mask[b]) |
+                            (cmd->value[b] & cmd->mask[b]);
+            res->mask[b] |= cmd->mask[b];
+         }
+      }
+      if (!packed)
+         break;
+      for (unsigned b = bytes; b < 16; b++) {
+         res->value[b] = res->value[b % bytes];
+         res->mask[b] = res->mask[b % bytes];
+      }
+      uint64_t n = res->pixels / (16 / bytes);
+      if (vectors < n)
+         vectors = n;
+   }
+   if (packed) {
+      for (unsigned r = 0; r < resources; r++)
+         records[r].first = records[r].pixels / (16 / records[r].element_bytes);
+      uint64_t groups = vectors / IR_HIP_CLEAR_BLOCK_SIZE +
+                        (vectors % IR_HIP_CLEAR_BLOCK_SIZE != 0);
+      batch->vector_blocks = MIN2(groups, IR_HIP_CLEAR_MAX_BLOCKS);
+   }
    return true;
 }
 
@@ -2733,9 +2778,13 @@ ir_hip_clear_batch(struct ir_hip *hip, void *records,
    uint64_t groups = pixels / IR_HIP_CLEAR_BLOCK_SIZE +
                      (pixels % IR_HIP_CLEAR_BLOCK_SIZE != 0);
    unsigned blocks = groups > IR_HIP_CLEAR_MAX_BLOCKS ? IR_HIP_CLEAR_MAX_BLOCKS : groups;
-   void *args[] = {&records, &resources, &commands, &pixels};
+   unsigned vectorized = batch->vector_blocks != 0;
+   if (vectorized)
+      blocks = batch->vector_blocks;
+   void *args[] = {&records, &resources, &commands, &pixels, &vectorized};
    return ir_hip_select_device(hip) &&
-          ir_hip_ok(hip, hip->launch(hip->clear_batch, blocks, 1, 1,
+          ir_hip_ok(hip, hip->launch(hip->clear_batch, blocks,
+                                vectorized ? resources : 1, 1,
                                 IR_HIP_CLEAR_BLOCK_SIZE, 1, 1, 0, hip->stream,
                                 args, NULL), "hipModuleLaunchKernel(clear batch)");
 }

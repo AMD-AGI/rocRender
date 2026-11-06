@@ -267,6 +267,7 @@ struct ir_hip_clear_record {
 struct ir_hip_clear_batch {
    unsigned resources, commands;
    uint64_t pixels;
+   unsigned vector_blocks; /* Nonzero only for packed, whole-resource clears. */
 };
 
 /* records has space for 2 * count records; storage belongs to the caller. */
