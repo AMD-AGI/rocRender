@@ -682,7 +682,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
    if (vb_mode && live) {
       unsigned long long key = planes->vb_keys[(size_t)y * state.width + x];
       if (key != ~0ull)
-         winner = state.depth_func == IR_FUNC_LESS ? (unsigned)key : ~(unsigned)key;
+         winner = depth && state.depth_func == IR_FUNC_LESS ? (unsigned)key : ~(unsigned)key;
    }
    bool winner_done = winner == ~0u;
    do {
@@ -1482,9 +1482,10 @@ ir_raster_vb_kernel(const ir_frame_plane *planes)
       return;
    }
    if (x >= initial.width || y >= initial.height) return;
-   const unsigned char *depth = p.depth + (size_t)y * initial.depth_stride +
-      (size_t)x * ir_depth_bytes(initial.depth_format);
-   float z0 = ir_load_depth(depth, initial.depth_format);
+   float z0 = 0.f;
+   if (p.depth)
+      z0 = ir_load_depth(p.depth + (size_t)y * initial.depth_stride +
+         (size_t)x * ir_depth_bytes(initial.depth_format), initial.depth_format);
    unsigned long long best = ~0ull;
    for (unsigned range = 0; range < p.raster_ranges; range++) {
       const ir_bins &bins = planes[range].bins;
@@ -1508,11 +1509,17 @@ ir_raster_vb_kernel(const ir_frame_plane *planes)
          for (unsigned k = 0; k < primitive.count; k++) {
             const ir_setup_triangle &tri = primitive.triangles[k];
             if (!ir_sample_covered(tri, IR_PRIMITIVE_TRIANGLE, x * 256 + 128, y * 256 + 128)) continue;
-            float3 bary = ir_pixel_barycentric(tri, state, IR_PRIMITIVE_TRIANGLE, x + .5f, y + .5f);
-            float z = ir_fragment_depth(ir_triangle_depth(tri, bary), state, viewport);
-            if (!ir_depth_compare(z, z0, state.depth_func)) continue;
-            unsigned order = state.depth_func == IR_FUNC_LESS ? t : ~t;
-            unsigned long long key = ((unsigned long long)(z == 0.f ? 0u : __float_as_uint(z)) << 32) | order;
+            unsigned depth_bits = 0;
+            if (p.depth) {
+               float3 bary = ir_pixel_barycentric(tri, state, IR_PRIMITIVE_TRIANGLE, x + .5f, y + .5f);
+               float z = ir_fragment_depth(ir_triangle_depth(tri, bary), state, viewport);
+               if (!ir_depth_compare(z, z0, state.depth_func)) continue;
+               depth_bits = z == 0.f ? 0u : __float_as_uint(z);
+            }
+            /* With no depth, opaque API order is last writer wins. The same
+             * atomicMin key uses depth zero and reversed primitive order. */
+            unsigned order = p.depth && state.depth_func == IR_FUNC_LESS ? t : ~t;
+            unsigned long long key = ((unsigned long long)depth_bits << 32) | order;
             best = min(best, key);
          }
       }
@@ -1535,7 +1542,7 @@ ir_vb_shade_kernel(const ir_frame_plane *planes)
    unsigned long long quad = 0x30003ull << (lane & ~17u);
    unsigned long long key = live ? p.vb_keys[(size_t)y * p.state.width + x] : ~0ull;
    unsigned winner = key == ~0ull ? ~0u :
-      p.state.depth_func == IR_FUNC_LESS ? (unsigned)key : ~(unsigned)key;
+      p.depth && p.state.depth_func == IR_FUNC_LESS ? (unsigned)key : ~(unsigned)key;
    bool done = winner == ~0u;
    while (true) {
       unsigned long long owners = __ballot(!done);
@@ -1597,7 +1604,8 @@ ir_vb_shade_kernel(const ir_frame_plane *planes)
             for (unsigned w = 0; w < (target.bytes + 3) / 4; w++)
                p.vb_colors[pixel * p.bins.tile_words + offset + w] = value.words[w];
          }
-         p.vb_depth[(size_t)y * state.width + x] = ir_fragment_depth(frag_z, state, viewport);
+         if (p.depth)
+            p.vb_depth[(size_t)y * state.width + x] = ir_fragment_depth(frag_z, state, viewport);
       }
    }
 }
@@ -1626,8 +1634,9 @@ ir_vb_commit_kernel(const ir_frame_plane *planes)
          value.words[w] = p.vb_colors[pixel * p.bins.tile_words + offset + w];
       ir_color_store(ptr, target.bytes, value);
    }
-   ir_store_depth(p.depth + (size_t)y * state.depth_stride +
-      (size_t)x * ir_depth_bytes(state.depth_format), state.depth_format, p.vb_depth[pixel]);
+   if (p.depth)
+      ir_store_depth(p.depth + (size_t)y * state.depth_stride +
+         (size_t)x * ir_depth_bytes(state.depth_format), state.depth_format, p.vb_depth[pixel]);
 }
 
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) IR_RASTER_OCCUPANCY void

@@ -53,6 +53,7 @@ struct ir_exec_device {
    char *blend_source;
    bool enable_bc;
    bool enable_vb;
+   bool enable_vb_depthless;
 };
 /* Allocation identity describes imported aliases without frontend objects. */
 struct ir_fence {

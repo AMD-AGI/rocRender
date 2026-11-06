@@ -13,6 +13,8 @@ enum ir_debug_flags {
    IR_DEBUG_COMPILE = 1u << 0,  /* compile/module logs */
    IR_DEBUG_RT      = 1u << 1,  /* RT stack/LDS/sample-split report */
    IR_DEBUG_NIR     = 1u << 2,  /* print RT megakernel NIR */
+   IR_DEBUG_NO_VB   = 1u << 3,  /* disable visibility-buffer rasterization */
+   IR_DEBUG_NO_VB_DEPTHLESS = 1u << 4, /* retain legacy depth-less draws */
 };
 
 uint32_t ir_debug_flags(void);
