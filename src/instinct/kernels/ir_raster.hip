@@ -1500,21 +1500,49 @@ ir_raster_vb_kernel(const ir_frame_plane *planes)
 
 
 /* Single-sample VB shading has no tile storage or legacy replay live set.
- * Keep all 64 lanes resident: each 16x4 block contains sixteen derivative quads.
- * Draw selection is wave-uniform, while each quad can shade a different winner.
+ * Each 16x4 block contains sixteen derivative quads. Draw selection is
+ * wave-uniform, while each quad can shade a different winner. gridDim.z is
+ * layers x split: split waves share one block, each owning a contiguous
+ * 16/split run of quads. The lane layout is unchanged, so derivatives see the
+ * same quad neighbours; only the serial draw loop per wave gets shorter.
  */
 extern "C" __global__ __launch_bounds__(64) void
 ir_vb_shade_kernel(const ir_frame_plane *planes)
 {
-   const ir_frame_plane &p = planes[blockIdx.z];
+   unsigned split = gridDim.z / planes[0].state.layers;
+   const ir_frame_plane &p = planes[blockIdx.z / split];
    unsigned x = blockIdx.x * 16 + threadIdx.x % 16;
    unsigned y = blockIdx.y * 4 + threadIdx.x / 16;
-   bool live = x < p.state.width && y < p.state.height;
    unsigned lane = threadIdx.x & 63u;
+   bool live = x < p.state.width && y < p.state.height;
    unsigned long long quad = 0x30003ull << (lane & ~17u);
    unsigned long long key = live ? p.vb_keys[(size_t)y * p.state.width + x] : ~0ull;
    unsigned winner = key == ~0ull ? ~0u :
       p.depth && p.state.depth_func == IR_FUNC_LESS ? (unsigned)key : ~(unsigned)key;
+   if (split > 1) {
+      /* Replay the whole-block draw selection without shading. A block that
+       * needs few passes is shaded whole by sub-wave 0, since split waves
+       * still issue every shader instruction for the full wave. */
+      bool sim = winner == ~0u;
+      unsigned passes = 0;
+      for (unsigned long long owners; (owners = __ballot(!sim)) && passes <= 2; passes++) {
+         unsigned first = __shfl(winner, __ffsll(owners) - 1, 64);
+         unsigned command = __builtin_amdgcn_readfirstlane(p.primitives[first].command);
+         unsigned long long quad_owners = owners & quad;
+         unsigned t = quad_owners ? __shfl(winner, __ffsll(quad_owners) - 1, 64) : first;
+         sim |= quad_owners && p.primitives[t].command == command && winner == t;
+      }
+      unsigned part = blockIdx.z % split;
+      if (passes <= 2) {
+         if (part) return;
+      } else {
+         unsigned quad_index = ((lane >> 1) & 7u) | ((lane >> 5) << 3);
+         if (quad_index / (16u / split) != part) {
+            live = false;
+            winner = ~0u;
+         }
+      }
+   }
    bool done = winner == ~0u;
    while (true) {
       unsigned long long owners = __ballot(!done);
