@@ -3460,15 +3460,16 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                         bool vb_shade = epoch->vb && epoch->vb_shade;
                         /* One wave per 16x4 block leaves most SIMDs idle on
                          * small targets and the shade is latency-bound. Split
-                         * each block's 16 quads over up to 16 waves until the
-                         * grid covers one wave per SIMD (power of two); large
-                         * shaders fit only one wave per SIMD anyway. */
+                         * waves stripe each block's shading passes; a skipped
+                         * pass costs only the wave-uniform draw selection, so
+                         * oversubscribe to four waves per SIMD (power of two,
+                         * at most 16 waves per block). */
                         unsigned shade_split = 1;
                         if (vb_shade) {
                            const struct ir_target *t = ir_hip_target(hip);
                            unsigned blocks = bins.tiles_x * DIV_ROUND_UP(target->state.height, 4) *
                                              target->state.layers;
-                           unsigned want = t ? t->cus * t->simds_per_cu : 0;
+                           unsigned want = t ? t->cus * t->simds_per_cu * 4 : 0;
                            while (shade_split < 16 && blocks * shade_split < want)
                               shade_split *= 2;
                         }
