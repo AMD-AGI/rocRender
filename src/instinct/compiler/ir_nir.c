@@ -3136,6 +3136,12 @@ ir_nir_vb_safe(nir_shader *nir)
          case nir_intrinsic_load_barycentric_centroid:
          case nir_intrinsic_load_barycentric_sample:
          case nir_intrinsic_load_frag_coord:
+         case nir_intrinsic_ddx:
+         case nir_intrinsic_ddx_fine:
+         case nir_intrinsic_ddx_coarse:
+         case nir_intrinsic_ddy:
+         case nir_intrinsic_ddy_fine:
+         case nir_intrinsic_ddy_coarse:
          case nir_intrinsic_load_front_face:
          case nir_intrinsic_load_point_coord:
          case nir_intrinsic_load_view_index:
