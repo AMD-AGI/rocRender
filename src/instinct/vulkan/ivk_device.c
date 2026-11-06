@@ -55,6 +55,16 @@ ivk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       if (waits[i])
          waits[wait_count++] = waits[i];
 
+   /* Retire the frame slot this submit will reuse before taking the lock:
+    * reap/reset on application threads must not queue behind a GPU wait. */
+   simple_mtx_lock(ir_hip_submission_mutex(queue->hip));
+   struct ir_hip_event *slot = ir_submission_next_fence(queue->submission);
+   simple_mtx_unlock(ir_hip_submission_mutex(queue->hip));
+   if (slot) {
+      ir_hip_event_wait(slot, UINT64_MAX);
+      ir_hip_event_destroy(slot);
+   }
+
    struct ir_hip_event *signal = NULL;
    simple_mtx_lock(ir_hip_submission_mutex(queue->hip));
    bool success = ir_submission_submit(queue->submission, streams, submit->command_buffer_count,

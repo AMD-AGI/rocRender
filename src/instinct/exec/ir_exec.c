@@ -4490,6 +4490,20 @@ ir_submission_reap(struct ir_submission *submission)
    }
 }
 
+/* The completion event of the frame slot the next submit will recycle, or
+ * NULL. Callers wait on it before taking the submission lock, so recycling
+ * under the lock never blocks reap/reset on other threads behind the GPU. */
+struct ir_hip_event *
+ir_submission_next_fence(struct ir_submission *submission)
+{
+   struct ir_exec_context *ctx = submission->context;
+   struct ir_frame *frame = &ctx->frames[ctx->current_frame];
+   if (!frame->fence || !frame->fence->event)
+      return NULL;
+   ir_hip_event_reference(frame->fence->event);
+   return frame->fence->event;
+}
+
 bool
 ir_submission_wait(struct ir_submission *submission, uint64_t timeout_ns)
 {

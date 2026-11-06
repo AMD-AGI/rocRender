@@ -405,6 +405,7 @@ bool ir_submission_submit(struct ir_submission *submission,
                           uint32_t wait_count, struct ir_hip_event **signal);
 bool ir_submission_out_of_memory(struct ir_submission *submission);
 bool ir_submission_wait(struct ir_submission *submission, uint64_t timeout_ns);
+struct ir_hip_event *ir_submission_next_fence(struct ir_submission *submission);
 /** Release completed submission-owned state and borrowed recordings without a
  * host wait. Call under the owner's submission mutex before resetting/freeing
  * a recording whose uses have completed. Incomplete uses stay borrowed.
