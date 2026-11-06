@@ -50,6 +50,7 @@ struct ir_nir_emitter {
    struct hash_table *generic_descriptors;
    struct hash_table *uniform_descriptors;
    struct hash_table *descriptor_ranges;
+   const char *constants_name;
 };
 
 static void
@@ -1385,6 +1386,31 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                           e->generic ? "ins.imm[1]" : ir_generic_number(component + c), x);
          }
       ir_nir_printf(e, "}}\n");
+      return;
+   }
+   case nir_intrinsic_load_constant: {
+      unsigned bits = in->def.bit_size;
+      if (!e->constants_name || (bits != 8 && bits != 16 && bits != 32 && bits != 64)) {
+         ir_nir_fail(e, "unsupported constant data load");
+         return;
+      }
+      const char *type = bits == 64 ? "unsigned long long" : bits == 16 ? "unsigned short" :
+                         bits == 8 ? "unsigned char" : "unsigned";
+      unsigned bytes = bits / 8, base = nir_intrinsic_base(in), range = nir_intrinsic_range(in);
+      ir_nir_source(y, sizeof(y), in->src[0], 0, 'u');
+      /* Same contract as local scratch: misaligned or out-of-range reads
+       * return zero rather than leaving the table. */
+      ir_nir_printf(e, "{ unsigned offset = %s;\n", y);
+      for (unsigned c = 0; c < n; c++) {
+         unsigned displacement = c * bytes;
+         unsigned limit = range >= displacement + bytes ? range - displacement - bytes : 0;
+         bool any = range >= displacement + bytes && base + range <= e->nir->constant_data_size;
+         ir_nir_printf(e, "{ bool ok_ = %s && !(offset & %uu) && offset <= %uu; %s r_ = 0; "
+                          "if (ok_) __builtin_memcpy(&r_, %s_constants + %uu + offset + %uu, %u); s%u[%u] = r_; }\n",
+                       any ? "true" : "false", bits < 32 ? bytes - 1 : 3, limit, type,
+                       e->constants_name, base, displacement, bytes, id, c);
+      }
+      ir_nir_printf(e, "}\n");
       return;
    }
    case nir_intrinsic_load_scratch:
@@ -2808,8 +2834,8 @@ ir_fs_quad_analyze(nir_shader *nir)
    struct ir_fs_quad_split split = {.reason = "no guarded expensive regions"};
    if (nir->info.stage != MESA_SHADER_FRAGMENT)
       return split;
-   if (nir->scratch_size || nir->info.fs.uses_sample_shading) {
-      split.reason = "scratch or sample-rate execution";
+   if (nir->scratch_size || nir->constant_data_size || nir->info.fs.uses_sample_shading) {
+      split.reason = "scratch, constant table or sample-rate execution";
       return split;
    }
    split.predicate = nir_shader_clone(NULL, nir);
@@ -3273,6 +3299,10 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
    nir_lower_global_vars_to_local(e.nir);
    nir_lower_var_copies(e.nir);
    nir_lower_vars_to_ssa(e.nir);
+   /* Indirect locals written only with constants become one read-only table
+    * per shader. Per-invocation copies would be filled on every call and are
+    * hoisted into registers, which caps occupancy of the inlining kernel. */
+   nir_opt_large_constants(e.nir, glsl_get_word_size_align_bytes, 0);
    /* Keep indirect locals in bounded per-invocation storage, not if trees. */
    nir_lower_vars_to_scratch(e.nir, 0, glsl_get_word_size_align_bytes,
                              glsl_get_word_size_align_bytes);
@@ -3461,6 +3491,15 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
    }
    nir_index_ssa_defs(impl);
    nir_index_blocks(impl);
+   if (e.nir->constant_data_size) {
+      const unsigned char *data = e.nir->constant_data;
+      ir_nir_printf(&e, "__device__ const unsigned char %s_constants[%u] __attribute__((aligned(16))) = {",
+                    name, e.nir->constant_data_size);
+      for (unsigned i = 0; i < e.nir->constant_data_size; i++)
+         ir_nir_printf(&e, "%s%u", i ? "," : "", data[i]);
+      ir_nir_printf(&e, "};\n");
+      e.constants_name = name;
+   }
    ir_nir_printf(
        &e,
        "__device__ %sbool %s(const float4 *inputs, float4 *outputs, "
@@ -4244,7 +4283,8 @@ ir_generic_serialize(struct ir_nir_emitter *e)
         e->nir->info.stage != MESA_SHADER_GEOMETRY &&
         e->nir->info.stage != MESA_SHADER_COMPUTE &&
         e->nir->info.stage != MESA_SHADER_TESS_CTRL &&
-        e->nir->info.stage != MESA_SHADER_TESS_EVAL) || e->nir->scratch_size || e->resources.shared_size > 32768 ||
+        e->nir->info.stage != MESA_SHADER_TESS_EVAL) || e->nir->scratch_size || e->nir->constant_data_size ||
+       e->resources.shared_size > 32768 ||
        (e->nir->info.stage == MESA_SHADER_FRAGMENT &&
         (e->nir->info.inputs_read & VARYING_BIT_PRIMITIVE_ID)))
       return NULL;
