@@ -3151,8 +3151,6 @@ ir_nir_vb_safe(nir_shader *nir)
          case nir_intrinsic_load_push_constant:
          case nir_intrinsic_load_deref:
          case nir_intrinsic_load_output:
-         case nir_intrinsic_discard:
-         case nir_intrinsic_discard_if:
          case nir_intrinsic_demote:
          case nir_intrinsic_demote_if:
          case nir_intrinsic_terminate:
