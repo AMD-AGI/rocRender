@@ -1522,7 +1522,7 @@ ir_vb_draw_safe(const struct ir_cmd_draw *d, const struct ir_cmd_draw *target)
        s->depth_output || s->writes_memory || s->early_fragment_tests ||
        (s->clip_plane_enable & IR_DEPTH_BOUNDS_ENABLE) ||
        s->polygon_stipple_enable || s->line_stipple_factor ||
-       (s->logicop_enable & 1) || s->width > 32768 || s->height > 32768)
+       s->logicop_enable || s->width > 32768 || s->height > 32768)
       return false;
    for (unsigned rt = 0; rt < s->nr_cbufs; rt++) {
       const struct ir_color_state *c = &s->cbufs[rt];
