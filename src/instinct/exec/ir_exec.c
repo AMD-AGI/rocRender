@@ -373,7 +373,6 @@ struct ir_epoch {
        setup_work, planes;
    unsigned vertex_groups, geometry_groups, setup_groups, primitives, command_count;
    unsigned continuation_chunks;
-   bool needs_quads;
    bool tess_patch_group, tess_batched;
    size_t tess_batch_offset;
    struct ir_tess_batch tess_batch;
@@ -1412,30 +1411,15 @@ ir_raster_tile_bytes(unsigned words, unsigned th)
 /* Largest tile within the LDS budget that still leaves enough tiles to fill
  * the device; small targets go down to 16x1 so dense tiles spread over more waves. */
 static unsigned
-ir_raster_tile_height(unsigned width, unsigned height, unsigned words, bool needs_quads)
+ir_raster_tile_height(unsigned width, unsigned height, unsigned words)
 {
-   /* Derivatives shuffle across 16 lanes (vertical quad neighbours), so a
-    * quad fragment shader needs at least two live rows; the LDS check at the
-    * callers then rejects rather than run a 16x1 tile. */
-   unsigned min = needs_quads ? 2 : 1;
    unsigned th = IR_RASTER_TILE_HEIGHT;
-   while (th > min && (ir_raster_tile_bytes(words, th) > IR_RASTER_TILE_LDS_BYTES ||
-                       (size_t)DIV_ROUND_UP(width, 16) * DIV_ROUND_UP(height, th) < 8192))
+   while (th > 1 && (ir_raster_tile_bytes(words, th) > IR_RASTER_TILE_LDS_BYTES ||
+                     (size_t)DIV_ROUND_UP(width, 16) * DIV_ROUND_UP(height, th) < 8192))
       th /= 2;
-   while (th > min && ir_raster_tile_bytes(words, th) > IR_RASTER_TILE_LDS_BYTES)
+   while (th > 1 && ir_raster_tile_bytes(words, th) > IR_RASTER_TILE_LDS_BYTES)
       th /= 2;
    return th;
-}
-
-/* Whether the draw's fragment shader (or GL-side texture gradients) needs
- * derivative quads: explicit/implicit derivatives, LOD queries, helper
- * invocations and implicit-LOD sampling, all from compile-time NIR results. */
-static bool
-ir_draw_needs_quads(const struct ir_cmd_draw *d)
-{
-   const struct ir_shader *fs = d->program->fs;
-   return d->state.needs_quads ||
-          (fs && (fs->resources.needs_quads || fs->resources.implicit_samplers));
 }
 
 static void
@@ -1455,7 +1439,7 @@ ir_epoch_storage(struct ir_frame *frame, struct ir_epoch *epoch, size_t *scratch
       color_words += MAX2(DIV_ROUND_UP(epoch->target->state.cbufs[rt].bytes, 4), 1);
    bins->tile_words = (color_words + 2) * epoch->target->state.sample_count + epoch->target->state.nr_cbufs;
    bins->tile_height = ir_raster_tile_height(epoch->target->state.width, epoch->target->state.height,
-                        bins->tile_words, epoch->needs_quads);
+                        bins->tile_words);
    if (ir_raster_tile_bytes(bins->tile_words, bins->tile_height) > IR_RASTER_TILE_LDS_BYTES)
       ir_reject("tile storage budget");
    bins->tiles_x = DIV_ROUND_UP(epoch->target->state.width, 16);
@@ -1894,7 +1878,6 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                   epoch->tess_batch.command_count++;
                }
                if (frame->stream.statistics) c.statistics = d->statistics;
-               epoch->needs_quads |= ir_draw_needs_quads(d);
                ir_epoch_append_command(&commands, &c);
                ir_epoch_work_append(&vertex_work, index, d->input_vertices);
             }
@@ -2528,10 +2511,7 @@ split:
    for (unsigned i = 0; i < draw->state.nr_cbufs; i++)
       color_words += MAX2(DIV_ROUND_UP(draw->state.cbufs[i].bytes, 4), 1);
    bins->tile_words = (color_words + 2) * draw->state.sample_count + draw->state.nr_cbufs;
-   bins->tile_height = ir_raster_tile_height(draw->state.width, draw->state.height, bins->tile_words,
-                                             ir_draw_needs_quads(draw));
-   if (ir_raster_tile_bytes(bins->tile_words, bins->tile_height) > IR_RASTER_TILE_LDS_BYTES)
-      ir_reject("tile storage budget");
+   bins->tile_height = ir_raster_tile_height(draw->state.width, draw->state.height, bins->tile_words);
    bins->tiles_x = DIV_ROUND_UP(draw->state.width, 16);
    bins->tiles_y = DIV_ROUND_UP(draw->state.height, bins->tile_height);
    bins->regions_x = DIV_ROUND_UP(bins->tiles_x, 8);
@@ -3455,14 +3435,8 @@ ir_batch_eligible(struct ir_exec_context *ctx, struct ir_bins *shape)
       words += MAX2(DIV_ROUND_UP(target->state.cbufs[rt].bytes, 4), 1);
    *shape = (struct ir_bins){.tile_height = IR_RASTER_TILE_HEIGHT,
       .tile_words = (words + 2) * target->state.sample_count + target->state.nr_cbufs};
-   bool quads = false;
-   util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, cmd)
-      if (cmd->type == IR_CMD_DRAW)
-         quads |= ir_draw_needs_quads(&cmd->d);
    shape->tile_height = ir_raster_tile_height(target->state.width, target->state.height,
-                                              shape->tile_words, quads);
-   if (ir_raster_tile_bytes(shape->tile_words, shape->tile_height) > IR_RASTER_TILE_LDS_BYTES)
-      return false;
+                                              shape->tile_words);
    shape->tiles_x = DIV_ROUND_UP(target->state.width, 16);
    shape->tiles_y = DIV_ROUND_UP(target->state.height, shape->tile_height);
    return true;
