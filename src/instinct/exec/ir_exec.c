@@ -196,6 +196,9 @@ unsigned
 ir_command_stream_alloc(struct ir_command_stream *stream, const void *data, size_t bytes)
 {
    assert(!stream->sealed);
+   /* Empty derived arrays have no storage and their offsets are never read. */
+   if (!bytes)
+      return stream->upload.size;
    size_t offset = align64(stream->upload.size, 16);
    if (offset > UINT_MAX || bytes > UINT_MAX - offset)
       ir_reject("frame upload size");
@@ -1554,7 +1557,8 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
       struct ir_epoch *epoch = util_dynarray_grow(epochs, struct ir_epoch, 1);
       if (!epoch)
          ir_reject("epoch allocation");
-      *epoch = (struct ir_epoch){.target = target, .vb = allow_vb && !frame->stream.statistics};
+      *epoch = (struct ir_epoch){.target = target,
+         .vb = allow_vb && !frame->stream.statistics && target && ir_vb_draw_safe(target, target)};
       if (head->type == IR_CMD_BARRIER) {
          epoch->barrier = true;
          first++;
@@ -2014,7 +2018,8 @@ epoch_complete:
          epoch->tess_work = ir_frame_derived_alloc(frame, tess_work.data, tess_work.size);
          epoch->setup_work = ir_frame_derived_alloc(frame, setup_work.data, setup_work.size);
          ir_epoch_storage(frame, epoch, &scratch);
-         epoch->vb &= !epoch->fs_split && !epoch->depth_only && !epoch->indirect &&
+         epoch->vb &= epoch->command_count && epoch->primitives &&
+            !epoch->fs_split && !epoch->depth_only && !epoch->indirect &&
             !epoch->tess_groups && !epoch->geometry_groups && !epoch->device_draw_count &&
             !epoch->bins.sparse && epoch->bin_ranges >= DIV_ROUND_UP(epoch->primitives, IR_BIN_BATCH);
          struct ir_epoch_command *vb_commands = ir_frame_data(frame, epoch->commands);
