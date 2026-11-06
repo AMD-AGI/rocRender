@@ -31,6 +31,18 @@ ivk_device_report_lost(struct ivk_device *device, const char *where, const char 
       mesa_loge("device lost: %s (%s)", where, reason);
 }
 
+static void
+ivk_submission_unlock(void *hip)
+{
+   simple_mtx_unlock(ir_hip_submission_mutex(hip));
+}
+
+static void
+ivk_submission_lock(void *hip)
+{
+   simple_mtx_lock(ir_hip_submission_mutex(hip));
+}
+
 static VkResult
 ivk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
@@ -55,20 +67,15 @@ ivk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       if (waits[i])
          waits[wait_count++] = waits[i];
 
-   /* Retire the frame slot this submit will reuse before taking the lock:
-    * reap/reset on application threads must not queue behind a GPU wait. */
-   simple_mtx_lock(ir_hip_submission_mutex(queue->hip));
-   struct ir_hip_event *slot = ir_submission_next_fence(queue->submission);
-   simple_mtx_unlock(ir_hip_submission_mutex(queue->hip));
-   if (slot) {
-      ir_hip_event_wait(slot, UINT64_MAX);
-      ir_hip_event_destroy(slot);
-   }
-
    struct ir_hip_event *signal = NULL;
    simple_mtx_lock(ir_hip_submission_mutex(queue->hip));
-   bool success = ir_submission_submit(queue->submission, streams, submit->command_buffer_count,
-                                       false, waits, wait_count, &signal);
+   /* Recycle waits for GPU completion of a reused frame slot; the submission
+    * drops the mutex around just those waits (also when a submit has more
+    * command buffers than ring slots) so reap/reset never queue behind them. */
+   const struct ir_submit_lock lock = {ivk_submission_unlock, ivk_submission_lock, queue->hip};
+   bool success = ir_submission_submit_unlocking(queue->submission, streams,
+                                                 submit->command_buffer_count, false, waits,
+                                                 wait_count, &signal, &lock);
    simple_mtx_unlock(ir_hip_submission_mutex(queue->hip));
    for (unsigned i = 0; i < wait_count; i++)
       ir_hip_event_destroy(waits[i]);

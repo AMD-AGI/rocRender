@@ -4490,20 +4490,6 @@ ir_submission_reap(struct ir_submission *submission)
    }
 }
 
-/* The completion event of the frame slot the next submit will recycle, or
- * NULL. Callers wait on it before taking the submission lock, so recycling
- * under the lock never blocks reap/reset on other threads behind the GPU. */
-struct ir_hip_event *
-ir_submission_next_fence(struct ir_submission *submission)
-{
-   struct ir_exec_context *ctx = submission->context;
-   struct ir_frame *frame = &ctx->frames[ctx->current_frame];
-   if (!frame->fence || !frame->fence->event)
-      return NULL;
-   ir_hip_event_reference(frame->fence->event);
-   return frame->fence->event;
-}
-
 bool
 ir_submission_wait(struct ir_submission *submission, uint64_t timeout_ns)
 {
@@ -4654,11 +4640,39 @@ ir_submission_out_of_memory(struct ir_submission *submission)
    return submission->context->out_of_memory;
 }
 
+/* Wait for the in-flight frame about to be reused with the owner lock
+ * released, so reap/reset on other threads never queue behind the GPU. Only
+ * the wait is unlocked; the event is referenced across it and the frame state
+ * is re-read afterwards (another thread may have recycled the slot). */
+static void
+ir_submission_wait_slot(struct ir_frame *frame, const struct ir_submit_lock *lock)
+{
+   if (!lock || !frame->fence || !frame->fence->event)
+      return;
+   struct ir_hip_event *event = frame->fence->event;
+   ir_hip_event_reference(event);
+   lock->unlock(lock->data);
+   ir_hip_event_wait(event, UINT64_MAX);
+   lock->lock(lock->data);
+   ir_hip_event_destroy(event);
+}
+
 bool
 ir_submission_submit(struct ir_submission *submission,
-                          struct ir_command_stream *const *streams, uint32_t count,
-                          bool consume, struct ir_hip_event *const *waits,
-                          uint32_t wait_count, struct ir_hip_event **signal)
+                     struct ir_command_stream *const *streams, uint32_t count,
+                     bool consume, struct ir_hip_event *const *waits,
+                     uint32_t wait_count, struct ir_hip_event **signal)
+{
+   return ir_submission_submit_unlocking(submission, streams, count, consume, waits,
+                                         wait_count, signal, NULL);
+}
+
+bool
+ir_submission_submit_unlocking(struct ir_submission *submission,
+                               struct ir_command_stream *const *streams, uint32_t count,
+                               bool consume, struct ir_hip_event *const *waits,
+                               uint32_t wait_count, struct ir_hip_event **signal,
+                               const struct ir_submit_lock *lock)
 {
    struct ir_exec_context *ctx = submission->context;
    struct ir_hip *hip = submission->device->hip;
@@ -4678,6 +4692,7 @@ ir_submission_submit(struct ir_submission *submission,
       struct ir_command_stream *stream = streams[i];
       if (!consume && stream == &frame->stream) return ir_submission_fail(submission->device, "reusing current frame stream without consuming");
       if (stream != &frame->stream) {
+         ir_submission_wait_slot(frame, lock);
          if (frame->fence || frame->recorded) ir_frame_recycle(ctx->screen, frame);
          if (ir_command_stream_pending(&frame->stream)) return ir_submission_fail(submission->device, "frame stream pending");
          if (!consume && !stream->sealed) return ir_submission_fail(submission->device, "unsealed stream");

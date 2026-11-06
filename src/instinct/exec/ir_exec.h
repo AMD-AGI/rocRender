@@ -405,7 +405,23 @@ bool ir_submission_submit(struct ir_submission *submission,
                           uint32_t wait_count, struct ir_hip_event **signal);
 bool ir_submission_out_of_memory(struct ir_submission *submission);
 bool ir_submission_wait(struct ir_submission *submission, uint64_t timeout_ns);
-struct ir_hip_event *ir_submission_next_fence(struct ir_submission *submission);
+/** Optional lock scope for ir_submission_submit_unlocking. The caller holds the
+ * owner submission mutex; lock->unlock/lock release and reacquire exactly that
+ * mutex. The submission releases it only while waiting for the completion of a
+ * frame slot it is about to recycle (any number of times, so submits with more
+ * streams than the slot ring work), never around other work, and re-reads slot
+ * state after reacquiring. Submits remain serialized per queue by the caller.
+ */
+struct ir_submit_lock {
+   void (*unlock)(void *data);
+   void (*lock)(void *data);
+   void *data;
+};
+bool ir_submission_submit_unlocking(struct ir_submission *submission,
+                                    struct ir_command_stream *const *streams, uint32_t count,
+                                    bool consume, struct ir_hip_event *const *waits,
+                                    uint32_t wait_count, struct ir_hip_event **signal,
+                                    const struct ir_submit_lock *lock);
 /** Release completed submission-owned state and borrowed recordings without a
  * host wait. Call under the owner's submission mutex before resetting/freeing
  * a recording whose uses have completed. Incomplete uses stay borrowed.
