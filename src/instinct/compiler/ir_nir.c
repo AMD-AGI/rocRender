@@ -3164,8 +3164,8 @@ ir_nir_vb_safe(nir_shader *nir)
          case nir_intrinsic_store_output:
             break;
          case nir_intrinsic_store_deref:
-            if (!nir_deref_mode_is(nir_src_as_deref(in->src[0]),
-                                  nir_var_shader_out | nir_var_function_temp | nir_var_shader_temp))
+            if (!nir_deref_mode_is_one_of(nir_src_as_deref(in->src[0]),
+                                         nir_var_shader_out | nir_var_function_temp | nir_var_shader_temp))
                return false;
             break;
          default:
