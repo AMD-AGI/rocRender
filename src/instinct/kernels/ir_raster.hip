@@ -1520,6 +1520,85 @@ ir_raster_vb_kernel(const ir_frame_plane *planes)
    if (best != ~0ull) atomicMin(p.vb_keys + (size_t)y * initial.width + x, best);
 }
 
+/* No-discard, single-sample VB epochs need no tile storage or legacy replay.
+ * Keep all 64 lanes resident: each 16x4 block contains sixteen derivative quads.
+ * Draw selection is wave-uniform, while each quad can shade a different winner.
+ */
+extern "C" __global__ __launch_bounds__(64) void
+ir_vb_shade_kernel(const ir_frame_plane *planes)
+{
+   const ir_frame_plane &p = planes[blockIdx.z];
+   unsigned x = blockIdx.x * 16 + threadIdx.x % 16;
+   unsigned y = blockIdx.y * 4 + threadIdx.x / 16;
+   bool live = x < p.state.width && y < p.state.height;
+   unsigned lane = threadIdx.x & 63u;
+   unsigned long long quad = 0x30003ull << (lane & ~17u);
+   unsigned long long key = live ? p.vb_keys[(size_t)y * p.state.width + x] : ~0ull;
+   unsigned winner = key == ~0ull ? ~0u :
+      p.state.depth_func == IR_FUNC_LESS ? (unsigned)key : ~(unsigned)key;
+   bool done = winner == ~0u;
+   while (true) {
+      unsigned long long owners = __ballot(!done);
+      if (!owners) break;
+      unsigned first = __shfl(winner, __ffsll(owners) - 1, 64);
+      unsigned command = __builtin_amdgcn_readfirstlane(p.primitives[first].command);
+      unsigned long long quad_owners = owners & quad;
+      unsigned t = quad_owners ? __shfl(winner, __ffsll(quad_owners) - 1, 64) : first;
+      bool participate = quad_owners && p.primitives[t].command == command;
+      if (!participate) t = first;
+      done |= participate && winner == t;
+      const ir_primitive &primitive = p.primitives[t];
+      const ir_epoch_command &cmd = p.commands[command];
+      const ir_raster_state &state = cmd.state;
+      const ir_viewport_state &viewport =
+         ((const ir_viewport_state *)(p.arena + cmd.viewports))[primitive.viewport];
+      const float4 *vertices = (const float4 *)(p.scratch + cmd.output);
+      const unsigned char *const *ubos = cmd.device_ubos ?
+         (const unsigned char *const *)cmd.device_ubos :
+         (const unsigned char *const *)(p.arena + cmd.ubos[1]);
+      const ir_shader_resources *resources = cmd.resources[1] ?
+         (const ir_shader_resources *)(p.arena + cmd.resources[1]) : nullptr;
+      for (unsigned k = 0; k < primitive.count; k++) {
+         const ir_setup_triangle &tri = primitive.triangles[k];
+         bool covered = live && participate && winner == t &&
+            ir_sample_covered(tri, IR_PRIMITIVE_TRIANGLE, x * 256 + 128, y * 256 + 128);
+         if (!(__ballot(covered) & quad)) continue;
+         float fx = x + .5f, fy = y + .5f;
+         float3 bary = ir_pixel_barycentric(tri, state, IR_PRIMITIVE_TRIANGLE, fx, fy);
+         float frag_z = ir_triangle_depth(tri, bary);
+         float reciprocal_w = bary.x * tri.iw[0] + bary.y * tri.iw[1] + bary.z * tri.iw[2];
+         bool invalid = covered && (!isfinite(reciprocal_w) || reciprocal_w <= 0.f);
+         if (__ballot(invalid) & quad) {
+            atomicOr(p.error, IR_RASTER_ERROR_RANGE);
+            continue;
+         }
+         float4 weights = ir_interpolation_weights(tri, bary);
+         float4 color[IR_MAX_RENDER_TARGETS] = {}, secondary = {};
+         float shader_depth = 0.f;
+         unsigned mask = covered ? 1u : 0u;
+         bool keep = ir_run_fs(cmd.fs, vertices, primitive, state, tri,
+            make_float3(weights.x, weights.y, weights.z), weights,
+            make_float4(fx, fy, frag_z, reciprocal_w),
+            (tri.top_left & IR_SETUP_FRONT) != 0, color, secondary, shader_depth,
+            ir_sample_info{0, state.multisample ? (covered ? 1u : 0u) : 1u, .5f, .5f}, mask, ubos, resources,
+            ir_draw_id{0,0,0,0,0,state.view_index}, !covered, nullptr, 0, x, y, p.error);
+         if (!covered || !keep) continue;
+         for (unsigned rt = 0; rt < state.nr_cbufs; rt++) {
+            const ir_color_state &target = state.cbufs[rt];
+            if (!(state.color_outputs & (1u << rt))) continue;
+            unsigned char *ptr = ir_color_pointer(target, x, y, 1, true, p.layer);
+            if (!ptr) continue;
+            ir_color_value value = ir_color_load(ptr, target.bytes);
+            value = ir_color_write(color[rt], secondary, value, target, state);
+            ir_color_store(ptr, target.bytes, value);
+         }
+         unsigned char *depth = p.depth + (size_t)y * state.depth_stride +
+            (size_t)x * ir_depth_bytes(state.depth_format);
+         ir_store_depth(depth, state.depth_format, ir_fragment_depth(frag_z, state, viewport));
+      }
+   }
+}
+
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) IR_RASTER_OCCUPANCY void
 ir_raster_kernel(const ir_frame_plane *planes)
 {

@@ -379,7 +379,7 @@ struct ir_epoch {
    bool tess_patch_group, tess_batched;
    size_t tess_batch_offset;
    struct ir_tess_batch tess_batch;
-   bool restart, line_stipple, depth_only, fs_split, vb;
+   bool restart, line_stipple, depth_only, fs_split, vb, vb_shade;
    size_t vb_offset;
    unsigned indirect;
    size_t primitive_offset, bin_offsets[7], bin_strides[7];
@@ -1558,7 +1558,8 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
       if (!epoch)
          ir_reject("epoch allocation");
       *epoch = (struct ir_epoch){.target = target,
-         .vb = allow_vb && !frame->stream.statistics && target && ir_vb_draw_safe(target, target)};
+         .vb = allow_vb && !frame->stream.statistics && target && ir_vb_draw_safe(target, target),
+         .vb_shade = target && target->program->fs && !target->program->fs->nir->info.fs.uses_discard};
       if (head->type == IR_CMD_BARRIER) {
          epoch->barrier = true;
          first++;
@@ -1639,6 +1640,8 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
             if (end != first && d->program->tes)
                break;
             epoch->vb &= ir_vb_draw_safe(d, target);
+            epoch->vb_shade &= d->program->fs && !d->program->fs->nir->info.fs.uses_discard &&
+               !(d->program->fs->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
             unsigned start_instance = end == first ? first_instance : 0;
             /* Evaluate over the complete draw, not a single instance or epoch
              * fragment. One worst-case patch fits the 8192-point arena.
@@ -3368,11 +3371,13 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                                   1, 1, 0, fs_args))
                               IR_SUBMIT_FAIL("visibility raster submission");
                         }
-                        if (!ir_hip_launch(frame->module, epoch->depth_only ? "ir_raster_depth_kernel" : "ir_raster_kernel",
-                                bins.tiles_x, bins.tiles_y,
-                                target->state.layers, 16 * bins.tile_height, 1,
+                        bool vb_shade = epoch->vb && epoch->vb_shade;
+                        if (!ir_hip_launch(frame->module, vb_shade ? "ir_vb_shade_kernel" :
+                                epoch->depth_only ? "ir_raster_depth_kernel" : "ir_raster_kernel",
+                                bins.tiles_x, vb_shade ? DIV_ROUND_UP(target->state.height, 4) : bins.tiles_y,
+                                target->state.layers, vb_shade ? 64 : 16 * bins.tile_height, 1,
                                 1,
-                                ir_raster_tile_bytes(bins.tile_words,
+                                vb_shade ? 0 : ir_raster_tile_bytes(bins.tile_words,
                                                      bins.tile_height),
                                 fs_args))
                            IR_SUBMIT_FAIL("epoch raster submission");
