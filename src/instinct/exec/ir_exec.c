@@ -553,7 +553,7 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
    for (unsigned stage = 0; stage < 2; stage++) {
       ir_source_append(&source, stage ?
          "\n__device__ __forceinline__ bool ir_run_fs(" :
-         "\n__device__ bool ir_run_vs(");
+         "\n__device__ __forceinline__ bool ir_run_vs(");
       if (stage) {
          ir_source_append(&source,
             "unsigned variant, const float4 *vertices, const ir_primitive &primitive, "

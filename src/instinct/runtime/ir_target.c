@@ -111,7 +111,7 @@ struct ir_hip_props_r0600 {
    char gcnArchName[256];
 };
 
-#define ALL_QUIRKS (IR_TARGET_QUIRK_NOINLINE_VERTEX | IR_TARGET_QUIRK_UBO_GUARDED_LOAD)
+#define ALL_QUIRKS (IR_TARGET_QUIRK_UBO_GUARDED_LOAD)
 struct target_row {
    const char *processor;
    unsigned kfd, simds, vgprs;

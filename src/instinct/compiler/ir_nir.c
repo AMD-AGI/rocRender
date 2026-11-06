@@ -3403,9 +3403,8 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
        "const struct ir_shader_resources *resources, "
        "struct ir_draw_id draw_id, bool helper%s) {\nunsigned pred=~0u;\n"
        "bool demoted = false;\n",
-       /* Avoid target compiler failures when vertex variants are inlined
-        * into the fetch kernel or TES output stores into the domain kernel.
-        * Keep the shared module and dispatch, with a call boundary per shader.
+       /* A call boundary forces the 64-slot output array through scratch
+        * (3 KB/lane); it is only kept for targets that request it.
         */
        ((e.target->quirks & IR_TARGET_QUIRK_NOINLINE_VERTEX) &&
         (e.nir->info.stage == MESA_SHADER_VERTEX ||
