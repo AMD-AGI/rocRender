@@ -1546,6 +1546,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
       if (!target && head->type == IR_CMD_CLEAR && first + 1 < total) {
          struct ir_cmd *next = util_dynarray_element(&frame->stream.commands, struct ir_cmd, first + 1);
          if ((next->type == IR_CMD_DRAW) && !next->d.state.depth_only &&
+             !(allow_vb && ir_vb_draw_safe(&next->d, &next->d)) &&
              !next->d.device_indirect && ir_epoch_clear_compatible(frame, head, &next->d) &&
              !ir_epoch_dependency(frame, &next->d, &next->d))
             target = &next->d;
@@ -1613,7 +1614,7 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
          if (end != first && ir_epoch_dependency(frame, target, target))
             break;
          struct ir_cmd *cmd = util_dynarray_element(&frame->stream.commands, struct ir_cmd, end);
-         if ((target->state.depth_only && cmd->type == IR_CMD_CLEAR) ||
+         if (((target->state.depth_only || (allow_vb && epoch->vb)) && cmd->type == IR_CMD_CLEAR) ||
              cmd->type == IR_CMD_DISPATCH || cmd->type == IR_CMD_BARRIER ||
              cmd->type == IR_CMD_COPY || cmd->type == IR_CMD_FILL || cmd->type == IR_CMD_WAIT_VALUE || cmd->type == IR_CMD_BLIT || cmd->type == IR_CMD_RESOLVE ||
              cmd->type == IR_CMD_TIMESTAMP || cmd->type == IR_CMD_QUERY)
