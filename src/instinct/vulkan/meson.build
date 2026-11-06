@@ -54,7 +54,7 @@ libvulkan_instinct = shared_library(
         'ivk_event.c', 'ivk_buffer_view.c', 'ivk_sampler.c', 'ivk_query.c',
         'ivk_cmd_rendering.c', 'ivk_cmd_draw.c', 'ivk_acceleration_structure.c',
         'ivk_nir_ray_tracing.c', 'ivk_nir_lower_ray_queries.c', 'ivk_rt_pipeline.c',
-        'ivk_rt_sample_split.c'),
+        'ivk_rt_sample_split.c', 'ivk_hazard.c'),
   ivk_entrypoints, ivk_bvh_encoder, ivk_bvh_copy, ivk_bvh_split,
   # ivk_image.c includes this generated header. idep_vulkan_runtime orders it
   # only for the runtime's own library, so request it before our compiles.
