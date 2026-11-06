@@ -4192,6 +4192,20 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
         ctx->rasterizer.line_last_pixel))
       ir_reject("non-aliased line state");
 
+   bool color_writes = false;
+   for (unsigned rt = 0; rt < d->state.nr_cbufs; rt++)
+      color_writes |= d->state.cbufs[rt].address && d->state.cbufs[rt].mask;
+   /* Finalized query and line state must participate in the shared proof.
+    * GL-only coverage modes are conservatively kept on the full raster path. */
+   d->state.depth_only = !d->state.rasterizer_discard &&
+      d->state.primitive_kind == IR_PRIMITIVE_TRIANGLE &&
+      (d->state.sample_mask & 1u) && !d->state.line_smooth && !d->state.point_smooth &&
+      !ctx->fs->nir->info.fs.uses_sample_qualifier &&
+      ir_raster_depth_only(&ctx->fs->resources, &d->state, color_writes,
+         ctx->fb.zsbuf.texture && d->state.depth_format, d->depth,
+         ctx->dsa.depth_bounds_test, d->state.generated_primitives != 0,
+         ctx->rasterizer.conservative_raster_mode != PIPE_CONSERVATIVE_RASTER_OFF);
+
    for (unsigned i = 0; i < ctx->fb.nr_cbufs; i++)
       ir_frame_reference(ctx, frame, ctx->fb.cbufs[i].texture);
    ir_frame_reference(ctx, frame, ctx->fb.zsbuf.texture);

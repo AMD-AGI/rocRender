@@ -9,6 +9,7 @@
 #include "util/format/u_formats.h"
 #include "ir_nir.h"
 #include "ir_raster.h"
+#include "ir_state.h"
 #include "ir_vertex.h"
 
 #ifdef __cplusplus
@@ -25,6 +26,26 @@ struct ir_raster_state;
 struct ir_vertex_state;
 struct ir_texture;
 struct ir_shader_resources;
+
+/* Shared frontend proof for eliding fragment shading on depth-only draws.
+ * color_writes counts only attached targets with a nonzero write mask. */
+static inline bool
+ir_raster_depth_only(const struct ir_nir_resources *fs,
+                     const struct ir_raster_state *state, bool color_writes,
+                     bool depth_attachment, ir_address depth,
+                     bool depth_bounds, bool statistics, bool conservative)
+{
+   return fs && fs->depth_elidable && !color_writes && depth_attachment && depth &&
+      state->depth_format && state->sample_count == 1 && !state->per_sample &&
+      !state->alpha_to_coverage && state->depth_test &&
+      (state->depth_func == IR_FUNC_NEVER || state->depth_func == IR_FUNC_LESS ||
+       state->depth_func == IR_FUNC_LEQUAL || state->depth_func == IR_FUNC_GREATER ||
+       state->depth_func == IR_FUNC_GEQUAL || state->depth_func == IR_FUNC_ALWAYS) &&
+      !state->stencil_enable && !depth_bounds && !state->occlusion && !statistics &&
+      !state->alpha_enable && !state->polygon_stipple_enable && !state->line_stipple_factor &&
+      state->fill_front == IR_POLYGON_MODE_FILL && state->fill_back == IR_POLYGON_MODE_FILL &&
+      !conservative;
+}
 
 enum ir_load_op {
    IR_LOAD_OP_LOAD,

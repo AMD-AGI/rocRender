@@ -334,18 +334,10 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
    bool color_writes = false;
    for (unsigned rt = 0; rt < state->nr_cbufs; rt++)
       color_writes |= state->cbufs[rt].address && state->cbufs[rt].mask;
-   state->depth_only = fs->resources.depth_elidable && !color_writes &&
-      cmd->rendering.depth_attachment && draw->depth && state->depth_format &&
-      state->sample_count == 1 && !state->per_sample && !state->alpha_to_coverage &&
-      state->depth_test && (state->depth_func == IR_FUNC_NEVER ||
-         state->depth_func == IR_FUNC_LESS || state->depth_func == IR_FUNC_LEQUAL ||
-         state->depth_func == IR_FUNC_GREATER || state->depth_func == IR_FUNC_GEQUAL ||
-         state->depth_func == IR_FUNC_ALWAYS) &&
-      !state->stencil_enable && !dyn->ds.depth.bounds_test.enable && !state->occlusion &&
-      !(cmd->statistics_counter || cmd->inherited_statistics) &&
-      !state->alpha_enable && !state->polygon_stipple_enable && !state->line_stipple_factor &&
-      state->fill_front == IR_POLYGON_MODE_FILL && state->fill_back == IR_POLYGON_MODE_FILL &&
-      dyn->rs.conservative_mode == VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+   state->depth_only = ir_raster_depth_only(&fs->resources, state, color_writes,
+      cmd->rendering.depth_attachment, draw->depth, dyn->ds.depth.bounds_test.enable,
+      cmd->statistics_counter || cmd->inherited_statistics,
+      dyn->rs.conservative_mode != VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT);
    memcpy(state->blend_color, dyn->cb.blend_constants, sizeof(state->blend_color));
    struct ir_viewport_state viewports[IR_MAX_VIEWPORTS] = {0};
    for (unsigned i = 0; i < dyn->vp.viewport_count; i++) {
