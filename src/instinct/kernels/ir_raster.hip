@@ -753,12 +753,21 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
    while (true) {
       unsigned t = ~0u;
       unsigned fast_coverage = ~0u;
+      unsigned vb_command = 0;
+      bool vb_participate = true;
       if (vb_mode) {
          unsigned long long owners = __ballot(!winner_done) & wave_lanes;
          if (!owners) break;
          unsigned leader = __ffsll(owners) - 1;
-         t = __shfl(winner, leader, 64);
-         winner_done |= winner == t;
+         unsigned first = __shfl(winner, leader, 64);
+         vb_command = __builtin_amdgcn_readfirstlane(primitives[first].command);
+         unsigned long long quad_owners = owners & quad;
+         unsigned source = quad_owners ? __ffsll(quad_owners) - 1 : leader;
+         t = __shfl(winner, source, 64);
+         vb_participate = quad_owners && primitives[t].command == vb_command;
+         /* Idle quads still need a valid descriptor from the selected draw. */
+         if (!vb_participate) t = first;
+         winner_done |= vb_participate && winner == t;
       } else {
       if (!pending) {
          if ((__ballot(at >= end && large >= large_end) & wave_lanes) == wave_lanes)
@@ -851,9 +860,10 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
       }
       }
       const ir_primitive &primitive = primitives[t];
-      /* Packed triangles share one draw, so its state stays wave-uniform. */
+      /* Quad-packed winners may use different primitives, but every active
+       * quad in this iteration shares the selected draw and FS variant. */
       const ir_epoch_command &cmd =
-         commands[__builtin_amdgcn_readfirstlane(primitive.command)];
+         commands[vb_mode ? vb_command : __builtin_amdgcn_readfirstlane(primitive.command)];
       if (cmd.clear) {
          const ir_epoch_clear &c = cmd.c;
          if (live && x >= c.x && x - c.x < c.width &&
@@ -901,7 +911,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
       const ir_shader_resources *resources = cmd.resources[1] ?
          (const ir_shader_resources *)(arena + cmd.resources[1]) : nullptr;
       const ir_viewport_state &viewport = ((const ir_viewport_state *)(arena + cmd.viewports))[primitive.viewport];
-      bool draw_live = live;
+      bool draw_live = live && (!vb_mode || vb_participate);
       if (state.polygon_stipple_enable && kind == IR_PRIMITIVE_TRIANGLE &&
           !(state.polygon_stipple[y & 31u] & (0x80000000u >> (x & 31u))))
          draw_live = false;
