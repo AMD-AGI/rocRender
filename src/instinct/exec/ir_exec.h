@@ -391,8 +391,6 @@ void ir_command_stream_finish_clears(struct ir_command_stream *stream);
 ir_offset ir_command_stream_resources(struct ir_command_stream *stream, unsigned stage,
                                      struct ir_shader_resources *resources,
                                      const struct ir_generic_shader *generic);
-int64_t ir_command_stream_record_begin(struct ir_command_stream *stream);
-void ir_command_stream_record_end(struct ir_command_stream *stream, int64_t start);
 bool ir_command_stream_pending(const struct ir_command_stream *stream);
 struct ir_submission *ir_submission_create(struct ir_exec_device *device);
 void ir_submission_destroy(struct ir_submission *submission);
@@ -426,7 +424,7 @@ void ir_submission_reap(struct ir_submission *submission);
  * Registration is queue-local; no frontend pointer is inspected by the executor.
  */
 struct ir_exec_context;
-struct ir_exec_context *ir_exec_context_create(struct ir_exec_device *device, bool robust, bool profile);
+struct ir_exec_context *ir_exec_context_create(struct ir_exec_device *device, bool robust);
 void ir_exec_context_destroy(struct ir_exec_context *context);
 struct ir_command_stream *ir_exec_context_recording(struct ir_exec_context *context, unsigned *slot);
 unsigned ir_exec_context_recording_slot(const struct ir_exec_context *context);

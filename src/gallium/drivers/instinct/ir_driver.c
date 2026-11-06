@@ -1099,7 +1099,6 @@ ir_record_clear(struct pipe_context *pipe, struct pipe_resource *pres,
       return;
    }
    struct ir_command_stream *frame = ir_frontend_recording_frame(ir_context(pipe));
-   int64_t record_start = ir_command_stream_record_begin(frame);
    struct ir_resource *res = ir_resource(pres);
    unsigned bytes = ir_bytes_per_element(pres);
    struct ir_hip_clear_cmd clear = {
@@ -1117,7 +1116,6 @@ ir_record_clear(struct pipe_context *pipe, struct pipe_resource *pres,
       memset(clear.mask, 0xff, bytes);
    ir_command_stream_clear(frame, &clear);
    ir_frame_reference(ir_context(pipe), frame, pres);
-   ir_command_stream_record_end(frame, record_start);
    simple_mtx_unlock(screen->submit_mutex);
 }
 
@@ -3997,7 +3995,6 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
    if (ir_context_device_lost(ctx))
       return;
    struct ir_command_stream *frame = ir_frontend_recording_frame(ctx);
-   int64_t record_start = ir_command_stream_record_begin(frame);
    ir_command_stream_finish_clears(frame);
    struct ir_cmd *cmd = ir_command_stream_append(frame, IR_CMD_DRAW);
    if (!cmd)
@@ -4199,7 +4196,6 @@ ir_record_draw(struct ir_context *ctx, struct ir_program *program,
       ir_frame_reference(ctx, frame, ctx->fb.cbufs[i].texture);
    ir_frame_reference(ctx, frame, ctx->fb.zsbuf.texture);
 
-   ir_command_stream_record_end(frame, record_start);
 }
 
 /* Match Gallium draw's multiview loop: replay each view, not each instance.
@@ -4577,8 +4573,7 @@ ir_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    util_blitter_set_texture_multisample(ctx->blitter, true);
    struct ir_screen *screen = ir_screen(pscreen);
    simple_mtx_lock(screen->submit_mutex);
-   ctx->exec = ir_exec_context_create(screen->exec, ctx->robust,
-      ir_debug(IR_DEBUG_PROFILE));
+   ctx->exec = ir_exec_context_create(screen->exec, ctx->robust);
    if (!ctx->exec)
       ir_reject("executor context allocation");
    ctx->next = *ir_context_list(screen);

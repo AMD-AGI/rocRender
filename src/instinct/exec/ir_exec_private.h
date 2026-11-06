@@ -47,28 +47,18 @@ struct ir_exec_device {
    size_t compile_bytes;
    struct ir_hip_module *generic_module;
    atomic_bool generic_done, generic_started, generic_used, generic_cancel;
-   bool generic_debug;
    mtx_t completion_mutex;
    struct u_cnd_monotonic completion;
-   uint64_t completion_serial, generic_frames, exact_frames, generic_draws, generic_full_draws;
+   uint64_t completion_serial;
    char *blend_source;
    bool enable_bc;
 };
 /* Allocation identity describes imported aliases without frontend objects. */
-struct ir_profile {
-   bool enabled;
-   const void *context;
-   uint64_t id, draws, clears, dispatches, epochs, launches, upload_bytes, uploads;
-   int64_t record_ns, submit_start, submit_ns, completion_ns, recycle_wait_ns;
-   uint64_t indirect_batches;
-   int64_t indirect_wait_ns;
-};
 struct ir_fence {
    unsigned refs;
    struct ir_hip_event *event;
 };
 struct ir_command_stream {
-   struct ir_profile profile;
    struct util_dynarray commands;
    struct util_dynarray clears;
    struct util_dynarray resources;
@@ -121,9 +111,8 @@ struct ir_exec_context {
     * and slot 8 is the tile-sized active list. */
    struct ir_indirect_allocation device_draw_arena[9];
    unsigned current_frame;
-   bool robust, profile_enabled, submit_failed, out_of_memory;
+   bool robust, submit_failed, out_of_memory;
    unsigned active_occlusion, active_primitive_queries;
-   uint64_t next_profile_id;
    struct ir_exec_context *next;
 };
 

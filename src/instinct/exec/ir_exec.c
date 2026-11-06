@@ -159,9 +159,6 @@ ir_check_frame(struct ir_frame *frame)
       memcpy(&error, frame->host, sizeof(error));
       if (error)
          ir_reject("asynchronous raster failure");
-      if (frame->stream.profile.enabled && !frame->stream.profile.completion_ns)
-         frame->stream.profile.completion_ns =
-            os_time_get_nano() - frame->stream.profile.submit_start;
    }
 }
 
@@ -318,31 +315,11 @@ ir_frame_recycle(struct ir_exec_device *screen, struct ir_frame *frame)
 {
    if (frame->fence) {
       bool lost = ir_hip_device_reset(screen->hip);
-      int64_t start = frame->stream.profile.enabled ? os_time_get_nano() : 0;
       if (!lost && !ir_hip_event_wait(frame->fence->event, OS_TIMEOUT_INFINITE) &&
           !ir_hip_device_reset(screen->hip))
          ir_reject("frame completion failure");
-      if (frame->stream.profile.enabled)
-         frame->stream.profile.recycle_wait_ns = os_time_get_nano() - start;
       if (!ir_hip_device_reset(screen->hip))
          ir_check_frame(frame);
-      if (frame->stream.profile.enabled) {
-         const struct ir_profile *p = &frame->stream.profile;
-         /* Host observation includes queueing and delayed polling, not GPU time.
-          * IDs are per context; output is emitted once when a slot is retired.
-          */
-         mesa_logi("profile context=%p frame=%" PRIu64
-                 " draws=%" PRIu64 " clears=%" PRIu64 " dispatches=%" PRIu64 " commands=%" PRIu64
-                 " epochs=%" PRIu64 " launches=%" PRIu64
-                 " uploads=%" PRIu64 " upload_bytes=%" PRIu64 " status_reads=1 status_bytes=4"
-                 " record_snapshot_cpu_ns=%" PRId64 " submit_cpu_ns=%" PRId64
-                 " completion_observed_ns=%" PRId64 " recycle_wait_cpu_ns=%" PRId64
-                 " indirect_batches=%" PRIu64 " indirect_control_wait_ns=%" PRId64 "\n",
-                 p->context, p->id, p->draws, p->clears, p->dispatches,
-                 p->draws + p->clears + p->dispatches,
-                 p->epochs, p->launches, p->uploads, p->upload_bytes, p->record_ns, p->submit_ns,
-                 p->completion_ns, p->recycle_wait_ns, p->indirect_batches, p->indirect_wait_ns);
-      }
       ir_fence_reference(&frame->fence, NULL);
    }
    if (frame->recorded) {
@@ -2015,18 +1992,6 @@ epoch_complete:
    return true;
 }
 
-static bool
-ir_profile_launch(struct ir_frame *frame, struct ir_hip_module *module,
-                  const char *name, unsigned gx, unsigned gy, unsigned gz,
-                  unsigned bx, unsigned by, unsigned bz, unsigned shared_bytes,
-                  void **args)
-{
-   bool ok = ir_hip_launch(module, name, gx, gy, gz, bx, by, bz, shared_bytes, args);
-   if (ok && frame->stream.profile.enabled)
-      frame->stream.profile.launches++;
-   return ok;
-}
-
 /* The descriptor array owns each plane's storage/range. A shared x grid is
  * padded to the largest plane; device guards before barriers are uniform.
  */
@@ -2039,16 +2004,16 @@ ir_bins_prefix(struct ir_frame *frame, void *device_planes,
       return false;
    bool totals = false;
    void *args[] = {&device_planes, &fine, &totals};
-   if (!ir_profile_launch(frame, frame->module, "ir_bin_prefix_kernel", MAX2(blocks, 1), 1, count,
+   if (!ir_hip_launch(frame->module, "ir_bin_prefix_kernel", MAX2(blocks, 1), 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args))
       return false;
    if (blocks <= 1)
       return true;
    totals = true;
    void *add_args[] = {&device_planes, &fine};
-   return ir_profile_launch(frame, frame->module, "ir_bin_prefix_kernel", 1, 1, count,
+   return ir_hip_launch(frame->module, "ir_bin_prefix_kernel", 1, 1, count,
                             IR_BIN_CHUNK, 1, 1, 0, args) &&
-          ir_profile_launch(frame, frame->module, "ir_bin_prefix_add_kernel",
+          ir_hip_launch(frame->module, "ir_bin_prefix_add_kernel",
                             DIV_ROUND_UP(length, IR_BIN_CHUNK), 1, count,
                             IR_BIN_CHUNK, 1, 1, 0, add_args);
 }
@@ -2070,32 +2035,32 @@ ir_bins_build_general(struct ir_frame *frame, void *device_planes,
    void *bounds_args[] = {&device_planes};
    void *args[] = {&device_planes, &scatter};
    unsigned clear_groups = DIV_ROUND_UP(histogram, IR_BIN_CHUNK);
-   if (!ir_profile_launch(frame, frame->module,
+   if (!ir_hip_launch(frame->module,
                           fused_bounds ? "ir_bin_bounds_clear_kernel" : "ir_bin_bounds_kernel",
                           fused_bounds ? MAX2(chunks, clear_groups) : chunks, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, bounds_args) ||
-       (!fused_bounds && !ir_profile_launch(frame, frame->module, "ir_bin_count_clear_kernel",
+       (!fused_bounds && !ir_hip_launch(frame->module, "ir_bin_count_clear_kernel",
                                            clear_groups, 1, count,
                                            IR_BIN_CHUNK, 1, 1, 0, bounds_args)) ||
-       !ir_profile_launch(frame, frame->module, "ir_bin_coarse_kernel", chunks, 1, count,
+       !ir_hip_launch(frame->module, "ir_bin_coarse_kernel", chunks, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args) ||
        !ir_bins_prefix(frame, device_planes, count, histogram, false))
       return false;
    scatter = true;
-   if (!ir_profile_launch(frame, frame->module, "ir_bin_coarse_kernel", chunks, 1, count,
+   if (!ir_hip_launch(frame->module, "ir_bin_coarse_kernel", chunks, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args))
       return false;
    bool sparse = planes[0].bins.sparse;
-   if (sparse && !ir_profile_launch(frame, frame->module, "ir_bin_active_regions",
+   if (sparse && !ir_hip_launch(frame->module, "ir_bin_active_regions",
                                    DIV_ROUND_UP(regions, IR_EXEC_BLOCK_THREADS), 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, bounds_args))
       return false;
    scatter = false;
-   if (!ir_profile_launch(frame, frame->module, "ir_bin_fine_kernel", regions, 1, count,
+   if (!ir_hip_launch(frame->module, "ir_bin_fine_kernel", regions, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args) ||
        (!sparse && !ir_bins_prefix(frame, device_planes, count, tiles, true)))
       return false;
    scatter = true;
-   if (!ir_profile_launch(frame, frame->module, "ir_bin_fine_kernel", regions, 1, count,
+   if (!ir_hip_launch(frame->module, "ir_bin_fine_kernel", regions, 1, count,
                           IR_BIN_CHUNK, 1, 1, 0, args))
       return false;
    return true;
@@ -2184,7 +2149,7 @@ ir_bins_build(struct ir_frame *frame, void *device_planes,
    small &= length <= IR_BIN_SCAN_BLOCK &&
             (uint64_t)length * 2 * sizeof(unsigned long long) <= shared_bytes;
    void *args[] = {&device_planes};
-   bool ok = small ? ir_profile_launch(frame, frame->module, "ir_bin_small_kernel",
+   bool ok = small ? ir_hip_launch(frame->module, "ir_bin_small_kernel",
                                       1, 1, count, MIN2(threads, IR_BIN_CHUNK), 1, 1,
                                       length * 2 * sizeof(unsigned long long), args) :
                     ir_bins_build_general(frame, device_planes, planes, count, true);
@@ -2203,15 +2168,15 @@ ir_tess_submit_phases(struct ir_frame *frame,
    unsigned phase = 0;
    void *args[] = {&frame->device, &frame->scratch, &commands,
                    &work,          &error,          &phase};
-   if (!ir_profile_launch(frame, frame->module, "ir_tess_kernel",
+   if (!ir_hip_launch(frame->module, "ir_tess_kernel",
                           epoch->tess_groups, 1, 1, 64, 1, 1, 0, args))
       return false;
    void *prefix_args[] = {&frame->scratch, &commands};
-   if (!ir_profile_launch(frame, frame->module, "ir_tess_vertex_prefix",
+   if (!ir_hip_launch(frame->module, "ir_tess_vertex_prefix",
                           epoch->command_count, 1, 1, 1, 1, 1, 0, prefix_args))
       return false;
    phase = 1;
-   if (!ir_profile_launch(frame, frame->module, "ir_tess_kernel",
+   if (!ir_hip_launch(frame->module, "ir_tess_kernel",
                           epoch->tess_groups, 1, 1, 64, 1, 1, 0, args))
       return false;
    return true;
@@ -2359,18 +2324,13 @@ ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
       uint64_t unlimited = UINT64_MAX;
       void *scan_args[] = {&decoded, &count, &blocks};
       void *prefix_args[] = {&blocks, &scan_count, &unlimited, &unlimited, &status};
-      int64_t start = os_time_get_nano();
-      if (!ir_profile_launch(frame, frame->module, "ir_device_draw_scan", scan_count, 1, 1,
+      if (!ir_hip_launch(frame->module, "ir_device_draw_scan", scan_count, 1, 1,
                               1, 1, 1, 0, scan_args) ||
-          !ir_profile_launch(frame, frame->module, "ir_device_draw_prefix", 1, 1, 1,
+          !ir_hip_launch(frame->module, "ir_device_draw_prefix", 1, 1, 1,
                               1, 1, 1, 0, prefix_args) ||
           !ir_hip_copy_d2h(hip, &totals, status, sizeof(totals))) {
          ir_draw_range_fail("scan launch or readback failed", count, NULL);
          return false;
-      }
-      if (frame->stream.profile.enabled) {
-         frame->stream.profile.indirect_batches++;
-         frame->stream.profile.indirect_wait_ns += os_time_get_nano() - start;
       }
    }
    if (totals.invalid) {
@@ -2391,7 +2351,7 @@ ir_device_draw_range(struct ir_exec_context *ctx, struct ir_frame *frame,
       return true;
    uint64_t vertex_capacity = totals.vertices, primitive_capacity = totals.primitives;
    void *add_args[] = {&decoded, &count, &blocks};
-   if (!ir_profile_launch(frame, frame->module, "ir_device_draw_add_prefix", scan_count, 1, 1,
+   if (!ir_hip_launch(frame->module, "ir_device_draw_add_prefix", scan_count, 1, 1,
                           IR_EXEC_BLOCK_THREADS, 1, 1, 0, add_args))
       return false;
    unsigned vg = totals.vertex_groups, sg = totals.setup_groups;
@@ -2524,7 +2484,7 @@ split:
    }
    void *primitives = (uint8_t *)scratch + primitive_offset;
    void *init_args[] = {&vertex_work, &vg, &setup_work, &sg, &geometry_work, &gg, &primitives, &window_capacity};
-   if (!ir_profile_launch(frame, frame->module, "ir_device_draw_initialize",
+   if (!ir_hip_launch(frame->module, "ir_device_draw_initialize",
                           DIV_ROUND_UP(MAX3(vg, sg, window_capacity), IR_EXEC_BLOCK_THREADS), 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, init_args))
       return false;
    unsigned draw_id = draw->draw_id_offset;
@@ -2532,14 +2492,14 @@ split:
       &pulls, &roots, &root_bytes, &draw_id, &uniforms, &output_offset, &triangle_offset, &vs_output, &gs_indices, &gs_streams,
       &vertex_work, &setup_work, &geometry_work, &vg, &sg};
    void *vs_args[] = {&frame->device, &scratch, &commands, &vertex_work, &frame->device};
-   if (!ir_profile_launch(frame, frame->module, "ir_device_draw_expand", count,
+   if (!ir_hip_launch(frame->module, "ir_device_draw_expand", count,
                           1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, expand_args) ||
-       !ir_profile_launch(frame, frame->module, "ir_vertex_kernel", vg, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, vs_args))
+       !ir_hip_launch(frame->module, "ir_vertex_kernel", vg, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, vs_args))
       return false;
    if (!totals.primitives)
       return true; /* Vertex-stage memory/stream-output side effects still execute. */
    void *gs_args[] = {&frame->device, &scratch, &commands, &geometry_work, &frame->device};
-   if (gs_vertices && !ir_profile_launch(frame, frame->module, "ir_geometry_kernel", gg, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, gs_args))
+   if (gs_vertices && !ir_hip_launch(frame->module, "ir_geometry_kernel", gg, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, gs_args))
       return false;
    struct ir_frame_plane plane = {
       .arena = frame->device, .scratch = scratch, .commands = commands, .primitives = primitives,
@@ -2649,7 +2609,7 @@ split:
       plane.window_count = window_capacity < pc ? window_count : 0;
       plane.window_triangles = (uintptr_t)scratch + triangle_offset;
       success = ir_device_draw_upload(ctx, frame, device_plane, &plane, sizeof(plane)) &&
-         ir_profile_launch(frame, frame->module, "ir_setup_kernel", sg, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, setup_args);
+         ir_hip_launch(frame->module, "ir_setup_kernel", sg, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, setup_args);
       for (unsigned first = 0; first < window_count && success; first += ranges * IR_BIN_BATCH) {
          unsigned wave = MIN2(ranges, DIV_ROUND_UP(window_count - first, IR_BIN_BATCH));
          for (unsigned layer = 0; layer < draw->state.layers && success; layer++) {
@@ -2678,9 +2638,9 @@ split:
                                              16 + (size_t)wave * sizeof(uint64_t)) &&
                           ir_bins_build(frame, device_plane, planes, wave))) &&
                ir_hip_fill_buffer(hip, (uintptr_t)plane.active_tile_count, 0, 4) &&
-               ir_profile_launch(frame, frame->module, "ir_bin_sparse_active_tiles", regions, 1, 1,
+               ir_hip_launch(frame->module, "ir_bin_sparse_active_tiles", regions, 1, 1,
                                  64, 1, 1, 0, setup_args) &&
-               ir_profile_launch(frame, frame->module, depth_only ? "ir_raster_depth_active_kernel" :
+               ir_hip_launch(frame->module, depth_only ? "ir_raster_depth_active_kernel" :
                                  bins->tile_height <= 4 ? "ir_raster_active_small_kernel" : "ir_raster_active_kernel", raster_grid, 1, 1,
                                  16 * bins->tile_height, 1, 1,
                                  ir_raster_tile_bytes(bins->tile_words, bins->tile_height), setup_args);
@@ -2746,7 +2706,7 @@ ir_device_draw_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
       void *args[] = {&frame->device, &address, &bytes, &count_address, &stride,
                      &maximum, &pull_offset, &gv, &gi, &i, &out, &frame->device,
                      &byte_stride, &byte_offset, &instances, &first_instance};
-      if (!ir_profile_launch(frame, frame->module, "ir_device_draw_decode", DIV_ROUND_UP(maximum, IR_EXEC_BLOCK_THREADS),
+      if (!ir_hip_launch(frame->module, "ir_device_draw_decode", DIV_ROUND_UP(maximum, IR_EXEC_BLOCK_THREADS),
                              1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, args)) {
          mesa_loge("device_draw_submit: decode launch failed (draw=%u, max_draw_count=%u)\n",
                  i, maximum);
@@ -2766,9 +2726,9 @@ ir_device_draw_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
    uint64_t unlimited = UINT64_MAX;
    void *scan_args[] = {&decoded, &count, &blocks};
    void *prefix_args[] = {&blocks, &scan_count, &unlimited, &unlimited, &status};
-   bool success = ir_profile_launch(frame, frame->module, "ir_device_draw_scan", scan_count, 1, 1,
+   bool success = ir_hip_launch(frame->module, "ir_device_draw_scan", scan_count, 1, 1,
                                     1, 1, 1, 0, scan_args) &&
-                  ir_profile_launch(frame, frame->module, "ir_device_draw_prefix", 1, 1, 1,
+                  ir_hip_launch(frame->module, "ir_device_draw_prefix", 1, 1, 1,
                                     1, 1, 1, 0, prefix_args);
    if (!success)
       ir_draw_range_fail("scan launch or readback failed", count, NULL);
@@ -2797,16 +2757,11 @@ ir_device_draw_run(struct ir_exec_context *ctx, struct ir_frame *frame,
       success = ir_device_draw_prepare(ctx, frame, epochs[i].transfer,
          epochs[i].device_draw_count, &prepared[i],
          (uint8_t *)statuses + (size_t)i * sizeof(*totals));
-   int64_t start = os_time_get_nano();
    if (success) {
       success = ir_hip_copy_d2h(ctx->screen->hip, totals, statuses,
                               (size_t)groups * sizeof(*totals));
       if (!success)
          ir_draw_range_fail("scan launch or readback failed", groups, NULL);
-   }
-   if (frame->stream.profile.enabled) {
-      frame->stream.profile.indirect_batches++;
-      frame->stream.profile.indirect_wait_ns += os_time_get_nano() - start;
    }
    for (unsigned i = 0; i < groups && success; i++) {
       const struct ir_device_draw_prepared *p = &prepared[i];
@@ -2922,27 +2877,6 @@ ir_submit_query(struct ir_hip *hip, const struct ir_query_command *query)
    }
 }
 
-static void
-ir_generic_count(struct ir_exec_device *screen, const struct ir_frame *frame)
-{
-   bool generic_used = frame->module && frame->module == ir_generic_ready(screen);
-   if (generic_used) screen->generic_frames++;
-   else screen->exact_frames++;
-   if (generic_used)
-      util_dynarray_foreach(&frame->stream.commands, struct ir_cmd, cmd)
-         if (cmd->type == IR_CMD_DRAW) {
-            screen->generic_draws++;
-            bool full = cmd->d.program->gs || cmd->d.program->tes || cmd->d.program->tcs;
-            for (unsigned rt = 0; rt < IR_MAX_RENDER_TARGETS; rt++)
-               full |= cmd->d.state.cbufs[rt].advanced_blend != 0;
-            screen->generic_full_draws += full;
-         }
-   mesa_logi("generic selection: generic=%u generic_frames=%" PRIu64
-           " exact_frames=%" PRIu64 " generic_draws=%" PRIu64 " full_draws=%" PRIu64 "\n",
-           generic_used, screen->generic_frames, screen->exact_frames,
-           screen->generic_draws, screen->generic_full_draws);
-}
-
 /* The screen submission mutex also protects its context recorder list. */
 static void
 ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
@@ -2956,8 +2890,6 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
          ir_fence_reference(fence, NULL);
       return;
    }
-   int64_t submit_start = !frame->fence && frame->stream.profile.enabled ?
-                          os_time_get_nano() : 0;
    if (!frame->fence)
       ir_command_stream_finish_clears(&frame->stream);
 #define IR_SUBMIT_FAIL(message) do { \
@@ -2976,10 +2908,6 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
    struct util_dynarray epochs = UTIL_DYNARRAY_INIT;
    struct util_dynarray variants = UTIL_DYNARRAY_INIT;
    if (pending) {
-      if (frame->stream.profile.enabled) {
-         frame->stream.profile.id = ctx->next_profile_id++;
-         frame->stream.profile.submit_start = submit_start;
-      }
       if (plan) {
          ir_hip_module_destroy_complete(frame->module);
          frame->module = plan->module;
@@ -2990,8 +2918,6 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
       } else {
          ir_frame_module(ctx, frame, &variants);
       }
-      if (ctx->screen->generic_debug)
-         ir_generic_count(ctx->screen, frame);
       if (ir_hip_device_reset(ctx->screen->hip)) {
          ir_submission_fail(ctx->screen, "frame module preparation");
          goto device_lost;
@@ -3112,11 +3038,6 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
             first += bins.count;
          }
       }
-      if (frame->stream.profile.enabled) {
-         frame->stream.profile.epochs = util_dynarray_num_elements(&epochs, struct ir_epoch);
-         frame->stream.profile.upload_bytes = ir_frame_upload_size(frame);
-         frame->stream.profile.uploads = 1;
-      }
       size_t prefix = frame->recorded ? align64(frame->recorded->upload.size, 16) : 0;
       if (frame->recorded) {
          memcpy(frame->host, frame->recorded->upload.data, frame->recorded->upload.size);
@@ -3171,8 +3092,6 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                   ir_transfer_fail(frame, cmd, transfer_draw_count);
                IR_SUBMIT_FAIL("transfer submission");
             }
-            if (frame->stream.profile.enabled)
-               frame->stream.profile.launches++;
             continue;
          }
          if (epoch->compute) {
@@ -3185,12 +3104,10 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                                             cs->grid, cs->block,
                                             cs->shader->resources.shared_size, args))
                   IR_SUBMIT_FAIL("compute submission");
-               if (frame->stream.profile.enabled)
-                  frame->stream.profile.launches++;
             } else {
                char entry[sizeof(cs->shader->name) + 8];
                snprintf(entry, sizeof(entry), "kernel_%s", frame->module == ir_generic_ready(ctx->screen) ? "ir_generic_cs" : cs->shader->name);
-               if (!ir_profile_launch(frame, frame->module, entry,
+               if (!ir_hip_launch(frame->module, entry,
                                       cs->grid[0], cs->grid[1], cs->grid[2],
                                       cs->block[0], cs->block[1], cs->block[2],
                                       cs->shader->resources.shared_size, args))
@@ -3202,8 +3119,6 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
             void *records = (uint8_t *)frame->device + epoch->clear->clear.offset;
             if (!ir_hip_clear_batch(hip, records, &epoch->clear->clear.batch))
                IR_SUBMIT_FAIL("clear submission");
-            if (frame->stream.profile.enabled && epoch->clear->clear.batch.pixels)
-               frame->stream.profile.launches++;
             continue;
          }
          void *commands = (uint8_t *)frame->device + epoch->commands;
@@ -3213,38 +3128,37 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
          void *primitives = (uint8_t *)frame->scratch + epoch->primitive_offset;
          if (epoch->fs_split) {
             void *split_args[] = {&frame->scratch, &commands};
-            if (!ir_profile_launch(frame, frame->module, "ir_fs_split_reset", 1, 1, 1, 1, 1, 1, 0, split_args))
+            if (!ir_hip_launch(frame->module, "ir_fs_split_reset", 1, 1, 1, 1, 1, 1, 0, split_args))
                IR_SUBMIT_FAIL("fragment queue reset");
          }
          unsigned indirect_done = 0;
          do {
             if (epoch->indirect) {
                void *decode_args[] = {&frame->device, &frame->scratch, &commands, &error};
-               if (!ir_profile_launch(frame, frame->module, "ir_indirect_kernel",
+               if (!ir_hip_launch(frame->module, "ir_indirect_kernel",
                      1, 1, 1, 1, 1, 1, 0, decode_args))
                   IR_SUBMIT_FAIL("indirect decode");
             }
             if (epoch->tess_groups) {
                void *patch_args[] = {&frame->device, &frame->scratch,
                                      &commands, &error};
-               if (!ir_profile_launch(
-                       frame, frame->module, "ir_tess_patch_assemble",
+               if (!ir_hip_launch(frame->module, "ir_tess_patch_assemble",
                        epoch->command_count, 1, 1, 1, 1, 1, 0, patch_args))
                   IR_SUBMIT_FAIL("tessellation patch assembly");
             }
             void *restart_args[] = {&frame->device, &frame->scratch, &commands, &error};
-            if (epoch->restart && !ir_profile_launch(frame, frame->module, "ir_restart_kernel",
+            if (epoch->restart && !ir_hip_launch(frame->module, "ir_restart_kernel",
                   epoch->command_count, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, restart_args))
                IR_SUBMIT_FAIL("epoch restart submission");
             if (epoch->restart && epoch->geometry_groups &&
-                !ir_profile_launch(frame, frame->module, "ir_geometry_restart",
+                !ir_hip_launch(frame->module, "ir_geometry_restart",
                   epoch->command_count, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, restart_args))
                IR_SUBMIT_FAIL("geometry restart assembly");
             void *vs_args[] = {&frame->device, &frame->scratch, &commands, &vertex_work, &error};
             void *gs_args[] = {&frame->device, &frame->scratch, &commands, &geometry_work, &error};
             void *setup_planes = (uint8_t *)frame->device + epoch->planes;
             void *setup_args[] = {&setup_planes};
-            if (epoch->vertex_groups && !ir_profile_launch(frame, frame->module, "ir_vertex_kernel",
+            if (epoch->vertex_groups && !ir_hip_launch(frame->module, "ir_vertex_kernel",
                   epoch->vertex_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, vs_args))
                IR_SUBMIT_FAIL("epoch vertex submission");
             if (!epoch->tess_patch_group &&
@@ -3267,11 +3181,11 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                   void *count_args[] = {&frame->device, &frame->scratch, &commands,
                                        &tess_work, &error, &phase};
                   void *pack_args[] = {&frame->scratch, &commands};
-                  if (!ir_profile_launch(frame, frame->module, "ir_tess_window",
+                  if (!ir_hip_launch(frame->module, "ir_tess_window",
                         DIV_ROUND_UP(window_count, IR_EXEC_BLOCK_THREADS), 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, window_args) ||
-                      !ir_profile_launch(frame, frame->module, "ir_tess_kernel",
+                      !ir_hip_launch(frame->module, "ir_tess_kernel",
                         window_count, 1, 1, 64, 1, 1, 0, count_args) ||
-                      !ir_profile_launch(frame, frame->module, "ir_tess_pack",
+                      !ir_hip_launch(frame->module, "ir_tess_pack",
                         1, 1, 1, 64, 1, 1, 0, pack_args))
                      IR_SUBMIT_FAIL("tessellation window pack");
                   void *count = (uint8_t *)frame->scratch + epoch->tess_batch_offset +
@@ -3286,7 +3200,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                   if (epoch->continuation_chunks) {
                      void *continue_args[] = {&frame->scratch, &commands,
                                               &tess_chunk};
-                     if (!ir_profile_launch(frame, frame->module,
+                     if (!ir_hip_launch(frame->module,
                                             epoch->tess_batched ? "ir_tess_batch_continue" : "ir_tess_continue",
                                             epoch->tess_batched ? 1 : epoch->command_count,
                                             1, 1, 1, 1, 1, 0, continue_args))
@@ -3296,36 +3210,35 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                      unsigned phase = 3;
                      void *args[] = {&frame->device, &frame->scratch, &commands,
                                      &tess_work, &error, &phase};
-                     if (!ir_profile_launch(frame, frame->module, "ir_tess_kernel",
+                     if (!ir_hip_launch(frame->module, "ir_tess_kernel",
                            window_count, 1, 1, 64, 1, 1, 0, args))
                         IR_SUBMIT_FAIL("tessellation packed topology");
                      phase = 4;
-                     if (!ir_profile_launch(frame, frame->module, "ir_tess_kernel",
+                     if (!ir_hip_launch(frame->module, "ir_tess_kernel",
                            window_count, 1, 1, 64, 1, 1, 0, args))
                         IR_SUBMIT_FAIL("tessellation packed evaluation");
                   } else if (epoch->tess_patch_group &&
                       !ir_tess_submit_phases(frame, epoch, commands, tess_work, error))
                      IR_SUBMIT_FAIL("tessellation submission");
                   if (epoch->geometry_groups &&
-                      !ir_profile_launch(
-                          frame, frame->module, "ir_geometry_kernel",
+                      !ir_hip_launch(frame->module, "ir_geometry_kernel",
                           epoch->geometry_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, gs_args))
                      IR_SUBMIT_FAIL("epoch geometry submission");
                   if (epoch->target->stream_output) {
                      void *so_args[] = {&frame->device, &frame->scratch,
                                         &commands, &epoch->command_count};
-                     if (!ir_profile_launch(frame, frame->module,
+                     if (!ir_hip_launch(frame->module,
                                             "ir_stream_output_reserve", 1, 1, 1,
                                             1, 1, 1, 0, so_args))
                         IR_SUBMIT_FAIL("stream output reservation");
                   }
                   if (!plane &&
-                      !ir_profile_launch(frame, frame->module,
+                      !ir_hip_launch(frame->module,
                                          "ir_setup_kernel", epoch->setup_groups,
                                          1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, setup_args))
                      IR_SUBMIT_FAIL("epoch setup submission");
                   if (!plane && epoch->line_stipple &&
-                      !ir_profile_launch(frame, frame->module, "ir_line_stipple_prefix",
+                      !ir_hip_launch(frame->module, "ir_line_stipple_prefix",
                                          epoch->setup_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0,
                                          setup_args))
                      IR_SUBMIT_FAIL("line stipple prefix");
@@ -3391,8 +3304,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                            first += bins.count;
                            continue;
                         }
-                        if (!ir_profile_launch(
-                                frame, frame->module, epoch->depth_only ? "ir_raster_depth_kernel" : "ir_raster_kernel",
+                        if (!ir_hip_launch(frame->module, epoch->depth_only ? "ir_raster_depth_kernel" : "ir_raster_kernel",
                                 bins.tiles_x, bins.tiles_y,
                                 target->state.layers, 16 * bins.tile_height, 1,
                                 1,
@@ -3407,7 +3319,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                if (epoch->fs_split) {
                   void *split_args[] = {&frame->device, &frame->scratch, &commands, &error};
                   const struct ir_target *target_info = ir_hip_target(hip);
-                  if (!ir_profile_launch(frame, frame->module, "ir_fs_split_finish",
+                  if (!ir_hip_launch(frame->module, "ir_fs_split_finish",
                         MAX2(target_info->cus * 4, 1), 1, 1, target_info->wave_size, 1, 1, 0, split_args))
                      IR_SUBMIT_FAIL("fragment continuation submission");
                }
@@ -3415,20 +3327,15 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
             }
             if (epoch->indirect && epoch->tess_groups) {
                void *base_args[] = {&frame->device, &frame->scratch, &commands};
-               if (!ir_profile_launch(frame, frame->module, "ir_tess_indirect_generated_base",
+               if (!ir_hip_launch(frame->module, "ir_tess_indirect_generated_base",
                                       epoch->command_count, 1, 1, 1, 1, 1, 0, base_args))
                   IR_SUBMIT_FAIL("tessellation generated primitive carry");
             }
             if (epoch->indirect) {
                void *done = (uint8_t *)frame->device + epoch->indirect +
                             offsetof(struct ir_indirect, done);
-               int64_t wait_start = frame->stream.profile.enabled ? os_time_get_nano() : 0;
                if (!ir_hip_copy_d2h(hip, &indirect_done, done, sizeof(indirect_done)))
                   IR_SUBMIT_FAIL("indirect continuation");
-               if (frame->stream.profile.enabled) {
-                  frame->stream.profile.indirect_batches++;
-                  frame->stream.profile.indirect_wait_ns += os_time_get_nano() - wait_start;
-               }
             }
          } while (epoch->indirect && !indirect_done);
       }
@@ -3449,8 +3356,6 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
       IR_SUBMIT_FAIL("frame event submission");
    }
    if (pending) {
-      if (frame->stream.profile.enabled)
-         frame->stream.profile.submit_ns = os_time_get_nano() - submit_start;
       ir_fence_reference(&frame->fence, f);
       ctx->current_frame = (ctx->current_frame + 1) % ARRAY_SIZE(ctx->frames);
    }
@@ -3728,10 +3633,6 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
    if (!ir_hip_copy_h2d_async(hip, device_planes,
                             (uint8_t *)frames[0]->host + offset, count * sizeof(planes[0])))
       IR_BATCH_FAIL("batch descriptor upload");
-   if (frames[0]->stream.profile.enabled) {
-      frames[0]->stream.profile.uploads++;
-      frames[0]->stream.profile.upload_bytes += count * sizeof(planes[0]);
-   }
    void *args[] = {&device_planes};
    unsigned setup_groups = 0;
    bool line_stipple = false;
@@ -3742,15 +3643,15 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
                          (cmd->d.state.primitive_kind == IR_PRIMITIVE_LINE ||
                           cmd->d.state.fill_front == IR_POLYGON_MODE_LINE || cmd->d.state.fill_back == IR_POLYGON_MODE_LINE);
    }
-   if (!ir_profile_launch(frames[0], frames[0]->module, "ir_setup_kernel",
+   if (!ir_hip_launch(frames[0]->module, "ir_setup_kernel",
                           setup_groups, 1, count, IR_EXEC_BLOCK_THREADS, 1, 1, 0, args))
       IR_BATCH_FAIL("batch setup submission");
-   if (line_stipple && !ir_profile_launch(frames[0], frames[0]->module, "ir_line_stipple_prefix",
+   if (line_stipple && !ir_hip_launch(frames[0]->module, "ir_line_stipple_prefix",
                           setup_groups, 1, count, IR_EXEC_BLOCK_THREADS, 1, 1, 0, args))
       IR_BATCH_FAIL("batch line stipple prefix");
    if (!ir_bins_build(frames[0], device_planes, planes, count))
       IR_BATCH_FAIL("batch bin submission");
-   if (!ir_profile_launch(frames[0], frames[0]->module, "ir_raster_kernel",
+   if (!ir_hip_launch(frames[0]->module, "ir_raster_kernel",
                           shape.tiles_x, shape.tiles_y, count,
                           16 * shape.tile_height, 1, 1,
                           ir_raster_tile_bytes(shape.tile_words, shape.tile_height), args))
@@ -3771,15 +3672,9 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
       goto device_lost;
    }
    for (unsigned i = 0; i < count; i++) {
-      if (screen->generic_debug)
-         ir_generic_count(screen, frames[i]);
       ir_fence_reference(&frames[i]->fence, f);
       contexts[i]->current_frame = (contexts[i]->current_frame + 1) % ARRAY_SIZE(contexts[i]->frames);
-      if (frames[i]->stream.profile.enabled)
-         frames[i]->stream.profile.submit_ns = os_time_get_nano() - frames[i]->stream.profile.submit_start;
    }
-   if (frames[0]->stream.profile.enabled)
-      mesa_logi("batch planes=%u setup_dispatches=1 bin_dispatches=shared raster_dispatches=1 screen=%p context=%p\n", count, screen, ctx);
    if (fence)
       ir_fence_reference(fence, f);
    ir_fence_reference(&f, NULL);
@@ -3819,7 +3714,6 @@ ir_exec_device_init(struct ir_exec_device *screen, struct ir_hip *hip)
    atomic_init(&screen->generic_started, false);
    atomic_init(&screen->generic_used, false);
    atomic_init(&screen->generic_cancel, false);
-   screen->generic_debug = ir_debug(IR_DEBUG_GENERIC);
    util_queue_init(&screen->generic_queue, "ir_generic", 1, 1,
                    UTIL_QUEUE_INIT_RESIZE_IF_FULL |
                    UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY, NULL);
@@ -3833,11 +3727,6 @@ void
 ir_exec_device_finish(struct ir_exec_device *screen)
 {
    ir_compile_destroy(screen);
-   if (screen->generic_debug)
-      mesa_logi("generic usage: started=%u generic_frames=%" PRIu64
-              " exact_frames=%" PRIu64 " generic_draws=%" PRIu64 " full_draws=%" PRIu64 "\n",
-              atomic_load(&screen->generic_started), screen->generic_frames, screen->exact_frames,
-              screen->generic_draws, screen->generic_full_draws);
    free(screen->blend_source);
 }
 void
@@ -3929,7 +3818,6 @@ ir_command_stream_reset(struct ir_command_stream *stream)
    memset(stream->last_resources, 0, sizeof(stream->last_resources));
    memset(stream->last_generic, 0, sizeof(stream->last_generic));
    util_dynarray_clear(&stream->relocations);
-   stream->profile = (struct ir_profile){0};
    stream->sealed = false;
    stream->statistics = false;
 }
@@ -3999,10 +3887,6 @@ struct ir_cmd *ir_command_stream_append(struct ir_command_stream *stream, enum i
          memset(&cmd->value, 0, sizeof(cmd->value));
       } else {
          memset(&cmd->barrier, 0, sizeof(cmd->barrier));
-      }
-      if (stream->profile.enabled) {
-         stream->profile.draws += type == IR_CMD_DRAW;
-         stream->profile.dispatches += type == IR_CMD_DISPATCH;
       }
    }
    return cmd;
@@ -4251,11 +4135,6 @@ ir_command_stream_execute(struct ir_command_stream *dst, const struct ir_command
       struct ir_relocation rebased = {rel->offset + base, rel->target + base};
       util_dynarray_append(&dst->relocations, rebased);
    }
-   if (dst->profile.enabled) {
-      dst->profile.draws += src->profile.draws;
-      dst->profile.dispatches += src->profile.dispatches;
-      dst->profile.clears += src->profile.clears;
-   }
    return true;
 }
 
@@ -4414,7 +4293,6 @@ ir_command_stream_clear(struct ir_command_stream *stream, const struct ir_hip_cl
    assert(!stream->sealed);
    if (!stream->upload.size) ir_command_stream_begin(stream);
    util_dynarray_append(&stream->clears, *clear);
-   if (stream->profile.enabled) stream->profile.clears++;
 }
 ir_offset ir_command_stream_resources(struct ir_command_stream *stream, unsigned stage,
                                      struct ir_shader_resources *resources,
@@ -4436,27 +4314,16 @@ ir_offset ir_command_stream_resources(struct ir_command_stream *stream, unsigned
       ir_command_stream_relocate(stream, offset + offsetof(struct ir_shader_resources, generic_shader), code);
    return offset;
 }
-int64_t
-ir_command_stream_record_begin(struct ir_command_stream *stream)
-{
-   return stream->profile.enabled ? os_time_get_nano() : 0;
-}
-void
-ir_command_stream_record_end(struct ir_command_stream *stream, int64_t start)
-{
-   if (start) stream->profile.record_ns += os_time_get_nano() - start;
-}
 bool
 ir_command_stream_pending(const struct ir_command_stream *stream)
 {
    return stream->commands.size || stream->clears.size;
 }
-struct ir_exec_context *ir_exec_context_create(struct ir_exec_device *screen, bool robust, bool profile)
+struct ir_exec_context *ir_exec_context_create(struct ir_exec_device *screen, bool robust)
 {
    struct ir_exec_context *ctx = calloc(1, sizeof(*ctx));
    if (!ctx) return NULL;
    ctx->robust = robust;
-   ctx->profile_enabled = profile;
    ir_exec_context_init(ctx, screen);
    return ctx;
 }
@@ -4471,8 +4338,6 @@ struct ir_command_stream *ir_exec_context_recording(struct ir_exec_context *ctx,
    *slot = ctx->current_frame;
    struct ir_frame *frame = &ctx->frames[*slot];
    if (!frame->fence && !frame->stream.upload.size) {
-      frame->stream.profile.enabled = ctx->profile_enabled;
-      frame->stream.profile.context = ctx;
       ir_command_stream_begin(&frame->stream);
       frame->scratch_bytes = 256;
    }
@@ -4597,7 +4462,7 @@ struct ir_submission *ir_submission_create(struct ir_exec_device *device)
 {
    struct ir_submission *submission = calloc(1, sizeof(*submission));
    if (!submission) return NULL;
-   submission->context = ir_exec_context_create(device, false, false);
+   submission->context = ir_exec_context_create(device, false);
    if (!submission->context) { free(submission); return NULL; }
    submission->device = device;
    submission->context_owned = true;

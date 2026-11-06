@@ -4,8 +4,6 @@
 
 static const struct debug_named_value ir_debug_options[] = {
    {"compile", IR_DEBUG_COMPILE, "Log compiler and module activity"},
-   {"profile", IR_DEBUG_PROFILE, "Print per-frame profile"},
-   {"generic", IR_DEBUG_GENERIC, "Report generic-module usage"},
    {"rt", IR_DEBUG_RT, "Report RT stack, LDS and sample-split decisions"},
    {"nir", IR_DEBUG_NIR, "Print the RT megakernel NIR"},
    DEBUG_NAMED_VALUE_END
