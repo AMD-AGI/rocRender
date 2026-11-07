@@ -195,6 +195,52 @@ ir_clip_triangle(const float4 p[3], ir_clip_vertex polygon[17],
    return n;
 }
 
+/* Register path of ir_clip_triangle for the common triangle that needs no
+ * clipping: every position finite with w > 0, and no enabled plane that
+ * would clip it. It evaluates the guard band and plane tests with the same
+ * operations, so its result equals ir_clip_triangle's: 0 when one plane has
+ * all three corners outside (a rejection, pipeline_clip stays false), or 3
+ * with polygon[0..2] = the input corners (clipmask 0, pipeline_clip false,
+ * no w = 0 corner to drop). Any other case returns -1 and the caller runs
+ * ir_clip_triangle, whose clip arrays then stay off the common path, as
+ * it does for unfilled modes, whose edge walk reads the polygon array. */
+static __device__ __forceinline__ int
+ir_clip_triangle_unclipped(const float4 p[3], ir_clip_vertex v[3],
+                           const float4 *vertices, const unsigned ids[3],
+                           const ir_raster_state &state, unsigned edge_mask)
+{
+   /* Unfilled modes walk the polygon's edges: they keep the clip arrays. */
+   if (state.fill_front != IR_POLYGON_MODE_FILL || state.fill_back != IR_POLYGON_MODE_FILL)
+      return -1;
+   bool guard_band = !state.depth_format && !state.stencil_bytes;
+   for (unsigned i = 0; i < 3; i++) {
+      if (!isfinite(p[i].x) || !isfinite(p[i].y) ||
+          !isfinite(p[i].z) || !isfinite(p[i].w) || !(p[i].w > 0.f))
+         return -1;
+      v[i] = {p[i], make_float3(i == 0, i == 1, i == 2), (edge_mask & (1u << i)) != 0, true};
+      if (state.edgeflag_slot)
+         v[i].vertex_edge = ir_output_slot(vertices,ids[i],state.edgeflag_slot-1,state).x != 0.f;
+      float sx = p[i].x / p[i].w * state.viewport_scale[0] +
+                 state.viewport_translate[0];
+      float sy = p[i].y / p[i].w * state.viewport_scale[1] +
+                 state.viewport_translate[1];
+      guard_band &= p[i].w > 0.f && isfinite(sx) && isfinite(sy) &&
+                    fabsf(sx) <= 1048576.f && fabsf(sy) <= 1048576.f;
+   }
+   bool partial = false;
+   for (unsigned plane = guard_band ? 4 : 0; plane < 14; plane++) {
+      if (!ir_clip_plane_enabled(plane, state))
+         continue;
+      unsigned outside = 0;
+      for (unsigned i = 0; i < 3; i++)
+         outside += ir_setup_clip_distance(v[i], plane, vertices, ids, state) < 0.f;
+      if (outside == 3)
+         return 0;
+      partial |= outside != 0;
+   }
+   return partial ? -1 : 3;
+}
+
 __device__ long long
 ir_edge(int ax, int ay, int bx, int by, int px, int py)
 {
@@ -989,7 +1035,7 @@ ir_setup_execute(const ir_frame_plane *planes)
       return;
    }
 
-   ir_clip_vertex polygon[17];
+   ir_clip_vertex unclipped[3], polygon[17];
    unsigned edge_mask = cmd.indirect && !cmd.gs_vertices && !cmd.tess_patches ?
       (((const unsigned *)(scratch + cmd.generated))[t * 2] >> 2) & 7u :
       cmd.edge_masks ? ((const unsigned char*)arena)[cmd.edge_masks + t] : 7;
@@ -1005,11 +1051,18 @@ ir_setup_execute(const ir_frame_plane *planes)
       }
    }
    bool pipeline_clip = false;
-   unsigned count = ir_clip_triangle(original, polygon, vertices, primitive.ids, state, error, edge_mask, &pipeline_clip);
+   int fast = ir_clip_triangle_unclipped(original, unclipped, vertices, primitive.ids, state, edge_mask);
+   unsigned count = fast >= 0 ? (unsigned)fast :
+      ir_clip_triangle(original, polygon, vertices, primitive.ids, state, error, edge_mask, &pipeline_clip);
    if (Statistics)
       ir_statistics_add(statistics, 6, count > 2 ? count - 2 : 0);
    for (unsigned k = 1; k + 1 < count; k++) {
-      ir_clip_vertex v[3] = {polygon[0], polygon[k], polygon[k + 1]};
+      ir_clip_vertex v[3];
+      if (fast >= 0) {
+         v[0] = unclipped[0]; v[1] = unclipped[1]; v[2] = unclipped[2];
+      } else {
+         v[0] = polygon[0]; v[1] = polygon[k]; v[2] = polygon[k + 1];
+      }
       float4 p[3] = {v[0].position, v[1].position, v[2].position};
       ir_setup_triangle tri = {};
       int ix[3], iy[3];
