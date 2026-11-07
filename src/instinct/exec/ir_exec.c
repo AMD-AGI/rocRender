@@ -173,9 +173,9 @@ void
 ir_exec_check_completed(struct ir_exec_device *screen)
 {
    for (struct ir_exec_context *ctx = *ir_exec_contexts(screen->hip); ctx; ctx = ctx->next) {
-      for (unsigned i = 0; i < ARRAY_SIZE(ctx->frames); i++)
+      for (unsigned i = 0; i < ctx->frame_count; i++)
          if (!ir_hip_device_reset(screen->hip))
-            ir_check_frame(&ctx->frames[i]);
+            ir_check_frame(ctx->frames[i]);
    }
 }
 
@@ -397,8 +397,8 @@ ir_reclaim_completed_frames(struct ir_exec_context *ctx, struct ir_frame *active
 {
    struct ir_hip *hip = ctx->screen->hip;
    for (struct ir_exec_context *owner = *ir_exec_contexts(hip); owner; owner = owner->next) {
-      for (unsigned i = 0; i < ARRAY_SIZE(owner->frames); i++) {
-         struct ir_frame *frame = &owner->frames[i];
+      for (unsigned i = 0; i < owner->frame_count; i++) {
+         struct ir_frame *frame = owner->frames[i];
          if (frame == active || frame->recorded ||
              (frame->fence ? !ir_hip_event_ready(frame->fence->event) :
                              ir_command_stream_pending(&frame->stream)))
@@ -2982,13 +2982,549 @@ ir_submit_query(struct ir_hip *hip, const struct ir_query_command *query)
    }
 }
 
+#define IR_SUBMIT_FAIL(message) do { \
+   if (ctx->submission.context_owned) { \
+      ir_submission_fail(ctx->screen, message); \
+      ctx->submit_failed = true; return false; \
+   } \
+   if (ir_hip_device_reset(hip)) { \
+      ir_submission_fail(ctx->screen, message); return false; \
+   } \
+   ir_reject(message); \
+} while (0)
+
+/* Builds the frame's epochs and descriptors and queues its upload; launches
+ * nothing. The epochs stay in the frame until ir_submit_emit and finish. */
+static bool
+ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
+                  struct ir_frame_plane *plane, const struct ir_compile_plan *plan)
+{
+   struct ir_hip *hip = ctx->screen->hip;
+   if (plan) {
+      ir_hip_module_destroy_complete(frame->module);
+      frame->module = plan->module;
+      ir_hip_module_reference(frame->module);
+      memcpy(frame->module_key, plan->key, sizeof(frame->module_key));
+      util_dynarray_foreach(plan->variants, struct ir_shader *, shader)
+         util_dynarray_append(&frame->variants, *shader);
+   } else {
+      ir_frame_module(ctx, frame, &frame->variants);
+   }
+   if (ir_hip_device_reset(ctx->screen->hip)) {
+      ir_submission_fail(ctx->screen, "frame module preparation");
+      return false;
+   }
+   if (!ir_prepare_epochs(frame, &frame->epochs, &frame->variants, !plane && frame->module != ir_generic_ready(ctx->screen), !plane && ctx->screen->enable_vb, ctx->screen->enable_vb_depthless)) {
+      ctx->out_of_memory = true;
+      ir_submission_fail(ctx->screen, "epoch preparation allocation");
+      return false;
+   }
+   if (plane && (util_dynarray_num_elements(&frame->epochs, struct ir_epoch) != 1 ||
+                 util_dynarray_element(&frame->epochs, struct ir_epoch, 0)->clear))
+      ir_reject("batch eligibility/executor mismatch");
+   size_t upload_capacity = ir_frame_upload_size(frame) + (plane ? 8 * sizeof(*plane) : 0);
+   if (frame->capacity < upload_capacity) {
+      ir_hip_free(hip, frame->device);
+      ir_hip_free_pinned(hip, frame->host);
+      frame->capacity = MAX2(upload_capacity * 2, 4096);
+      frame->host = ir_hip_alloc_pinned(hip, frame->capacity);
+      frame->device = ir_hip_alloc(hip, frame->capacity);
+      if ((!frame->host || !frame->device) && ctx->submission.context_owned) {
+         ir_reclaim_completed_frames(ctx, frame);
+         if (!frame->host)
+            frame->host = ir_hip_alloc_pinned(hip, frame->capacity);
+         if (!frame->device)
+            frame->device = ir_hip_alloc(hip, frame->capacity);
+      }
+      if (!frame->host || !frame->device) {
+         if (ctx->submission.context_owned) {
+            frame->capacity = 0;
+            ctx->out_of_memory = !ir_hip_device_reset(hip);
+         }
+         IR_SUBMIT_FAIL("frame upload allocation");
+      }
+   }
+   if (frame->scratch_capacity < frame->scratch_bytes) {
+      ir_hip_free(hip, frame->scratch);
+      frame->scratch = NULL;
+      uint64_t available = 0, reserve = 0;
+      bool have_memory = ir_hip_owner_memory_info(hip, &available, &reserve);
+      available -= MIN2(available, reserve);
+      bool repacked = false;
+      /* Static epochs may legitimately exceed the draw-boundary 4 GiB
+       * target. Shed parallel bin ranges only when free memory requires it. */
+      for (;;) {
+         frame->scratch_capacity = frame->scratch_bytes;
+         if (have_memory && frame->scratch_bytes <= available)
+            frame->scratch = ir_hip_alloc(hip, frame->scratch_capacity);
+         if (!frame->scratch && ctx->submission.context_owned &&
+             !ir_hip_device_reset(hip)) {
+            ir_reclaim_completed_frames(ctx, frame);
+            have_memory = ir_hip_owner_memory_info(hip, &available, &reserve);
+            available -= MIN2(available, reserve);
+            if (have_memory && frame->scratch_bytes <= available)
+               frame->scratch = ir_hip_alloc(hip, frame->scratch_capacity);
+         }
+         if (frame->scratch || repacked || ir_hip_device_reset(hip))
+            break;
+         /* Repack only bin offsets; preparation appends immutable tables. */
+         size_t scratch_bytes = 256;
+         util_dynarray_foreach(&frame->epochs, struct ir_epoch, epoch) {
+            if (!epoch->target || epoch->device_draw_count)
+               continue;
+            size_t scratch = epoch->primitive_offset +
+               (size_t)epoch->primitives * sizeof(struct ir_primitive);
+            epoch->bin_ranges = 1;
+            epoch->vb = false;
+            epoch->compact = false;
+            for (unsigned i = 0; i < ARRAY_SIZE(epoch->bin_offsets); i++)
+               epoch->bin_offsets[i] = ir_scratch_alloc(&scratch, epoch->bin_strides[i]);
+            scratch_bytes = MAX2(scratch_bytes, scratch);
+         }
+         frame->scratch_bytes = scratch_bytes;
+         repacked = true;
+      }
+      if (!frame->scratch) {
+         mesa_loge("epoch scratch needs %zu bytes, budget %" PRIu64 "\n",
+                 frame->scratch_bytes, available);
+         frame->scratch_capacity = 0;
+         ctx->out_of_memory = !ir_hip_device_reset(hip);
+         IR_SUBMIT_FAIL("frame scratch allocation");
+      }
+   }
+   /* Immutable descriptors are uploaded with the frame. Separate
+    * primitive batches share bin storage, but not descriptor addresses.
+    */
+   util_dynarray_foreach(&frame->epochs, struct ir_epoch, epoch) {
+      if (!epoch->target)
+         continue;
+      struct ir_epoch_command *commands = ir_frame_data(frame, epoch->commands);
+      for (unsigned i = 0; i < epoch->command_count; i++)
+         if (commands[i].sample_locations)
+            commands[i].state.sample_locations = (uintptr_t)frame->device + commands[i].sample_locations;
+      struct ir_frame_plane *descriptors = ir_frame_data(frame, epoch->planes);
+      struct ir_bins bins = epoch->bins;
+      for (unsigned first = 0; first < epoch->primitives;) {
+         unsigned slot = (first / IR_BIN_BATCH) % epoch->bin_ranges;
+         bins.bounds = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[0] + slot * epoch->bin_strides[0]);
+         bins.counts = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[1] + slot * epoch->bin_strides[1]);
+         bins.offsets = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[2] + slot * epoch->bin_strides[2]);
+         bins.tiles = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[3] + slot * epoch->bin_strides[3]);
+         bins.coarse = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[4] + slot * epoch->bin_strides[4]);
+         bins.fine = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[5] + slot * epoch->bin_strides[5]);
+         bins.scan = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[6] + slot * epoch->bin_strides[6]);
+         bins.first = first;
+         bins.count = MIN2(epoch->primitives - first, IR_BIN_BATCH);
+         bins.chunks = DIV_ROUND_UP(bins.count, IR_BIN_CHUNK);
+         for (unsigned layer = 0; layer < epoch->target->state.layers; layer++)
+            *descriptors++ = (struct ir_frame_plane){
+               .arena = frame->device, .scratch = frame->scratch,
+               .commands = (void *)((uint8_t *)frame->device + epoch->commands),
+               .primitives = (void *)((uint8_t *)frame->scratch + epoch->primitive_offset),
+               .bins = bins, .depth = (void *)(uintptr_t)epoch->target->depth,
+               .state = epoch->target->state, .error = frame->device, .layer = layer,
+               .setup_work = (void *)((uint8_t *)frame->device + epoch->setup_work),
+               .setup_groups = epoch->setup_groups,
+               .vb_keys = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_offset) : NULL,
+               .vb_fallback = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_fallback_offset) : NULL,
+               .vb_colors = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_color_offset) : NULL,
+               .vb_depth = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_depth_offset) : NULL,
+               .raster_ranges = epoch->target->state.layers == 1 ?
+                  MIN2(epoch->bin_ranges - slot,
+                     DIV_ROUND_UP(epoch->primitives - first, IR_BIN_BATCH)) : 1,
+            };
+         if (epoch->compact) {
+            const struct ir_frame_plane *p = descriptors - 1;
+            struct ir_compact_plane *c = ir_frame_data(frame,
+               epoch->compact_planes + slot * sizeof(*c));
+            *c = (struct ir_compact_plane){
+               .plane = *p,
+               .compact_capacity = epoch->primitives,
+               .compact_ids = (void *)((uint8_t *)frame->scratch + epoch->compact_ids),
+               .compact_counts = (void *)((uint8_t *)frame->scratch + epoch->compact_counts),
+               .compact_offsets = (void *)((uint8_t *)frame->scratch + epoch->compact_offsets),
+               .compact_total = (void *)((uint8_t *)frame->scratch + epoch->compact_total),
+               .compact_bins = (void *)((uint8_t *)frame->scratch + epoch->compact_bins + slot * sizeof(struct ir_bins)),
+            };
+         }
+         first += bins.count;
+      }
+   }
+   size_t prefix = frame->recorded ? align64(frame->recorded->upload.size, 16) : 0;
+   if (frame->recorded) {
+      memcpy(frame->host, frame->recorded->upload.data, frame->recorded->upload.size);
+      memset((uint8_t *)frame->host + frame->recorded->upload.size, 0, prefix - frame->recorded->upload.size);
+   }
+   memcpy((uint8_t *)frame->host + prefix, frame->stream.upload.data, frame->stream.upload.size);
+   util_dynarray_foreach(&frame->stream.relocations, struct ir_relocation, rel) {
+      void *ptr = (uint8_t *)frame->device + rel->target;
+      memcpy((uint8_t *)frame->host + rel->offset, &ptr, sizeof(ptr));
+   }
+   if (!ir_hip_copy_h2d_async(hip, frame->device, frame->host, ir_frame_upload_size(frame)))
+      IR_SUBMIT_FAIL("frame upload");
+   return true;
+}
+
+/* Launches prepared epochs [begin, end) in order. */
+static bool
+ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
+               struct ir_frame_plane *plane, struct ir_epoch *begin, struct ir_epoch *end)
+{
+   struct ir_hip *hip = ctx->screen->hip;
+   void *error = frame->device;
+   for (struct ir_epoch *epoch = begin; epoch < end; epoch++) {
+      if (epoch->barrier)
+         continue;
+      if (epoch->transfer) {
+         struct ir_cmd *cmd = epoch->transfer;
+         unsigned transfer_draw_count = epoch->device_draw_count;
+         bool success;
+         if (cmd->type == IR_CMD_DRAW) {
+            unsigned groups = 1;
+            while (epoch + groups < end && epoch[groups].device_draw_count)
+               groups++;
+            success = ir_device_draw_run(ctx, frame, epoch, groups, &frame->variants);
+            epoch += groups - 1;
+         } else if (cmd->type == IR_CMD_COPY) {
+            ir_address src = cmd->copy.src_offset ?
+               (uintptr_t)frame->device + cmd->copy.src_offset : cmd->copy.src;
+            struct ir_copy copy = cmd->copy;
+            copy.src = src;
+            success = copy.rows ? ir_hip_copy_rows(hip, &copy) :
+               copy.element_bytes ? ir_hip_copy_elements(hip, &copy) :
+               ir_hip_copy_buffer(hip, copy.dst, src, copy.size);
+         } else if (cmd->type == IR_CMD_TIMESTAMP) {
+            success = ir_hip_timestamp_write(hip, cmd->query.counter);
+         } else if (cmd->type == IR_CMD_QUERY) {
+            success = ir_submit_query(hip, &cmd->query);
+         } else if (cmd->type == IR_CMD_RESOLVE) {
+            success = ir_hip_resolve_image(hip, &cmd->resolve);
+         } else if (cmd->type == IR_CMD_BLIT) {
+            success = ir_hip_blit_image(hip, &cmd->blit);
+         } else if (cmd->type == IR_CMD_FILL) {
+            success = ir_hip_fill_buffer(hip, cmd->fill.dst, cmd->fill.value, cmd->fill.size);
+         } else {
+            success = ir_hip_wait_value(hip, cmd->value.address, cmd->value.value, cmd->value.bits);
+         }
+         if (!success) {
+            if (!atomic_load_explicit(&ctx->screen->submission_failure_reported, memory_order_relaxed))
+               ir_transfer_fail(frame, cmd, transfer_draw_count);
+            IR_SUBMIT_FAIL("transfer submission");
+         }
+         continue;
+      }
+      if (epoch->compute) {
+         struct ir_cmd_dispatch *cs = &epoch->compute->cs;
+         void *args[] = {&frame->device, &cs->ubos, &cs->resources};
+         if (ir_dispatch_prepared(cs)) {
+            /* The kernel retains its module; the command retains the shader
+             * until frame recycle, keeping both alive through GPU completion. */
+            if (!ir_hip_kernel_launch_on(hip, cs->shader->compute_indirect_kernel,
+                                         cs->grid, cs->block,
+                                         cs->shader->resources.shared_size, args))
+               IR_SUBMIT_FAIL("compute submission");
+         } else {
+            char entry[sizeof(cs->shader->name) + 8];
+            snprintf(entry, sizeof(entry), "kernel_%s", frame->module == ir_generic_ready(ctx->screen) ? "ir_generic_cs" : cs->shader->name);
+            if (!ir_hip_launch(frame->module, entry,
+                                   cs->grid[0], cs->grid[1], cs->grid[2],
+                                   cs->block[0], cs->block[1], cs->block[2],
+                                   cs->shader->resources.shared_size, args))
+               IR_SUBMIT_FAIL("compute submission");
+         }
+         continue;
+      }
+      if (epoch->clear) {
+         void *records = (uint8_t *)frame->device + epoch->clear->clear.offset;
+         if (!ir_hip_clear_batch(hip, records, &epoch->clear->clear.batch))
+            IR_SUBMIT_FAIL("clear submission");
+         continue;
+      }
+      void *commands = (uint8_t *)frame->device + epoch->commands;
+      void *vertex_work = (uint8_t *)frame->device + epoch->vertex_work;
+      void *tess_work = (uint8_t *)frame->device + epoch->tess_work;
+      void *geometry_work = (uint8_t *)frame->device + epoch->geometry_work;
+      void *primitives = (uint8_t *)frame->scratch + epoch->primitive_offset;
+      if (epoch->fs_split) {
+         void *split_args[] = {&frame->scratch, &commands};
+         if (!ir_hip_launch(frame->module, "ir_fs_split_reset", 1, 1, 1, 1, 1, 1, 0, split_args))
+            IR_SUBMIT_FAIL("fragment queue reset");
+      }
+      unsigned indirect_done = 0;
+      do {
+         if (epoch->indirect) {
+            void *decode_args[] = {&frame->device, &frame->scratch, &commands, &error};
+            if (!ir_hip_launch(frame->module, "ir_indirect_kernel",
+                  1, 1, 1, 1, 1, 1, 0, decode_args))
+               IR_SUBMIT_FAIL("indirect decode");
+         }
+         if (epoch->tess_groups) {
+            void *patch_args[] = {&frame->device, &frame->scratch,
+                                  &commands, &error};
+            if (!ir_hip_launch(frame->module, "ir_tess_patch_assemble",
+                    epoch->command_count, 1, 1, 1, 1, 1, 0, patch_args))
+               IR_SUBMIT_FAIL("tessellation patch assembly");
+         }
+         void *restart_args[] = {&frame->device, &frame->scratch, &commands, &error};
+         if (epoch->restart && !ir_hip_launch(frame->module, "ir_restart_kernel",
+               epoch->command_count, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, restart_args))
+            IR_SUBMIT_FAIL("epoch restart submission");
+         if (epoch->restart && epoch->geometry_groups &&
+             !ir_hip_launch(frame->module, "ir_geometry_restart",
+               epoch->command_count, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, restart_args))
+            IR_SUBMIT_FAIL("geometry restart assembly");
+         void *vs_args[] = {&frame->device, &frame->scratch, &commands, &vertex_work, &error};
+         void *gs_args[] = {&frame->device, &frame->scratch, &commands, &geometry_work, &error};
+         void *setup_planes = (uint8_t *)frame->device + epoch->planes;
+         void *setup_args[] = {&setup_planes};
+         if (epoch->vertex_groups && !ir_hip_launch(frame->module, "ir_vertex_kernel",
+               epoch->vertex_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, vs_args))
+            IR_SUBMIT_FAIL("epoch vertex submission");
+         if (!epoch->tess_patch_group &&
+             !ir_tess_submit_phases(frame, epoch, commands, tess_work, error))
+            IR_SUBMIT_FAIL("tessellation submission");
+         uint64_t tess_total = (uint64_t)epoch->tess_batch.command_count *
+                               epoch->tess_batch.patches;
+         if (epoch->tess_batched &&
+             !ir_device_draw_upload(ctx, frame,
+                (uint8_t *)frame->scratch + epoch->tess_batch_offset,
+                &epoch->tess_batch, sizeof(epoch->tess_batch)))
+            IR_SUBMIT_FAIL("tessellation batch metadata");
+         for (uint64_t window = 0;
+              window < (epoch->tess_batched ? tess_total : 1);) {
+            unsigned packed_chunks = 0;
+            unsigned window_count = MIN2(tess_total - window, IR_TESS_WINDOW);
+            if (epoch->tess_batched) {
+               void *window_args[] = {&frame->scratch, &commands, &window, &window_count};
+               unsigned phase = 2;
+               void *count_args[] = {&frame->device, &frame->scratch, &commands,
+                                    &tess_work, &error, &phase};
+               void *pack_args[] = {&frame->scratch, &commands};
+               if (!ir_hip_launch(frame->module, "ir_tess_window",
+                     DIV_ROUND_UP(window_count, IR_EXEC_BLOCK_THREADS), 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, window_args) ||
+                   !ir_hip_launch(frame->module, "ir_tess_kernel",
+                     window_count, 1, 1, 64, 1, 1, 0, count_args) ||
+                   !ir_hip_launch(frame->module, "ir_tess_pack",
+                     1, 1, 1, 64, 1, 1, 0, pack_args))
+                  IR_SUBMIT_FAIL("tessellation window pack");
+               void *count = (uint8_t *)frame->scratch + epoch->tess_batch_offset +
+                             offsetof(struct ir_tess_batch, chunk_count);
+               /* Exactly one host synchronization per <=4096 elements. */
+               if (!ir_hip_copy_d2h(hip, &packed_chunks, count, sizeof(packed_chunks)))
+                  IR_SUBMIT_FAIL("tessellation window count");
+            }
+            for (unsigned tess_chunk = 0;
+                 tess_chunk < (epoch->tess_batched ? packed_chunks : MAX2(epoch->continuation_chunks, 1u));
+                 tess_chunk++) {
+               if (epoch->continuation_chunks) {
+                  void *continue_args[] = {&frame->scratch, &commands,
+                                           &tess_chunk};
+                  if (!ir_hip_launch(frame->module,
+                                         epoch->tess_batched ? "ir_tess_batch_continue" : "ir_tess_continue",
+                                         epoch->tess_batched ? 1 : epoch->command_count,
+                                         1, 1, 1, 1, 1, 0, continue_args))
+                     IR_SUBMIT_FAIL("tessellation continuation");
+               }
+               if (epoch->tess_batched) {
+                  unsigned phase = 3;
+                  void *args[] = {&frame->device, &frame->scratch, &commands,
+                                  &tess_work, &error, &phase};
+                  if (!ir_hip_launch(frame->module, "ir_tess_kernel",
+                        window_count, 1, 1, 64, 1, 1, 0, args))
+                     IR_SUBMIT_FAIL("tessellation packed topology");
+                  phase = 4;
+                  if (!ir_hip_launch(frame->module, "ir_tess_kernel",
+                        window_count, 1, 1, 64, 1, 1, 0, args))
+                     IR_SUBMIT_FAIL("tessellation packed evaluation");
+               } else if (epoch->tess_patch_group &&
+                   !ir_tess_submit_phases(frame, epoch, commands, tess_work, error))
+                  IR_SUBMIT_FAIL("tessellation submission");
+               if (epoch->geometry_groups &&
+                   !ir_hip_launch(frame->module, "ir_geometry_kernel",
+                       epoch->geometry_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, gs_args))
+                  IR_SUBMIT_FAIL("epoch geometry submission");
+               if (epoch->target->stream_output) {
+                  void *so_args[] = {&frame->device, &frame->scratch,
+                                     &commands, &epoch->command_count};
+                  if (!ir_hip_launch(frame->module,
+                                         "ir_stream_output_reserve", 1, 1, 1,
+                                         1, 1, 1, 0, so_args))
+                     IR_SUBMIT_FAIL("stream output reservation");
+               }
+               if (!plane &&
+                   !ir_hip_launch(frame->module,
+                                      "ir_setup_kernel", epoch->setup_groups,
+                                      1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, setup_args))
+                  IR_SUBMIT_FAIL("epoch setup submission");
+               if (!plane && epoch->line_stipple &&
+                   !ir_hip_launch(frame->module, "ir_line_stipple_prefix",
+                                      epoch->setup_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0,
+                                      setup_args))
+                  IR_SUBMIT_FAIL("line stipple prefix");
+               if (epoch->compact) {
+                  void *compact_planes = (uint8_t *)frame->device + epoch->compact_planes;
+                  void *compact_args[] = {&compact_planes};
+                  unsigned groups = DIV_ROUND_UP(epoch->primitives, IR_BIN_CHUNK);
+                  if (!ir_hip_launch(frame->module, "ir_bin_compact_count_compact", groups, 1, 1,
+                                    256, 1, 1, 0, compact_args) ||
+                      !ir_hip_launch(frame->module, "ir_bin_compact_prefix_compact", 1, 1, 1,
+                                    256, 1, 1, 0, compact_args) ||
+                      !ir_hip_launch(frame->module, "ir_bin_compact_scatter_compact", groups, 1, 1,
+                                    256, 1, 1, 0, compact_args))
+                     IR_SUBMIT_FAIL("stable bin compaction");
+               }
+               struct ir_bins bins = epoch->bins;
+               bins.bounds = (void *)((uint8_t *)frame->scratch +
+                                      epoch->bin_offsets[0]);
+               bins.counts = (void *)((uint8_t *)frame->scratch +
+                                      epoch->bin_offsets[1]);
+               bins.offsets = (void *)((uint8_t *)frame->scratch +
+                                       epoch->bin_offsets[2]);
+               bins.tiles = (void *)((uint8_t *)frame->scratch +
+                                     epoch->bin_offsets[3]);
+               bins.coarse = (void *)((uint8_t *)frame->scratch +
+                                      epoch->bin_offsets[4]);
+               bins.fine = (void *)((uint8_t *)frame->scratch +
+                                    epoch->bin_offsets[5]);
+               bins.scan = (void *)((uint8_t *)frame->scratch +
+                                    epoch->bin_offsets[6]);
+               struct ir_cmd_draw *target = epoch->target;
+               for (unsigned first = 0; first < epoch->primitives;) {
+                  bins.first = first;
+                  bins.count = MIN2(epoch->primitives - first, IR_BIN_BATCH);
+                  bins.chunks = DIV_ROUND_UP(bins.count, IR_BIN_CHUNK);
+                  size_t descriptor_offset =
+                      epoch->planes + (size_t)(first / IR_BIN_BATCH) *
+                                          target->state.layers *
+                                          sizeof(struct ir_frame_plane);
+                  void *device_planes = (uint8_t *)frame->device +
+                      (epoch->compact ? epoch->compact_planes : descriptor_offset);
+                  void *fs_args[] = {&device_planes};
+                  void *original_planes = (uint8_t *)frame->device + descriptor_offset;
+                  void *shade_args[] = {&original_planes};
+                  if (plane) {
+                     *plane = (struct ir_frame_plane){
+                         .arena = frame->device,
+                         .scratch = frame->scratch,
+                         .commands = commands,
+                         .primitives = primitives,
+                         .bins = bins,
+                         .depth = (void *)(uintptr_t)target->depth,
+                         .state = target->state,
+                         .error = error,
+                         .setup_work = (void *)((uint8_t *)frame->device +
+                                                epoch->setup_work),
+                         .setup_groups = epoch->setup_groups,
+                     };
+                  } else {
+                     const struct ir_frame_plane *host_plane =
+                         ir_frame_data(frame, descriptor_offset);
+                     unsigned range = first / IR_BIN_BATCH;
+                     if (!(range % epoch->bin_ranges)) {
+                        unsigned ranges = MIN2(epoch->bin_ranges,
+                           DIV_ROUND_UP(epoch->primitives - first, IR_BIN_BATCH));
+                        struct ir_frame_plane *bin_planes = malloc(ranges * sizeof(*bin_planes));
+                        if (!bin_planes)
+                           IR_SUBMIT_FAIL("bin descriptor allocation");
+                        for (unsigned i = 0; i < ranges; i++)
+                           bin_planes[i] = host_plane[i * target->state.layers];
+                        /* Multilayer epochs retain one range slot. */
+                        bool built = ir_bins_build(frame, device_planes, bin_planes, ranges, epoch->compact);
+                        free(bin_planes);
+                        if (!built)
+                           IR_SUBMIT_FAIL("bin submission");
+                     } else {
+                        first += bins.count;
+                        continue;
+                     }
+                     if (epoch->vb) {
+                        uintptr_t keys = (uintptr_t)frame->scratch + epoch->vb_offset;
+                        if (!ir_hip_fill_buffer(hip, keys, ~0u,
+                               (size_t)target->state.width * target->state.height * sizeof(uint64_t)) ||
+                            !ir_hip_fill_buffer(hip, (uintptr_t)frame->scratch + epoch->vb_fallback_offset, 0,
+                               (size_t)bins.tiles_x * bins.tiles_y * sizeof(uint32_t)) ||
+                            /* Candidate slices merge with atomicMin; more
+                             * slices only help when tiles alone underfill. */
+                            !ir_hip_launch(frame->module, epoch->compact ? "ir_raster_vb_kernel_compact" : "ir_raster_vb_kernel",
+                               bins.tiles_x, bins.tiles_y,
+                               bins.tiles_x * bins.tiles_y * 16 < 8192 * 2 ? 32 : 16,
+                               16 * bins.tile_height,
+                               1, 1, 0, fs_args))
+                           IR_SUBMIT_FAIL("visibility raster submission");
+                     }
+                     /* VB winners always use dedicated shading; the legacy
+                      * raster is only used for ordinary or ordered replay. */
+                     assert(!epoch->vb || epoch->vb_shade);
+                     bool vb_shade = epoch->vb && epoch->vb_shade;
+                     /* One wave per 16x4 block leaves most SIMDs idle on
+                      * small targets and the shade is latency-bound. Split
+                      * waves stripe each block's shading passes; a skipped
+                      * pass costs only the wave-uniform draw selection, so
+                      * oversubscribe to four waves per SIMD (power of two,
+                      * at most 16 waves per block). */
+                     unsigned shade_split = 1;
+                     if (vb_shade) {
+                        const struct ir_target *t = ir_hip_target(hip);
+                        unsigned blocks = bins.tiles_x * DIV_ROUND_UP(target->state.height, 4) *
+                                          target->state.layers;
+                        unsigned want = t ? t->cus * t->simds_per_cu * 4 : 0;
+                        while (shade_split < 16 && blocks * shade_split < want)
+                           shade_split *= 2;
+                     }
+                     if (!ir_hip_launch(frame->module, vb_shade ? "ir_vb_shade_kernel" :
+                             epoch->depth_only ? "ir_raster_depth_kernel" : "ir_raster_kernel",
+                             bins.tiles_x, vb_shade ? DIV_ROUND_UP(target->state.height, 4) : bins.tiles_y,
+                             target->state.layers * shade_split, vb_shade ? 64 : 16 * bins.tile_height, 1,
+                             1,
+                             vb_shade ? 0 : ir_raster_tile_bytes(bins.tile_words,
+                                                  bins.tile_height),
+                             vb_shade ? shade_args : fs_args))
+                        IR_SUBMIT_FAIL("epoch raster submission");
+                     if (vb_shade &&
+                         (!ir_hip_launch(frame->module, "ir_vb_commit_kernel", bins.tiles_x,
+                            DIV_ROUND_UP(target->state.height, 4), 1, 64, 1, 1, 0, shade_args) ||
+                          !ir_hip_launch(frame->module, epoch->compact ? "ir_vb_replay_kernel_compact" : "ir_vb_replay_kernel", bins.tiles_x,
+                            bins.tiles_y, 1, 16 * bins.tile_height, 1, 1,
+                            ir_raster_tile_bytes(bins.tile_words, bins.tile_height), fs_args)))
+                        IR_SUBMIT_FAIL("visibility commit/replay submission");
+                  }
+                  first += bins.count;
+               }
+            }
+            if (epoch->fs_split) {
+               void *split_args[] = {&frame->device, &frame->scratch, &commands, &error};
+               const struct ir_target *target_info = ir_hip_target(hip);
+               if (!ir_hip_launch(frame->module, "ir_fs_split_finish",
+                     MAX2(target_info->cus * 4, 1), 1, 1, target_info->wave_size, 1, 1, 0, split_args))
+                  IR_SUBMIT_FAIL("fragment continuation submission");
+            }
+            window += epoch->tess_batched ? window_count : 1;
+         }
+         if (epoch->indirect && epoch->tess_groups) {
+            void *base_args[] = {&frame->device, &frame->scratch, &commands};
+            if (!ir_hip_launch(frame->module, "ir_tess_indirect_generated_base",
+                                   epoch->command_count, 1, 1, 1, 1, 1, 0, base_args))
+               IR_SUBMIT_FAIL("tessellation generated primitive carry");
+         }
+         if (epoch->indirect) {
+            void *done = (uint8_t *)frame->device + epoch->indirect +
+                         offsetof(struct ir_indirect, done);
+            if (!ir_hip_copy_d2h(hip, &indirect_done, done, sizeof(indirect_done)))
+               IR_SUBMIT_FAIL("indirect continuation");
+         }
+      } while (epoch->indirect && !indirect_done);
+   }
+   return true;
+}
+#undef IR_SUBMIT_FAIL
+
 /* The screen submission mutex also protects its context recorder list. */
 static void
 ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                   struct ir_frame_plane *plane, const struct ir_compile_plan *plan)
 {
    struct ir_hip *hip = ctx->screen->hip;
-   struct ir_frame *frame = &ctx->frames[ctx->current_frame];
+   struct ir_frame *frame = ctx->frames[ctx->current_frame];
    if (ir_hip_device_reset(hip)) {
       ir_submission_fail(ctx->screen, "device already lost before frame submission");
       if (fence)
@@ -3010,521 +3546,16 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
    bool pending = !frame->fence && frame->stream.commands.size;
    if (!pending && !fence)
       return;
-   struct util_dynarray epochs = UTIL_DYNARRAY_INIT;
-   struct util_dynarray variants = UTIL_DYNARRAY_INIT;
    if (pending) {
-      if (plan) {
-         ir_hip_module_destroy_complete(frame->module);
-         frame->module = plan->module;
-         ir_hip_module_reference(frame->module);
-         memcpy(frame->module_key, plan->key, sizeof(frame->module_key));
-         util_dynarray_foreach(plan->variants, struct ir_shader *, shader)
-            util_dynarray_append(&variants, *shader);
-      } else {
-         ir_frame_module(ctx, frame, &variants);
-      }
-      if (ir_hip_device_reset(ctx->screen->hip)) {
-         ir_submission_fail(ctx->screen, "frame module preparation");
+      if (!ir_submit_prepare(ctx, frame, plane, plan) ||
+          !ir_submit_emit(ctx, frame, plane, frame->epochs.data,
+                          util_dynarray_end(&frame->epochs)))
          goto device_lost;
-      }
-      if (!ir_prepare_epochs(frame, &epochs, &variants, !plane && frame->module != ir_generic_ready(ctx->screen), !plane && ctx->screen->enable_vb, ctx->screen->enable_vb_depthless)) {
-         ctx->out_of_memory = true;
-         ir_submission_fail(ctx->screen, "epoch preparation allocation");
-         goto device_lost;
-      }
-      if (plane && (util_dynarray_num_elements(&epochs, struct ir_epoch) != 1 ||
-                    util_dynarray_element(&epochs, struct ir_epoch, 0)->clear))
-         ir_reject("batch eligibility/executor mismatch");
-      size_t upload_capacity = ir_frame_upload_size(frame) + (plane ? 8 * sizeof(*plane) : 0);
-      if (frame->capacity < upload_capacity) {
-         ir_hip_free(hip, frame->device);
-         ir_hip_free_pinned(hip, frame->host);
-         frame->capacity = MAX2(upload_capacity * 2, 4096);
-         frame->host = ir_hip_alloc_pinned(hip, frame->capacity);
-         frame->device = ir_hip_alloc(hip, frame->capacity);
-         if ((!frame->host || !frame->device) && ctx->submission.context_owned) {
-            ir_reclaim_completed_frames(ctx, frame);
-            if (!frame->host)
-               frame->host = ir_hip_alloc_pinned(hip, frame->capacity);
-            if (!frame->device)
-               frame->device = ir_hip_alloc(hip, frame->capacity);
-         }
-         if (!frame->host || !frame->device) {
-            if (ctx->submission.context_owned) {
-               frame->capacity = 0;
-               ctx->out_of_memory = !ir_hip_device_reset(hip);
-            }
-            IR_SUBMIT_FAIL("frame upload allocation");
-         }
-      }
-      if (frame->scratch_capacity < frame->scratch_bytes) {
-         ir_hip_free(hip, frame->scratch);
-         frame->scratch = NULL;
-         uint64_t available = 0, reserve = 0;
-         bool have_memory = ir_hip_owner_memory_info(hip, &available, &reserve);
-         available -= MIN2(available, reserve);
-         bool repacked = false;
-         /* Static epochs may legitimately exceed the draw-boundary 4 GiB
-          * target. Shed parallel bin ranges only when free memory requires it. */
-         for (;;) {
-            frame->scratch_capacity = frame->scratch_bytes;
-            if (have_memory && frame->scratch_bytes <= available)
-               frame->scratch = ir_hip_alloc(hip, frame->scratch_capacity);
-            if (!frame->scratch && ctx->submission.context_owned &&
-                !ir_hip_device_reset(hip)) {
-               ir_reclaim_completed_frames(ctx, frame);
-               have_memory = ir_hip_owner_memory_info(hip, &available, &reserve);
-               available -= MIN2(available, reserve);
-               if (have_memory && frame->scratch_bytes <= available)
-                  frame->scratch = ir_hip_alloc(hip, frame->scratch_capacity);
-            }
-            if (frame->scratch || repacked || ir_hip_device_reset(hip))
-               break;
-            /* Repack only bin offsets; preparation appends immutable tables. */
-            size_t scratch_bytes = 256;
-            util_dynarray_foreach(&epochs, struct ir_epoch, epoch) {
-               if (!epoch->target || epoch->device_draw_count)
-                  continue;
-               size_t scratch = epoch->primitive_offset +
-                  (size_t)epoch->primitives * sizeof(struct ir_primitive);
-               epoch->bin_ranges = 1;
-               epoch->vb = false;
-               epoch->compact = false;
-               for (unsigned i = 0; i < ARRAY_SIZE(epoch->bin_offsets); i++)
-                  epoch->bin_offsets[i] = ir_scratch_alloc(&scratch, epoch->bin_strides[i]);
-               scratch_bytes = MAX2(scratch_bytes, scratch);
-            }
-            frame->scratch_bytes = scratch_bytes;
-            repacked = true;
-         }
-         if (!frame->scratch) {
-            mesa_loge("epoch scratch needs %zu bytes, budget %" PRIu64 "\n",
-                    frame->scratch_bytes, available);
-            frame->scratch_capacity = 0;
-            ctx->out_of_memory = !ir_hip_device_reset(hip);
-            IR_SUBMIT_FAIL("frame scratch allocation");
-         }
-      }
-      /* Immutable descriptors are uploaded with the frame. Separate
-       * primitive batches share bin storage, but not descriptor addresses.
-       */
-      util_dynarray_foreach(&epochs, struct ir_epoch, epoch) {
-         if (!epoch->target)
-            continue;
-         struct ir_epoch_command *commands = ir_frame_data(frame, epoch->commands);
-         for (unsigned i = 0; i < epoch->command_count; i++)
-            if (commands[i].sample_locations)
-               commands[i].state.sample_locations = (uintptr_t)frame->device + commands[i].sample_locations;
-         struct ir_frame_plane *descriptors = ir_frame_data(frame, epoch->planes);
-         struct ir_bins bins = epoch->bins;
-         for (unsigned first = 0; first < epoch->primitives;) {
-            unsigned slot = (first / IR_BIN_BATCH) % epoch->bin_ranges;
-            bins.bounds = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[0] + slot * epoch->bin_strides[0]);
-            bins.counts = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[1] + slot * epoch->bin_strides[1]);
-            bins.offsets = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[2] + slot * epoch->bin_strides[2]);
-            bins.tiles = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[3] + slot * epoch->bin_strides[3]);
-            bins.coarse = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[4] + slot * epoch->bin_strides[4]);
-            bins.fine = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[5] + slot * epoch->bin_strides[5]);
-            bins.scan = (void *)((uint8_t *)frame->scratch + epoch->bin_offsets[6] + slot * epoch->bin_strides[6]);
-            bins.first = first;
-            bins.count = MIN2(epoch->primitives - first, IR_BIN_BATCH);
-            bins.chunks = DIV_ROUND_UP(bins.count, IR_BIN_CHUNK);
-            for (unsigned layer = 0; layer < epoch->target->state.layers; layer++)
-               *descriptors++ = (struct ir_frame_plane){
-                  .arena = frame->device, .scratch = frame->scratch,
-                  .commands = (void *)((uint8_t *)frame->device + epoch->commands),
-                  .primitives = (void *)((uint8_t *)frame->scratch + epoch->primitive_offset),
-                  .bins = bins, .depth = (void *)(uintptr_t)epoch->target->depth,
-                  .state = epoch->target->state, .error = frame->device, .layer = layer,
-                  .setup_work = (void *)((uint8_t *)frame->device + epoch->setup_work),
-                  .setup_groups = epoch->setup_groups,
-                  .vb_keys = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_offset) : NULL,
-                  .vb_fallback = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_fallback_offset) : NULL,
-                  .vb_colors = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_color_offset) : NULL,
-                  .vb_depth = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_depth_offset) : NULL,
-                  .raster_ranges = epoch->target->state.layers == 1 ?
-                     MIN2(epoch->bin_ranges - slot,
-                        DIV_ROUND_UP(epoch->primitives - first, IR_BIN_BATCH)) : 1,
-               };
-            if (epoch->compact) {
-               const struct ir_frame_plane *p = descriptors - 1;
-               struct ir_compact_plane *c = ir_frame_data(frame,
-                  epoch->compact_planes + slot * sizeof(*c));
-               *c = (struct ir_compact_plane){
-                  .plane = *p,
-                  .compact_capacity = epoch->primitives,
-                  .compact_ids = (void *)((uint8_t *)frame->scratch + epoch->compact_ids),
-                  .compact_counts = (void *)((uint8_t *)frame->scratch + epoch->compact_counts),
-                  .compact_offsets = (void *)((uint8_t *)frame->scratch + epoch->compact_offsets),
-                  .compact_total = (void *)((uint8_t *)frame->scratch + epoch->compact_total),
-                  .compact_bins = (void *)((uint8_t *)frame->scratch + epoch->compact_bins + slot * sizeof(struct ir_bins)),
-               };
-            }
-            first += bins.count;
-         }
-      }
-      size_t prefix = frame->recorded ? align64(frame->recorded->upload.size, 16) : 0;
-      if (frame->recorded) {
-         memcpy(frame->host, frame->recorded->upload.data, frame->recorded->upload.size);
-         memset((uint8_t *)frame->host + frame->recorded->upload.size, 0, prefix - frame->recorded->upload.size);
-      }
-      memcpy((uint8_t *)frame->host + prefix, frame->stream.upload.data, frame->stream.upload.size);
-      util_dynarray_foreach(&frame->stream.relocations, struct ir_relocation, rel) {
-         void *ptr = (uint8_t *)frame->device + rel->target;
-         memcpy((uint8_t *)frame->host + rel->offset, &ptr, sizeof(ptr));
-      }
-      if (!ir_hip_copy_h2d_async(hip, frame->device, frame->host, ir_frame_upload_size(frame)))
-         IR_SUBMIT_FAIL("frame upload");
-      void *error = frame->device;
-      util_dynarray_foreach(&epochs, struct ir_epoch, epoch) {
-         if (epoch->barrier)
-            continue;
-         if (epoch->transfer) {
-            struct ir_cmd *cmd = epoch->transfer;
-            unsigned transfer_draw_count = epoch->device_draw_count;
-            bool success;
-            if (cmd->type == IR_CMD_DRAW) {
-               unsigned groups = 1;
-               const struct ir_epoch *end = (const struct ir_epoch *)epochs.data +
-                  util_dynarray_num_elements(&epochs, struct ir_epoch);
-               while (epoch + groups < end && epoch[groups].device_draw_count)
-                  groups++;
-               success = ir_device_draw_run(ctx, frame, epoch, groups, &variants);
-               epoch += groups - 1;
-            } else if (cmd->type == IR_CMD_COPY) {
-               ir_address src = cmd->copy.src_offset ?
-                  (uintptr_t)frame->device + cmd->copy.src_offset : cmd->copy.src;
-               struct ir_copy copy = cmd->copy;
-               copy.src = src;
-               success = copy.rows ? ir_hip_copy_rows(hip, &copy) :
-                  copy.element_bytes ? ir_hip_copy_elements(hip, &copy) :
-                  ir_hip_copy_buffer(hip, copy.dst, src, copy.size);
-            } else if (cmd->type == IR_CMD_TIMESTAMP) {
-               success = ir_hip_timestamp_write(hip, cmd->query.counter);
-            } else if (cmd->type == IR_CMD_QUERY) {
-               success = ir_submit_query(hip, &cmd->query);
-            } else if (cmd->type == IR_CMD_RESOLVE) {
-               success = ir_hip_resolve_image(hip, &cmd->resolve);
-            } else if (cmd->type == IR_CMD_BLIT) {
-               success = ir_hip_blit_image(hip, &cmd->blit);
-            } else if (cmd->type == IR_CMD_FILL) {
-               success = ir_hip_fill_buffer(hip, cmd->fill.dst, cmd->fill.value, cmd->fill.size);
-            } else {
-               success = ir_hip_wait_value(hip, cmd->value.address, cmd->value.value, cmd->value.bits);
-            }
-            if (!success) {
-               if (!atomic_load_explicit(&ctx->screen->submission_failure_reported, memory_order_relaxed))
-                  ir_transfer_fail(frame, cmd, transfer_draw_count);
-               IR_SUBMIT_FAIL("transfer submission");
-            }
-            continue;
-         }
-         if (epoch->compute) {
-            struct ir_cmd_dispatch *cs = &epoch->compute->cs;
-            void *args[] = {&frame->device, &cs->ubos, &cs->resources};
-            if (ir_dispatch_prepared(cs)) {
-               /* The kernel retains its module; the command retains the shader
-                * until frame recycle, keeping both alive through GPU completion. */
-               if (!ir_hip_kernel_launch_on(hip, cs->shader->compute_indirect_kernel,
-                                            cs->grid, cs->block,
-                                            cs->shader->resources.shared_size, args))
-                  IR_SUBMIT_FAIL("compute submission");
-            } else {
-               char entry[sizeof(cs->shader->name) + 8];
-               snprintf(entry, sizeof(entry), "kernel_%s", frame->module == ir_generic_ready(ctx->screen) ? "ir_generic_cs" : cs->shader->name);
-               if (!ir_hip_launch(frame->module, entry,
-                                      cs->grid[0], cs->grid[1], cs->grid[2],
-                                      cs->block[0], cs->block[1], cs->block[2],
-                                      cs->shader->resources.shared_size, args))
-                  IR_SUBMIT_FAIL("compute submission");
-            }
-            continue;
-         }
-         if (epoch->clear) {
-            void *records = (uint8_t *)frame->device + epoch->clear->clear.offset;
-            if (!ir_hip_clear_batch(hip, records, &epoch->clear->clear.batch))
-               IR_SUBMIT_FAIL("clear submission");
-            continue;
-         }
-         void *commands = (uint8_t *)frame->device + epoch->commands;
-         void *vertex_work = (uint8_t *)frame->device + epoch->vertex_work;
-         void *tess_work = (uint8_t *)frame->device + epoch->tess_work;
-         void *geometry_work = (uint8_t *)frame->device + epoch->geometry_work;
-         void *primitives = (uint8_t *)frame->scratch + epoch->primitive_offset;
-         if (epoch->fs_split) {
-            void *split_args[] = {&frame->scratch, &commands};
-            if (!ir_hip_launch(frame->module, "ir_fs_split_reset", 1, 1, 1, 1, 1, 1, 0, split_args))
-               IR_SUBMIT_FAIL("fragment queue reset");
-         }
-         unsigned indirect_done = 0;
-         do {
-            if (epoch->indirect) {
-               void *decode_args[] = {&frame->device, &frame->scratch, &commands, &error};
-               if (!ir_hip_launch(frame->module, "ir_indirect_kernel",
-                     1, 1, 1, 1, 1, 1, 0, decode_args))
-                  IR_SUBMIT_FAIL("indirect decode");
-            }
-            if (epoch->tess_groups) {
-               void *patch_args[] = {&frame->device, &frame->scratch,
-                                     &commands, &error};
-               if (!ir_hip_launch(frame->module, "ir_tess_patch_assemble",
-                       epoch->command_count, 1, 1, 1, 1, 1, 0, patch_args))
-                  IR_SUBMIT_FAIL("tessellation patch assembly");
-            }
-            void *restart_args[] = {&frame->device, &frame->scratch, &commands, &error};
-            if (epoch->restart && !ir_hip_launch(frame->module, "ir_restart_kernel",
-                  epoch->command_count, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, restart_args))
-               IR_SUBMIT_FAIL("epoch restart submission");
-            if (epoch->restart && epoch->geometry_groups &&
-                !ir_hip_launch(frame->module, "ir_geometry_restart",
-                  epoch->command_count, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, restart_args))
-               IR_SUBMIT_FAIL("geometry restart assembly");
-            void *vs_args[] = {&frame->device, &frame->scratch, &commands, &vertex_work, &error};
-            void *gs_args[] = {&frame->device, &frame->scratch, &commands, &geometry_work, &error};
-            void *setup_planes = (uint8_t *)frame->device + epoch->planes;
-            void *setup_args[] = {&setup_planes};
-            if (epoch->vertex_groups && !ir_hip_launch(frame->module, "ir_vertex_kernel",
-                  epoch->vertex_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, vs_args))
-               IR_SUBMIT_FAIL("epoch vertex submission");
-            if (!epoch->tess_patch_group &&
-                !ir_tess_submit_phases(frame, epoch, commands, tess_work, error))
-               IR_SUBMIT_FAIL("tessellation submission");
-            uint64_t tess_total = (uint64_t)epoch->tess_batch.command_count *
-                                  epoch->tess_batch.patches;
-            if (epoch->tess_batched &&
-                !ir_device_draw_upload(ctx, frame,
-                   (uint8_t *)frame->scratch + epoch->tess_batch_offset,
-                   &epoch->tess_batch, sizeof(epoch->tess_batch)))
-               IR_SUBMIT_FAIL("tessellation batch metadata");
-            for (uint64_t window = 0;
-                 window < (epoch->tess_batched ? tess_total : 1);) {
-               unsigned packed_chunks = 0;
-               unsigned window_count = MIN2(tess_total - window, IR_TESS_WINDOW);
-               if (epoch->tess_batched) {
-                  void *window_args[] = {&frame->scratch, &commands, &window, &window_count};
-                  unsigned phase = 2;
-                  void *count_args[] = {&frame->device, &frame->scratch, &commands,
-                                       &tess_work, &error, &phase};
-                  void *pack_args[] = {&frame->scratch, &commands};
-                  if (!ir_hip_launch(frame->module, "ir_tess_window",
-                        DIV_ROUND_UP(window_count, IR_EXEC_BLOCK_THREADS), 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, window_args) ||
-                      !ir_hip_launch(frame->module, "ir_tess_kernel",
-                        window_count, 1, 1, 64, 1, 1, 0, count_args) ||
-                      !ir_hip_launch(frame->module, "ir_tess_pack",
-                        1, 1, 1, 64, 1, 1, 0, pack_args))
-                     IR_SUBMIT_FAIL("tessellation window pack");
-                  void *count = (uint8_t *)frame->scratch + epoch->tess_batch_offset +
-                                offsetof(struct ir_tess_batch, chunk_count);
-                  /* Exactly one host synchronization per <=4096 elements. */
-                  if (!ir_hip_copy_d2h(hip, &packed_chunks, count, sizeof(packed_chunks)))
-                     IR_SUBMIT_FAIL("tessellation window count");
-               }
-               for (unsigned tess_chunk = 0;
-                    tess_chunk < (epoch->tess_batched ? packed_chunks : MAX2(epoch->continuation_chunks, 1u));
-                    tess_chunk++) {
-                  if (epoch->continuation_chunks) {
-                     void *continue_args[] = {&frame->scratch, &commands,
-                                              &tess_chunk};
-                     if (!ir_hip_launch(frame->module,
-                                            epoch->tess_batched ? "ir_tess_batch_continue" : "ir_tess_continue",
-                                            epoch->tess_batched ? 1 : epoch->command_count,
-                                            1, 1, 1, 1, 1, 0, continue_args))
-                        IR_SUBMIT_FAIL("tessellation continuation");
-                  }
-                  if (epoch->tess_batched) {
-                     unsigned phase = 3;
-                     void *args[] = {&frame->device, &frame->scratch, &commands,
-                                     &tess_work, &error, &phase};
-                     if (!ir_hip_launch(frame->module, "ir_tess_kernel",
-                           window_count, 1, 1, 64, 1, 1, 0, args))
-                        IR_SUBMIT_FAIL("tessellation packed topology");
-                     phase = 4;
-                     if (!ir_hip_launch(frame->module, "ir_tess_kernel",
-                           window_count, 1, 1, 64, 1, 1, 0, args))
-                        IR_SUBMIT_FAIL("tessellation packed evaluation");
-                  } else if (epoch->tess_patch_group &&
-                      !ir_tess_submit_phases(frame, epoch, commands, tess_work, error))
-                     IR_SUBMIT_FAIL("tessellation submission");
-                  if (epoch->geometry_groups &&
-                      !ir_hip_launch(frame->module, "ir_geometry_kernel",
-                          epoch->geometry_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, gs_args))
-                     IR_SUBMIT_FAIL("epoch geometry submission");
-                  if (epoch->target->stream_output) {
-                     void *so_args[] = {&frame->device, &frame->scratch,
-                                        &commands, &epoch->command_count};
-                     if (!ir_hip_launch(frame->module,
-                                            "ir_stream_output_reserve", 1, 1, 1,
-                                            1, 1, 1, 0, so_args))
-                        IR_SUBMIT_FAIL("stream output reservation");
-                  }
-                  if (!plane &&
-                      !ir_hip_launch(frame->module,
-                                         "ir_setup_kernel", epoch->setup_groups,
-                                         1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, setup_args))
-                     IR_SUBMIT_FAIL("epoch setup submission");
-                  if (!plane && epoch->line_stipple &&
-                      !ir_hip_launch(frame->module, "ir_line_stipple_prefix",
-                                         epoch->setup_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0,
-                                         setup_args))
-                     IR_SUBMIT_FAIL("line stipple prefix");
-                  if (epoch->compact) {
-                     void *compact_planes = (uint8_t *)frame->device + epoch->compact_planes;
-                     void *compact_args[] = {&compact_planes};
-                     unsigned groups = DIV_ROUND_UP(epoch->primitives, IR_BIN_CHUNK);
-                     if (!ir_hip_launch(frame->module, "ir_bin_compact_count_compact", groups, 1, 1,
-                                       256, 1, 1, 0, compact_args) ||
-                         !ir_hip_launch(frame->module, "ir_bin_compact_prefix_compact", 1, 1, 1,
-                                       256, 1, 1, 0, compact_args) ||
-                         !ir_hip_launch(frame->module, "ir_bin_compact_scatter_compact", groups, 1, 1,
-                                       256, 1, 1, 0, compact_args))
-                        IR_SUBMIT_FAIL("stable bin compaction");
-                  }
-                  struct ir_bins bins = epoch->bins;
-                  bins.bounds = (void *)((uint8_t *)frame->scratch +
-                                         epoch->bin_offsets[0]);
-                  bins.counts = (void *)((uint8_t *)frame->scratch +
-                                         epoch->bin_offsets[1]);
-                  bins.offsets = (void *)((uint8_t *)frame->scratch +
-                                          epoch->bin_offsets[2]);
-                  bins.tiles = (void *)((uint8_t *)frame->scratch +
-                                        epoch->bin_offsets[3]);
-                  bins.coarse = (void *)((uint8_t *)frame->scratch +
-                                         epoch->bin_offsets[4]);
-                  bins.fine = (void *)((uint8_t *)frame->scratch +
-                                       epoch->bin_offsets[5]);
-                  bins.scan = (void *)((uint8_t *)frame->scratch +
-                                       epoch->bin_offsets[6]);
-                  struct ir_cmd_draw *target = epoch->target;
-                  for (unsigned first = 0; first < epoch->primitives;) {
-                     bins.first = first;
-                     bins.count = MIN2(epoch->primitives - first, IR_BIN_BATCH);
-                     bins.chunks = DIV_ROUND_UP(bins.count, IR_BIN_CHUNK);
-                     size_t descriptor_offset =
-                         epoch->planes + (size_t)(first / IR_BIN_BATCH) *
-                                             target->state.layers *
-                                             sizeof(struct ir_frame_plane);
-                     void *device_planes = (uint8_t *)frame->device +
-                         (epoch->compact ? epoch->compact_planes : descriptor_offset);
-                     void *fs_args[] = {&device_planes};
-                     void *original_planes = (uint8_t *)frame->device + descriptor_offset;
-                     void *shade_args[] = {&original_planes};
-                     if (plane) {
-                        *plane = (struct ir_frame_plane){
-                            .arena = frame->device,
-                            .scratch = frame->scratch,
-                            .commands = commands,
-                            .primitives = primitives,
-                            .bins = bins,
-                            .depth = (void *)(uintptr_t)target->depth,
-                            .state = target->state,
-                            .error = error,
-                            .setup_work = (void *)((uint8_t *)frame->device +
-                                                   epoch->setup_work),
-                            .setup_groups = epoch->setup_groups,
-                        };
-                     } else {
-                        const struct ir_frame_plane *host_plane =
-                            ir_frame_data(frame, descriptor_offset);
-                        unsigned range = first / IR_BIN_BATCH;
-                        if (!(range % epoch->bin_ranges)) {
-                           unsigned ranges = MIN2(epoch->bin_ranges,
-                              DIV_ROUND_UP(epoch->primitives - first, IR_BIN_BATCH));
-                           struct ir_frame_plane *bin_planes = malloc(ranges * sizeof(*bin_planes));
-                           if (!bin_planes)
-                              IR_SUBMIT_FAIL("bin descriptor allocation");
-                           for (unsigned i = 0; i < ranges; i++)
-                              bin_planes[i] = host_plane[i * target->state.layers];
-                           /* Multilayer epochs retain one range slot. */
-                           bool built = ir_bins_build(frame, device_planes, bin_planes, ranges, epoch->compact);
-                           free(bin_planes);
-                           if (!built)
-                              IR_SUBMIT_FAIL("bin submission");
-                        } else {
-                           first += bins.count;
-                           continue;
-                        }
-                        if (epoch->vb) {
-                           uintptr_t keys = (uintptr_t)frame->scratch + epoch->vb_offset;
-                           if (!ir_hip_fill_buffer(hip, keys, ~0u,
-                                  (size_t)target->state.width * target->state.height * sizeof(uint64_t)) ||
-                               !ir_hip_fill_buffer(hip, (uintptr_t)frame->scratch + epoch->vb_fallback_offset, 0,
-                                  (size_t)bins.tiles_x * bins.tiles_y * sizeof(uint32_t)) ||
-                               /* Candidate slices merge with atomicMin; more
-                                * slices only help when tiles alone underfill. */
-                               !ir_hip_launch(frame->module, epoch->compact ? "ir_raster_vb_kernel_compact" : "ir_raster_vb_kernel",
-                                  bins.tiles_x, bins.tiles_y,
-                                  bins.tiles_x * bins.tiles_y * 16 < 8192 * 2 ? 32 : 16,
-                                  16 * bins.tile_height,
-                                  1, 1, 0, fs_args))
-                              IR_SUBMIT_FAIL("visibility raster submission");
-                        }
-                        /* VB winners always use dedicated shading; the legacy
-                         * raster is only used for ordinary or ordered replay. */
-                        assert(!epoch->vb || epoch->vb_shade);
-                        bool vb_shade = epoch->vb && epoch->vb_shade;
-                        /* One wave per 16x4 block leaves most SIMDs idle on
-                         * small targets and the shade is latency-bound. Split
-                         * waves stripe each block's shading passes; a skipped
-                         * pass costs only the wave-uniform draw selection, so
-                         * oversubscribe to four waves per SIMD (power of two,
-                         * at most 16 waves per block). */
-                        unsigned shade_split = 1;
-                        if (vb_shade) {
-                           const struct ir_target *t = ir_hip_target(hip);
-                           unsigned blocks = bins.tiles_x * DIV_ROUND_UP(target->state.height, 4) *
-                                             target->state.layers;
-                           unsigned want = t ? t->cus * t->simds_per_cu * 4 : 0;
-                           while (shade_split < 16 && blocks * shade_split < want)
-                              shade_split *= 2;
-                        }
-                        if (!ir_hip_launch(frame->module, vb_shade ? "ir_vb_shade_kernel" :
-                                epoch->depth_only ? "ir_raster_depth_kernel" : "ir_raster_kernel",
-                                bins.tiles_x, vb_shade ? DIV_ROUND_UP(target->state.height, 4) : bins.tiles_y,
-                                target->state.layers * shade_split, vb_shade ? 64 : 16 * bins.tile_height, 1,
-                                1,
-                                vb_shade ? 0 : ir_raster_tile_bytes(bins.tile_words,
-                                                     bins.tile_height),
-                                vb_shade ? shade_args : fs_args))
-                           IR_SUBMIT_FAIL("epoch raster submission");
-                        if (vb_shade &&
-                            (!ir_hip_launch(frame->module, "ir_vb_commit_kernel", bins.tiles_x,
-                               DIV_ROUND_UP(target->state.height, 4), 1, 64, 1, 1, 0, shade_args) ||
-                             !ir_hip_launch(frame->module, epoch->compact ? "ir_vb_replay_kernel_compact" : "ir_vb_replay_kernel", bins.tiles_x,
-                               bins.tiles_y, 1, 16 * bins.tile_height, 1, 1,
-                               ir_raster_tile_bytes(bins.tile_words, bins.tile_height), fs_args)))
-                           IR_SUBMIT_FAIL("visibility commit/replay submission");
-                     }
-                     first += bins.count;
-                  }
-               }
-               if (epoch->fs_split) {
-                  void *split_args[] = {&frame->device, &frame->scratch, &commands, &error};
-                  const struct ir_target *target_info = ir_hip_target(hip);
-                  if (!ir_hip_launch(frame->module, "ir_fs_split_finish",
-                        MAX2(target_info->cus * 4, 1), 1, 1, target_info->wave_size, 1, 1, 0, split_args))
-                     IR_SUBMIT_FAIL("fragment continuation submission");
-               }
-               window += epoch->tess_batched ? window_count : 1;
-            }
-            if (epoch->indirect && epoch->tess_groups) {
-               void *base_args[] = {&frame->device, &frame->scratch, &commands};
-               if (!ir_hip_launch(frame->module, "ir_tess_indirect_generated_base",
-                                      epoch->command_count, 1, 1, 1, 1, 1, 0, base_args))
-                  IR_SUBMIT_FAIL("tessellation generated primitive carry");
-            }
-            if (epoch->indirect) {
-               void *done = (uint8_t *)frame->device + epoch->indirect +
-                            offsetof(struct ir_indirect, done);
-               if (!ir_hip_copy_d2h(hip, &indirect_done, done, sizeof(indirect_done)))
-                  IR_SUBMIT_FAIL("indirect continuation");
-            }
-         } while (epoch->indirect && !indirect_done);
-      }
-      if (!plane && !ir_hip_copy_d2h_async(hip, frame->host, error, sizeof(uint32_t)))
+      if (!plane && !ir_hip_copy_d2h_async(hip, frame->host, frame->device, sizeof(uint32_t)))
          IR_SUBMIT_FAIL("frame status submission");
    }
-   util_dynarray_fini(&variants);
-   util_dynarray_fini(&epochs);
+   util_dynarray_clear(&frame->variants);
+   util_dynarray_clear(&frame->epochs);
    if (plane)
       return;
    struct ir_fence *f = CALLOC_STRUCT(ir_fence);
@@ -3538,7 +3569,7 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
    }
    if (pending) {
       ir_fence_reference(&frame->fence, f);
-      ctx->current_frame = (ctx->current_frame + 1) % ARRAY_SIZE(ctx->frames);
+      ctx->current_frame = (ctx->current_frame + 1) % ctx->frame_count;
    }
    if (fence)
       ir_fence_reference(fence, f);
@@ -3551,8 +3582,8 @@ device_lost:
       ir_hip_synchronize(hip);
    /* Failed queue work is not successful rendering. Stop submitting immediately;
     * the reset callback reports UNKNOWN and fences remain unfulfilled. */
-   util_dynarray_fini(&variants);
-   util_dynarray_fini(&epochs);
+   util_dynarray_clear(&frame->variants);
+   util_dynarray_clear(&frame->epochs);
    if (fence)
       ir_fence_reference(fence, NULL);
 #undef IR_SUBMIT_FAIL
@@ -3571,7 +3602,7 @@ ir_exec_submit(struct ir_exec_context *ctx, struct ir_fence **fence)
 static bool
 ir_batch_eligible(struct ir_exec_context *ctx, struct ir_bins *shape)
 {
-   struct ir_frame *frame = &ctx->frames[ctx->current_frame];
+   struct ir_frame *frame = ctx->frames[ctx->current_frame];
    if (frame->stream.statistics || ctx->robust || frame->fence || ctx->active_occlusion || ctx->active_primitive_queries)
       return false;
    ir_command_stream_finish_clears(&frame->stream);
@@ -3658,7 +3689,7 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
 {
    enum { MAX_PLANES = 8 };
    struct ir_exec_context *contexts[MAX_PLANES] = {ctx};
-   struct ir_frame *frames[MAX_PLANES] = {&ctx->frames[ctx->current_frame]};
+   struct ir_frame *frames[MAX_PLANES] = {ctx->frames[ctx->current_frame]};
    struct ir_frame_plane planes[MAX_PLANES];
    struct ir_bins shape;
    struct ir_exec_device *screen = ctx->screen;
@@ -3698,7 +3729,7 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
                             MAX2(shape.tiles_y, candidate.tiles_y);
       if (grid_tiles * (count + 1) > 2 * (tiles + candidate_tiles))
          continue;
-      struct ir_frame *frame = &other->frames[other->current_frame];
+      struct ir_frame *frame = other->frames[other->current_frame];
       bool independent = true;
       for (unsigned i = 0; i < count; i++)
          independent &= ir_batch_disjoint(frames[i], frame);
@@ -3708,7 +3739,7 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
       for (struct ir_exec_context *pending = *ir_exec_contexts(screen->hip); pending; pending = pending->next) {
          if (pending == other || pending == ctx)
             continue;
-         struct ir_frame *recorded = &pending->frames[pending->current_frame];
+         struct ir_frame *recorded = pending->frames[pending->current_frame];
          if (!recorded->fence && (recorded->stream.commands.size || recorded->stream.clears.size))
             independent &= ir_batch_disjoint(frame, recorded);
       }
@@ -3854,7 +3885,7 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
    }
    for (unsigned i = 0; i < count; i++) {
       ir_fence_reference(&frames[i]->fence, f);
-      contexts[i]->current_frame = (contexts[i]->current_frame + 1) % ARRAY_SIZE(contexts[i]->frames);
+      contexts[i]->current_frame = (contexts[i]->current_frame + 1) % contexts[i]->frame_count;
    }
    if (fence)
       ir_fence_reference(fence, f);
@@ -3916,10 +3947,27 @@ void
 ir_exec_context_init(struct ir_exec_context *ctx, struct ir_exec_device *screen)
 {
    ctx->screen = screen;
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->ring); i++)
+      ctx->frames[i] = &ctx->ring[i];
+   ctx->frame_count = ARRAY_SIZE(ctx->ring);
    ctx->submission.device = screen;
    ctx->submission.context = ctx;
    ctx->next = *ir_exec_contexts(screen->hip);
    *ir_exec_contexts(screen->hip) = ctx;
+}
+/* Inserts an empty slot at the recording position, keeping ring order. */
+bool
+ir_exec_context_grow(struct ir_exec_context *ctx)
+{
+   if (ctx->frame_count == ARRAY_SIZE(ctx->frames))
+      return false;
+   struct ir_frame *frame = calloc(1, sizeof(*frame));
+   if (!frame)
+      return false;
+   memmove(&ctx->frames[ctx->current_frame + 1], &ctx->frames[ctx->current_frame],
+           (ctx->frame_count++ - ctx->current_frame) * sizeof(ctx->frames[0]));
+   ctx->frames[ctx->current_frame] = frame;
+   return true;
 }
 void
 ir_exec_context_finish(struct ir_exec_context *ctx)
@@ -3936,8 +3984,8 @@ ir_exec_context_finish(struct ir_exec_context *ctx)
          ir_hip_raster_account(ctx->screen->hip, a->size, false);
       }
    }
-   for (unsigned i = 0; i < ARRAY_SIZE(ctx->frames); i++) {
-      struct ir_frame *frame = &ctx->frames[i];
+   for (unsigned i = 0; i < ctx->frame_count; i++) {
+      struct ir_frame *frame = ctx->frames[i];
       ir_frame_recycle(ctx->screen, frame);
       util_dynarray_fini(&frame->stream.commands);
       util_dynarray_fini(&frame->stream.clears);
@@ -3956,6 +4004,10 @@ ir_exec_context_finish(struct ir_exec_context *ctx)
       util_dynarray_fini(&frame->indirect_metadata);
       ir_hip_module_destroy_complete(frame->module);
       ir_hip_free_pinned(ctx->screen->hip, frame->host);
+      util_dynarray_fini(&frame->epochs);
+      util_dynarray_fini(&frame->variants);
+      if (frame < ctx->ring || frame >= ctx->ring + ARRAY_SIZE(ctx->ring))
+         free(frame);
    }
 }
 
@@ -4519,7 +4571,7 @@ ir_exec_context_destroy(struct ir_exec_context *ctx)
 struct ir_command_stream *ir_exec_context_recording(struct ir_exec_context *ctx, unsigned *slot)
 {
    *slot = ctx->current_frame;
-   struct ir_frame *frame = &ctx->frames[*slot];
+   struct ir_frame *frame = ctx->frames[*slot];
    if (!frame->fence && !frame->stream.upload.size) {
       ir_command_stream_begin(&frame->stream);
       frame->scratch_bytes = 256;
@@ -4534,12 +4586,12 @@ ir_exec_context_recording_slot(const struct ir_exec_context *ctx)
 bool
 ir_exec_context_inflight(struct ir_exec_context *ctx, unsigned slot)
 {
-   return ctx->frames[slot].fence != NULL;
+   return ctx->frames[slot]->fence != NULL;
 }
 void
 ir_exec_context_recycle(struct ir_exec_context *ctx, unsigned slot)
 {
-   ir_frame_recycle(ctx->screen, &ctx->frames[slot]);
+   ir_frame_recycle(ctx->screen, ctx->frames[slot]);
 }
 void
 ir_exec_context_queries(struct ir_exec_context *ctx, unsigned occlusion, unsigned primitives)
@@ -4550,7 +4602,7 @@ ir_exec_context_queries(struct ir_exec_context *ctx, unsigned occlusion, unsigne
 void
 ir_exec_context_submit(struct ir_exec_context *ctx, bool batch, struct ir_hip_event **event)
 {
-   struct ir_frame *frame = &ctx->frames[ctx->current_frame];
+   struct ir_frame *frame = ctx->frames[ctx->current_frame];
    if (!event && (frame->fence || !ir_command_stream_pending(&frame->stream)))
       return;
    struct ir_command_stream *stream = &frame->stream;
@@ -4665,8 +4717,8 @@ void
 ir_submission_reap(struct ir_submission *submission)
 {
    struct ir_exec_context *ctx = submission->context;
-   for (unsigned i = 0; i < ARRAY_SIZE(ctx->frames); i++) {
-      struct ir_frame *frame = &ctx->frames[i];
+   for (unsigned i = 0; i < ctx->frame_count; i++) {
+      struct ir_frame *frame = ctx->frames[i];
       if (frame->fence && (ir_hip_device_reset(submission->device->hip) ||
                           ir_hip_event_ready(frame->fence->event)))
          ir_frame_recycle(submission->device, frame);
@@ -4871,7 +4923,7 @@ ir_submission_submit_unlocking(struct ir_submission *submission,
       return ir_submission_native(submission, streams, count, signal);
    struct ir_fence *fence = NULL;
    for (unsigned i = 0; i < count; i++) {
-      struct ir_frame *frame = &ctx->frames[ctx->current_frame];
+      struct ir_frame *frame = ctx->frames[ctx->current_frame];
       struct ir_command_stream *stream = streams[i];
       if (!consume && stream == &frame->stream) return ir_submission_fail(submission->device, "reusing current frame stream without consuming");
       if (stream != &frame->stream) {

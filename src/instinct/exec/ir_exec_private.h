@@ -19,6 +19,7 @@
 #define IR_COMPILE_JOBS 16
 #define IR_EPOCH_SCRATCH_BUDGET ((size_t)4 << 30)
 #define IR_MODULE_CACHE_ENTRIES 32
+#define IR_MAX_FRAMES 64
 #define IR_COMPILE_SOURCE_LIMIT (32 * 1024 * 1024)
 
 struct ir_module_job {
@@ -94,6 +95,8 @@ struct ir_frame {
    struct ir_fence *fence;
    struct ir_hip_module *module;
    unsigned char module_key[BLAKE3_OUT_LEN];
+   /* Prepared epochs and frame variants, valid until the frame is emitted. */
+   struct util_dynarray epochs, variants;
 };
 struct ir_relocation {
    unsigned offset, target;
@@ -107,7 +110,11 @@ struct ir_submission {
 struct ir_exec_context {
    struct ir_exec_device *screen;
    struct ir_submission submission;
-   struct ir_frame frames[3];
+   /* Ring of frame slots in use order; slots beyond the inline three are
+    * heap-allocated and frame addresses never move. */
+   struct ir_frame *frames[IR_MAX_FRAMES];
+   struct ir_frame ring[3];
+   unsigned frame_count;
    /* One stream-ordered large arena shared by device draws across frames.
     * Slot zero is setup/output scratch, slots 1..7 are bin wave storage,
     * and slot 8 is the tile-sized active list. */
@@ -130,4 +137,5 @@ void ir_shader_emit_cleanup(void *data, void *gdata, int index);
 void ir_exec_prewarm(struct ir_exec_device *screen, struct ir_shader *const shaders[3]);
 void ir_exec_context_init(struct ir_exec_context *ctx, struct ir_exec_device *screen);
 void ir_exec_context_finish(struct ir_exec_context *ctx);
+bool ir_exec_context_grow(struct ir_exec_context *ctx);
 #endif
