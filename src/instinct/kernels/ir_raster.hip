@@ -1426,9 +1426,9 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
 #endif
 /* Independent candidate slices remove the single-wave hot-tile tail. Each
  * lane keeps the same pixel; no fragment shader executes in this pass. */
-template<bool Compact>
+template<bool Compact, bool Batched = false>
 static __device__ __forceinline__ void
-ir_raster_vb_body(const typename ir_bin_policy<Compact>::Plane *planes)
+ir_raster_vb_body(const typename ir_bin_policy<Compact>::Plane *planes, unsigned slice, unsigned slices)
 {
    using Policy = ir_bin_policy<Compact>;
    const ir_frame_plane &p = Policy::parent(planes[0]);
@@ -1439,6 +1439,8 @@ ir_raster_vb_body(const typename ir_bin_policy<Compact>::Plane *planes)
       ranges = p.raster_ranges;
    const ir_raster_state &initial = p.state;
    unsigned tx = blockIdx.x, ty = blockIdx.y;
+   /* Batched grids cover the largest camera. */
+   if (Batched && (tx >= p.bins.tiles_x || ty >= p.bins.tiles_y)) return;
    unsigned x = tx * 16 + threadIdx.x % 16;
    unsigned y = ty * p.bins.tile_height + threadIdx.x / 16;
    if (!ir_state_valid(initial)) {
@@ -1459,7 +1461,7 @@ ir_raster_vb_body(const typename ir_bin_policy<Compact>::Plane *planes)
       unsigned long long large = bins.offsets[regions * bins.chunks];
       unsigned long long large_end = bins.offsets[(regions + 1) * bins.chunks];
       unsigned long long fine_count = end - begin;
-      for (unsigned long long at = blockIdx.z; at < fine_count + large_end - large; at += gridDim.z) {
+      for (unsigned long long at = slice; at < fine_count + large_end - large; at += slices) {
          unsigned t = at < fine_count ? bins.fine[begin + at] : bins.coarse[large + at - fine_count];
          if (!ir_raster_candidate<Compact>(bins, p.primitives, p.commands, t, p.layer,
                 tx * 16, ty * bins.tile_height, bins.tile_height, tx, ty, Policy::ids(planes[range]))) continue;
@@ -1495,7 +1497,14 @@ ir_raster_vb_body(const typename ir_bin_policy<Compact>::Plane *planes)
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
 ir_raster_vb_kernel(const ir_frame_plane *planes)
 {
-   ir_raster_vb_body<false>(planes);
+   ir_raster_vb_body<false>(planes, blockIdx.z, gridDim.z);
+}
+
+/* Cross-camera batches stack cameras in z: camera z / slices, slice z % slices. */
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
+ir_raster_vb_batch_kernel(const ir_frame_plane *const *cameras, unsigned slices)
+{
+   ir_raster_vb_body<false, true>(cameras[blockIdx.z / slices], blockIdx.z % slices, slices);
 }
 
 
@@ -1506,10 +1515,9 @@ ir_raster_vb_kernel(const ir_frame_plane *planes)
  * Lanes and quads are unchanged, so derivatives and helpers are identical;
  * only the serial pass loop per wave gets shorter.
  */
-extern "C" __global__ __launch_bounds__(64) void
-ir_vb_shade_kernel(const ir_frame_plane *planes)
+static __device__ __forceinline__ void
+ir_vb_shade_body(const ir_frame_plane *planes, unsigned split)
 {
-   unsigned split = gridDim.z / planes[0].state.layers;
    const ir_frame_plane &p = planes[blockIdx.z / split];
    unsigned x = blockIdx.x * 16 + threadIdx.x % 16;
    unsigned y = blockIdx.y * 4 + threadIdx.x / 16;
@@ -1590,12 +1598,25 @@ ir_vb_shade_kernel(const ir_frame_plane *planes)
    }
 }
 
+extern "C" __global__ __launch_bounds__(64) void
+ir_vb_shade_kernel(const ir_frame_plane *planes)
+{
+   ir_vb_shade_body(planes, gridDim.z / planes[0].state.layers);
+}
+
+/* Cross-camera batches: z is cameras x split over one-layer planes. */
+extern "C" __global__ __launch_bounds__(64) void
+ir_vb_shade_batch_kernel(const ir_frame_plane *planes, unsigned split)
+{
+   ir_vb_shade_body(planes, split);
+}
+
 /* Publish only complete legacy tiles. A discarded winner needs the next
  * closest primitive, so the replay launch must see the original attachments. */
 extern "C" __global__ __launch_bounds__(64) void
 ir_vb_commit_kernel(const ir_frame_plane *planes)
 {
-   const ir_frame_plane &p = planes[0];
+   const ir_frame_plane &p = planes[blockIdx.z];
    unsigned x = blockIdx.x * 16 + threadIdx.x % 16;
    unsigned y = blockIdx.y * 4 + threadIdx.x / 16;
    if (x >= p.state.width || y >= p.state.height) return;
@@ -1619,12 +1640,13 @@ ir_vb_commit_kernel(const ir_frame_plane *planes)
          (size_t)x * ir_depth_bytes(state.depth_format), state.depth_format, p.vb_depth[pixel]);
 }
 
-template<bool Compact>
+template<bool Compact, bool Batched = false>
 static __device__ __forceinline__ void
 ir_vb_replay_body(const typename ir_bin_policy<Compact>::Plane *planes)
 {
    using Policy = ir_bin_policy<Compact>;
    const ir_frame_plane &p = Policy::parent(planes[0]);
+   if (Batched && (blockIdx.x >= p.bins.tiles_x || blockIdx.y >= p.bins.tiles_y)) return;
    unsigned tile = blockIdx.y * p.bins.tiles_x + blockIdx.x;
    if (!p.vb_fallback[tile]) return;
    unsigned ranges;
@@ -1641,6 +1663,12 @@ extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) IR_RASTER_OCCUPAN
 ir_vb_replay_kernel(const ir_frame_plane *planes)
 {
    ir_vb_replay_body<false>(planes);
+}
+
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) IR_RASTER_OCCUPANCY void
+ir_vb_replay_batch_kernel(const ir_frame_plane *const *cameras)
+{
+   ir_vb_replay_body<false, true>(cameras[blockIdx.z]);
 }
 
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) IR_RASTER_OCCUPANCY void
@@ -1863,12 +1891,24 @@ ir_fs_split_finish(const unsigned char *arena, unsigned char *scratch,
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
 ir_raster_vb_kernel_compact(const ir_compact_plane *planes)
 {
-   ir_raster_vb_body<true>(planes);
+   ir_raster_vb_body<true>(planes, blockIdx.z, gridDim.z);
+}
+
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
+ir_raster_vb_batch_kernel_compact(const ir_compact_plane *const *cameras, unsigned slices)
+{
+   ir_raster_vb_body<true, true>(cameras[blockIdx.z / slices], blockIdx.z % slices, slices);
 }
 
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) IR_RASTER_OCCUPANCY void
 ir_vb_replay_kernel_compact(const ir_compact_plane *planes)
 {
    ir_vb_replay_body<true>(planes);
+}
+
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) IR_RASTER_OCCUPANCY void
+ir_vb_replay_batch_kernel_compact(const ir_compact_plane *const *cameras)
+{
+   ir_vb_replay_body<true, true>(cameras[blockIdx.z]);
 }
 #endif

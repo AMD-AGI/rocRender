@@ -388,6 +388,8 @@ struct ir_epoch {
    bool compact;
    unsigned compact_planes;
    struct ir_bins bins;
+   /* Upload-tail offset of this epoch's cross-camera batch tables. */
+   size_t batch_table;
 };
 
 /* Only idle or completed frames may give up cached allocation
@@ -2993,6 +2995,50 @@ ir_submit_query(struct ir_hip *hip, const struct ir_query_command *query)
    ir_reject(message); \
 } while (0)
 
+/* Candidate slices merge with atomicMin; more slices only help when tiles
+ * alone underfill. A batch launches one camera's slices per z group. */
+static unsigned
+ir_raster_vb_slices(const struct ir_bins *bins)
+{
+   return bins->tiles_x * bins->tiles_y * 16 < 8192 * 2 ? 32 : 16;
+}
+
+/* One wave per 16x4 block leaves most SIMDs idle on small targets and the
+ * shade is latency-bound. Split waves stripe each block's shading passes; a
+ * skipped pass costs only the wave-uniform draw selection, so oversubscribe
+ * to four waves per SIMD (power of two, at most 16 waves per block). */
+static unsigned
+ir_vb_shade_split(struct ir_hip *hip, unsigned blocks)
+{
+   const struct ir_target *t = ir_hip_target(hip);
+   unsigned want = t ? t->cus * t->simds_per_cu * 4 : 0, split = 1;
+   while (split < 16 && blocks * split < want)
+      split *= 2;
+   return split;
+}
+
+/* VB epochs whose whole chain may be launched once per kernel across cameras:
+ * vertex, setup, bins, raster, shade, commit, replay and nothing else. */
+static bool
+ir_epoch_batchable(const struct ir_epoch *e)
+{
+   return e->target && e->vb && e->vb_shade && !e->transfer && !e->compute && !e->clear &&
+          !e->barrier && !e->indirect && !e->tess_groups && !e->tess_batched &&
+          !e->geometry_groups && !e->restart && !e->line_stipple && !e->fs_split &&
+          !e->depth_only && !e->continuation_chunks && !e->device_draw_count &&
+          !e->target->stream_output && e->target->state.layers == 1 && e->primitives &&
+          DIV_ROUND_UP(e->primitives, IR_BIN_BATCH) <= e->bin_ranges;
+}
+
+/* Per-epoch batch tables: setup and shade planes, camera bases, bin planes. */
+static size_t
+ir_epoch_batch_bytes(const struct ir_epoch *e, unsigned slots)
+{
+   size_t bin_plane = e->compact ? sizeof(struct ir_compact_plane) : sizeof(struct ir_frame_plane);
+   return align64((size_t)slots * (2 * sizeof(struct ir_frame_plane) + sizeof(void *) +
+                  DIV_ROUND_UP(e->primitives, IR_BIN_BATCH) * bin_plane), 64);
+}
+
 /* Builds the frame's epochs and descriptors and queues its upload; launches
  * nothing. The epochs stay in the frame until ir_submit_emit and finish. */
 static bool
@@ -3022,9 +3068,13 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
    if (plane && (util_dynarray_num_elements(&frame->epochs, struct ir_epoch) != 1 ||
                  util_dynarray_element(&frame->epochs, struct ir_epoch, 0)->clear))
       ir_reject("batch eligibility/executor mismatch");
-   size_t upload_capacity = ir_frame_upload_size(frame) + (plane ? 8 * sizeof(*plane) : 0) +
-      util_dynarray_num_elements(&frame->epochs, struct ir_epoch) * frame->batch_slots *
-      sizeof(struct ir_frame_plane);
+   size_t upload_capacity = ir_frame_upload_size(frame) + (plane ? 8 * sizeof(*plane) : 0);
+   util_dynarray_foreach(&frame->epochs, struct ir_epoch, epoch) {
+      if (frame->batch_slots && ir_epoch_batchable(epoch)) {
+         epoch->batch_table = align64(upload_capacity, 64);
+         upload_capacity = epoch->batch_table + ir_epoch_batch_bytes(epoch, frame->batch_slots);
+      }
+   }
    if (frame->capacity < upload_capacity) {
       ir_hip_free(hip, frame->device);
       ir_hip_free_pinned(hip, frame->host);
@@ -3403,7 +3453,6 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                       (epoch->compact ? epoch->compact_planes : descriptor_offset);
                   void *fs_args[] = {&device_planes};
                   void *original_planes = (uint8_t *)frame->device + descriptor_offset;
-                  void *shade_args[] = {&original_planes};
                   if (plane) {
                      *plane = (struct ir_frame_plane){
                          .arena = frame->device,
@@ -3445,12 +3494,8 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                                (size_t)target->state.width * target->state.height * sizeof(uint64_t)) ||
                             !ir_hip_fill_buffer(hip, (uintptr_t)frame->scratch + epoch->vb_fallback_offset, 0,
                                (size_t)bins.tiles_x * bins.tiles_y * sizeof(uint32_t)) ||
-                            /* Candidate slices merge with atomicMin; more
-                             * slices only help when tiles alone underfill. */
                             !ir_hip_launch(frame->module, epoch->compact ? "ir_raster_vb_kernel_compact" : "ir_raster_vb_kernel",
-                               bins.tiles_x, bins.tiles_y,
-                               bins.tiles_x * bins.tiles_y * 16 < 8192 * 2 ? 32 : 16,
-                               16 * bins.tile_height,
+                               bins.tiles_x, bins.tiles_y, ir_raster_vb_slices(&bins), 16 * bins.tile_height,
                                1, 1, 0, fs_args))
                            IR_SUBMIT_FAIL("visibility raster submission");
                      }
@@ -3458,21 +3503,9 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                       * raster is only used for ordinary or ordered replay. */
                      assert(!epoch->vb || epoch->vb_shade);
                      bool vb_shade = epoch->vb && epoch->vb_shade;
-                     /* One wave per 16x4 block leaves most SIMDs idle on
-                      * small targets and the shade is latency-bound. Split
-                      * waves stripe each block's shading passes; a skipped
-                      * pass costs only the wave-uniform draw selection, so
-                      * oversubscribe to four waves per SIMD (power of two,
-                      * at most 16 waves per block). */
-                     unsigned shade_split = 1;
-                     if (vb_shade) {
-                        const struct ir_target *t = ir_hip_target(hip);
-                        unsigned blocks = bins.tiles_x * DIV_ROUND_UP(target->state.height, 4) *
-                                          target->state.layers;
-                        unsigned want = t ? t->cus * t->simds_per_cu * 4 : 0;
-                        while (shade_split < 16 && blocks * shade_split < want)
-                           shade_split *= 2;
-                     }
+                     unsigned shade_split = vb_shade ? ir_vb_shade_split(hip,
+                        bins.tiles_x * DIV_ROUND_UP(target->state.height, 4) * target->state.layers) : 1;
+                     void *shade_args[] = {&original_planes};
                      if (!ir_hip_launch(frame->module, vb_shade ? "ir_vb_shade_kernel" :
                              epoch->depth_only ? "ir_raster_depth_kernel" : "ir_raster_kernel",
                              bins.tiles_x, vb_shade ? DIV_ROUND_UP(target->state.height, 4) : bins.tiles_y,
@@ -3520,16 +3553,195 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
 }
 #undef IR_SUBMIT_FAIL
 
-/* Emits deferred chains in submission order. */
+struct ir_batch_member {
+   struct ir_frame *frame;
+   struct ir_epoch *epoch;
+};
+
+/* Launches one stage of a group of disjoint cameras sharing a module. The
+ * per-camera order of every kernel is unchanged; only blockIdx.z selects a
+ * camera, and each camera reads and writes only its own planes and scratch. */
+static bool
+ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned count)
+{
+   struct ir_hip *hip = ctx->screen->hip;
+   struct ir_frame *leader = m[0].frame;
+   struct ir_hip_module *module = leader->module;
+   bool compact = m[0].epoch->compact;
+   size_t bin_plane = compact ? sizeof(struct ir_compact_plane) : sizeof(struct ir_frame_plane);
+   uint8_t *host = (uint8_t *)leader->host + m[0].epoch->batch_table;
+   uint8_t *device = (uint8_t *)leader->device + m[0].epoch->batch_table;
+   struct ir_frame_plane *setup = (void *)host, *shade = setup + count;
+   const void **cameras = (const void **)(shade + count);
+   uint8_t *bin_host = (uint8_t *)(cameras + count);
+   unsigned bin_count = 0, setup_groups = 0, tiles_x = 0, tiles_y = 0, rows = 0, blocks = 0, tile_bytes = 0;
+   unsigned bin_total = 0;
+   for (unsigned i = 0; i < count; i++)
+      bin_total += DIV_ROUND_UP(m[i].epoch->primitives, IR_BIN_BATCH);
+   struct ir_frame_plane *bin_planes = malloc(bin_total * sizeof(*bin_planes));
+   if (!bin_planes)
+      return false;
+   bin_total = 0;
+   for (unsigned i = 0; i < count; i++) {
+      struct ir_frame *frame = m[i].frame;
+      struct ir_epoch *e = m[i].epoch;
+      unsigned ranges = DIV_ROUND_UP(e->primitives, IR_BIN_BATCH);
+      const struct ir_frame_plane *p = ir_frame_data(frame, e->planes);
+      setup[i] = shade[i] = *p;
+      memcpy(bin_host + (size_t)bin_count * bin_plane,
+             ir_frame_data(frame, compact ? e->compact_planes : e->planes), ranges * bin_plane);
+      cameras[i] = device + (bin_host - host) + (size_t)bin_count * bin_plane;
+      for (unsigned r = 0; r < ranges; r++)
+         bin_planes[bin_total++] = p[r];
+      bin_count += ranges;
+      setup_groups = MAX2(setup_groups, e->setup_groups);
+      tiles_x = MAX2(tiles_x, p->bins.tiles_x);
+      tiles_y = MAX2(tiles_y, p->bins.tiles_y);
+      rows = MAX2(rows, DIV_ROUND_UP(p->state.height, 4));
+      blocks += p->bins.tiles_x * DIV_ROUND_UP(p->state.height, 4);
+      tile_bytes = MAX2(tile_bytes, ir_raster_tile_bytes(p->bins.tile_words, p->bins.tile_height));
+   }
+   size_t bytes = (bin_host - host) + (size_t)bin_count * bin_plane;
+   void *setup_planes = device, *shade_planes = device + count * sizeof(*setup);
+   void *camera_table = device + 2 * count * sizeof(*setup);
+   void *bin_table = device + (bin_host - host);
+   unsigned slices = ir_raster_vb_slices(&shade[0].bins), split = ir_vb_shade_split(hip, blocks);
+   unsigned raster_threads = 16 * m[0].epoch->bins.tile_height;
+   void *setup_args[] = {&setup_planes};
+   void *shade_args[] = {&shade_planes, &split};
+   void *commit_args[] = {&shade_planes};
+   void *raster_args[] = {&camera_table, &slices};
+   void *replay_args[] = {&camera_table};
+   if (!ir_hip_copy_h2d_async(hip, device, host, bytes)) {
+      free(bin_planes);
+      return false;
+   }
+   for (unsigned i = 0; i < count; i++) {
+      struct ir_frame *frame = m[i].frame;
+      struct ir_epoch *e = m[i].epoch;
+      void *commands = (uint8_t *)frame->device + e->commands;
+      void *work = (uint8_t *)frame->device + e->vertex_work;
+      void *error = frame->device;
+      void *vs_args[] = {&frame->device, &frame->scratch, &commands, &work, &error};
+      if (e->vertex_groups && !ir_hip_launch(module, "ir_vertex_kernel",
+             e->vertex_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, vs_args))
+         goto fail;
+   }
+   if (!ir_hip_launch(module, "ir_setup_kernel", setup_groups, 1, count,
+                      IR_EXEC_BLOCK_THREADS, 1, 1, 0, setup_args))
+      goto fail;
+   for (unsigned i = 0; compact && i < count; i++) {
+      void *planes = (uint8_t *)m[i].frame->device + m[i].epoch->compact_planes;
+      void *args[] = {&planes};
+      unsigned groups = DIV_ROUND_UP(m[i].epoch->primitives, IR_BIN_CHUNK);
+      if (!ir_hip_launch(module, "ir_bin_compact_count_compact", groups, 1, 1, 256, 1, 1, 0, args) ||
+          !ir_hip_launch(module, "ir_bin_compact_prefix_compact", 1, 1, 1, 256, 1, 1, 0, args) ||
+          !ir_hip_launch(module, "ir_bin_compact_scatter_compact", groups, 1, 1, 256, 1, 1, 0, args))
+         goto fail;
+   }
+   bool built = ir_bins_build(leader, bin_table, bin_planes, bin_count, compact);
+   free(bin_planes);
+   if (!built)
+      return false;
+   for (unsigned i = 0; i < count; i++) {
+      const struct ir_frame_plane *p = &shade[i];
+      if (!ir_hip_fill_buffer(hip, (uintptr_t)p->vb_keys, ~0u,
+                              (size_t)p->state.width * p->state.height * sizeof(uint64_t)) ||
+          !ir_hip_fill_buffer(hip, (uintptr_t)p->vb_fallback, 0,
+                              (size_t)p->bins.tiles_x * p->bins.tiles_y * sizeof(uint32_t)))
+         return false;
+   }
+   return ir_hip_launch(module, compact ? "ir_raster_vb_batch_kernel_compact" : "ir_raster_vb_batch_kernel",
+                        tiles_x, tiles_y, slices * count, raster_threads, 1, 1, 0, raster_args) &&
+          ir_hip_launch(module, "ir_vb_shade_batch_kernel", tiles_x, rows, count * split, 64, 1, 1, 0, shade_args) &&
+          ir_hip_launch(module, "ir_vb_commit_kernel", tiles_x, rows, count, 64, 1, 1, 0, commit_args) &&
+          ir_hip_launch(module, compact ? "ir_vb_replay_batch_kernel_compact" : "ir_vb_replay_batch_kernel",
+                        tiles_x, tiles_y, count, raster_threads, 1, 1, tile_bytes, replay_args);
+fail:
+   free(bin_planes);
+   return false;
+}
+
+/* Deferred frames are prepared and uploaded but launch nothing until flushed;
+ * they may only be emitted serially or batched with frames of other submits. */
+static bool
+ir_frame_batchable(const struct ir_frame *frame)
+{
+   util_dynarray_foreach(&frame->epochs, struct ir_epoch, e)
+      if (e->transfer || e->compute || e->device_draw_count || e->indirect ||
+          e->tess_batched || e->fs_split)
+         return false;
+   return true;
+}
+
+/* Epoch s of deferred chain c (a submit's frames concatenated), or NULL. */
+static struct ir_epoch *
+ir_chain_epoch(struct ir_exec_context *ctx, unsigned c, unsigned s, struct ir_frame **frame)
+{
+   for (unsigned i = ctx->chain_first[c]; i < ctx->chain_first[c + 1]; i++) {
+      unsigned n = util_dynarray_num_elements(&ctx->deferred[i]->epochs, struct ir_epoch);
+      if (s < n) {
+         *frame = ctx->deferred[i];
+         return util_dynarray_element(&ctx->deferred[i]->epochs, struct ir_epoch, s);
+      }
+      s -= n;
+   }
+   return NULL;
+}
+
+/* Emits deferred submits as a wavefront: epoch s of every submit, then s + 1.
+ * Each submit's epochs still run in order on the one stream, so per-camera
+ * scratch aliasing and intra-submit order are unchanged; submits are disjoint
+ * by admission. Batchable VB epochs of a stage that share a module and tile
+ * shape launch each kernel once with z over cameras; every other epoch is
+ * emitted per camera exactly as before. Unbatchable frames emit serially. */
 static bool
 ir_submit_emit_deferred(struct ir_exec_context *ctx)
 {
-   for (unsigned i = 0; i < ctx->deferred_count; i++) {
-      struct ir_frame *frame = ctx->deferred[i];
-      if (!ir_submit_emit(ctx, frame, NULL, frame->epochs.data, util_dynarray_end(&frame->epochs)))
-         return false;
+   bool wavefront = ctx->deferred_chains > 1;
+   for (unsigned i = 0; wavefront && i < ctx->deferred_count; i++)
+      wavefront = ir_frame_batchable(ctx->deferred[i]);
+   if (!wavefront) {
+      for (unsigned i = 0; i < ctx->deferred_count; i++) {
+         struct ir_frame *frame = ctx->deferred[i];
+         if (!ir_submit_emit(ctx, frame, NULL, frame->epochs.data, util_dynarray_end(&frame->epochs)))
+            return false;
+      }
+      return true;
    }
-   return true;
+   unsigned chains = ctx->deferred_chains;
+   for (unsigned s = 0;; s++) {
+      bool done[IR_MAX_FRAMES] = {0}, any = false;
+      for (unsigned c = 0; c < chains; c++) {
+         struct ir_frame *leader;
+         struct ir_epoch *e = done[c] ? NULL : ir_chain_epoch(ctx, c, s, &leader);
+         if (!e)
+            continue;
+         any = true;
+         struct ir_batch_member group[IR_MAX_BATCH] = {{leader, e}};
+         unsigned count = 1;
+         bool batchable = e->batch_table && ir_epoch_batchable(e);
+         for (unsigned d = c + 1; batchable && d < chains && count < IR_MAX_BATCH; d++) {
+            struct ir_frame *frame;
+            struct ir_epoch *o = done[d] ? NULL : ir_chain_epoch(ctx, d, s, &frame);
+            if (o && o->batch_table && ir_epoch_batchable(o) && frame->module == leader->module &&
+                o->compact == e->compact &&
+                o->bins.tile_height == e->bins.tile_height && o->bins.tile_words == e->bins.tile_words &&
+                ir_raster_vb_slices(&o->bins) == ir_raster_vb_slices(&e->bins) &&
+                DIV_ROUND_UP(o->primitives, IR_BIN_BATCH) <= DIV_ROUND_UP(e->primitives, IR_BIN_BATCH)) {
+               done[d] = true;
+               group[count++] = (struct ir_batch_member){frame, o};
+            }
+         }
+         if (count > 1 ? !ir_emit_batch(ctx, group, count) :
+             !ir_submit_emit(ctx, leader, NULL, e, e + 1))
+            return false;
+         if (count > 1 && ir_debug(IR_DEBUG_HAZARDS))
+            mesa_logi("batch: emitted %u cameras in one visibility launch", count);
+      }
+      if (!any)
+         return true;
+   }
 }
 
 /* The screen submission mutex also protects its context recorder list. */
@@ -4957,18 +5169,6 @@ ir_submission_take_slot(struct ir_submission *submission, struct ir_command_stre
    return frame;
 }
 
-/* Deferred frames are prepared and uploaded but launch nothing until flushed;
- * they may only be emitted serially or batched with frames of other submits. */
-static bool
-ir_frame_batchable(const struct ir_frame *frame)
-{
-   util_dynarray_foreach(&frame->epochs, struct ir_epoch, e)
-      if (e->transfer || e->compute || e->device_draw_count || e->indirect ||
-          e->tess_batched || e->fs_split)
-         return false;
-   return true;
-}
-
 bool
 ir_submission_deferred(const struct ir_submission *submission)
 {
@@ -4986,6 +5186,8 @@ ir_submission_flush(struct ir_submission *submission)
    ctx->submit_failed = false;
    if (ctx->deferred_count > ctx->chain_first[ctx->deferred_chains])
       ctx->chain_first[++ctx->deferred_chains] = ctx->deferred_count;
+   if (ir_debug(IR_DEBUG_HAZARDS))
+      mesa_logi("batch: flush %u submits, %u frames", ctx->deferred_chains, ctx->deferred_count);
    bool ok = !ir_hip_device_reset(hip) && ir_submit_emit_deferred(ctx);
    for (unsigned i = 0; ok && i < ctx->deferred_count; i++)
       ok = ir_hip_copy_d2h_async(hip, ctx->deferred[i]->host, ctx->deferred[i]->device, sizeof(uint32_t));
