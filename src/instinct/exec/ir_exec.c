@@ -3971,7 +3971,10 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
    void *setup_planes = device, *shade_planes = device + count * sizeof(*setup);
    void *camera_table = device + 2 * count * sizeof(*setup);
    void *bin_table = device + (bin_host - host);
-   unsigned slices = ir_raster_vb_slices(&shade[0].bins), split = ir_vb_shade_split(hip, blocks);
+   /* The per-camera slice rule targets one camera per launch; a batch of count
+    * cameras already multiplies the blocks per launch, so split each tile less. */
+   unsigned base = ir_raster_vb_slices(&shade[0].bins);
+   unsigned slices = CLAMP(2 * base / count, MIN2(4u, base), base), split = ir_vb_shade_split(hip, blocks);
    unsigned raster_threads = 16 * m[0].epoch->bins.tile_height;
    void *setup_args[] = {&setup_planes};
    void *shade_args[] = {&shade_planes, &split};
