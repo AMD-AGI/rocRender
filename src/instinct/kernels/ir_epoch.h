@@ -165,4 +165,14 @@ struct ir_epoch_work {
    unsigned command, first;
 };
 
+/* One camera of a cross-camera vertex launch: the unbatched kernel's arguments. */
+struct ir_vertex_camera {
+   const unsigned char *arena;
+   unsigned char *scratch;
+   const struct ir_epoch_command *commands;
+   const struct ir_epoch_work *work;
+   unsigned *error;
+   unsigned groups;
+};
+
 #endif

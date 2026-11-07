@@ -3030,12 +3030,14 @@ ir_epoch_batchable(const struct ir_epoch *e)
           DIV_ROUND_UP(e->primitives, IR_BIN_BATCH) <= e->bin_ranges;
 }
 
-/* Per-epoch batch tables: setup and shade planes, camera bases, bin planes. */
+/* Per-epoch batch tables: setup and shade planes, camera bases, vertex
+ * cameras, bin planes. */
 static size_t
 ir_epoch_batch_bytes(const struct ir_epoch *e, unsigned slots)
 {
    size_t bin_plane = e->compact ? sizeof(struct ir_compact_plane) : sizeof(struct ir_frame_plane);
    return align64((size_t)slots * (2 * sizeof(struct ir_frame_plane) + sizeof(void *) +
+                  sizeof(struct ir_vertex_camera) +
                   DIV_ROUND_UP(e->primitives, IR_BIN_BATCH) * bin_plane), 64);
 }
 
@@ -3559,7 +3561,7 @@ struct ir_batch_member {
 };
 
 /* Launches one stage of a group of disjoint cameras sharing a module, one
- * launch per kernel except vertex (per camera). The
+ * launch per kernel. The
  * per-camera order of every kernel is unchanged; only blockIdx.z selects a
  * camera, and each camera reads and writes only its own planes and scratch. */
 static bool
@@ -3574,9 +3576,10 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
    uint8_t *device = (uint8_t *)leader->device + m[0].epoch->batch_table;
    struct ir_frame_plane *setup = (void *)host, *shade = setup + count;
    const void **cameras = (const void **)(shade + count);
-   uint8_t *bin_host = (uint8_t *)(cameras + count);
+   struct ir_vertex_camera *vertex = (struct ir_vertex_camera *)(cameras + count);
+   uint8_t *bin_host = (uint8_t *)(vertex + count);
    unsigned bin_count = 0, setup_groups = 0, tiles_x = 0, tiles_y = 0, rows = 0, blocks = 0, tile_bytes = 0;
-   unsigned compact_groups = 0;
+   unsigned compact_groups = 0, vertex_groups = 0;
    size_t pixels = 0;
    unsigned bin_total = 0;
    for (unsigned i = 0; i < count; i++)
@@ -3597,6 +3600,13 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
       for (unsigned r = 0; r < ranges; r++)
          bin_planes[bin_total++] = p[r];
       bin_count += ranges;
+      vertex[i] = (struct ir_vertex_camera){
+         .arena = frame->device, .scratch = frame->scratch,
+         .commands = (void *)((uint8_t *)frame->device + e->commands),
+         .work = (void *)((uint8_t *)frame->device + e->vertex_work),
+         .error = frame->device, .groups = e->vertex_groups,
+      };
+      vertex_groups = MAX2(vertex_groups, e->vertex_groups);
       setup_groups = MAX2(setup_groups, e->setup_groups);
       compact_groups = MAX2(compact_groups, DIV_ROUND_UP(e->primitives, IR_BIN_CHUNK));
       pixels = MAX2(pixels, (size_t)p->state.width * p->state.height);
@@ -3621,17 +3631,12 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
       free(bin_planes);
       return false;
    }
-   for (unsigned i = 0; i < count; i++) {
-      struct ir_frame *frame = m[i].frame;
-      struct ir_epoch *e = m[i].epoch;
-      void *commands = (uint8_t *)frame->device + e->commands;
-      void *work = (uint8_t *)frame->device + e->vertex_work;
-      void *error = frame->device;
-      void *vs_args[] = {&frame->device, &frame->scratch, &commands, &work, &error};
-      if (e->vertex_groups && !ir_hip_launch(module, "ir_vertex_kernel",
-             e->vertex_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, vs_args))
-         goto fail;
-   }
+   /* Per-group work that must precede vertex shading goes here. */
+   void *vertex_table = device + ((uint8_t *)vertex - host);
+   void *vs_args[] = {&vertex_table};
+   if (vertex_groups && !ir_hip_launch(module, "ir_vertex_batch_kernel",
+          vertex_groups, 1, count, IR_EXEC_BLOCK_THREADS, 1, 1, 0, vs_args))
+      goto fail;
    if (!ir_hip_launch(module, "ir_setup_kernel", setup_groups, 1, count,
                       IR_EXEC_BLOCK_THREADS, 1, 1, 0, setup_args))
       goto fail;

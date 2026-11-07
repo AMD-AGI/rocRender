@@ -175,10 +175,10 @@ ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
          outputs[(size_t)output_vertex * stride + compact++] = output[slot];
 }
 
-extern "C" __global__ void
-ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
-                 const ir_epoch_command *commands, const ir_epoch_work *work,
-                 unsigned *error)
+static __device__ __forceinline__ void
+ir_vertex_body(const unsigned char *arena, unsigned char *scratch,
+               const ir_epoch_command *commands, const ir_epoch_work *work,
+               unsigned *error)
 {
    const ir_epoch_work &job = work[blockIdx.x];
    if (job.command == ~0u) return;
@@ -188,6 +188,23 @@ ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
    else
 #endif
       ir_vertex_execute<false>(arena, scratch, commands, work, error);
+}
+
+extern "C" __global__ void
+ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
+                 const ir_epoch_command *commands, const ir_epoch_work *work,
+                 unsigned *error)
+{
+   ir_vertex_body(arena, scratch, commands, work, error);
+}
+
+/* Cross-camera batches: z selects a camera; x covers the largest camera. */
+extern "C" __global__ void
+ir_vertex_batch_kernel(const ir_vertex_camera *cameras)
+{
+   const ir_vertex_camera &c = cameras[blockIdx.z];
+   if (blockIdx.x >= c.groups) return;
+   ir_vertex_body(c.arena, c.scratch, c.commands, c.work, c.error);
 }
 
 /* Segment the device index stream; topology templates remain Mesa-generated. */
