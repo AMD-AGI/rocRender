@@ -206,10 +206,11 @@ ir_cull_test_kernel(struct ir_cull_batch batch)
 
 /* x = block of a draw (grid-stride over its work entries and primitive
  * slots), y = draw, z = camera. A culled draw's vertex and setup work
- * entries become ~0u, which the rendering kernels skip, and each of its
- * primitive slots is written exactly as setup writes a primitive it rejects
- * before producing triangles (count 0), every frame, so no record of an
- * earlier frame survives in reused scratch. */
+ * entries become ~0u, which the rendering kernels skip. Each of its
+ * primitive slots gets command and count 0 every frame: every reader takes
+ * a primitive's command, then reads nothing else of an empty one (bins give
+ * it empty bounds, compaction drops it, raster and shade reach only binned
+ * primitives), so stale fields from an earlier frame are never observed. */
 extern "C" __global__ __launch_bounds__(256) void
 ir_cull_apply_kernel(struct ir_cull_batch batch)
 {
@@ -227,15 +228,7 @@ ir_cull_apply_kernel(struct ir_cull_batch batch)
       setup_work[draw.setup_first + i].command = ~0u;
    for (unsigned i = blockIdx.x * 256u + threadIdx.x; i < cmd.count; i += stride) {
       ir_primitive &primitive = ((ir_primitive *)batch.primitives[camera])[cmd.first + i];
-      primitive.triangles = nullptr;
       primitive.command = draw.command;
-      primitive.raster_kind = cmd.state.primitive_kind;
-      primitive.polygon_stipple_reset = 0;
       primitive.count = 0;
-      primitive.layer = 0;
-      primitive.viewport = 0;
-      primitive.stream = 0;
-      primitive.stipple_length = primitive.stipple_phase = 0;
-      primitive.ids[0] = primitive.ids[1] = primitive.ids[2] = ~0u;
    }
 }
