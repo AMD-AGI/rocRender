@@ -9,6 +9,7 @@
 #define IR_BIN_SCAN_BLOCK 4096
 #define IR_BIN_MAX_REGIONS 16
 #define IR_BIN_MAX_RANGES 1024
+#define IR_VB_CANDIDATE_CHUNK 64
 
 /* Half-open bounds in 16 by tile_height pixel tiles. */
 struct ir_bin_bounds {
@@ -50,6 +51,8 @@ struct ir_frame_plane {
    const unsigned *active_tiles, *active_tile_count;
    unsigned *active_regions, *active_region_count, *active_region_marks;
    unsigned long long *fine_count;
+   /* Exclusive offsets of bounded visibility work items, one entry per tile. */
+   unsigned long long *vb_work_offsets;
 };
 
 /* Compact metadata is separate: legacy descriptors and primitive slots retain

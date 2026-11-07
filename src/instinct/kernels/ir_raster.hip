@@ -1424,11 +1424,70 @@ ir_raster_execute(const unsigned char *arena, const unsigned char *scratch,
 #else
 #define IR_RASTER_OCCUPANCY
 #endif
+/* One block per camera scans tile work counts. Range-local chunks ensure an
+ * item never traverses more than C candidates, even across many bin ranges. */
+template<bool Compact>
+static __device__ __forceinline__ void
+ir_raster_vb_work_prefix_body(const typename ir_bin_policy<Compact>::Plane *const *cameras)
+{
+   using Policy = ir_bin_policy<Compact>;
+   const auto *planes = cameras[blockIdx.z];
+   const ir_frame_plane &p = Policy::parent(planes[0]);
+   unsigned ranges;
+   if constexpr (Compact) ranges = ir_compact_ranges(planes[0]);
+   else ranges = p.raster_ranges;
+   unsigned tiles = p.bins.tiles_x * p.bins.tiles_y;
+   unsigned parts = (16 * p.bins.tile_height + 31) / 32;
+   __shared__ unsigned long long scan[256];
+   unsigned long long carry = 0;
+   for (unsigned base = 0; base < tiles; base += 256) {
+      unsigned tile = base + threadIdx.x;
+      unsigned long long work = 0;
+      if (tile < tiles) {
+         for (unsigned r = 0; r < ranges; r++) {
+            const ir_bins &bins = Policy::bins(planes[r]);
+            unsigned regions = bins.regions_x * bins.regions_y;
+            unsigned long long count = bins.tiles[tile + 1] - bins.tiles[tile] +
+               bins.offsets[(regions + 1) * bins.chunks] - bins.offsets[regions * bins.chunks];
+            work += (count + IR_VB_CANDIDATE_CHUNK - 1) / IR_VB_CANDIDATE_CHUNK;
+         }
+      }
+      work *= parts;
+      scan[threadIdx.x] = work;
+      __syncthreads();
+      for (unsigned step = 1; step < 256; step *= 2) {
+         unsigned long long add = threadIdx.x >= step ? scan[threadIdx.x - step] : 0;
+         __syncthreads();
+         scan[threadIdx.x] += add;
+         __syncthreads();
+      }
+      if (tile < tiles) p.vb_work_offsets[tile] = carry + scan[threadIdx.x] - work;
+      carry += scan[255];
+      __syncthreads();
+   }
+   if (!threadIdx.x) p.vb_work_offsets[tiles] = carry;
+}
+
+extern "C" __global__ __launch_bounds__(256) void
+ir_raster_vb_work_prefix_batch(const ir_frame_plane *const *cameras)
+{
+   ir_raster_vb_work_prefix_body<false>(cameras);
+}
+
+extern "C" __global__ __launch_bounds__(256) void
+ir_raster_vb_work_prefix_batch_compact(const ir_compact_plane *const *cameras)
+{
+   ir_raster_vb_work_prefix_body<true>(cameras);
+}
+
 /* Independent candidate slices remove the single-wave hot-tile tail. Each
  * lane keeps the same pixel; no fragment shader executes in this pass. */
-template<bool Compact, bool Batched = false>
+template<bool Compact, bool Batched = false, bool Chunked = false>
 static __device__ __forceinline__ void
-ir_raster_vb_body(const typename ir_bin_policy<Compact>::Plane *planes, unsigned slice, unsigned slices)
+ir_raster_vb_body(const typename ir_bin_policy<Compact>::Plane *planes, unsigned slice, unsigned slices,
+                  unsigned tx = blockIdx.x, unsigned ty = blockIdx.y,
+                  unsigned lane = threadIdx.x, unsigned work_range = 0,
+                  unsigned long long work_begin = 0)
 {
    using Policy = ir_bin_policy<Compact>;
    const ir_frame_plane &p = Policy::parent(planes[0]);
@@ -1438,11 +1497,10 @@ ir_raster_vb_body(const typename ir_bin_policy<Compact>::Plane *planes, unsigned
    else
       ranges = p.raster_ranges;
    const ir_raster_state &initial = p.state;
-   unsigned tx = blockIdx.x, ty = blockIdx.y;
    /* Batched grids cover the largest camera. */
    if (Batched && (tx >= p.bins.tiles_x || ty >= p.bins.tiles_y)) return;
-   unsigned x = tx * 16 + threadIdx.x % 16;
-   unsigned y = ty * p.bins.tile_height + threadIdx.x / 16;
+   unsigned x = tx * 16 + lane % 16;
+   unsigned y = ty * p.bins.tile_height + lane / 16;
    if (!ir_state_valid(initial)) {
       atomicOr(p.error, IR_RASTER_ERROR_STATE);
       return;
@@ -1453,7 +1511,9 @@ ir_raster_vb_body(const typename ir_bin_policy<Compact>::Plane *planes, unsigned
       z0 = ir_load_depth(p.depth + (size_t)y * initial.depth_stride +
          (size_t)x * ir_depth_bytes(initial.depth_format), initial.depth_format);
    unsigned long long best = ~0ull;
-   for (unsigned range = 0; range < ranges; range++) {
+   unsigned range_begin = Chunked ? work_range : 0;
+   unsigned range_end = Chunked ? work_range + 1 : ranges;
+   for (unsigned range = range_begin; range < range_end; range++) {
       const ir_bins &bins = Policy::bins(planes[range]);
       unsigned tile = ty * bins.tiles_x + tx;
       unsigned regions = bins.regions_x * bins.regions_y;
@@ -1461,7 +1521,11 @@ ir_raster_vb_body(const typename ir_bin_policy<Compact>::Plane *planes, unsigned
       unsigned long long large = bins.offsets[regions * bins.chunks];
       unsigned long long large_end = bins.offsets[(regions + 1) * bins.chunks];
       unsigned long long fine_count = end - begin;
-      for (unsigned long long at = slice; at < fine_count + large_end - large; at += slices) {
+      unsigned long long candidate_end = fine_count + large_end - large;
+      unsigned long long candidate_begin = Chunked ? work_begin : slice;
+      if constexpr (Chunked)
+         candidate_end = min(candidate_end, work_begin + IR_VB_CANDIDATE_CHUNK);
+      for (unsigned long long at = candidate_begin; at < candidate_end; at += Chunked ? 1 : slices) {
          unsigned t = at < fine_count ? bins.fine[begin + at] : bins.coarse[large + at - fine_count];
          if (!ir_raster_candidate<Compact>(bins, p.primitives, p.commands, t, p.layer,
                 tx * 16, ty * bins.tile_height, bins.tile_height, tx, ty, Policy::ids(planes[range]))) continue;
@@ -1492,6 +1556,61 @@ ir_raster_vb_body(const typename ir_bin_policy<Compact>::Plane *planes, unsigned
       }
    }
    if (best != ~0ull) atomicMin(p.vb_keys + (size_t)y * initial.width + x, best);
+}
+
+/* Two independent 32-pixel items share a full wave. A fixed worker grid
+ * grid-strides the flattened item list; no queue atomics or host readback. */
+template<bool Compact>
+static __device__ __forceinline__ void
+ir_raster_vb_chunk_batch_body(const typename ir_bin_policy<Compact>::Plane *const *cameras)
+{
+   using Policy = ir_bin_policy<Compact>;
+   const auto *planes = cameras[blockIdx.z];
+   const ir_frame_plane &p = Policy::parent(planes[0]);
+   unsigned ranges;
+   if constexpr (Compact) ranges = ir_compact_ranges(planes[0]);
+   else ranges = p.raster_ranges;
+   unsigned tiles = p.bins.tiles_x * p.bins.tiles_y;
+   unsigned parts = (16 * p.bins.tile_height + 31) / 32;
+   unsigned long long total = p.vb_work_offsets[tiles];
+   for (unsigned long long item = (unsigned long long)blockIdx.x * 2 + threadIdx.x / 32;
+        item < total; item += (unsigned long long)gridDim.x * 2) {
+      unsigned low = 0, high = tiles;
+      while (low + 1 < high) {
+         unsigned mid = low + (high - low) / 2;
+         if (p.vb_work_offsets[mid] <= item) low = mid;
+         else high = mid;
+      }
+      unsigned long long local = item - p.vb_work_offsets[low];
+      unsigned lane = (local % parts) * 32 + threadIdx.x % 32;
+      if (lane >= 16 * p.bins.tile_height) continue;
+      unsigned long long chunk = local / parts;
+      unsigned range = 0;
+      for (; range < ranges; range++) {
+         const ir_bins &bins = Policy::bins(planes[range]);
+         unsigned regions = bins.regions_x * bins.regions_y;
+         unsigned long long count = bins.tiles[low + 1] - bins.tiles[low] +
+            bins.offsets[(regions + 1) * bins.chunks] - bins.offsets[regions * bins.chunks];
+         unsigned long long chunks = (count + IR_VB_CANDIDATE_CHUNK - 1) / IR_VB_CANDIDATE_CHUNK;
+         if (chunk < chunks) break;
+         chunk -= chunks;
+      }
+      ir_raster_vb_body<Compact, true, true>(planes, 0, 1,
+         low % p.bins.tiles_x, low / p.bins.tiles_x, lane, range,
+         chunk * IR_VB_CANDIDATE_CHUNK);
+   }
+}
+
+extern "C" __global__ __launch_bounds__(64) void
+ir_raster_vb_chunk_batch_kernel(const ir_frame_plane *const *cameras)
+{
+   ir_raster_vb_chunk_batch_body<false>(cameras);
+}
+
+extern "C" __global__ __launch_bounds__(64) void
+ir_raster_vb_chunk_batch_kernel_compact(const ir_compact_plane *const *cameras)
+{
+   ir_raster_vb_chunk_batch_body<true>(cameras);
 }
 
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void

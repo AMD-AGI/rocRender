@@ -406,7 +406,7 @@ struct ir_epoch {
    size_t tess_batch_offset;
    struct ir_tess_batch tess_batch;
    bool restart, line_stipple, depth_only, fs_split, vb, vb_shade;
-   size_t vb_offset, vb_fallback_offset, vb_color_offset, vb_depth_offset;
+   size_t vb_offset, vb_fallback_offset, vb_color_offset, vb_depth_offset, vb_work_offset;
    unsigned indirect;
    size_t primitive_offset, bin_offsets[7], bin_strides[7];
    unsigned bin_ranges;
@@ -2291,6 +2291,8 @@ epoch_complete:
             epoch->vb_color_offset = ir_scratch_alloc(&scratch,
                pixels * epoch->bins.tile_words * sizeof(uint32_t));
             epoch->vb_depth_offset = ir_scratch_alloc(&scratch, pixels * sizeof(float));
+            epoch->vb_work_offset = ir_scratch_alloc(&scratch,
+               ((size_t)epoch->bins.tiles_x * epoch->bins.tiles_y + 1) * sizeof(uint64_t));
             /* Only resident static single-layer VB epochs: no sparse/device
              * windows, clears, or deferred geometry can rewrite slot counts.
              * Tiny epochs already use one fused small-bin launch. Admission
@@ -3419,6 +3421,7 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
                .vb_fallback = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_fallback_offset) : NULL,
                .vb_colors = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_color_offset) : NULL,
                .vb_depth = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_depth_offset) : NULL,
+               .vb_work_offsets = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_work_offset) : NULL,
                .raster_ranges = epoch->target->state.layers == 1 ?
                   MIN2(epoch->bin_ranges - slot,
                      DIV_ROUND_UP(epoch->primitives - first, IR_BIN_BATCH)) : 1,
@@ -4077,11 +4080,19 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
    free(bin_planes);
    if (!built)
       return false;
+   bool chunked = !ir_debug(IR_DEBUG_NO_CHUNK_VB);
+   if (chunked &&
+       !ir_hip_launch(module, compact ? "ir_raster_vb_work_prefix_batch_compact" : "ir_raster_vb_work_prefix_batch",
+                      1, 1, count, 256, 1, 1, 0, compact_args))
+      return false;
    void *clear_args[] = {&shade_planes};
    return ir_hip_launch(module, "ir_vb_clear_batch_kernel", MIN2(DIV_ROUND_UP(pixels, 256), 2048), 1, count,
                         256, 1, 1, 0, clear_args) &&
-          ir_hip_launch(module, compact ? "ir_raster_vb_batch_kernel_compact" : "ir_raster_vb_batch_kernel",
-                        tiles_x, tiles_y, slices * count, raster_threads, 1, 1, 0, raster_args) &&
+          (chunked ?
+           ir_hip_launch(module, compact ? "ir_raster_vb_chunk_batch_kernel_compact" : "ir_raster_vb_chunk_batch_kernel",
+                         2048, 1, count, 64, 1, 1, 0, compact_args) :
+           ir_hip_launch(module, compact ? "ir_raster_vb_batch_kernel_compact" : "ir_raster_vb_batch_kernel",
+                         tiles_x, tiles_y, slices * count, raster_threads, 1, 1, 0, raster_args)) &&
           ir_hip_launch(module, "ir_vb_shade_batch_kernel", tiles_x, rows, count * split, 64, 1, 1, 0, shade_args) &&
           ir_hip_launch(module, "ir_vb_commit_kernel", tiles_x, rows, count, 64, 1, 1, 0, commit_args) &&
           ir_hip_launch(module, compact ? "ir_vb_replay_batch_kernel_compact" : "ir_vb_replay_batch_kernel",

@@ -15,6 +15,7 @@ static const struct debug_named_value ir_debug_options[] = {
    {"drawcullstats", IR_DEBUG_DRAW_CULL_STATS, "Print each proven draw's vertex count and cull result"},
    {"noprepass", IR_DEBUG_NO_PREPASS, "Disable the setup-group rejection pre-pass of large draws"},
    {"prepassverify", IR_DEBUG_PREPASS_VERIFY, "Skip nothing; after setup, print counts of groups the pre-pass would have skipped wrongly"},
+   {"nochunkvb", IR_DEBUG_NO_CHUNK_VB, "Disable bounded batched visibility work items"},
    DEBUG_NAMED_VALUE_END
 };
 
