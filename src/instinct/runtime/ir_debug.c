@@ -11,6 +11,8 @@ static const struct debug_named_value ir_debug_options[] = {
    {"nocompactbins", IR_DEBUG_NO_COMPACT_BINS, "Disable stable post-setup bin compaction"},
    {"hazards", IR_DEBUG_HAZARDS, "Log whether each Vulkan submit is memory-disjoint from the previous one"},
    {"nobatch", IR_DEBUG_NO_BATCH, "Disable batching of queued memory-disjoint Vulkan submits"},
+   {"nodrawcull", IR_DEBUG_NO_DRAW_CULL, "Disable conservative draw-level frustum culling"},
+   {"drawcullstats", IR_DEBUG_DRAW_CULL_STATS, "Print each proven draw's vertex count and cull result"},
    DEBUG_NAMED_VALUE_END
 };
 

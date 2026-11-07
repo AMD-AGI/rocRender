@@ -30,6 +30,9 @@
 #include "ir_vertex.h"
 #include "ir_vertex_header.h"
 #include "ir_vertex_source.h"
+#include "ir_cull.h"
+#include "ir_cull_header.h"
+#include "ir_cull_source.h"
 #include "ir_device_draw_source.h"
 #include "ir_geometry_source.h"
 #include "ir_poly_tess_source.h"
@@ -41,6 +44,8 @@
 #include "ir_exec_private.h"
 #include "compiler/nir/nir.h"
 #include "util/os_time.h"
+#include <limits.h>
+#include <math.h>
 #include "util/u_debug.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
@@ -86,6 +91,7 @@ ir_format_from_pipe(enum pipe_format format)
 
 #define IR_RASTER_TILE_LDS_BYTES (48 * 1024)
 #define IR_EXEC_BLOCK_THREADS 256
+#define IR_CULL_MIN_VERTICES 65536
 #define IR_EXEC_SCRATCH_ALIGN 256
 #define IR_TESS_ARENA_POINTS 8192
 
@@ -233,6 +239,7 @@ ir_shader_release(struct ir_shader *shader)
    free(shader->emit_error);
    ralloc_free(shader->nir);
    free(shader->source);
+   free(shader->cull_source);
    free(shader->generic);
    ir_hip_kernel_destroy(shader->compute_kernel);
    ir_hip_kernel_destroy(shader->compute_indirect_kernel);
@@ -301,6 +308,24 @@ ir_shader_emit_execute(void *data, void *gdata, int index)
       options.generic = &shader->generic;
       shader->source = ir_nir_emit(shader->nir, shader->name, &shader->resources, &options,
                                    &shader->emit_error);
+   }
+   if (shader->source && shader->nir->info.stage == MESA_SHADER_VERTEX &&
+       shader->resources.position_affine_input) {
+      /* Separate emission with its own resources copy: the rendering
+       * variant's source and resources stay exactly as emitted above. */
+      struct ir_nir_resources cull_resources;
+      struct ir_nir_emit_options cull_options = options;
+      cull_options.generic = NULL;
+      cull_options.draw_cull = true;
+      char cull_name[sizeof(shader->name) + 8];
+      snprintf(cull_name, sizeof(cull_name), "%s_cull", shader->name);
+      char *cull_error = NULL;
+      shader->cull_source = ir_nir_emit(shader->nir, cull_name, &cull_resources, &cull_options, &cull_error);
+      if (!shader->cull_source || cull_resources.position_affine_input != shader->resources.position_affine_input) {
+         free(shader->cull_source);
+         shader->cull_source = NULL;
+      }
+      free(cull_error);
    }
    atomic_store_explicit(&shader->emitted, true, memory_order_release);
 }
@@ -390,6 +415,9 @@ struct ir_epoch {
    struct ir_bins bins;
    /* Upload-tail offset of this epoch's cross-camera batch tables. */
    size_t batch_table;
+   /* Draw cull: upload offset of cull_count ir_cull_draw records, then the
+    * owner refs and owned keys of a cull launch (filled when emitted). */
+   unsigned cull_draws, cull_count, cull_vertices, cull_work;
 };
 
 /* Only idle or completed frames may give up cached allocation
@@ -450,6 +478,31 @@ ir_variant_id(struct util_dynarray *variants, struct ir_shader *shader)
    }
    ir_reject("missing frame variant");
 }
+
+/* INSTINCT_MODULE_DUMP=<dir>: write each compiled module source to
+ * <dir>/<kind>-<blake3>.hip, so builds can be compared source for source. */
+static void
+ir_module_log(const char *kind, const char *source)
+{
+   const char *dir = getenv("INSTINCT_MODULE_DUMP");
+   if (!dir || !dir[0] || !source)
+      return;
+   unsigned char digest[BLAKE3_OUT_LEN];
+   char hex[BLAKE3_HEX_LEN], path[PATH_MAX];
+   _mesa_blake3_compute(source, strlen(source), digest);
+   _mesa_blake3_format(hex, digest);
+   FILE *f = snprintf(path, sizeof(path), "%s/%s-%s.hip", dir, kind, hex) < (int)sizeof(path) ?
+             fopen(path, "wx") : NULL;
+   if (f) {
+      fputs(source, f);
+      fclose(f);
+   }
+}
+
+/* Length of the shared preamble (defines, headers, helper sources) of the
+ * last graphics module source built on this thread; the draw-cull module
+ * reuses that exact text before its own shaders. */
+static _Thread_local size_t ir_module_preamble_bytes;
 
 static char *
 ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
@@ -553,6 +606,7 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
    if (tess)
       ir_source_append(&source, ir_poly_tess_source);
    ir_source_append(&source, ir_fragment_source);
+   unsigned preamble_bytes = source.size;
    util_dynarray_foreach(variants, struct ir_shader *, v)
       ir_source_append(&source, (*v)->source);
    if (generic)
@@ -757,6 +811,7 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
       ir_reject("frame source terminator");
    *zero = 0;
    *bytes = source.size;
+   ir_module_preamble_bytes = preamble_bytes;
    return source.data;
 }
 
@@ -813,6 +868,7 @@ static void
 ir_module_job_execute(void *data, void *gdata, int index)
 {
    struct ir_module_job *job = data;
+   ir_module_log("frame", job->source);
    /* ir_hip_compile selects the HIP device on this worker thread. */
    job->module = ir_hip_compile(job->hip, job->source, &job->error);
    atomic_store_explicit(&job->done, true, memory_order_release);
@@ -982,6 +1038,7 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
       /* Admission failure is not a rendering fallback. Compile the real source. */
       size_t bytes;
       char *source = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples, advanced_blend, depth_bounds, device_indirect, statistics), *error = NULL;
+      ir_module_log("frame", source);
       module = ir_hip_compile(screen->hip, source, &error);
       free(source);
       if (!module) {
@@ -991,6 +1048,99 @@ ir_module_get(struct ir_exec_device *screen, struct util_dynarray *variants,
             ir_reject("frame module compilation");
       }
    }
+   return module;
+}
+
+static bool ir_frame_dynamic_samples(const struct ir_frame *frame);
+static bool ir_frame_advanced_blend(const struct ir_frame *frame);
+static bool ir_frame_depth_bounds(const struct ir_frame *frame);
+static bool ir_frame_device_indirect(const struct ir_frame *frame);
+static bool ir_frame_statistics(const struct ir_frame *frame);
+
+/* Draw-cull module: the frame module's exact preamble, then the draw-cull
+ * variants of the frame's affine vertex shaders behind ir_cull_vs (indexed
+ * like ir_run_vs by frame variant), then the cull kernels. It is a separate
+ * module, so the frame module and every rendering kernel compile from
+ * exactly the source they would without culling. */
+static char *
+ir_cull_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
+                      bool dynamic_samples, bool advanced_blend, bool depth_bounds,
+                      bool device_indirect, bool statistics)
+{
+   size_t bytes;
+   char *frame = ir_module_source(screen, variants, &bytes, NULL, dynamic_samples, advanced_blend,
+                                  depth_bounds, device_indirect, statistics);
+   if (!frame)
+      return NULL;
+   struct util_dynarray source = UTIL_DYNARRAY_INIT;
+   if (!util_dynarray_grow_bytes(&source, ir_module_preamble_bytes, 1))
+      ir_reject("draw cull source");
+   memcpy(source.data, frame, ir_module_preamble_bytes);
+   free(frame);
+   ir_source_append(&source, ir_debug(IR_DEBUG_DRAW_CULL_STATS) ?
+      "#define IR_DRAW_CULL_STATS 1\n" : "#define IR_DRAW_CULL_STATS 0\n");
+   ir_source_append(&source, ir_cull_header);
+   unsigned count = util_dynarray_num_elements(variants, struct ir_shader *);
+   for (unsigned i = 0; i < count; i++) {
+      struct ir_shader *v = *util_dynarray_element(variants, struct ir_shader *, i);
+      if (v->nir->info.stage == MESA_SHADER_VERTEX && v->cull_source)
+         ir_source_append(&source, v->cull_source);
+   }
+   ir_source_append(&source,
+      "\nstatic __device__ __forceinline__ bool ir_cull_vs(unsigned variant, const float4 *input, "
+      "float4 *output, const unsigned char *const *ubos, const ir_shader_resources *resources, "
+      "ir_draw_id ids, const float4 *cull_lo, const float4 *cull_hi, ir_cull_interval *cull_output) "
+      "{ switch (variant) {\n");
+   for (unsigned i = 0; i < count; i++) {
+      struct ir_shader *v = *util_dynarray_element(variants, struct ir_shader *, i);
+      if (v->nir->info.stage != MESA_SHADER_VERTEX || !v->cull_source)
+         continue;
+      char call[512];
+      snprintf(call, sizeof(call),
+               "case %u: return %s_cull(input, output, ubos, resources, ids, false, {}, cull_lo, cull_hi, cull_output);\n",
+               i, v->name);
+      ir_source_append(&source, call);
+   }
+   ir_source_append(&source, "default: return false; } }\n");
+   ir_source_append(&source, ir_cull_source);
+   char *zero = util_dynarray_grow(&source, char, 1);
+   if (!zero)
+      ir_reject("draw cull source terminator");
+   *zero = 0;
+   return source.data;
+}
+
+/* One compiled draw-cull module per frame module key, kept for the device's
+ * lifetime (a handful of keys per application). */
+static struct ir_hip_module *
+ir_cull_module_get(struct ir_exec_device *screen, struct ir_frame *frame)
+{
+   if (!frame->module || frame->module == ir_generic_ready(screen))
+      return NULL;
+   mtx_lock(&screen->cull_mutex);
+   struct ir_hip_module *module = NULL;
+   for (unsigned i = 0; i < screen->cull_count; i++)
+      if (!memcmp(screen->cull_keys[i], frame->module_key, BLAKE3_OUT_LEN)) {
+         module = screen->cull_modules[i];
+         goto done;
+      }
+   if (screen->cull_count < IR_CULL_MODULES) {
+      char *source = ir_cull_module_source(screen, &frame->variants, ir_frame_dynamic_samples(frame),
+                                           ir_frame_advanced_blend(frame), ir_frame_depth_bounds(frame),
+                                           ir_frame_device_indirect(frame), ir_frame_statistics(frame));
+      char *error = NULL;
+      module = source ? ir_hip_compile(screen->hip, source, &error) : NULL;
+      if (!module && error)
+         mesa_loge("draw cull module: %s\n", error);
+      ir_module_log("cull", source);
+      free(source);
+      free(error);
+      /* A failed compile is cached too: such frames simply do not cull. */
+      memcpy(screen->cull_keys[screen->cull_count], frame->module_key, BLAKE3_OUT_LEN);
+      screen->cull_modules[screen->cull_count++] = module;
+   }
+done:
+   mtx_unlock(&screen->cull_mutex);
    return module;
 }
 
@@ -1119,6 +1269,9 @@ ir_compile_destroy(struct ir_exec_device *screen)
       if (screen->modules[i])
          ir_module_job_destroy(screen->modules[i]);
    ir_hip_module_destroy_complete(screen->generic_module);
+   for (unsigned i = 0; i < screen->cull_count; i++)
+      ir_hip_module_destroy_complete(screen->cull_modules[i]);
+   mtx_destroy(&screen->cull_mutex);
    u_cnd_monotonic_destroy(&screen->completion);
    mtx_destroy(&screen->completion_mutex);
    mtx_destroy(&screen->ready_mutex);
@@ -1507,6 +1660,48 @@ ir_epoch_instance_fits(const struct ir_epoch *epoch, bool first_in_draw,
    return true; /* Later draw: never split mid-draw. */
 }
 
+/* Conservative draw-level frustum culling only skips work whose every
+ * triangle setup would discard: single-instance, direct, plain VS draws with
+ * a proven affine position, no observable side effects (queries, statistics,
+ * transform feedback, memory writes), no user clip/cull distances or layered
+ * output, and the full-precision triangle path. Returns location + 1. */
+static unsigned
+ir_draw_cull_input(const struct ir_cmd_draw *d, const struct ir_epoch_command *c)
+{
+   const struct ir_raster_state *s = &c->state;
+   if (ir_debug(IR_DEBUG_NO_DRAW_CULL) || !d->program->vs || d->program->gs ||
+       d->program->tes || d->program->tcs || d->indirect || d->device_indirect ||
+       d->stream_output || d->restart || d->instances != 1 || d->statistics || c->statistics ||
+       !d->program->vs->resources.position_affine_input || !d->program->vs->cull_source ||
+       d->program->vs->resources.writes_memory ||
+       (d->program->fs && d->program->fs->resources.writes_memory) ||
+       s->writes_memory || s->occlusion || s->generated_primitives || s->multiview ||
+       s->layered || s->layers != 1 || s->clip_plane_enable || s->cull_distance_count ||
+       s->primitive_kind != IR_PRIMITIVE_TRIANGLE ||
+       s->fill_front != IR_POLYGON_MODE_FILL || s->fill_back != IR_POLYGON_MODE_FILL ||
+       s->rasterizer_discard || c->continuation || c->gs_vertices || c->tess_patches ||
+       s->position_slot != VARYING_SLOT_POS)
+      return 0;
+   return d->program->vs->resources.position_affine_input;
+}
+
+/* Setup rejects triangles outside the depth planes, but its guard band lets
+ * triangles beyond x/y = +-w reach raster, which then clips only to the
+ * scissor. Those planes are exact culls only when viewport 0 covers the
+ * whole render target. */
+static unsigned
+ir_draw_cull_planes(const struct ir_raster_state *s)
+{
+   unsigned planes = 0x30;
+   float x0 = s->viewport_translate[0] - fabsf(s->viewport_scale[0]);
+   float x1 = s->viewport_translate[0] + fabsf(s->viewport_scale[0]);
+   float y0 = s->viewport_translate[1] - fabsf(s->viewport_scale[1]);
+   float y1 = s->viewport_translate[1] + fabsf(s->viewport_scale[1]);
+   if (x0 <= 0.f && y0 <= 0.f && x1 >= (float)s->width && y1 >= (float)s->height)
+      planes |= 0xf;
+   return planes;
+}
+
 /* A single depth winner must also replace every color component any earlier
  * fragment could have written. Keep the epoch's effective write set identical. */
 static bool
@@ -1627,6 +1822,8 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
       struct util_dynarray geometry_work = UTIL_DYNARRAY_INIT;
       struct util_dynarray tess_work = UTIL_DYNARRAY_INIT;
       struct util_dynarray setup_work = UTIL_DYNARRAY_INIT;
+      struct util_dynarray cull_draws = UTIL_DYNARRAY_INIT;
+      unsigned epoch_cull_vertices = 0, epoch_cull_work = 0;
       size_t scratch = 0;
       unsigned end = first, resume_instance = 0;
       bool instance_oom = false, epoch_has_other_draw = false;
@@ -1938,6 +2135,28 @@ ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                   epoch->tess_batch.command_count++;
                }
                if (frame->stream.statistics) c.statistics = d->statistics;
+               unsigned cull_input = allow_vb ? ir_draw_cull_input(d, &c) : 0;
+               unsigned cull_planes = ir_draw_cull_planes(&c.state);
+               if (cull_input && cull_planes && !(tess_batched && have_tess_storage)) {
+                  /* Accumulators upload empty with every frame. The setup
+                   * entries just appended for this command are its own. */
+                  unsigned setup_count = DIV_ROUND_UP(c.count, 256);
+                  struct ir_cull_draw draw = {
+                     .command = index, .input = cull_input, .planes = cull_planes,
+                     .vertex_first = util_dynarray_num_elements(&vertex_work, struct ir_epoch_work),
+                     .vertex_count = DIV_ROUND_UP(d->input_vertices, 256),
+                     .setup_first = util_dynarray_num_elements(&setup_work, struct ir_epoch_work) - setup_count,
+                     .setup_count = setup_count,
+                     .lo = {~0u, ~0u, ~0u},
+                  };
+                  struct ir_cull_draw *slot = util_dynarray_grow(&cull_draws, struct ir_cull_draw, 1);
+                  if (!slot)
+                     ir_reject("draw cull allocation");
+                  *slot = draw;
+                  epoch_cull_vertices = MAX2(epoch_cull_vertices, d->input_vertices);
+                  epoch_cull_work = MAX2(epoch_cull_work, MAX3(draw.vertex_count, draw.setup_count,
+                                                              DIV_ROUND_UP(c.count, 256)));
+               }
                ir_epoch_append_command(&commands, &c);
                ir_epoch_work_append(&vertex_work, index, d->input_vertices);
             }
@@ -2005,6 +2224,21 @@ epoch_complete:
              util_dynarray_num_elements(&tess_work, struct ir_epoch_work);
          epoch->tess_work = ir_frame_derived_alloc(frame, tess_work.data, tess_work.size);
          epoch->setup_work = ir_frame_derived_alloc(frame, setup_work.data, setup_work.size);
+         /* The cull pass costs a few launches per epoch, which only a large
+          * eligible draw repays; with one present, every eligible draw of the
+          * epoch is tested. */
+         epoch->cull_count = epoch_cull_vertices >= IR_CULL_MIN_VERTICES ?
+            util_dynarray_num_elements(&cull_draws, struct ir_cull_draw) : 0;
+         if (epoch->cull_count) {
+            /* Records, then room for the launch's owner refs. */
+            size_t tables = epoch->cull_count * sizeof(struct ir_cull_ref);
+            if (!util_dynarray_grow_bytes(&cull_draws, tables, 1))
+               ir_reject("draw cull allocation");
+            memset((uint8_t *)cull_draws.data + cull_draws.size - tables, 0, tables);
+            epoch->cull_draws = ir_frame_derived_alloc(frame, cull_draws.data, cull_draws.size);
+            epoch->cull_vertices = epoch_cull_vertices;
+            epoch->cull_work = epoch_cull_work;
+         }
          ir_epoch_storage(frame, epoch, &scratch);
          epoch->vb &= epoch->command_count && epoch->primitives &&
             !epoch->depth_only && !epoch->indirect &&
@@ -2089,6 +2323,7 @@ epoch_complete:
       util_dynarray_fini(&geometry_work);
       util_dynarray_fini(&tess_work);
       util_dynarray_fini(&setup_work);
+      util_dynarray_fini(&cull_draws);
       if (instance_oom)
          return false;
       assert(end > first || resume_instance > first_instance);
@@ -3219,6 +3454,9 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
    return true;
 }
 
+static bool ir_cull_emit(struct ir_exec_context *ctx, struct ir_frame *const *frames,
+                         struct ir_epoch *const *epochs, unsigned count);
+
 /* Launches prepared epochs [begin, end) in order. */
 static bool
 ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
@@ -3331,6 +3569,8 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
          void *gs_args[] = {&frame->device, &frame->scratch, &commands, &geometry_work, &error};
          void *setup_planes = (uint8_t *)frame->device + epoch->planes;
          void *setup_args[] = {&setup_planes};
+         if (epoch->cull_count && !ir_cull_emit(ctx, &frame, &epoch, 1))
+            IR_SUBMIT_FAIL("draw cull submission");
          if (epoch->vertex_groups && !ir_hip_launch(frame->module, "ir_vertex_kernel",
                epoch->vertex_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, vs_args))
             IR_SUBMIT_FAIL("epoch vertex submission");
@@ -3555,6 +3795,117 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
 }
 #undef IR_SUBMIT_FAIL
 
+/* Everything the bounds kernel reads for a draw: the index stream (address,
+ * size, type, first, count, base vertex, restart) and the cull input's pull
+ * element (address, extent, stride, format, divisor). Draws with equal keys
+ * within one deferral window fetch identical bounds: admission proves the
+ * window's submits disjoint, including their vertex and index buffer reads,
+ * so no buffer they read changes inside the window. */
+struct ir_cull_key {
+   unsigned long long indices, index_bytes;
+   unsigned index_size, start, count, restart, restart_index;
+   int base_vertex;
+   struct ir_vertex_element element;
+};
+
+static bool
+ir_cull_key(struct ir_frame *frame, const struct ir_epoch_command *c, unsigned input,
+            struct ir_cull_key *key)
+{
+   const struct ir_vertex_state *v = ir_frame_data(frame, c->vertex_state);
+   memset(key, 0, sizeof(*key));
+   for (unsigned a = 0; a < v->num_elements; a++)
+      if (v->elements[a].slot == input - 1) {
+         key->element = v->elements[a];
+         key->indices = v->indices;
+         key->index_bytes = v->index_bytes;
+         key->index_size = v->index_size;
+         key->start = v->start;
+         key->count = v->count;
+         key->restart = v->restart;
+         key->restart_index = v->restart ? v->restart_index : 0;
+         key->base_vertex = v->index_size ? v->base_vertex : 0;
+         return true;
+      }
+   return false;
+}
+
+/* Bounds, test and apply for the draw-cull records of `count` cameras of one
+ * stage, launched before their vertex work. Launch failure leaves every work
+ * entry intact, i.e. nothing is culled. The cull module is separate from the
+ * frame module; a frame without one does not cull. */
+static bool
+ir_cull_emit(struct ir_exec_context *ctx, struct ir_frame *const *frames,
+             struct ir_epoch *const *epochs, unsigned count)
+{
+   struct ir_hip *hip = ctx->screen->hip;
+   struct ir_hip_module *module = NULL;
+   struct ir_cull_batch batch = {{0}};
+   STATIC_ASSERT(IR_CULL_BATCH >= IR_MAX_BATCH);
+   struct ir_cull_key keys[256];
+   struct ir_cull_ref key_owner[256];
+   unsigned key_count = 0, vertices = 0, draws = 0, work = 0;
+   for (unsigned i = 0; i < count; i++) {
+      struct ir_frame *frame = frames[i];
+      struct ir_epoch *e = epochs[i];
+      /* Fragment-split epochs replay their single command's primitives
+       * through a separate queue; leave them untouched. */
+      if (!e->cull_count || !e->vertex_groups || e->fs_split)
+         continue;
+      struct ir_hip_module *m = ir_cull_module_get(ctx->screen, frame);
+      if (!m || (module && m != module))
+         continue;
+      module = m;
+      /* Host copies of this camera's records; the owner table lives in the
+       * upload space reserved after them and is uploaded here. */
+      const struct ir_cull_draw *records = ir_frame_data(frame, e->cull_draws);
+      const struct ir_epoch_command *commands = ir_frame_data(frame, e->commands);
+      struct ir_cull_ref *owners = (void *)((uint8_t *)frame->host + e->cull_draws +
+                                            e->cull_count * sizeof(struct ir_cull_draw));
+      for (unsigned d = 0; d < e->cull_count; d++) {
+         struct ir_cull_ref self = {i, d};
+         struct ir_cull_key key;
+         owners[d] = self;
+         if (!ir_cull_key(frame, &commands[records[d].command], records[d].input, &key))
+            continue;
+         vertices = MAX2(vertices, key.count);
+         unsigned k = 0;
+         while (k < key_count && memcmp(&keys[k], &key, sizeof(key)))
+            k++;
+         if (k < key_count) {
+            owners[d] = key_owner[k];
+            continue;
+         }
+         if (key_count < ARRAY_SIZE(keys)) {
+            keys[key_count] = key;
+            key_owner[key_count++] = self;
+         }
+      }
+      size_t table = e->cull_draws + e->cull_count * sizeof(struct ir_cull_draw);
+      if (!ir_hip_copy_h2d_async(hip, (uint8_t *)frame->device + table, (uint8_t *)frame->host + table,
+                                 e->cull_count * sizeof(struct ir_cull_ref)))
+         return false;
+      batch.arena[i] = (uintptr_t)frame->device;
+      batch.commands[i] = (uintptr_t)frame->device + e->commands;
+      batch.draws[i] = (uintptr_t)frame->device + e->cull_draws;
+      batch.owners[i] = (uintptr_t)frame->device + table;
+      batch.vertex_work[i] = (uintptr_t)frame->device + e->vertex_work;
+      batch.setup_work[i] = (uintptr_t)frame->device + e->setup_work;
+      batch.primitives[i] = (uintptr_t)frame->scratch + e->primitive_offset;
+      batch.count[i] = e->cull_count;
+      draws = MAX2(draws, e->cull_count);
+      work = MAX2(work, e->cull_work);
+   }
+   if (!module || !draws)
+      return true;
+   void *args[] = {&batch};
+   return (!vertices ||
+           ir_hip_launch(module, "ir_cull_bounds_kernel", DIV_ROUND_UP(vertices, 256 * 16),
+                         draws, count, 256, 1, 1, 0, args)) &&
+          ir_hip_launch(module, "ir_cull_test_kernel", draws, 1, count, 64, 1, 1, 0, args) &&
+          ir_hip_launch(module, "ir_cull_apply_kernel", MIN2(work, 64), draws, count, 256, 1, 1, 0, args);
+}
+
 struct ir_batch_member {
    struct ir_frame *frame;
    struct ir_epoch *epoch;
@@ -3632,6 +3983,16 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
       return false;
    }
    /* Per-group work that must precede vertex shading goes here. */
+   {
+      struct ir_frame *frames[IR_MAX_BATCH];
+      struct ir_epoch *epochs[IR_MAX_BATCH];
+      for (unsigned i = 0; i < count; i++) {
+         frames[i] = m[i].frame;
+         epochs[i] = m[i].epoch;
+      }
+      if (!ir_cull_emit(ctx, frames, epochs, count))
+         goto fail;
+   }
    void *vertex_table = device + ((uint8_t *)vertex - host);
    void *vs_args[] = {&vertex_table};
    if (vertex_groups && !ir_hip_launch(module, "ir_vertex_batch_kernel",
@@ -4144,6 +4505,7 @@ ir_exec_device_init(struct ir_exec_device *screen, struct ir_hip *hip)
    screen->enable_vb_depthless = !ir_debug(IR_DEBUG_NO_VB_DEPTHLESS);
    screen->submit_mutex = ir_hip_submission_mutex(hip);
    mtx_init(&screen->compile_mutex, mtx_plain);
+   mtx_init(&screen->cull_mutex, mtx_plain);
    mtx_init(&screen->ready_mutex, mtx_plain);
    atomic_init(&screen->shader_jobs, 0);
    atomic_init(&screen->submission_failure_reported, false);

@@ -43,6 +43,9 @@ struct ir_nir_resources {
    bool depth_elidable;
    /* Lane-local fragment execution, safe for visibility replay helpers. */
    bool vb_safe;
+   /* Vertex position output is affine in one vertex input's xyz (w=1), with
+    * coefficients from uniform-like loads only. Input location + 1, or 0. */
+   uint32_t position_affine_input;
 };
 
 struct ir_stream_output_info {
@@ -61,6 +64,10 @@ struct ir_shader {
    struct ir_exec_device *emit_screen;
    struct nir_shader *nir;
    char *source;
+   /* Draw-cull variant of a vertex shader with a proven affine position
+    * (resources.position_affine_input), or NULL. Compiled only into the
+    * separate draw-cull module, never into the frame module. */
+   char *cull_source;
    struct ir_generic_shader *generic;
    /* Prepared exact compute entrypoint; protected by device compile_mutex. */
    struct ir_hip_kernel *compute_kernel, *compute_indirect_kernel;
@@ -116,6 +123,10 @@ struct ir_nir_emit_options {
    bool null_descriptors;
    bool rt_megakernel;  /* software RT megakernel: stage-entry root laundering */
    bool rt_occupancy;   /* apply IR_KERNEL_RT waves_per_eu */
+   /* Emit the draw-cull variant instead: same function, plus the outward
+    * interval enclosure of an affine position (position_affine_input). The
+    * rendering variant is emitted without this and is unchanged by it. */
+   bool draw_cull;
 };
 
 /* Returns malloc-owned HIP source, or NULL and a malloc-owned diagnostic.

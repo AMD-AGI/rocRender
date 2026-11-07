@@ -21,6 +21,7 @@
 #define IR_MODULE_CACHE_ENTRIES 32
 #define IR_MAX_FRAMES 64
 #define IR_MAX_BATCH 16
+#define IR_CULL_MODULES 64
 #define IR_COMPILE_SOURCE_LIMIT (32 * 1024 * 1024)
 
 struct ir_module_job {
@@ -45,6 +46,11 @@ struct ir_exec_device {
    /* Lock order: compile_mutex before ready_mutex; ready readers never compile. */
    mtx_t compile_mutex, ready_mutex;
    struct ir_module_job *modules[IR_MODULE_CACHE_ENTRIES];
+   /* Draw-cull modules by frame module key; see ir_cull_module_get. */
+   mtx_t cull_mutex;
+   unsigned cull_count;
+   unsigned char cull_keys[IR_CULL_MODULES][BLAKE3_OUT_LEN];
+   struct ir_hip_module *cull_modules[IR_CULL_MODULES];
    uint64_t compile_age;
    size_t compile_bytes;
    struct ir_hip_module *generic_module;

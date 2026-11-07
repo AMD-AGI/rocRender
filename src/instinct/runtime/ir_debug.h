@@ -18,6 +18,8 @@ enum ir_debug_flags {
    IR_DEBUG_NO_COMPACT_BINS = 1u << 5, /* retain capacity-sized static bins */
    IR_DEBUG_HAZARDS = 1u << 6, /* log per-submit Vulkan hazard summary verdicts */
    IR_DEBUG_NO_BATCH = 1u << 7, /* emit every Vulkan submit immediately */
+   IR_DEBUG_NO_DRAW_CULL = 1u << 8, /* disable conservative draw-level frustum culling */
+   IR_DEBUG_DRAW_CULL_STATS = 1u << 9, /* print per-draw cull proof/result on the device */
 };
 
 uint32_t ir_debug_flags(void);

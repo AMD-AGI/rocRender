@@ -39,6 +39,7 @@ struct ir_nir_emitter {
    bool derivatives;
    bool null_descriptors;
    bool rt_megakernel, rt_occupancy;
+   bool draw_cull;
    nir_shader *nir;
    const struct ir_target *target;
    unsigned scratch_pad;
@@ -794,6 +795,8 @@ ir_nir_address_is_global(nir_def *addr)
           ir_nir_address_is_global_recurse(addr, path, 0, &root) && root;
 }
 
+static unsigned ir_nir_cull_interval(struct ir_nir_emitter *e, nir_scalar s, unsigned *serial, struct hash_table *done);
+
 static void
 ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
 {
@@ -1386,6 +1389,21 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                           e->generic ? "ins.imm[1]" : ir_generic_number(component + c), x);
          }
       ir_nir_printf(e, "}}\n");
+      if (e->draw_cull && e->resources.position_affine_input && slot == VARYING_SLOT_POS) {
+         ir_nir_printf(e, "if (cull_output) {\n");
+         unsigned serial = 0;
+         struct hash_table *done = _mesa_pointer_hash_table_create(NULL);
+         if (!done) {
+            ir_nir_fail(e, "draw cull interval allocation failed");
+            return;
+         }
+         for (unsigned c = 0; c < 4; c++) {
+            unsigned id = ir_nir_cull_interval(e, nir_get_scalar(in->src[0].ssa, c), &serial, done);
+            ir_nir_printf(e, "cull_output[%u] = ci%u;\n", c, id);
+         }
+         _mesa_hash_table_destroy(done, NULL);
+         ir_nir_printf(e, "}\n");
+      }
       return;
    }
    case nir_intrinsic_load_constant: {
@@ -3138,6 +3156,301 @@ ir_nir_depth_elidable(nir_shader *nir)
    return true;
 }
 
+/* Conservative proof for draw-level culling: gl_Position is affine in the
+ * xyz of a single vertex input, i.e. a chain of float matrix products whose
+ * coefficients never depend on any per-vertex value. Classes: 0 = invariant
+ * (constants and uniform/buffer/push loads with invariant addresses),
+ * 1 = linear in the input xyz, 2 = affine (linear + invariant). Anything else
+ * (other inputs, vertex/instance ids, control flow, other ops) fails. */
+enum { IR_AFF_INVARIANT = 0, IR_AFF_LINEAR = 1, IR_AFF_AFFINE = 2, IR_AFF_BAD = 3 };
+
+static unsigned
+ir_nir_affine_class(nir_scalar s, int *input, unsigned depth)
+{
+   if (depth > 64)
+      return IR_AFF_BAD;
+   s = nir_scalar_chase_movs(s);
+   nir_instr *instr = nir_def_instr(s.def);
+   if (instr->type == nir_instr_type_load_const)
+      return IR_AFF_INVARIANT;
+   if (instr->type == nir_instr_type_phi) {
+      /* Selected by invariant branch conditions (checked by the caller). */
+      nir_foreach_phi_src(src, nir_instr_as_phi(instr))
+         if (ir_nir_affine_class(nir_get_scalar(src->src.ssa, s.comp), input, depth + 1) != IR_AFF_INVARIANT)
+            return IR_AFF_BAD;
+      return IR_AFF_INVARIANT;
+   }
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+      switch (in->intrinsic) {
+      case nir_intrinsic_load_input: {
+         if (s.def->bit_size != 32 || !nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]))
+            return IR_AFF_BAD;
+         int location = nir_intrinsic_io_semantics(in).location;
+         unsigned component = nir_intrinsic_component(in) + s.comp;
+         if (*input >= 0 && *input != location)
+            return IR_AFF_BAD;
+         *input = location;
+         /* xyz carry the position; w must be the format's implicit 1 and is
+          * not accepted from the stream. */
+         return component < 3 ? IR_AFF_LINEAR : IR_AFF_BAD;
+      }
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_ubo_vec4:
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_global:
+      case nir_intrinsic_load_ssbo:
+      case nir_intrinsic_load_uniform:
+         if (nir_intrinsic_has_access(in) &&
+             (nir_intrinsic_access(in) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
+            return IR_AFF_BAD;
+         for (unsigned i = 0; i < nir_intrinsic_infos[in->intrinsic].num_srcs; i++)
+            for (unsigned c = 0; c < nir_src_num_components(in->src[i]); c++)
+               if (ir_nir_affine_class(nir_get_scalar(in->src[i].ssa, c), input, depth + 1) != IR_AFF_INVARIANT)
+                  return IR_AFF_BAD;
+         return IR_AFF_INVARIANT;
+      default:
+         return IR_AFF_BAD;
+      }
+   }
+   if (instr->type != nir_instr_type_alu)
+      return IR_AFF_BAD;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   unsigned n = nir_op_infos[alu->op].num_inputs;
+   if (n > 4 || s.def->num_components > 4)
+      return IR_AFF_BAD;
+   unsigned c[4] = {0};
+   for (unsigned i = 0; i < n; i++) {
+      if (nir_op_infos[alu->op].input_sizes[i] > 1)
+         return IR_AFF_BAD;
+      c[i] = ir_nir_affine_class(nir_scalar_chase_alu_src(s, i), input, depth + 1);
+      if (c[i] == IR_AFF_BAD)
+         return IR_AFF_BAD;
+   }
+   bool all_invariant = true;
+   for (unsigned i = 0; i < n; i++)
+      all_invariant &= c[i] == IR_AFF_INVARIANT;
+   /* Invariant subexpressions may use any pure ALU op (address math etc.). */
+   if (all_invariant)
+      return IR_AFF_INVARIANT;
+   if (s.def->bit_size != 32)
+      return IR_AFF_BAD;
+   for (unsigned i = 0; i < n; i++)
+      if (alu->src[i].src.ssa->bit_size != 32)
+         return IR_AFF_BAD;
+   switch (alu->op) {
+   case nir_op_fmul:
+      if (c[0] != IR_AFF_INVARIANT && c[1] != IR_AFF_INVARIANT)
+         return IR_AFF_BAD;
+      return MAX2(c[0], c[1]);
+   case nir_op_fadd:
+   case nir_op_fsub:
+      return c[0] == c[1] ? c[0] : IR_AFF_AFFINE;
+   case nir_op_ffma:
+   case nir_op_ffma_weak: {
+      if (c[0] != IR_AFF_INVARIANT && c[1] != IR_AFF_INVARIANT)
+         return IR_AFF_BAD;
+      unsigned product = MAX2(c[0], c[1]);
+      return product == c[2] ? product : IR_AFF_AFFINE;
+   }
+   case nir_op_fneg:
+   case nir_op_mov:
+      return c[0];
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4:
+      return c[s.comp];
+   default:
+      return IR_AFF_BAD;
+   }
+}
+
+/* 32-bit float arithmetic whose rounding the cull intervals must enclose,
+ * even when every operand is invariant (it may contract with its users). */
+static bool
+ir_nir_cull_arithmetic(nir_scalar s)
+{
+   nir_instr *instr = nir_def_instr(s.def);
+   if (instr->type != nir_instr_type_alu || s.def->bit_size != 32)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_fmul && alu->op != nir_op_fadd && alu->op != nir_op_fsub &&
+       alu->op != nir_op_ffma && alu->op != nir_op_ffma_weak && alu->op != nir_op_fneg)
+      return false;
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+      if (alu->src[i].src.ssa->bit_size != 32)
+         return false;
+   return true;
+}
+
+/* Bound the proof and its emitted interval code by unique SSA scalars:
+ * shared subexpressions are evaluated once (see ir_nir_cull_interval). */
+static bool
+ir_nir_affine_budget(nir_scalar s, struct set *seen, unsigned *budget)
+{
+   s = nir_scalar_chase_movs(s);
+   const void *key = (const char *)s.def + s.comp;
+   bool found = false;
+   _mesa_set_search_or_add(seen, key, &found);
+   if (found) return true;
+   if (!*budget) return false;
+   --*budget;
+   int input = -1;
+   nir_instr *instr = nir_def_instr(s.def);
+   if (ir_nir_affine_class(s, &input, 0) == IR_AFF_INVARIANT && !ir_nir_cull_arithmetic(s))
+      return true;
+   if (instr->type != nir_instr_type_alu) return true;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+      if (!ir_nir_affine_budget(nir_scalar_chase_alu_src(s, i), seen, budget)) return false;
+   return true;
+}
+
+static uint32_t
+ir_nir_position_affine(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_VERTEX || nir->info.writes_memory ||
+       (nir->info.outputs_written & (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
+                                      VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1 |
+                                      VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)))
+      return 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return 0;
+   int input = -1;
+   /* No loops, and every branch condition is invariant (e.g. descriptor
+    * bounds checks), so phis of invariant values stay invariant. */
+   nir_foreach_block(block, impl) {
+      for (nir_cf_node *parent = block->cf_node.parent; parent; parent = parent->parent)
+         if (parent->type == nir_cf_node_loop)
+            return 0;
+      nir_if *nif = nir_block_get_following_if(block);
+      if (nif && ir_nir_affine_class(nir_get_scalar(nif->condition.ssa, 0), &input, 0) != IR_AFF_INVARIANT)
+         return 0;
+   }
+   nir_intrinsic_instr *store = NULL;
+   nir_foreach_block(block, impl) nir_foreach_instr(instr, block) {
+      if (instr->type == nir_instr_type_call)
+         return 0;
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+      if (in->intrinsic != nir_intrinsic_store_output ||
+          nir_intrinsic_io_semantics(in).location != VARYING_SLOT_POS)
+         continue;
+      if (store || nir_intrinsic_component(in) ||
+          nir_intrinsic_write_mask(in) != 0xf || in->src[0].ssa->num_components != 4 ||
+          in->src[0].ssa->bit_size != 32 || !nir_src_is_const(in->src[1]) ||
+          nir_src_as_uint(in->src[1]))
+         return 0;
+      /* Stored unconditionally, at function level. */
+      if (block->cf_node.parent != &impl->cf_node)
+         return 0;
+      store = in;
+   }
+   if (!store)
+      return 0;
+   bool linear = false, fits = true;
+   unsigned budget = 256;
+   struct set *seen = _mesa_pointer_set_create(NULL);
+   for (unsigned c = 0; c < 4 && fits; c++) {
+      unsigned k = ir_nir_affine_class(nir_get_scalar(store->src[0].ssa, c), &input, 0);
+      fits = k != IR_AFF_BAD && seen &&
+             ir_nir_affine_budget(nir_get_scalar(store->src[0].ssa, c), seen, &budget);
+      linear |= k != IR_AFF_INVARIANT;
+   }
+   _mesa_set_destroy(seen, NULL);
+   if (!fits)
+      return 0;
+   return linear && input >= 0 ? (uint32_t)input + 1 : 0;
+}
+
+/* Emit the accepted SSA expression with outward intervals. Invariant leaves
+ * use the actual shader's SSA words; per-vertex xyz use the full fetched box.
+ * This follows the post-lowering operations, not fitted corner coefficients. */
+static unsigned ir_nir_cull_interval_id(struct ir_nir_emitter *e, nir_scalar s, unsigned *serial,
+                                        struct hash_table *done, unsigned kind);
+
+static unsigned
+ir_nir_cull_interval(struct ir_nir_emitter *e, nir_scalar s, unsigned *serial, struct hash_table *done)
+{
+   s = nir_scalar_chase_movs(s);
+   const void *key = (const char *)s.def + s.comp;
+   struct hash_entry *memo = _mesa_hash_table_search(done, key);
+   if (memo)
+      return (unsigned)(uintptr_t)memo->data;
+   int input = -1;
+   unsigned kind = ir_nir_affine_class(s, &input, 0);
+   unsigned id = ir_nir_cull_interval_id(e, s, serial, done, kind);
+   _mesa_hash_table_insert(done, key, (void *)(uintptr_t)id);
+   return id;
+}
+
+static unsigned
+ir_nir_cull_interval_id(struct ir_nir_emitter *e, nir_scalar s, unsigned *serial, struct hash_table *done,
+                        unsigned kind)
+{
+   unsigned id;
+   nir_instr *instr = nir_def_instr(s.def);
+   if (kind == IR_AFF_INVARIANT && !ir_nir_cull_arithmetic(s)) {
+      id = (*serial)++;
+      ir_nir_printf(e, "ir_cull_interval ci%u = ir_cull_point(__uint_as_float(s%u[%u]));\n", id, s.def->index, s.comp);
+      return id;
+   }
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+      unsigned component = nir_intrinsic_component(in) + s.comp;
+      id = (*serial)++;
+      ir_nir_printf(e, "ir_cull_interval ci%u = ir_cull_box(((const float*)cull_lo)[%u], ((const float*)cull_hi)[%u]);\n", id, component, component);
+      return id;
+   }
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   unsigned n = nir_op_infos[alu->op].num_inputs, args[4];
+   /* An invariant non-arithmetic operand is the exact float the shader
+    * loaded; products with it need two endpoint products. */
+   char point[4][48] = {{0}};
+   for (unsigned i = 0; i < n; i++) {
+      nir_scalar src = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, i));
+      args[i] = ir_nir_cull_interval(e, src, serial, done);
+      int leaf_input = -1;
+      if (src.def->bit_size == 32 && !ir_nir_cull_arithmetic(src) &&
+          ir_nir_affine_class(src, &leaf_input, 0) == IR_AFF_INVARIANT)
+         snprintf(point[i], sizeof(point[i]), "__uint_as_float(s%u[%u])", src.def->index, src.comp);
+   }
+   id = (*serial)++;
+   switch (alu->op) {
+   case nir_op_fmul:
+      if (point[0][0])
+         ir_nir_printf(e, "ir_cull_interval ci%u = ir_cull_pmul(%s, ci%u);\n", id, point[0], args[1]);
+      else if (point[1][0])
+         ir_nir_printf(e, "ir_cull_interval ci%u = ir_cull_pmul(%s, ci%u);\n", id, point[1], args[0]);
+      else
+         ir_nir_printf(e, "ir_cull_interval ci%u = ir_cull_mul(ci%u, ci%u);\n", id, args[0], args[1]);
+      break;
+   case nir_op_fadd:
+   case nir_op_fsub:
+      ir_nir_printf(e, "ir_cull_interval ci%u = ir_cull_add(ci%u, %sci%u%s);\n", id, args[0], alu->op == nir_op_fsub ? "ir_cull_neg(" : "", args[1], alu->op == nir_op_fsub ? ")" : "");
+      break;
+   case nir_op_ffma:
+   case nir_op_ffma_weak:
+      if (point[0][0])
+         ir_nir_printf(e, "ir_cull_interval ci%u = ir_cull_add(ir_cull_pmul(%s, ci%u), ci%u);\n", id, point[0], args[1], args[2]);
+      else if (point[1][0])
+         ir_nir_printf(e, "ir_cull_interval ci%u = ir_cull_add(ir_cull_pmul(%s, ci%u), ci%u);\n", id, point[1], args[0], args[2]);
+      else
+         ir_nir_printf(e, "ir_cull_interval ci%u = ir_cull_add(ir_cull_mul(ci%u, ci%u), ci%u);\n", id, args[0], args[1], args[2]);
+      break;
+   case nir_op_fneg:
+      ir_nir_printf(e, "ir_cull_interval ci%u = ir_cull_neg(ci%u);\n", id, args[0]);
+      break;
+   default:
+      ir_nir_printf(e, "ir_cull_interval ci%u = ci%u;\n", id, args[alu->op == nir_op_vec2 || alu->op == nir_op_vec3 || alu->op == nir_op_vec4 ? s.comp : 0]);
+      break;
+   }
+   return id;
+}
+
 /* Whitelist lane-local operations: helper values may be evaluated with a
  * different active mask in the visibility replay. Unknown intrinsics fail shut. */
 static bool
@@ -3218,6 +3531,7 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
                               .null_descriptors = emit_options->null_descriptors,
                               .rt_megakernel = emit_options->rt_megakernel,
                               .rt_occupancy = emit_options->rt_occupancy,
+                              .draw_cull = emit_options->draw_cull,
                               .target = emit_options->target ? emit_options->target : ir_target_conservative() };
    if (generic)
       *generic = NULL;
@@ -3489,6 +3803,8 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
       free(diagnostic);
       ralloc_free(quad_split.predicate);
    }
+   if (e.nir->info.stage == MESA_SHADER_VERTEX)
+      e.resources.position_affine_input = ir_nir_position_affine(e.nir);
    nir_index_ssa_defs(impl);
    nir_index_blocks(impl);
    if (e.nir->constant_data_size) {
@@ -3528,6 +3844,7 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
              "*vertex_params, unsigned tess_index, unsigned tess_patch_base"
        : e.nir->info.stage == MESA_SHADER_FRAGMENT
            ? ", struct ir_sample_info sample = {}, const struct ir_fragment_interp *interp = nullptr"
+           : e.draw_cull ? ", struct ir_sample_info sample, const float4 *cull_lo, const float4 *cull_hi, struct ir_cull_interval *cull_output"
            : ", struct ir_sample_info sample = {}");
    /* Add an 8-byte sink at an 8-byte-aligned offset for invalid accesses. */
    e.scratch_pad = ((DIV_ROUND_UP(e.nir->scratch_size, 4) + 1u) & ~1u) * 4;

@@ -24,6 +24,8 @@ foreach source : [
   ['ir_geometry.hip', 'ir_geometry_source.h', 'ir_geometry_source'],
   ['ir_generic.h', 'ir_generic_header.h', 'ir_generic_header'],
   ['ir_tess.hip', 'ir_tess_source.h', 'ir_tess_source'],
+  ['ir_cull.h', 'ir_cull_header.h', 'ir_cull_header'],
+  ['ir_cull.hip', 'ir_cull_source.h', 'ir_cull_source'],
 ]
   ir_embedded_sources += custom_target(
     source[1],
