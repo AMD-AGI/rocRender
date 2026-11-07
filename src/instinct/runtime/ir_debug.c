@@ -13,6 +13,8 @@ static const struct debug_named_value ir_debug_options[] = {
    {"nobatch", IR_DEBUG_NO_BATCH, "Disable batching of queued memory-disjoint Vulkan submits"},
    {"nodrawcull", IR_DEBUG_NO_DRAW_CULL, "Disable conservative draw-level frustum culling"},
    {"drawcullstats", IR_DEBUG_DRAW_CULL_STATS, "Print each proven draw's vertex count and cull result"},
+   {"noprepass", IR_DEBUG_NO_PREPASS, "Disable the setup-group rejection pre-pass of large draws"},
+   {"prepassverify", IR_DEBUG_PREPASS_VERIFY, "Skip nothing; after setup, print counts of groups the pre-pass would have skipped wrongly"},
    DEBUG_NAMED_VALUE_END
 };
 

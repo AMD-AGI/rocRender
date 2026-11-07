@@ -27,11 +27,19 @@ struct ir_cull_ref {
 /* Per-camera inputs of one cull launch (by value). owners[i] names the draw
  * whose bounds draw i reuses (itself if it owns its bounds key). */
 #define IR_CULL_BATCH 16
+#define IR_CULL_CLASSIFY 4
+#define IR_CULL_VERIFY_SLOTS 8
 struct ir_cull_batch {
    unsigned long long arena[IR_CULL_BATCH], commands[IR_CULL_BATCH], draws[IR_CULL_BATCH];
    unsigned long long owners[IR_CULL_BATCH];
    unsigned long long vertex_work[IR_CULL_BATCH], setup_work[IR_CULL_BATCH], primitives[IR_CULL_BATCH];
    unsigned count[IR_CULL_BATCH];
+   /* Large draws of each camera whose setup groups are classified. */
+   unsigned classify[IR_CULL_BATCH][IR_CULL_CLASSIFY];
+   unsigned classify_count[IR_CULL_BATCH];
+   /* Debug: nonzero records skip decisions in slot verify - 1 without
+    * skipping, for ir_cull_verify_kernel after setup. */
+   unsigned verify;
 };
 
 /* Outward float intervals enclosing every value the vertex shader can

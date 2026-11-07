@@ -92,6 +92,7 @@ ir_format_from_pipe(enum pipe_format format)
 #define IR_RASTER_TILE_LDS_BYTES (48 * 1024)
 #define IR_EXEC_BLOCK_THREADS 256
 #define IR_CULL_MIN_VERTICES 65536
+#define IR_CULL_CLASSIFY_TRIANGLES 65536
 #define IR_EXEC_SCRATCH_ALIGN 256
 #define IR_TESS_ARENA_POINTS 8192
 
@@ -3456,6 +3457,19 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
 
 static bool ir_cull_emit(struct ir_exec_context *ctx, struct ir_frame *const *frames,
                          struct ir_epoch *const *epochs, unsigned count);
+static bool ir_cull_verify_finish(void);
+
+/* Classified cull launches awaiting their debug verification (INSTINCT_DEBUG=
+ * prepassverify), checked once the real setup of the same epochs has run. */
+struct ir_cull_verify {
+   struct ir_hip_module *module;
+   struct ir_cull_batch batch;
+   unsigned classify, setup, count;
+};
+/* Heap-allocated on first use: a static thread-local table this size would
+ * exhaust the static TLS block that dlopen of the gallium library needs. */
+static _Thread_local struct ir_cull_verify *ir_cull_verify_pending;
+static _Thread_local unsigned ir_cull_verify_count;
 
 /* Launches prepared epochs [begin, end) in order. */
 static bool
@@ -3650,6 +3664,8 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                                       "ir_setup_kernel", epoch->setup_groups,
                                       1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, setup_args))
                   IR_SUBMIT_FAIL("epoch setup submission");
+               if (!plane && !ir_cull_verify_finish())
+                  IR_SUBMIT_FAIL("draw cull verification");
                if (!plane && epoch->line_stipple &&
                    !ir_hip_launch(frame->module, "ir_line_stipple_prefix",
                                       epoch->setup_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0,
@@ -3845,6 +3861,7 @@ ir_cull_emit(struct ir_exec_context *ctx, struct ir_frame *const *frames,
    struct ir_cull_key keys[256];
    struct ir_cull_ref key_owner[256];
    unsigned key_count = 0, vertices = 0, draws = 0, work = 0;
+   unsigned classify = 0, classify_setup = 0, classify_vertex = 0;
    for (unsigned i = 0; i < count; i++) {
       struct ir_frame *frame = frames[i];
       struct ir_epoch *e = epochs[i];
@@ -3894,17 +3911,58 @@ ir_cull_emit(struct ir_exec_context *ctx, struct ir_frame *const *frames,
       batch.setup_work[i] = (uintptr_t)frame->device + e->setup_work;
       batch.primitives[i] = (uintptr_t)frame->scratch + e->primitive_offset;
       batch.count[i] = e->cull_count;
+      /* Classify the setup groups of large draws (ir_cull_classify_kernel). */
+      for (unsigned d = 0; d < e->cull_count && !ir_debug(IR_DEBUG_NO_PREPASS); d++) {
+         const struct ir_epoch_command *c = &commands[records[d].command];
+         if (c->count < IR_CULL_CLASSIFY_TRIANGLES || batch.classify_count[i] >= IR_CULL_CLASSIFY)
+            continue;
+         batch.classify[i][batch.classify_count[i]++] = d;
+         classify = MAX2(classify, batch.classify_count[i]);
+         classify_setup = MAX2(classify_setup, records[d].setup_count);
+         classify_vertex = MAX2(classify_vertex, records[d].vertex_count);
+      }
       draws = MAX2(draws, e->cull_count);
       work = MAX2(work, e->cull_work);
    }
    if (!module || !draws)
       return true;
+   if (classify && ir_debug(IR_DEBUG_PREPASS_VERIFY)) {
+      /* Skip nothing; ir_cull_verify_finish checks the decisions after setup. */
+      if (!ir_cull_verify_pending)
+         ir_cull_verify_pending = calloc(IR_CULL_VERIFY_SLOTS, sizeof(*ir_cull_verify_pending));
+      if (ir_cull_verify_pending && ir_cull_verify_count < IR_CULL_VERIFY_SLOTS) {
+         batch.verify = ir_cull_verify_count + 1;
+         ir_cull_verify_pending[ir_cull_verify_count++] = (struct ir_cull_verify){
+            module, batch, classify, classify_setup, count};
+      } else {
+         classify = 0;
+      }
+   }
    void *args[] = {&batch};
    return (!vertices ||
            ir_hip_launch(module, "ir_cull_bounds_kernel", DIV_ROUND_UP(vertices, 256 * 16),
                          draws, count, 256, 1, 1, 0, args)) &&
           ir_hip_launch(module, "ir_cull_test_kernel", draws, 1, count, 64, 1, 1, 0, args) &&
-          ir_hip_launch(module, "ir_cull_apply_kernel", MIN2(work, 64), draws, count, 256, 1, 1, 0, args);
+          ir_hip_launch(module, "ir_cull_apply_kernel", MIN2(work, 64), draws, count, 256, 1, 1, 0, args) &&
+          (!classify ||
+           (ir_hip_launch(module, "ir_cull_classify_kernel", classify_setup, classify, count, 256, 1, 1, 0, args) &&
+            ir_hip_launch(module, "ir_cull_classify_apply_kernel", MIN2(DIV_ROUND_UP(classify_vertex, 256), 32),
+                          classify, count, 256, 1, 1, 0, args)));
+}
+
+static bool
+ir_cull_verify_finish(void)
+{
+   bool ok = true;
+   for (unsigned i = 0; i < ir_cull_verify_count; i++) {
+      struct ir_cull_verify *v = &ir_cull_verify_pending[i];
+      void *args[] = {&v->batch};
+      ok &= ir_hip_launch(v->module, "ir_cull_verify_kernel", v->setup, v->classify, v->count,
+                          256, 1, 1, 0, args) &&
+            ir_hip_launch(v->module, "ir_cull_verify_report", 1, 1, 1, 1, 1, 1, 0, NULL);
+   }
+   ir_cull_verify_count = 0;
+   return ok;
 }
 
 struct ir_batch_member {
@@ -4005,6 +4063,8 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
       goto fail;
    if (!ir_hip_launch(module, "ir_setup_kernel", setup_groups, 1, count,
                       IR_EXEC_BLOCK_THREADS, 1, 1, 0, setup_args))
+      goto fail;
+   if (!ir_cull_verify_finish())
       goto fail;
    /* Compact tables of every camera are reached through camera_table. */
    void *compact_args[] = {&camera_table};
@@ -4453,6 +4513,8 @@ ir_exec_submit_batch(struct ir_exec_context *ctx, struct ir_fence **fence)
    if (!ir_hip_launch(frames[0]->module, "ir_setup_kernel",
                           setup_groups, 1, count, IR_EXEC_BLOCK_THREADS, 1, 1, 0, args))
       IR_BATCH_FAIL("batch setup submission");
+   if (!ir_cull_verify_finish())
+      IR_BATCH_FAIL("draw cull verification");
    if (line_stipple && !ir_hip_launch(frames[0]->module, "ir_line_stipple_prefix",
                           setup_groups, 1, count, IR_EXEC_BLOCK_THREADS, 1, 1, 0, args))
       IR_BATCH_FAIL("batch line stipple prefix");

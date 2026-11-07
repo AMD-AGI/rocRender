@@ -20,6 +20,8 @@ enum ir_debug_flags {
    IR_DEBUG_NO_BATCH = 1u << 7, /* emit every Vulkan submit immediately */
    IR_DEBUG_NO_DRAW_CULL = 1u << 8, /* disable conservative draw-level frustum culling */
    IR_DEBUG_DRAW_CULL_STATS = 1u << 9, /* print per-draw cull proof/result on the device */
+   IR_DEBUG_NO_PREPASS = 1u << 10, /* disable the setup-group rejection pre-pass */
+   IR_DEBUG_PREPASS_VERIFY = 1u << 11, /* run skipped groups anyway and count wrong skips */
 };
 
 uint32_t ir_debug_flags(void);
