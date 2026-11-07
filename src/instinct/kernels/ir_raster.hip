@@ -1611,6 +1611,20 @@ ir_vb_shade_batch_kernel(const ir_frame_plane *planes, unsigned split)
    ir_vb_shade_body(planes, split);
 }
 
+/* Cross-camera batches clear each camera's visibility keys and fallback
+ * flags in one launch: z selects the camera, x strides its pixels. */
+extern "C" __global__ __launch_bounds__(256) void
+ir_vb_clear_batch_kernel(const ir_frame_plane *planes)
+{
+   const ir_frame_plane &p = planes[blockIdx.z];
+   size_t pixels = (size_t)p.state.width * p.state.height;
+   size_t tiles = (size_t)p.bins.tiles_x * p.bins.tiles_y;
+   for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < pixels; i += (size_t)gridDim.x * 256) {
+      p.vb_keys[i] = ~0ull;
+      if (i < tiles) p.vb_fallback[i] = 0;
+   }
+}
+
 /* Publish only complete legacy tiles. A discarded winner needs the next
  * closest primitive, so the replay launch must see the original attachments. */
 extern "C" __global__ __launch_bounds__(64) void

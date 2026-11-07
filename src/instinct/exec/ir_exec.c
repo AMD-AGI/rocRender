@@ -3558,7 +3558,8 @@ struct ir_batch_member {
    struct ir_epoch *epoch;
 };
 
-/* Launches one stage of a group of disjoint cameras sharing a module. The
+/* Launches one stage of a group of disjoint cameras sharing a module, one
+ * launch per kernel except vertex (per camera). The
  * per-camera order of every kernel is unchanged; only blockIdx.z selects a
  * camera, and each camera reads and writes only its own planes and scratch. */
 static bool
@@ -3575,6 +3576,8 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
    const void **cameras = (const void **)(shade + count);
    uint8_t *bin_host = (uint8_t *)(cameras + count);
    unsigned bin_count = 0, setup_groups = 0, tiles_x = 0, tiles_y = 0, rows = 0, blocks = 0, tile_bytes = 0;
+   unsigned compact_groups = 0;
+   size_t pixels = 0;
    unsigned bin_total = 0;
    for (unsigned i = 0; i < count; i++)
       bin_total += DIV_ROUND_UP(m[i].epoch->primitives, IR_BIN_BATCH);
@@ -3595,6 +3598,8 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
          bin_planes[bin_total++] = p[r];
       bin_count += ranges;
       setup_groups = MAX2(setup_groups, e->setup_groups);
+      compact_groups = MAX2(compact_groups, DIV_ROUND_UP(e->primitives, IR_BIN_CHUNK));
+      pixels = MAX2(pixels, (size_t)p->state.width * p->state.height);
       tiles_x = MAX2(tiles_x, p->bins.tiles_x);
       tiles_y = MAX2(tiles_y, p->bins.tiles_y);
       rows = MAX2(rows, DIV_ROUND_UP(p->state.height, 4));
@@ -3630,28 +3635,21 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
    if (!ir_hip_launch(module, "ir_setup_kernel", setup_groups, 1, count,
                       IR_EXEC_BLOCK_THREADS, 1, 1, 0, setup_args))
       goto fail;
-   for (unsigned i = 0; compact && i < count; i++) {
-      void *planes = (uint8_t *)m[i].frame->device + m[i].epoch->compact_planes;
-      void *args[] = {&planes};
-      unsigned groups = DIV_ROUND_UP(m[i].epoch->primitives, IR_BIN_CHUNK);
-      if (!ir_hip_launch(module, "ir_bin_compact_count_compact", groups, 1, 1, 256, 1, 1, 0, args) ||
-          !ir_hip_launch(module, "ir_bin_compact_prefix_compact", 1, 1, 1, 256, 1, 1, 0, args) ||
-          !ir_hip_launch(module, "ir_bin_compact_scatter_compact", groups, 1, 1, 256, 1, 1, 0, args))
-         goto fail;
-   }
+   /* Compact tables of every camera are reached through camera_table. */
+   void *compact_args[] = {&camera_table};
+   if (compact &&
+       (!ir_hip_launch(module, "ir_bin_compact_count_batch", compact_groups, 1, count, 256, 1, 1, 0, compact_args) ||
+        !ir_hip_launch(module, "ir_bin_compact_prefix_batch", 1, 1, count, 256, 1, 1, 0, compact_args) ||
+        !ir_hip_launch(module, "ir_bin_compact_scatter_batch", compact_groups, 1, count, 256, 1, 1, 0, compact_args)))
+      goto fail;
    bool built = ir_bins_build(leader, bin_table, bin_planes, bin_count, compact);
    free(bin_planes);
    if (!built)
       return false;
-   for (unsigned i = 0; i < count; i++) {
-      const struct ir_frame_plane *p = &shade[i];
-      if (!ir_hip_fill_buffer(hip, (uintptr_t)p->vb_keys, ~0u,
-                              (size_t)p->state.width * p->state.height * sizeof(uint64_t)) ||
-          !ir_hip_fill_buffer(hip, (uintptr_t)p->vb_fallback, 0,
-                              (size_t)p->bins.tiles_x * p->bins.tiles_y * sizeof(uint32_t)))
-         return false;
-   }
-   return ir_hip_launch(module, compact ? "ir_raster_vb_batch_kernel_compact" : "ir_raster_vb_batch_kernel",
+   void *clear_args[] = {&shade_planes};
+   return ir_hip_launch(module, "ir_vb_clear_batch_kernel", MIN2(DIV_ROUND_UP(pixels, 256), 2048), 1, count,
+                        256, 1, 1, 0, clear_args) &&
+          ir_hip_launch(module, compact ? "ir_raster_vb_batch_kernel_compact" : "ir_raster_vb_batch_kernel",
                         tiles_x, tiles_y, slices * count, raster_threads, 1, 1, 0, raster_args) &&
           ir_hip_launch(module, "ir_vb_shade_batch_kernel", tiles_x, rows, count * split, 64, 1, 1, 0, shade_args) &&
           ir_hip_launch(module, "ir_vb_commit_kernel", tiles_x, rows, count, 64, 1, 1, 0, commit_args) &&

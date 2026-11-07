@@ -564,8 +564,8 @@ static_assert(IR_BIN_CHUNK == 256, "compaction requires four wave64 chunks");
 
 /* Count original slots after setup has completed in the same stream. No
  * geometry/state is copied, and padded lanes never read a primitive slot. */
-extern "C" __global__ void
-ir_bin_compact_count_compact(const ir_compact_plane *planes)
+static __device__ __forceinline__ void
+ir_bin_compact_count_body(const ir_compact_plane *planes)
 {
    const ir_compact_plane &p = planes[0];
    unsigned i = blockIdx.x * 256 + threadIdx.x;
@@ -581,8 +581,8 @@ ir_bin_compact_count_compact(const ir_compact_plane *planes)
 
 /* One block scans group totals in contiguous lane segments, not atomically
  * assigned output ranges. The scan is stable at original primitive order. */
-extern "C" __global__ void
-ir_bin_compact_prefix_compact(const ir_compact_plane *planes)
+static __device__ __forceinline__ void
+ir_bin_compact_prefix_body(const ir_compact_plane *planes)
 {
    const ir_compact_plane &p = planes[0];
    unsigned groups = (p.compact_capacity + 255) / 256;
@@ -607,8 +607,8 @@ ir_bin_compact_prefix_compact(const ir_compact_plane *planes)
    if (!threadIdx.x) *p.compact_total = sums[255];
 }
 
-extern "C" __global__ void
-ir_bin_compact_scatter_compact(const ir_compact_plane *planes)
+static __device__ __forceinline__ void
+ir_bin_compact_scatter_body(const ir_compact_plane *planes)
 {
    const ir_compact_plane &p = planes[0];
    unsigned i = blockIdx.x * 256 + threadIdx.x;
@@ -632,6 +632,47 @@ ir_bin_compact_scatter_compact(const ir_compact_plane *planes)
       bins.chunks = (bins.count + IR_BIN_CHUNK - 1) / IR_BIN_CHUNK;
       *planes[i].compact_bins = bins;
    }
+}
+
+extern "C" __global__ void
+ir_bin_compact_count_compact(const ir_compact_plane *planes)
+{
+   ir_bin_compact_count_body(planes);
+}
+
+extern "C" __global__ void
+ir_bin_compact_prefix_compact(const ir_compact_plane *planes)
+{
+   ir_bin_compact_prefix_body(planes);
+}
+
+extern "C" __global__ void
+ir_bin_compact_scatter_compact(const ir_compact_plane *planes)
+{
+   ir_bin_compact_scatter_body(planes);
+}
+
+/* Cross-camera batches: z selects a camera's compact planes. Grids cover the
+ * largest camera; smaller ones are guarded by compact_capacity. */
+extern "C" __global__ void
+ir_bin_compact_count_batch(const ir_compact_plane *const *cameras)
+{
+   /* compact_counts holds one entry per block of this camera only. */
+   if (blockIdx.x >= (cameras[blockIdx.z]->compact_capacity + 255) / 256) return;
+   ir_bin_compact_count_body(cameras[blockIdx.z]);
+}
+
+extern "C" __global__ void
+ir_bin_compact_prefix_batch(const ir_compact_plane *const *cameras)
+{
+   ir_bin_compact_prefix_body(cameras[blockIdx.z]);
+}
+
+extern "C" __global__ void
+ir_bin_compact_scatter_batch(const ir_compact_plane *const *cameras)
+{
+   if (blockIdx.x >= (cameras[blockIdx.z]->compact_capacity + 255) / 256) return;
+   ir_bin_compact_scatter_body(cameras[blockIdx.z]);
 }
 
 #endif
