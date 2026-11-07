@@ -30,6 +30,10 @@
 #include <vulkan/vulkan.h>
 
 #define N 64
+#define IMAGES 40
+static bool lanes_test;
+static bool held_test;
+static unsigned draw_repeat = 1;
 #define CK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { fprintf(stderr, "%s:%d %s = %d\n", __FILE__, __LINE__, #x, r_); exit(2); } } while (0)
 
 static const char *vert_src =
@@ -116,7 +120,8 @@ static VkCommandBuffer render(VkCommandPool pool, VkImageView target, bool load,
       vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL);
    else
       vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, color);
-   vkCmdDraw(cb, 3, 1, 0, 0);
+   for (unsigned i = 0; i < draw_repeat; i++)
+      vkCmdDraw(cb, 3, 1, 0, 0);
    vkCmdEndRendering(cb);
    CK(vkEndCommandBuffer(cb));
    return cb;
@@ -183,7 +188,22 @@ static int batch_test(const char *mode, VkQueue q, VkCommandPool pool, VkImageVi
    const uint8_t *want[2] = {NULL, NULL};
    int read[2] = {1, 0}; /* images read back: B, A by default */
    bool conflict = true;
-   if (!strcmp(mode, "raw")) {
+   if (!strcmp(mode, "held-raw")) {
+      /* Keep A executing while B/C are prepared; unlike a semaphore/event
+       * command this stays inside the known graphics hazard allowlist. */
+      VkShaderModule vs = shader(vert_src, "vert");
+      VkShaderModule fs = shader(
+         "#version 450\n"
+         "layout(push_constant) uniform P { vec4 c; } p;\n"
+         "layout(location=0) out vec4 o;\n"
+         "void main() { float x=gl_FragCoord.x;\n"
+         "for (int i=0;i<1000000;i++) x=sin(x+float(i));\n"
+         "o=p.c+vec4(x*1e-12); }\n", "frag");
+      VkPipeline heavy = pipeline(solid_layout, vs, fs);
+      pair[0] = render(pool, view[0], false, heavy, solid_layout, VK_NULL_HANDLE, red);
+      pair[1] = render(pool, view[1], false, sample, sample_layout, sets[0], NULL);
+      want[0] = RED;
+   } else if (!strcmp(mode, "raw")) {
       pair[0] = render(pool, view[0], false, solid, solid_layout, VK_NULL_HANDLE, red);
       pair[1] = render(pool, view[1], false, sample, sample_layout, sets[0], NULL);
       want[0] = RED;
@@ -209,18 +229,49 @@ static int batch_test(const char *mode, VkQueue q, VkCommandPool pool, VkImageVi
       want[0] = GREEN;
       conflict = false;
    }
-   submit(q, render(pool, view[4], false, solid, solid_layout, VK_NULL_HANDLE, white), NULL);
-   submit(q, pair[0], NULL);
+   if (lanes_test) {
+      /* A on lane0: the hazard under test plus 7 independent draws.
+       * B on lane1 and C on lane0 each contain 8 distinct filler images.
+       * D on lane1 conflicts with A, NOT C: the two-batches-back regression.
+       * A/B/C reach the production cap (8); D remains a candidate because
+       * a final host-visible signal/readback is already queued behind it. */
+      submit(q, pair[0], NULL);
+      for (unsigned i = 0; i < 23; i++)
+         submit(q, render(pool, view[4 + i], false, solid, solid_layout, VK_NULL_HANDLE, white), NULL);
+   } else {
+      submit(q, render(pool, view[4], false, solid, solid_layout, VK_NULL_HANDLE, white), NULL);
+      submit(q, pair[0], NULL);
+   }
    submit(q, pair[1], NULL);
    VkCommandBuffer copy = begin(pool);
    for (int i = 0; i < 2; i++)
       vkCmdCopyImageToBuffer(copy, img[read[i]], VK_IMAGE_LAYOUT_GENERAL, buf, 1,
          &(VkBufferImageCopy){.bufferOffset = i * N * N * 4, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {N, N, 1}});
    CK(vkEndCommandBuffer(copy));
-   submit(q, copy, NULL);
+   VkSemaphore done = VK_NULL_HANDLE;
+   if (lanes_test) {
+      CK(vkCreateSemaphore(dev, &(VkSemaphoreCreateInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+         .pNext = &(VkSemaphoreTypeCreateInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE}}, NULL, &done));
+      CK(vkQueueSubmit2(q, 1, &(VkSubmitInfo2){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+         .commandBufferInfoCount = 1, .pCommandBufferInfos = &(VkCommandBufferSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = copy},
+         .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &(VkSemaphoreSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = done, .value = 1,
+            .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}}, VK_NULL_HANDLE));
+   } else {
+      submit(q, copy, NULL);
+   }
    usleep(200000); /* let the submit thread queue up behind the gate */
    CK(vkSignalSemaphore(dev, &(VkSemaphoreSignalInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = gate, .value = 1}));
-   CK(vkQueueWaitIdle(q));
+   if (lanes_test) {
+      /* Do NOT call QueueWaitIdle before inspecting the pixels: only the
+       * exported signal event may make readback and BOTH lanes host-visible. */
+      CK(vkWaitSemaphores(dev, &(VkSemaphoreWaitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+         .semaphoreCount = 1, .pSemaphores = &done, .pValues = &(uint64_t){1}}, UINT64_MAX));
+   } else {
+      CK(vkQueueWaitIdle(q));
+   }
    void *map; CK(vkMapMemory(dev, bufmem, 0, VK_WHOLE_SIZE, 0, &map));
    unsigned bad = 0;
    const char *names[3] = {"A", "B", "T"};
@@ -237,7 +288,30 @@ static int batch_test(const char *mode, VkQueue q, VkCommandPool pool, VkImageVi
    /* C, D and pair[0] defer, and C and D (same pipeline) batch. A conflicting
     * pair[1] flushes first, exactly once; a disjoint one defers too; the
     * unknown copy runs, which flushes without a conflict. */
-   bool ok = defers >= 3 && flushes == (conflict ? 1u : 0u) && batched >= 1;
+   unsigned lane0 = 0, lane1 = 0, joins = 0;
+   if (lanes_test) {
+      FILE *log = fopen(log_path, "r"); char line[512];
+      while (log && fgets(line, sizeof line, log)) {
+         unsigned lane, submits;
+         char *p = strstr(line, "lanes: emitted lane=");
+         if (p && sscanf(p, "lanes: emitted lane=%u submits=%u", &lane, &submits) == 2) {
+            if (lane == 0) lane0 += submits; else if (lane == 1) lane1 += submits;
+         }
+         joins += strstr(line, "lanes: join 1 <- 0") != NULL;
+      }
+      if (log) fclose(log);
+      printf("lanes: lane0 submits=%u lane1 submits=%u joins-to-lane1=%u\n", lane0, lane1, joins);
+   }
+   /* Completion pruning may finish A before D is prepared; then no join is
+    * necessary. Both a tracker conflict and proven completion are safe, but
+    * report which occurred rather than claiming every run forced a race. */
+   unsigned conflicts = count_log(log_path, "lanes: conflict 1 <- 0");
+   unsigned completions = count_log(log_path, "lanes: completed lane=0");
+   if (lanes_test)
+      printf("lanes: cross-lane conflicts=%u source completion retirements=%u\n", conflicts, completions);
+   bool ok = lanes_test ? lane0 >= 16 && lane1 >= 8 &&
+      (held_test ? conflicts >= 1 : !conflict || conflicts || completions) :
+      defers >= 3 && flushes == (conflict ? 1u : 0u) && batched >= 1;
    printf("%-8s deferred %u, conflict flushes %u, batched launches %u %s\n", mode, defers, flushes, batched,
           ok ? "PASS" : "FAIL");
    bad += !ok;
@@ -251,7 +325,14 @@ int main(int argc, char **argv)
    const char *mode = argc > 1 ? argv[1] : "all";
    char log_path[64];
    snprintf(log_path, sizeof log_path, "/tmp/ivk_lanes_hazard_%d.log", (int)getpid());
-   setenv("INSTINCT_DEBUG", "hazards", 1);
+   lanes_test = !strncmp(mode, "lanes-", 6);
+   held_test = !strcmp(mode, "lanes-held-raw");
+   /* Ordinary batch modes verify the unchanged single-lane path; lane modes
+    * exercise production lanes. Preserve the caller's kill switch for all. */
+   const char *debug = getenv("INSTINCT_DEBUG");
+   setenv("INSTINCT_DEBUG", lanes_test ? "hazards,batchlanes" :
+          !strncmp(mode, "batch-", 6) || (debug && strstr(debug, "nolanes")) ?
+          "hazards,nolanes" : "hazards", 1);
    setenv("MESA_LOG_FILE", log_path, 1);
 
    VkInstance inst;
@@ -270,8 +351,8 @@ int main(int argc, char **argv)
    VkPhysicalDeviceMemoryProperties mp; vkGetPhysicalDeviceMemoryProperties(pd, &mp);
 
    /* A, B, T, C, D suballocated from one VkDeviceMemory. */
-   VkImage img[5]; VkImageView view[5]; VkDeviceSize offset[5], total = 0; uint32_t bits = ~0u;
-   for (int i = 0; i < 5; i++) {
+   VkImage img[IMAGES]; VkImageView view[IMAGES]; VkDeviceSize offset[IMAGES], total = 0; uint32_t bits = ~0u;
+   for (int i = 0; i < IMAGES; i++) {
       CK(vkCreateImage(dev, &(VkImageCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
          .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {N, N, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
          .tiling = VK_IMAGE_TILING_OPTIMAL, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
@@ -287,7 +368,7 @@ int main(int argc, char **argv)
    if (type == ~0u) { fprintf(stderr, "no memory type\n"); return 2; }
    VkDeviceMemory mem;
    CK(vkAllocateMemory(dev, &(VkMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = total, .memoryTypeIndex = type}, NULL, &mem));
-   for (int i = 0; i < 5; i++) {
+   for (int i = 0; i < IMAGES; i++) {
       CK(vkBindImageMemory(dev, img[i], mem, offset[i]));
       CK(vkCreateImageView(dev, &(VkImageViewCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img[i],
          .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}, NULL, &view[i]));
@@ -332,7 +413,7 @@ int main(int argc, char **argv)
    VkCommandPool pool;
    CK(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}, NULL, &pool));
    const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1}, blue[4] = {0, 0, 1, 1};
-   if (!strncmp(mode, "batch-", 6))
+   if (lanes_test || !strncmp(mode, "batch-", 6))
       return batch_test(mode + 6, q, pool, view, img, buf, bufmem, solid, solid_layout, sample, sample_layout, sets, log_path);
    enum { DRAW_A, LOAD_A, DRAW_T, A_TO_B, T_TO_A, T_TO_B, COPY_B };
    /* Each submit's verdict compares it with the previous submit. */
