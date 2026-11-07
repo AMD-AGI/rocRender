@@ -55,6 +55,7 @@ struct ivk_queue {
    uint64_t inflight_generation[2][128];
    unsigned inflight_count[2];
    uint64_t lane_batches[2], lane_submits[2], lane_joins;
+   atomic_bool other_lane_dirty;
 };
 
 struct ivk_device {
@@ -78,6 +79,8 @@ VK_DEFINE_HANDLE_CASTS(ivk_physical_device, vk.base, VkPhysicalDevice,
                       VK_OBJECT_TYPE_PHYSICAL_DEVICE)
 VK_DEFINE_HANDLE_CASTS(ivk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
 VK_DEFINE_HANDLE_CASTS(ivk_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
+
+bool ivk_device_wait_other_lanes(struct ivk_device *device);
 
 void ivk_device_report_lost(struct ivk_device *device, const char *where, const char *reason);
 

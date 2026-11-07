@@ -302,6 +302,8 @@ ivk_queue_submit_lanes(struct ivk_queue *queue, struct vk_queue_submit *submit,
       }
       simple_mtx_unlock(ir_hip_submission_mutex(hip));
       if (ok) {
+         if (a)
+            atomic_store_explicit(&queue->other_lane_dirty, true, memory_order_release);
          queue->batch[queue->batch_count++] = summary;
          summary = NULL;
          if (!deferred) {
@@ -334,6 +336,35 @@ ivk_queue_submit_lanes(struct ivk_queue *queue, struct vk_queue_submit *submit,
     * unnecessarily order disjoint batches and hide two-batches-back hazards. */
    for (unsigned l = 1; ok && l < ARRAY_SIZE(queue->generation); l++)
       ok = ivk_lane_join(queue, l, 0);
+   return ok;
+}
+
+/* Free only needs to cover streams other than the allocation owner's stream.
+ * Non-batching workloads never dirty this flag and take the exact baseline
+ * free path. The queue lock serializes admission with this event snapshot;
+ * only the HIP mutex is dropped during the host wait. This is not QueueIdle
+ * or DeviceIdle and does not wait for unrelated work on queue family 1. */
+bool
+ivk_device_wait_other_lanes(struct ivk_device *device)
+{
+   struct ivk_queue *queue = &device->queues[0];
+   if (!device->has_queue[0] || !queue->lane_submission ||
+       !atomic_load_explicit(&queue->other_lane_dirty, memory_order_acquire))
+      return true;
+   vk_queue_lock(&queue->vk);
+   bool ok = queue->active != 1 || ivk_lanes_flush(queue, false);
+   struct ir_hip_event *event = NULL;
+   if (ok) {
+      simple_mtx_lock(ir_hip_submission_mutex(queue->lane_hip));
+      event = ir_submission_event(queue->lane_submission);
+      ir_hip_event_reference(event);
+      simple_mtx_unlock(ir_hip_submission_mutex(queue->lane_hip));
+      ok = event && ir_hip_event_wait(event, UINT64_MAX);
+      ir_hip_event_destroy(event);
+   }
+   if (ok)
+      atomic_store_explicit(&queue->other_lane_dirty, false, memory_order_release);
+   vk_queue_unlock(&queue->vk);
    return ok;
 }
 
@@ -574,6 +605,7 @@ ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCre
          queue->exec = device->exec;
       }
       queue->submission = queue->exec ? ir_submission_create(queue->exec) : NULL;
+      atomic_init(&queue->other_lane_dirty, false);
       queue->batch_max = ir_debug(IR_DEBUG_NO_BATCH) ? 0 : 8;
       if (!info->queueFamilyIndex && queue->batch_max && !ir_debug(IR_DEBUG_NO_LANES)) {
          queue->lane_hip = ir_hip_create_device_priority(pdev->info.ordinal, info->pQueuePriorities[0]);
