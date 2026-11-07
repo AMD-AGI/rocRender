@@ -3849,8 +3849,9 @@ ir_cull_emit(struct ir_exec_context *ctx, struct ir_frame *const *frames,
       struct ir_frame *frame = frames[i];
       struct ir_epoch *e = epochs[i];
       /* Fragment-split epochs replay their single command's primitives
-       * through a separate queue; leave them untouched. */
-      if (!e->cull_count || !e->vertex_groups || e->fs_split)
+       * through a separate queue, and the line stipple prefix reads every
+       * setup work entry's command; leave both untouched. */
+      if (!e->cull_count || !e->vertex_groups || e->fs_split || e->line_stipple)
          continue;
       struct ir_hip_module *m = ir_cull_module_get(ctx->screen, frame);
       if (!m || (module && m != module))
