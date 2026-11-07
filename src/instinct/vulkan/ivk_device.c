@@ -575,7 +575,7 @@ ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCre
       }
       queue->submission = queue->exec ? ir_submission_create(queue->exec) : NULL;
       queue->batch_max = ir_debug(IR_DEBUG_NO_BATCH) ? 0 : 8;
-      if (!info->queueFamilyIndex && queue->batch_max && ir_debug(IR_DEBUG_BATCH_LANES)) {
+      if (!info->queueFamilyIndex && queue->batch_max && !ir_debug(IR_DEBUG_NO_LANES)) {
          queue->lane_hip = ir_hip_create_device_priority(pdev->info.ordinal, info->pQueuePriorities[0]);
          if (queue->lane_hip) {
             simple_mtx_lock(ir_hip_submission_mutex(queue->lane_hip));
