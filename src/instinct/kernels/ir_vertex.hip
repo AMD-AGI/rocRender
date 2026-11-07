@@ -71,12 +71,17 @@ ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
                  const ir_epoch_command *commands, const ir_epoch_work *work,
                  unsigned *error)
 {
-   const ir_epoch_work &job = work[blockIdx.x];
+   /* A work group covers one command, so the job, command and pull state
+    * are wave-uniform: read them through the scalar cache (ir_uniform_load)
+    * instead of one vector load per lane. Values are unchanged. */
+   const ir_epoch_work job = ir_uniform_load<ir_epoch_work>((unsigned long long)&work[blockIdx.x]);
    if (job.command == ~0u)
       return;
-   const ir_epoch_command &cmd = commands[job.command];
-   const ir_vertex_state *state = cmd.device_vertex_state ?
-      (const ir_vertex_state *)cmd.device_vertex_state : (const ir_vertex_state *)(arena + cmd.vertex_state);
+   const ir_epoch_command &cmd = *(const ir_epoch_command *)ir_uniform_u64((unsigned long long)&commands[job.command]);
+   unsigned long long pull = ir_uniform_load<unsigned long long>((unsigned long long)&cmd.device_vertex_state);
+   const ir_vertex_state *state = (const ir_vertex_state *)(pull ? pull :
+      (unsigned long long)arena + ir_uniform_load<unsigned>((unsigned long long)&cmd.vertex_state));
+#define IR_PULL(field) ir_uniform_load<decltype(state->field)>((unsigned long long)&state->field)
    float4 *outputs = (float4 *)(scratch + ((cmd.gs_vertices || cmd.tess_patches)
                                                ? cmd.vs_output
                                                : cmd.output));
@@ -93,7 +98,7 @@ ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
                          cmd.tess_input
                : cmd.gs_vertices ? cmd.gs_primitives * cmd.gs_inputs
                                  : cmd.state.vertex_count)
-            : cmd.device_draw ? cmd.input_vertex_count : state->count))
+            : cmd.device_draw ? cmd.input_vertex_count : IR_PULL(count)))
       return;
 
    unsigned output_vertex = v;
@@ -103,37 +108,38 @@ ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
    }
    unsigned source = cmd.indirect ?
       ((const unsigned *)(scratch + cmd.fetch))[v] : v;
-   unsigned long long source_vertex = (unsigned long long)state->start + source;
+   unsigned long long source_vertex = (unsigned long long)IR_PULL(start) + source;
    unsigned raw = (unsigned)source_vertex;
    unsigned zero_base = source;
    bool invalid_index = source_vertex > 0xffffffffull;
-   if (state->index_size) {
-      unsigned long long offset = source_vertex * state->index_size;
-      invalid_index |= !state->indices || offset > state->index_bytes ||
-                       state->index_size > state->index_bytes - min(offset, state->index_bytes);
+   if (IR_PULL(index_size)) {
+      unsigned long long offset = source_vertex * IR_PULL(index_size);
+      invalid_index |= !IR_PULL(indices) || offset > IR_PULL(index_bytes) ||
+                       IR_PULL(index_size) > IR_PULL(index_bytes) - min(offset, IR_PULL(index_bytes));
       if (invalid_index) {
          /* Robust index replacement is zero, not a failed vertex fetch. */
          raw = 0;
          invalid_index = false;
       } else {
-         raw = ir_vertex_load((const unsigned char *)state->indices + offset,
-                              state->index_size);
+         raw = ir_vertex_load((const unsigned char *)IR_PULL(indices) + offset,
+                              IR_PULL(index_size));
       }
-      if (state->restart && raw == state->restart_index)
+      if (IR_PULL(restart) && raw == IR_PULL(restart_index))
          return;
       zero_base = raw;
    }
-   unsigned vertex = raw + (state->index_size ? state->base_vertex : 0);
+   unsigned vertex = raw + (IR_PULL(index_size) ? IR_PULL(base_vertex) : 0);
    ir_draw_id ids = {vertex, zero_base, instance,
-                     state->index_size ? (unsigned)state->base_vertex : 0,
-                     state->base_instance, state->view_index};
+                     IR_PULL(index_size) ? (unsigned)IR_PULL(base_vertex) : 0,
+                     IR_PULL(base_instance), IR_PULL(view_index)};
    float4 input[IR_VERTEX_INPUT_SLOTS], output[IR_RASTER_SLOTS] = {};
 #pragma unroll
    for (unsigned i = 0; i < IR_VERTEX_INPUT_SLOTS; i++) input[i] = make_float4(0.f, 0.f, 0.f, 0.f);
-   for (unsigned a = 0; a < state->num_elements; a++) {
-      const ir_vertex_element &elem = state->elements[a];
-      unsigned long long index = elem.zero_divisor ? state->base_instance : elem.divisor ?
-         (unsigned long long)state->base_instance + instance / elem.divisor : vertex;
+   for (unsigned a = 0; a < IR_PULL(num_elements); a++) {
+      const ir_vertex_element elem =
+         ir_uniform_load<ir_vertex_element>((unsigned long long)&state->elements[a]);
+      unsigned long long index = elem.zero_divisor ? IR_PULL(base_instance) : elem.divisor ?
+         (unsigned long long)IR_PULL(base_instance) + instance / elem.divisor : vertex;
       bool valid = !invalid_index && elem.address &&
                    (!elem.stride || index <= elem.size / elem.stride);
       unsigned long long offset = valid ? index * elem.stride : 0;
@@ -175,6 +181,7 @@ ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
          outputs[(size_t)output_vertex * stride + compact++] = output[slot];
 }
 
+#undef IR_PULL
 static __device__ __forceinline__ void
 ir_vertex_body(const unsigned char *arena, unsigned char *scratch,
                const ir_epoch_command *commands, const ir_epoch_work *work,
