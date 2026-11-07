@@ -3243,10 +3243,10 @@ ir_raster_vb_slices(const struct ir_bins *bins)
  * skipped pass costs only the wave-uniform draw selection, so oversubscribe
  * to four waves per SIMD (power of two, at most 16 waves per block). */
 static unsigned
-ir_vb_shade_split(struct ir_hip *hip, unsigned blocks)
+ir_vb_shade_split(struct ir_hip *hip, unsigned blocks, unsigned waves_per_simd)
 {
    const struct ir_target *t = ir_hip_target(hip);
-   unsigned want = t ? t->cus * t->simds_per_cu * 4 : 0, split = 1;
+   unsigned want = t ? t->cus * t->simds_per_cu * waves_per_simd : 0, split = 1;
    while (split < 16 && blocks * split < want)
       split *= 2;
    return split;
@@ -3746,7 +3746,7 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                      assert(!epoch->vb || epoch->vb_shade);
                      bool vb_shade = epoch->vb && epoch->vb_shade;
                      unsigned shade_split = vb_shade ? ir_vb_shade_split(hip,
-                        bins.tiles_x * DIV_ROUND_UP(target->state.height, 4) * target->state.layers) : 1;
+                        bins.tiles_x * DIV_ROUND_UP(target->state.height, 4) * target->state.layers, 4) : 1;
                      void *shade_args[] = {&original_planes};
                      if (!ir_hip_launch(frame->module, vb_shade ? "ir_vb_shade_kernel" :
                              epoch->depth_only ? "ir_raster_depth_kernel" : "ir_raster_kernel",
@@ -3974,7 +3974,8 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
    /* The per-camera slice rule targets one camera per launch; a batch of count
     * cameras already multiplies the blocks per launch, so split each tile less. */
    unsigned base = ir_raster_vb_slices(&shade[0].bins);
-   unsigned slices = CLAMP(2 * base / count, MIN2(4u, base), base), split = ir_vb_shade_split(hip, blocks);
+   /* Batched shade waves still wait on one long FS call each: offer more. */
+   unsigned slices = CLAMP(2 * base / count, MIN2(4u, base), base), split = ir_vb_shade_split(hip, blocks, 16);
    unsigned raster_threads = 16 * m[0].epoch->bins.tile_height;
    void *setup_args[] = {&setup_planes};
    void *shade_args[] = {&shade_planes, &split};
