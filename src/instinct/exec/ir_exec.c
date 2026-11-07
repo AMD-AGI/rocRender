@@ -3449,8 +3449,12 @@ ir_submit_execute(struct ir_exec_context *ctx, struct ir_fence **fence,
                                   (size_t)target->state.width * target->state.height * sizeof(uint64_t)) ||
                                !ir_hip_fill_buffer(hip, (uintptr_t)frame->scratch + epoch->vb_fallback_offset, 0,
                                   (size_t)bins.tiles_x * bins.tiles_y * sizeof(uint32_t)) ||
+                               /* Candidate slices merge with atomicMin; more
+                                * slices only help when tiles alone underfill. */
                                !ir_hip_launch(frame->module, epoch->compact ? "ir_raster_vb_kernel_compact" : "ir_raster_vb_kernel",
-                                  bins.tiles_x, bins.tiles_y, 16, 16 * bins.tile_height,
+                                  bins.tiles_x, bins.tiles_y,
+                                  bins.tiles_x * bins.tiles_y * 16 < 8192 * 2 ? 32 : 16,
+                                  16 * bins.tile_height,
                                   1, 1, 0, fs_args))
                               IR_SUBMIT_FAIL("visibility raster submission");
                         }
