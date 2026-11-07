@@ -12,8 +12,14 @@
  *   unknown  copy B -> buffer                            expect unknown
  * The final copy also checks that B holds T's colour (sampling worked).
  *
+ * Modes "batch-raw", "batch-war", "batch-waw", "batch-disjoint" and
+ * "batch-unknown" check batching (run without INSTINCT_DEBUG=nobatch): a
+ * stalled first submit keeps the queue deep so every later submit is a
+ * deferral candidate; each mode checks the dependent images and the driver's
+ * defer, conflict-flush and batched-launch counters (see batch_test).
+ *
  * Build: gcc -I<mesa>/include ivk_lanes_hazard.c -lvulkan -o ivk_lanes_hazard
- * Run:   ivk_lanes_hazard [raw|war|waw|disjoint|unknown|all]   (VK_DRIVER_FILES selects the ICD)
+ * Run:   ivk_lanes_hazard [raw|war|waw|disjoint|unknown|all|batch-<mode>]   (VK_DRIVER_FILES selects the ICD)
  * Shaders are compiled with glslangValidator found in PATH. Needs Vulkan 1.3. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -116,6 +122,130 @@ static VkCommandBuffer render(VkCommandPool pool, VkImageView target, bool load,
    return cb;
 }
 
+static void submit(VkQueue q, VkCommandBuffer cb, const VkSemaphoreSubmitInfo *wait)
+{
+   CK(vkQueueSubmit2(q, 1, &(VkSubmitInfo2){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .waitSemaphoreInfoCount = wait ? 1 : 0, .pWaitSemaphoreInfos = wait, .commandBufferInfoCount = 1,
+      .pCommandBufferInfos = &(VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb}}, VK_NULL_HANDLE));
+}
+
+static unsigned check_pixels(const uint8_t *px, const char *name, const uint8_t want[4])
+{
+   unsigned bad = 0;
+   for (unsigned i = 0; i < N * N; i++)
+      if (memcmp(px + i * 4, want, 4) && bad++ < 2)
+         fprintf(stderr, "%s pixel %u = %u,%u,%u,%u, want %u,%u,%u,%u\n", name, i, px[i * 4], px[i * 4 + 1],
+                 px[i * 4 + 2], px[i * 4 + 3], want[0], want[1], want[2], want[3]);
+   printf("%-8s image %s\n", name, bad ? "FAIL" : "PASS");
+   return bad != 0;
+}
+
+static unsigned count_log(const char *log_path, const char *what)
+{
+   FILE *log = fopen(log_path, "r");
+   char line[512]; unsigned n = 0;
+   while (log && fgets(line, sizeof line, log))
+      n += strstr(line, what) != NULL;
+   if (log)
+      fclose(log);
+   return n;
+}
+
+/* Batching: hold the queue on a timeline semaphore so later submits queue up
+ * behind it (the submit thread only defers when more submits are queued),
+ * then release it and check the dependent images. T is green beforehand;
+ * each mode's pair follows independent draws to C (gated) and D, so both
+ * halves are deferral candidates and only the pair itself may conflict:
+ *   raw      A = red;  B = sample A           B red
+ *   war      B = sample T (green); T = blue   B green, T blue
+ *   waw      A = red;  A = blue (load)        A blue
+ *   disjoint B = sample T; A = red            both deferred, one batch
+ *   unknown  copy into the readback buffer   runs, flushing deferred work */
+static int batch_test(const char *mode, VkQueue q, VkCommandPool pool, VkImageView *view, VkImage *img, VkBuffer buf,
+                      VkDeviceMemory bufmem, VkPipeline solid, VkPipelineLayout solid_layout,
+                      VkPipeline sample, VkPipelineLayout sample_layout, VkDescriptorSet *sets,
+                      const char *log_path)
+{
+   const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1}, blue[4] = {0, 0, 1, 1}, white[4] = {1, 1, 1, 1};
+   const uint8_t RED[4] = {255, 0, 0, 255}, GREEN[4] = {0, 255, 0, 255}, BLUE[4] = {0, 0, 255, 255};
+   VkSemaphore gate;
+   CK(vkCreateSemaphore(dev, &(VkSemaphoreCreateInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+      .pNext = &(VkSemaphoreTypeCreateInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+         .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE}}, NULL, &gate));
+   /* T green, complete before the batched sequence starts. */
+   submit(q, render(pool, view[2], false, solid, solid_layout, VK_NULL_HANDLE, green), NULL);
+   CK(vkQueueWaitIdle(q));
+   /* C (never read) behind the host-signalled gate; D likewise, ungated. */
+   VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = gate, .value = 1,
+                                 .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+   submit(q, render(pool, view[3], false, solid, solid_layout, VK_NULL_HANDLE, white), &wait);
+   VkCommandBuffer pair[2];
+   const uint8_t *want[2] = {NULL, NULL};
+   int read[2] = {1, 0}; /* images read back: B, A by default */
+   bool conflict = true;
+   if (!strcmp(mode, "raw")) {
+      pair[0] = render(pool, view[0], false, solid, solid_layout, VK_NULL_HANDLE, red);
+      pair[1] = render(pool, view[1], false, sample, sample_layout, sets[0], NULL);
+      want[0] = RED;
+   } else if (!strcmp(mode, "war")) {
+      pair[0] = render(pool, view[1], false, sample, sample_layout, sets[1], NULL);
+      pair[1] = render(pool, view[2], false, solid, solid_layout, VK_NULL_HANDLE, blue);
+      want[0] = GREEN; want[1] = BLUE; read[1] = 2;
+   } else if (!strcmp(mode, "waw")) {
+      pair[0] = render(pool, view[0], false, solid, solid_layout, VK_NULL_HANDLE, red);
+      pair[1] = render(pool, view[0], true, solid, solid_layout, VK_NULL_HANDLE, blue);
+      want[1] = BLUE;
+   } else if (!strcmp(mode, "disjoint")) {
+      pair[0] = render(pool, view[1], false, sample, sample_layout, sets[1], NULL);
+      pair[1] = render(pool, view[0], false, solid, solid_layout, VK_NULL_HANDLE, red);
+      want[0] = GREEN; want[1] = RED;
+      conflict = false;
+   } else { /* unknown: a copy between two deferred draws */
+      pair[0] = render(pool, view[1], false, sample, sample_layout, sets[1], NULL);
+      pair[1] = begin(pool);
+      vkCmdCopyImageToBuffer(pair[1], img[2], VK_IMAGE_LAYOUT_GENERAL, buf, 1,
+         &(VkBufferImageCopy){.bufferOffset = 2 * N * N * 4, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {N, N, 1}});
+      CK(vkEndCommandBuffer(pair[1]));
+      want[0] = GREEN;
+      conflict = false;
+   }
+   submit(q, render(pool, view[4], false, solid, solid_layout, VK_NULL_HANDLE, white), NULL);
+   submit(q, pair[0], NULL);
+   submit(q, pair[1], NULL);
+   VkCommandBuffer copy = begin(pool);
+   for (int i = 0; i < 2; i++)
+      vkCmdCopyImageToBuffer(copy, img[read[i]], VK_IMAGE_LAYOUT_GENERAL, buf, 1,
+         &(VkBufferImageCopy){.bufferOffset = i * N * N * 4, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {N, N, 1}});
+   CK(vkEndCommandBuffer(copy));
+   submit(q, copy, NULL);
+   usleep(200000); /* let the submit thread queue up behind the gate */
+   CK(vkSignalSemaphore(dev, &(VkSemaphoreSignalInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = gate, .value = 1}));
+   CK(vkQueueWaitIdle(q));
+   void *map; CK(vkMapMemory(dev, bufmem, 0, VK_WHOLE_SIZE, 0, &map));
+   unsigned bad = 0;
+   const char *names[3] = {"A", "B", "T"};
+   for (int i = 0; i < 2; i++)
+      if (want[i])
+         bad += check_pixels((uint8_t *)map + i * N * N * 4, names[read[i]], want[i]);
+   if (!strcmp(mode, "unknown"))
+      bad += check_pixels((uint8_t *)map + 2 * N * N * 4, "T copy", GREEN);
+   vkUnmapMemory(dev, bufmem);
+   vkDeviceWaitIdle(dev);
+   unsigned defers = count_log(log_path, "batch: submit defers");
+   unsigned flushes = count_log(log_path, "batch: submit flushes first");
+   unsigned batched = count_log(log_path, "batch: emitted");
+   /* C, D and pair[0] defer, and C and D (same pipeline) batch. A conflicting
+    * pair[1] flushes first, exactly once; a disjoint one defers too; the
+    * unknown copy runs, which flushes without a conflict. */
+   bool ok = defers >= 3 && flushes == (conflict ? 1u : 0u) && batched >= 1;
+   printf("%-8s deferred %u, conflict flushes %u, batched launches %u %s\n", mode, defers, flushes, batched,
+          ok ? "PASS" : "FAIL");
+   bad += !ok;
+   if (!getenv("IVK_LH_KEEP_LOG")) unlink(log_path); else printf("driver log kept: %s\n", log_path);
+   printf("%s: batch %s\n", bad ? "FAIL" : "PASS", mode);
+   return bad != 0;
+}
+
 int main(int argc, char **argv)
 {
    const char *mode = argc > 1 ? argv[1] : "all";
@@ -132,15 +262,16 @@ int main(int argc, char **argv)
    if (r != VK_SUCCESS && r != VK_INCOMPLETE) return 2;
    float prio = 1;
    CK(vkCreateDevice(pd, &(VkDeviceCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-      .pNext = &(VkPhysicalDeviceVulkan13Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = VK_TRUE, .synchronization2 = VK_TRUE},
+      .pNext = &(VkPhysicalDeviceVulkan13Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = VK_TRUE, .synchronization2 = VK_TRUE,
+         .pNext = &(VkPhysicalDeviceVulkan12Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .timelineSemaphore = VK_TRUE}},
       .queueCreateInfoCount = 1, .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
          .queueCount = 1, .pQueuePriorities = &prio}}, NULL, &dev));
    VkQueue q; vkGetDeviceQueue(dev, 0, 0, &q);
    VkPhysicalDeviceMemoryProperties mp; vkGetPhysicalDeviceMemoryProperties(pd, &mp);
 
-   /* A, B, T suballocated from one VkDeviceMemory. */
-   VkImage img[3]; VkImageView view[3]; VkDeviceSize offset[3], total = 0; uint32_t bits = ~0u;
-   for (int i = 0; i < 3; i++) {
+   /* A, B, T, C, D suballocated from one VkDeviceMemory. */
+   VkImage img[5]; VkImageView view[5]; VkDeviceSize offset[5], total = 0; uint32_t bits = ~0u;
+   for (int i = 0; i < 5; i++) {
       CK(vkCreateImage(dev, &(VkImageCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
          .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {N, N, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
          .tiling = VK_IMAGE_TILING_OPTIMAL, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
@@ -156,13 +287,13 @@ int main(int argc, char **argv)
    if (type == ~0u) { fprintf(stderr, "no memory type\n"); return 2; }
    VkDeviceMemory mem;
    CK(vkAllocateMemory(dev, &(VkMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = total, .memoryTypeIndex = type}, NULL, &mem));
-   for (int i = 0; i < 3; i++) {
+   for (int i = 0; i < 5; i++) {
       CK(vkBindImageMemory(dev, img[i], mem, offset[i]));
       CK(vkCreateImageView(dev, &(VkImageViewCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img[i],
          .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}, NULL, &view[i]));
    }
    VkBuffer buf; VkDeviceMemory bufmem;
-   CK(vkCreateBuffer(dev, &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = N * N * 4, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT}, NULL, &buf));
+   CK(vkCreateBuffer(dev, &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 3 * N * N * 4, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT}, NULL, &buf));
    VkMemoryRequirements breq; vkGetBufferMemoryRequirements(dev, buf, &breq);
    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
    type = ~0u;
@@ -201,6 +332,8 @@ int main(int argc, char **argv)
    VkCommandPool pool;
    CK(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}, NULL, &pool));
    const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1}, blue[4] = {0, 0, 1, 1};
+   if (!strncmp(mode, "batch-", 6))
+      return batch_test(mode + 6, q, pool, view, img, buf, bufmem, solid, solid_layout, sample, sample_layout, sets, log_path);
    enum { DRAW_A, LOAD_A, DRAW_T, A_TO_B, T_TO_A, T_TO_B, COPY_B };
    /* Each submit's verdict compares it with the previous submit. */
    static const struct { const char *mode, *expect; } checks[] = {
