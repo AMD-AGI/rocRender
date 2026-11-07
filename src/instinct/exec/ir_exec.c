@@ -3022,7 +3022,9 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
    if (plane && (util_dynarray_num_elements(&frame->epochs, struct ir_epoch) != 1 ||
                  util_dynarray_element(&frame->epochs, struct ir_epoch, 0)->clear))
       ir_reject("batch eligibility/executor mismatch");
-   size_t upload_capacity = ir_frame_upload_size(frame) + (plane ? 8 * sizeof(*plane) : 0);
+   size_t upload_capacity = ir_frame_upload_size(frame) + (plane ? 8 * sizeof(*plane) : 0) +
+      util_dynarray_num_elements(&frame->epochs, struct ir_epoch) * frame->batch_slots *
+      sizeof(struct ir_frame_plane);
    if (frame->capacity < upload_capacity) {
       ir_hip_free(hip, frame->device);
       ir_hip_free_pinned(hip, frame->host);
@@ -3517,6 +3519,18 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
    return true;
 }
 #undef IR_SUBMIT_FAIL
+
+/* Emits deferred chains in submission order. */
+static bool
+ir_submit_emit_deferred(struct ir_exec_context *ctx)
+{
+   for (unsigned i = 0; i < ctx->deferred_count; i++) {
+      struct ir_frame *frame = ctx->deferred[i];
+      if (!ir_submit_emit(ctx, frame, NULL, frame->epochs.data, util_dynarray_end(&frame->epochs)))
+         return false;
+   }
+   return true;
+}
 
 /* The screen submission mutex also protects its context recorder list. */
 static void
@@ -4708,6 +4722,7 @@ void
 ir_submission_destroy(struct ir_submission *submission)
 {
    if (!submission) return;
+   ir_submission_flush(submission);
    ir_submission_wait(submission, OS_TIMEOUT_INFINITE);
    ir_hip_event_destroy(submission->event);
    if (submission->context_owned) ir_exec_context_destroy(submission->context);
@@ -4902,6 +4917,145 @@ ir_submission_submit(struct ir_submission *submission,
                                          wait_count, signal, NULL);
 }
 
+/* Moves or borrows a stream into the recording slot, recycling the slot's
+ * previous frame. A slot still holding deferred work grows the ring or flushes. */
+static struct ir_frame *
+ir_submission_take_slot(struct ir_submission *submission, struct ir_command_stream *stream,
+                        bool consume, bool grow, const struct ir_submit_lock *lock)
+{
+   struct ir_exec_context *ctx = submission->context;
+   struct ir_frame *slot = ctx->frames[ctx->current_frame];
+   /* Deferring submits grow past in-flight slots so preparation overlaps the GPU. */
+   if ((slot->deferred || (grow && ctx->frame_count <= 2 * IR_MAX_BATCH && slot->fence &&
+         !ir_hip_event_ready(slot->fence->event))) &&
+       !ir_exec_context_grow(ctx) && slot->deferred && !ir_submission_flush(submission))
+      return NULL;
+   struct ir_frame *frame = ctx->frames[ctx->current_frame];
+   if (!consume && stream == &frame->stream) { ir_submission_fail(submission->device, "reusing current frame stream without consuming"); return NULL; }
+   if (stream != &frame->stream) {
+      ir_submission_wait_slot(frame, lock);
+      if (frame->fence || frame->recorded) ir_frame_recycle(ctx->screen, frame);
+      if (ir_command_stream_pending(&frame->stream)) { ir_submission_fail(submission->device, "frame stream pending"); return NULL; }
+      if (!consume && !stream->sealed) { ir_submission_fail(submission->device, "unsealed stream"); return NULL; }
+      if (consume) {
+         struct ir_command_stream empty = frame->stream;
+         frame->stream = *stream;
+         *stream = empty;
+         frame->stream.sealed = false;
+      } else {
+         util_dynarray_fini(&frame->stream.commands);
+         util_dynarray_fini(&frame->stream.resources);
+         util_dynarray_fini(&frame->stream.relocations);
+         frame->recorded = stream;
+         frame->stream.statistics = stream->statistics;
+         frame->stream.commands = stream->commands;
+         frame->stream.resources = stream->resources;
+         frame->stream.relocations = stream->relocations;
+      }
+      frame->scratch_bytes = 256;
+   }
+   return frame;
+}
+
+/* Deferred frames are prepared and uploaded but launch nothing until flushed;
+ * they may only be emitted serially or batched with frames of other submits. */
+static bool
+ir_frame_batchable(const struct ir_frame *frame)
+{
+   util_dynarray_foreach(&frame->epochs, struct ir_epoch, e)
+      if (e->transfer || e->compute || e->device_draw_count || e->indirect ||
+          e->tess_batched || e->fs_split)
+         return false;
+   return true;
+}
+
+bool
+ir_submission_deferred(const struct ir_submission *submission)
+{
+   return submission->context->deferred_count != 0;
+}
+
+/* Emits every deferred frame, then completes them all with one event. */
+bool
+ir_submission_flush(struct ir_submission *submission)
+{
+   struct ir_exec_context *ctx = submission->context;
+   struct ir_hip *hip = submission->device->hip;
+   if (!ctx->deferred_count)
+      return true;
+   ctx->submit_failed = false;
+   if (ctx->deferred_count > ctx->chain_first[ctx->deferred_chains])
+      ctx->chain_first[++ctx->deferred_chains] = ctx->deferred_count;
+   bool ok = !ir_hip_device_reset(hip) && ir_submit_emit_deferred(ctx);
+   for (unsigned i = 0; ok && i < ctx->deferred_count; i++)
+      ok = ir_hip_copy_d2h_async(hip, ctx->deferred[i]->host, ctx->deferred[i]->device, sizeof(uint32_t));
+   struct ir_fence *f = ok ? CALLOC_STRUCT(ir_fence) : NULL;
+   if (f) {
+      f->refs = 1;
+      f->event = ir_hip_event_record(hip);
+   }
+   for (unsigned i = 0; i < ctx->deferred_count; i++) {
+      struct ir_frame *frame = ctx->deferred[i];
+      frame->deferred = false;
+      if (f && f->event)
+         ir_fence_reference(&frame->fence, f);
+      util_dynarray_clear(&frame->variants);
+      util_dynarray_clear(&frame->epochs);
+   }
+   ctx->deferred_count = ctx->deferred_chains = 0;
+   if (!f || !f->event) {
+      if (f)
+         FREE(f);
+      if (ctx->submit_failed && !ir_hip_device_reset(hip))
+         ir_hip_synchronize(hip);
+      return ir_submission_fail(submission->device, "deferred frame execution");
+   }
+   ir_hip_event_destroy(submission->event);
+   submission->event = f->event;
+   ir_hip_event_reference(submission->event);
+   ir_fence_reference(&f, NULL);
+   return true;
+}
+
+/* Prepares one submit's streams as a chain of deferred frames. A frame that
+ * cannot be emitted out of line flushes everything deferred, itself included. */
+bool
+ir_submission_defer(struct ir_submission *submission, struct ir_command_stream *const *streams,
+                    uint32_t count, const struct ir_submit_lock *lock)
+{
+   struct ir_exec_context *ctx = submission->context;
+   struct ir_hip *hip = submission->device->hip;
+   ctx->out_of_memory = false;
+   if (ir_hip_device_reset(hip)) return ir_submission_fail(submission->device, "device already lost");
+   bool batchable = true;
+   for (unsigned i = 0; i < count; i++) {
+      struct ir_frame *frame = ir_submission_take_slot(submission, streams[i], false, true, lock);
+      if (!frame)
+         return false;
+      ir_command_stream_finish_clears(&frame->stream);
+      if (!frame->stream.commands.size)
+         continue;
+      ctx->submit_failed = false;
+      frame->batch_slots = IR_MAX_BATCH;
+      bool prepared = ir_submit_prepare(ctx, frame, NULL, NULL);
+      frame->batch_slots = 0;
+      if (!prepared) {
+         if (ctx->submit_failed && !ir_hip_device_reset(hip))
+            ir_hip_synchronize(hip);
+         util_dynarray_clear(&frame->variants);
+         util_dynarray_clear(&frame->epochs);
+         return ir_submission_fail(submission->device, "deferred frame preparation");
+      }
+      frame->deferred = true;
+      ctx->deferred[ctx->deferred_count++] = frame;
+      ctx->current_frame = (ctx->current_frame + 1) % ctx->frame_count;
+      batchable &= ir_frame_batchable(frame);
+   }
+   if (ctx->deferred_count > ctx->chain_first[ctx->deferred_chains])
+      ctx->chain_first[++ctx->deferred_chains] = ctx->deferred_count;
+   return batchable || ir_submission_flush(submission);
+}
+
 bool
 ir_submission_submit_unlocking(struct ir_submission *submission,
                                struct ir_command_stream *const *streams, uint32_t count,
@@ -4914,6 +5068,7 @@ ir_submission_submit_unlocking(struct ir_submission *submission,
    ctx->out_of_memory = false;
    if (signal) *signal = NULL;
    if (ir_hip_device_reset(hip)) return ir_submission_fail(submission->device, "device already lost");
+   if (!ir_submission_flush(submission)) return false;
    for (unsigned i = 0; i < wait_count; i++)
       if (!ir_hip_event_queue_wait(hip, waits[i])) return ir_submission_fail(submission->device, "wait on external event");
    bool native = !consume && count > 0;
@@ -4923,31 +5078,8 @@ ir_submission_submit_unlocking(struct ir_submission *submission,
       return ir_submission_native(submission, streams, count, signal);
    struct ir_fence *fence = NULL;
    for (unsigned i = 0; i < count; i++) {
-      struct ir_frame *frame = ctx->frames[ctx->current_frame];
-      struct ir_command_stream *stream = streams[i];
-      if (!consume && stream == &frame->stream) return ir_submission_fail(submission->device, "reusing current frame stream without consuming");
-      if (stream != &frame->stream) {
-         ir_submission_wait_slot(frame, lock);
-         if (frame->fence || frame->recorded) ir_frame_recycle(ctx->screen, frame);
-         if (ir_command_stream_pending(&frame->stream)) return ir_submission_fail(submission->device, "frame stream pending");
-         if (!consume && !stream->sealed) return ir_submission_fail(submission->device, "unsealed stream");
-         if (consume) {
-            struct ir_command_stream empty = frame->stream;
-            frame->stream = *stream;
-            *stream = empty;
-            frame->stream.sealed = false;
-         } else {
-            util_dynarray_fini(&frame->stream.commands);
-            util_dynarray_fini(&frame->stream.resources);
-            util_dynarray_fini(&frame->stream.relocations);
-            frame->recorded = stream;
-            frame->stream.statistics = stream->statistics;
-            frame->stream.commands = stream->commands;
-            frame->stream.resources = stream->resources;
-            frame->stream.relocations = stream->relocations;
-         }
-         frame->scratch_bytes = 256;
-      }
+      if (!ir_submission_take_slot(submission, streams[i], consume, false, lock))
+         return false;
       ctx->submit_failed = false;
       ctx->out_of_memory = false;
       if (submission->batch) ir_exec_submit_batch(ctx, &fence);

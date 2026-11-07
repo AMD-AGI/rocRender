@@ -20,6 +20,7 @@
 #define IR_EPOCH_SCRATCH_BUDGET ((size_t)4 << 30)
 #define IR_MODULE_CACHE_ENTRIES 32
 #define IR_MAX_FRAMES 64
+#define IR_MAX_BATCH 16
 #define IR_COMPILE_SOURCE_LIMIT (32 * 1024 * 1024)
 
 struct ir_module_job {
@@ -97,6 +98,9 @@ struct ir_frame {
    unsigned char module_key[BLAKE3_OUT_LEN];
    /* Prepared epochs and frame variants, valid until the frame is emitted. */
    struct util_dynarray epochs, variants;
+   /* Prepared and uploaded, not yet emitted; batch_slots reserves batch tables. */
+   bool deferred;
+   unsigned batch_slots;
 };
 struct ir_relocation {
    unsigned offset, target;
@@ -115,6 +119,10 @@ struct ir_exec_context {
    struct ir_frame *frames[IR_MAX_FRAMES];
    struct ir_frame ring[3];
    unsigned frame_count;
+   /* Deferred frames in submission order; chain i is frames
+    * [chain_first[i], chain_first[i + 1]) of one Vulkan submit. */
+   struct ir_frame *deferred[IR_MAX_FRAMES];
+   unsigned deferred_count, deferred_chains, chain_first[IR_MAX_FRAMES + 1];
    /* One stream-ordered large arena shared by device draws across frames.
     * Slot zero is setup/output scratch, slots 1..7 are bin wave storage,
     * and slot 8 is the tile-sized active list. */

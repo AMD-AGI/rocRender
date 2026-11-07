@@ -32,6 +32,7 @@ struct ivk_physical_device {
    const struct vk_sync_type *sync_types[3];
 };
 
+#define IVK_BATCH_MAX 16
 struct ivk_queue {
    struct vk_queue vk;
    struct ir_hip *hip;
@@ -40,6 +41,9 @@ struct ivk_queue {
    /* INSTINCT_DEBUG=hazards: previous submit's summary (NULL = unknown). */
    struct ivk_hazard *hazard_prev;
    uint64_t hazard_submits;
+   /* Summaries of submits deferred for batching, all pairwise disjoint. */
+   struct ivk_hazard *batch[IVK_BATCH_MAX];
+   unsigned batch_count, batch_max;
 };
 
 struct ivk_device {

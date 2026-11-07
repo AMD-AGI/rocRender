@@ -443,6 +443,17 @@ bool ir_submission_submit_unlocking(struct ir_submission *submission,
                                     bool consume, struct ir_hip_event *const *waits,
                                     uint32_t wait_count, struct ir_hip_event **signal,
                                     const struct ir_submit_lock *lock);
+/** Batching: defer prepares the streams of one submit (no waits or signals)
+ * without launching them; flush launches all deferred work and records one
+ * completion event. Normal submits, wait and destroy flush first. Callers hold
+ * the submission mutex and must only defer submits proven memory-disjoint
+ * from every deferred one.
+ */
+bool ir_submission_defer(struct ir_submission *submission,
+                         struct ir_command_stream *const *streams, uint32_t count,
+                         const struct ir_submit_lock *lock);
+bool ir_submission_flush(struct ir_submission *submission);
+bool ir_submission_deferred(const struct ir_submission *submission);
 /** Release completed submission-owned state and borrowed recordings without a
  * host wait. Call under the owner's submission mutex before resetting/freeing
  * a recording whose uses have completed. Incomplete uses stay borrowed.

@@ -71,6 +71,46 @@ ivk_queue_log_hazards(struct ivk_queue *queue, const struct vk_queue_submit *sub
    ivk_hazard_builder_finish(&builder);
 }
 
+static void
+ivk_queue_batch_clear(struct ivk_queue *queue)
+{
+   for (unsigned i = 0; i < queue->batch_count; i++)
+      ivk_hazard_unref(queue->batch[i]);
+   queue->batch_count = 0;
+}
+
+/* A submit may be deferred only while more submits are queued behind it (so
+ * deferred work never waits for the application), when it has no waits or
+ * signals (so nothing observable covers it), and when its summary is known and
+ * disjoint from every deferred one (so batched emission may reorder them).
+ * Returns the submit's summary with a reference, or NULL to execute now. */
+static struct ivk_hazard *
+ivk_queue_batch_candidate(struct ivk_queue *queue, const struct vk_queue_submit *submit,
+                          const char **why)
+{
+   *why = !queue->batch_max ? "nobatch" : submit->wait_count || submit->signal_count ? "sync" :
+          !submit->command_buffer_count || vk_queue_submit_has_bind(submit) ||
+          submit->perf_pass_index ? "no draws" : NULL;
+   if (*why)
+      return NULL;
+   mtx_lock(&queue->vk.submit.mutex);
+   bool queued = queue->vk.submit.submits.next->next != &queue->vk.submit.submits;
+   mtx_unlock(&queue->vk.submit.mutex);
+   if (!queued) {
+      *why = "queue empty";
+      return NULL;
+   }
+   *why = "unknown summary";
+   struct ivk_hazard_builder builder = {0};
+   for (unsigned i = 0; i < submit->command_buffer_count; i++) {
+      struct ivk_cmd_buffer *cmd = container_of(submit->command_buffers[i], struct ivk_cmd_buffer, vk);
+      ivk_hazard_builder_merge(&builder, cmd->summary);
+   }
+   struct ivk_hazard *summary = ivk_hazard_builder_seal(&builder);
+   ivk_hazard_builder_finish(&builder);
+   return summary;
+}
+
 static VkResult
 ivk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
@@ -103,9 +143,41 @@ ivk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * drops the mutex around just those waits (also when a submit has more
     * command buffers than ring slots) so reap/reset never queue behind them. */
    const struct ir_submit_lock lock = {ivk_submission_unlock, ivk_submission_lock, queue->hip};
-   bool success = ir_submission_submit_unlocking(queue->submission, streams,
-                                                 submit->command_buffer_count, false, waits,
-                                                 wait_count, &signal, &lock);
+   const char *why;
+   struct ivk_hazard *summary = ivk_queue_batch_candidate(queue, submit, &why);
+   bool disjoint = summary && queue->batch_count < queue->batch_max;
+   for (unsigned i = 0; disjoint && i < queue->batch_count; i++)
+      disjoint = ivk_hazard_disjoint(summary, queue->batch[i]);
+   bool success = true;
+   if (ir_debug(IR_DEBUG_HAZARDS))
+      mesa_logi("batch: submit %s%s (deferred %u)", !summary ? "runs: " : disjoint ? "defers" : "flushes first",
+                !summary ? why : "", queue->batch_count);
+   if (summary && !disjoint) {
+      success = ir_submission_flush(queue->submission);
+      ivk_queue_batch_clear(queue);
+   }
+   if (summary && success) {
+      success = ir_submission_defer(queue->submission, streams, submit->command_buffer_count, &lock);
+      /* Defer flushes by itself when a frame cannot be batched. */
+      if (!ir_submission_deferred(queue->submission)) {
+         ivk_queue_batch_clear(queue);
+      } else {
+         queue->batch[queue->batch_count++] = summary;
+         summary = NULL;
+      }
+      if (success && queue->batch_count == queue->batch_max) {
+         success = ir_submission_flush(queue->submission);
+         ivk_queue_batch_clear(queue);
+      }
+      ivk_hazard_unref(summary);
+   } else {
+      ivk_queue_batch_clear(queue);
+      ivk_hazard_unref(summary);
+      if (success)
+         success = ir_submission_submit_unlocking(queue->submission, streams,
+                                                  submit->command_buffer_count, false, waits,
+                                                  wait_count, &signal, &lock);
+   }
    simple_mtx_unlock(ir_hip_submission_mutex(queue->hip));
    for (unsigned i = 0; i < wait_count; i++)
       ir_hip_event_destroy(waits[i]);
@@ -136,6 +208,7 @@ ivk_device_finish_queues(struct ivk_device *device)
       vk_queue_finish(&queue->vk);
       ivk_hazard_unref(queue->hazard_prev);
       queue->hazard_prev = NULL;
+      ivk_queue_batch_clear(queue);
       ir_submission_destroy(queue->submission);
       if (i) {
          ir_exec_device_destroy(queue->exec);
@@ -239,6 +312,7 @@ ivk_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCre
          queue->exec = device->exec;
       }
       queue->submission = queue->exec ? ir_submission_create(queue->exec) : NULL;
+      queue->batch_max = ir_debug(IR_DEBUG_NO_BATCH) ? 0 : 8;
       if (!queue->submission) {
          result = VK_ERROR_OUT_OF_HOST_MEMORY;
          goto fail_queue;
