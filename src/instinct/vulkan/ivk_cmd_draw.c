@@ -376,6 +376,59 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
    draw->sample_locations = cmd->standard_samples;
 }
 
+/* Hazard summary of one draw: everything it may read (attachments are W from
+ * BeginRendering). Shader memory writes, global pointers and draw side
+ * effects (queries, statistics, XFB) are unknown. */
+static void
+ivk_draw_hazards(struct ivk_cmd_buffer *cmd, bool indexed, const struct ir_cmd_draw *d)
+{
+   struct ivk_hazard_builder *b = &cmd->hazard;
+   static const mesa_shader_stage graphics[] = {MESA_SHADER_VERTEX, MESA_SHADER_TESS_CTRL,
+      MESA_SHADER_TESS_EVAL, MESA_SHADER_GEOMETRY, MESA_SHADER_FRAGMENT};
+   for (unsigned i = 0; i < ARRAY_SIZE(graphics); i++) {
+      const struct ivk_shader *shader = cmd->shaders[graphics[i]] ?
+         container_of(cmd->shaders[graphics[i]], struct ivk_shader, vk) : NULL;
+      if (shader && (shader->uses_global || shader->core->resources.writes_memory))
+         ivk_hazard_builder_set_unknown(b, "shader writes memory or uses global pointers");
+   }
+   if (d->state.occlusion || d->state.generated_primitives || d->stream_output ||
+       cmd->statistics_counter || cmd->inherited_statistics || d->arguments.byte_count_stride)
+      ivk_hazard_builder_set_unknown(b, "query, statistics or transform feedback draw");
+   if (b->unknown)
+      return;
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   u_foreach_bit(location, dyn->vi->attributes_valid) {
+      unsigned binding = dyn->vi->attributes[location].binding;
+      ivk_hazard_builder_add(b, false, cmd->vertex_buffers[binding].address,
+                             cmd->vertex_buffers[binding].size);
+   }
+   if (indexed)
+      ivk_hazard_builder_add(b, false, cmd->index_address, cmd->index_size);
+   if (d->arguments.type != IR_DRAW_DIRECT) {
+      ivk_hazard_builder_add(b, false, d->arguments.argument_address, d->arguments.argument_size);
+      ivk_hazard_builder_add(b, false, d->arguments.count_address, 4);
+   }
+   for (unsigned i = 0; i < IVK_MAX_DYNAMIC_BUFFERS; i++)
+      ivk_hazard_builder_add(b, false, cmd->descriptors[0].root.dynamic_buffers[i].address,
+                             cmd->descriptors[0].root.dynamic_buffers[i].size);
+   for (unsigned i = 0; i < IVK_MAX_SETS; i++) {
+      struct ivk_descriptor_set *set = cmd->descriptors[0].sets[i];
+      if (set == &cmd->descriptors[0].push[i]) {
+         ivk_hazard_scan_set(b, set); /* push contents change per draw */
+         continue;
+      }
+      bool seen = !set;
+      util_dynarray_foreach(&cmd->hazard_sets, struct ivk_descriptor_set *, other)
+         seen |= *other == set;
+      struct ivk_descriptor_set **slot = seen ? NULL :
+         util_dynarray_grow(&cmd->hazard_sets, struct ivk_descriptor_set *, 1);
+      if (slot)
+         *slot = set;
+      else if (!seen)
+         ivk_hazard_builder_set_unknown(b, "out of memory");
+   }
+}
+
 static void
 ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
                  unsigned instances, unsigned first, int base_vertex, unsigned base_instance,
@@ -541,6 +594,7 @@ ivk_record_draw(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
          }
       }
    }
+   ivk_draw_hazards(cmd, indexed, &draw.d);
    ir_offset push_offsets[IVK_MAX_SETS] = {0};
    ivk_upload_push_sets(cmd, 0, push_offsets);
    struct {

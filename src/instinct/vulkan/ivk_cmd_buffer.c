@@ -82,6 +82,10 @@ ivk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd, VkCommandBufferResetFlags
    struct ivk_cmd_buffer *cmd = container_of(vk_cmd, struct ivk_cmd_buffer, vk);
    ivk_cmd_buffer_reap(vk_cmd);
    ir_command_stream_reset(cmd->stream);
+   ivk_hazard_unref(cmd->summary);
+   cmd->summary = NULL;
+   ivk_hazard_builder_reset(&cmd->hazard);
+   util_dynarray_clear(&cmd->hazard_sets);
    ivk_cmd_buffer_free_push(cmd);
    memset(cmd->shaders, 0, sizeof(cmd->shaders));
    cmd->rt_pipeline = NULL;
@@ -119,6 +123,9 @@ ivk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
    }
    ir_hip_free(device->hip, cmd->xfb_counter_device);
    ir_command_stream_destroy(cmd->stream);
+   ivk_hazard_unref(cmd->summary);
+   ivk_hazard_builder_finish(&cmd->hazard);
+   util_dynarray_fini(&cmd->hazard_sets);
    ivk_cmd_buffer_free_push(cmd);
    vk_command_buffer_finish(vk_cmd);
    vk_free(&pool->alloc, cmd);
@@ -140,6 +147,70 @@ VKAPI_ATTR void VKAPI_CALL
 ivk_CmdInsertDebugUtilsLabelEXT(VkCommandBuffer commandBuffer,
                                 const VkDebugUtilsLabelEXT *pLabelInfo)
 {
+}
+
+static void
+ivk_hazard_add_texture(struct ivk_hazard_builder *b, const struct ir_texture *t)
+{
+   for (unsigned l = 0; l <= t->last_level && l < IR_MAX_TEXTURE_LEVELS; l++) {
+      const struct ir_texture_level *level = &t->levels[l];
+      /* Texel buffers have no layer stride: width elements of `bytes`. */
+      uint64_t size = level->layer_stride ?
+         level->layer_stride * MAX2(MAX2(t->layers, level->depth), 1) : (uint64_t)level->width * t->bytes;
+      ivk_hazard_builder_add(b, false, level->address, size);
+   }
+}
+
+/* Adds every descriptor a graphics stage may read through `set` as R. */
+void
+ivk_hazard_scan_set(struct ivk_hazard_builder *b, const struct ivk_descriptor_set *set)
+{
+   const struct ivk_descriptor_set_layout *layout = set->layout;
+   for (unsigned i = 0; i < layout->binding_count && !b->unknown; i++) {
+      const struct ivk_descriptor_binding *binding = &layout->bindings[i];
+      /* Samplers and host-written inline blocks touch no device memory;
+       * dynamic buffers are added from the root at each draw. */
+      if (!binding->count || !(binding->stages & VK_SHADER_STAGE_ALL_GRAPHICS) ||
+          binding->type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+          binding->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ||
+          binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+          binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+         continue;
+      /* UAB contents may change until submit; phase A does not rescan. */
+      if (binding->flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) {
+         ivk_hazard_builder_set_unknown(b, "update-after-bind descriptor");
+         return;
+      }
+      uint32_t count = binding->flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT ?
+                       set->variable_count : binding->count;
+      for (unsigned j = 0; j < count; j++) {
+         const uint8_t *desc = (const uint8_t *)set->host + binding->offset + j * binding->stride;
+         switch (binding->type) {
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
+            struct ir_shader_buffer buffer;
+            memcpy(&buffer, desc, sizeof(buffer));
+            ivk_hazard_builder_add(b, false, buffer.address, buffer.size);
+            break;
+         }
+         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+            for (unsigned p = 0; p < MAX2(binding->plane_count, 1); p++) {
+               struct ir_texture texture;
+               memcpy(&texture, desc + p * ivk_descriptor_stride(binding->type), sizeof(texture));
+               ivk_hazard_add_texture(b, &texture);
+            }
+            break;
+         default: /* acceleration structures, mutable descriptors */
+            ivk_hazard_builder_set_unknown(b, "acceleration structure/mutable descriptor");
+            return;
+         }
+      }
+   }
 }
 
 const struct vk_command_buffer_ops ivk_cmd_buffer_ops = {
@@ -186,6 +257,12 @@ ivk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    if (!ir_command_stream_seal(cmd->stream))
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   /* Non-UAB sets cannot change while bound without invalidating the command
+    * buffer, so their contents at seal are the contents at execution. */
+   util_dynarray_foreach(&cmd->hazard_sets, struct ivk_descriptor_set *, set)
+      ivk_hazard_scan_set(&cmd->hazard, *set);
+   if (!vk_command_buffer_has_error(&cmd->vk))
+      cmd->summary = ivk_hazard_builder_seal(&cmd->hazard);
    return vk_command_buffer_end(&cmd->vk);
 }
 
@@ -205,6 +282,7 @@ ivk_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCoun
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;
       }
+      ivk_hazard_builder_merge(&cmd->hazard, secondary->summary);
       if (statistics) ir_command_stream_inherit_statistics(cmd->stream, first, cmd->statistics_counter,
                                             cmd->rendering.view_mask);
    }

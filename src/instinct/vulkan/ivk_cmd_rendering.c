@@ -65,6 +65,10 @@ ivk_rendering_attachment(struct ivk_cmd_buffer *cmd,
    };
    ivk_pack_clear(view->vk.format, aspects, &info->clearValue,
                   attachment.clear_value, attachment.clear_mask);
+   /* W for any loadOp, even without draws; 3D views render into depth slices. */
+   struct ir_image_view written = attachment.view;
+   written.layers = MAX2(written.layers, level->depth);
+   ivk_hazard_add_view(&cmd->hazard, true, &written);
    return ir_command_stream_alloc(cmd->stream, &attachment, sizeof(attachment));
 }
 

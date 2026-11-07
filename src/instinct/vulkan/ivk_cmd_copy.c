@@ -307,6 +307,7 @@ ivk_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *p
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(ivk_image, src, pInfo->srcImage);
    VK_FROM_HANDLE(ivk_image, dst, pInfo->dstImage);
+   ivk_hazard_builder_set_unknown(&cmd->hazard, "resolve image"); /* intervals in phase B */
    for (unsigned i = 0; i < pInfo->regionCount; i++) {
       const VkImageResolve2 *r = &pInfo->pRegions[i];
       struct ir_cmd resolve = {.type = IR_CMD_RESOLVE, .resolve = {
