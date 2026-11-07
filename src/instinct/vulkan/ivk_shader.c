@@ -79,6 +79,7 @@ ivk_shader_serialize(struct vk_device *device, const struct vk_shader *vk_shader
    const struct ivk_shader *shader = container_of(vk_shader, struct ivk_shader, vk);
    blob_write_uint32(blob, shader->vk.stage);
    blob_write_bytes(blob, shader->block, sizeof(shader->block));
+   blob_write_uint32(blob, shader->uses_global);
    /* Lowered NIR regenerates exactly the same source/hipRTC disk-cache key.
     * nir_serialize also retains xfb_info; ivk_compile_core reconstructs the
     * core stream-output declarations from it on cache hits.
@@ -94,7 +95,7 @@ static const struct vk_shader_ops ivk_shader_ops = {
 };
 
 static VkResult
-ivk_compile_core(struct ivk_device *device, nir_shader *nir,
+ivk_compile_core(struct ivk_device *device, nir_shader *nir, bool uses_global,
                   const VkAllocationCallbacks *alloc, struct vk_shader **out)
 {
    struct ivk_shader *shader = vk_shader_zalloc(&device->vk, &ivk_shader_ops,
@@ -103,6 +104,7 @@ ivk_compile_core(struct ivk_device *device, nir_shader *nir,
       ralloc_free(nir);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
+   shader->uses_global = uses_global;
    uint64_t threads = 1;
    for (unsigned i = 0; nir->info.stage == MESA_SHADER_COMPUTE && i < 3; i++) {
       shader->block[i] = nir->info.workgroup_size[i];
@@ -350,6 +352,37 @@ ivk_memory_model_access(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/* Before descriptor lowering SSBO/UBO access is still typed, so any global
+ * deref or access means a buffer device address. Ray queries read the
+ * acceleration structure through global memory as well. */
+static bool
+ivk_uses_global(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_deref &&
+                nir_deref_mode_may_be(nir_instr_as_deref(instr), nir_var_mem_global))
+               return true;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_load_global: case nir_intrinsic_load_global_constant:
+            case nir_intrinsic_store_global: case nir_intrinsic_global_atomic:
+            case nir_intrinsic_global_atomic_swap:
+            case nir_intrinsic_rq_initialize: case nir_intrinsic_rq_proceed:
+            case nir_intrinsic_rq_load: case nir_intrinsic_rq_terminate:
+            case nir_intrinsic_rq_generate_intersection: case nir_intrinsic_rq_confirm_intersection:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return false;
+}
+
 static VkResult
 ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
                      struct vk_shader_compile_info *infos,
@@ -366,6 +399,7 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
          ralloc_free(nir);
          continue;
       }
+      bool uses_global = ivk_uses_global(nir);
       if (infos[i].flags & VK_SHADER_CREATE_UNALIGNED_DISPATCH_BIT_MESA) {
          nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
          nir_def *limit = nir_load_ubo(&b, 3, 32, nir_imm_int(&b, 0),
@@ -463,7 +497,7 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       if (fragment_subgroups)
          nir->info.fs.needs_full_quad_helper_invocations = true;
-      result = ivk_compile_core(device, nir, alloc, &out[i]);
+      result = ivk_compile_core(device, nir, uses_global, alloc, &out[i]);
    }
    if (result != VK_SUCCESS) {
       for (unsigned i = 0; i < count; i++) {
@@ -483,6 +517,7 @@ ivk_shader_deserialize(struct vk_device *vk_device, struct blob_reader *blob,
    uint32_t stage = blob_read_uint32(blob);
    uint32_t block[3];
    blob_copy_bytes(blob, block, sizeof(block));
+   bool uses_global = blob_read_uint32(blob);
    if (blob->overrun || stage >= MESA_SHADER_STAGES)
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    nir_shader *nir = nir_deserialize(NULL, &ivk_nir_options, blob);
@@ -494,7 +529,7 @@ ivk_shader_deserialize(struct vk_device *vk_device, struct blob_reader *blob,
       ralloc_free(nir);
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    }
-   return ivk_compile_core(container_of(vk_device, struct ivk_device, vk), nir, alloc, out);
+   return ivk_compile_core(container_of(vk_device, struct ivk_device, vk), nir, uses_global, alloc, out);
 }
 
 static void
