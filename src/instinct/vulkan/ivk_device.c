@@ -6,6 +6,9 @@
 #include "ivk_sync.h"
 #include "ivk_cmd_buffer.h"
 #include "ivk_shader.h"
+#include "ir_debug.h"
+#include <inttypes.h>
+#include <stdio.h>
 #include "ivk_acceleration_structure.h"
 #include "vk_pipeline_cache.h"
 #include "vk_common_entrypoints.h"
@@ -43,6 +46,31 @@ ivk_submission_lock(void *hip)
    simple_mtx_lock(ir_hip_submission_mutex(hip));
 }
 
+/* Logs whether this submit's memory accesses are provably disjoint from the
+ * previous submit's on the same queue. Diagnostics only; sync is not considered. */
+static void
+ivk_queue_log_hazards(struct ivk_queue *queue, const struct vk_queue_submit *submit)
+{
+   struct ivk_hazard_builder builder = {0};
+   for (unsigned i = 0; i < submit->command_buffer_count; i++) {
+      struct ivk_cmd_buffer *cmd = container_of(submit->command_buffers[i], struct ivk_cmd_buffer, vk);
+      if (!cmd->summary)
+         ivk_hazard_builder_set_unknown(&builder, cmd->hazard.unknown ? cmd->hazard.unknown : "recording error");
+      ivk_hazard_builder_merge(&builder, cmd->summary);
+   }
+   struct ivk_hazard *summary = ivk_hazard_builder_seal(&builder);
+   char unknown[96];
+   snprintf(unknown, sizeof(unknown), "unknown: %s", builder.unknown ? builder.unknown : "");
+   const char *verdict = !summary ? unknown : !queue->hazard_prev ? "previous unknown" :
+                         ivk_hazard_disjoint(summary, queue->hazard_prev) ? "disjoint" : "conflict";
+   mesa_logi("hazard: submit %"PRIu64" cbs=%u waits=%u signals=%u W=%u R=%u -> %s",
+             queue->hazard_submits++, submit->command_buffer_count, submit->wait_count,
+             submit->signal_count, summary ? summary->n_w : 0, summary ? summary->n_r : 0, verdict);
+   ivk_hazard_unref(queue->hazard_prev);
+   queue->hazard_prev = summary;
+   ivk_hazard_builder_finish(&builder);
+}
+
 static VkResult
 ivk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
@@ -54,6 +82,8 @@ ivk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       struct ivk_cmd_buffer *cmd = container_of(submit->command_buffers[i], struct ivk_cmd_buffer, vk);
       streams[i] = cmd->stream;
    }
+   if (ir_debug(IR_DEBUG_HAZARDS) && submit->command_buffer_count)
+      ivk_queue_log_hazards(queue, submit);
 
    struct ir_hip_event **waits = calloc(submit->wait_count, sizeof(*waits));
    if (submit->wait_count && !waits) {
@@ -104,6 +134,8 @@ ivk_device_finish_queues(struct ivk_device *device)
       if (!device->has_queue[i])
          continue;
       vk_queue_finish(&queue->vk);
+      ivk_hazard_unref(queue->hazard_prev);
+      queue->hazard_prev = NULL;
       ir_submission_destroy(queue->submission);
       if (i) {
          ir_exec_device_destroy(queue->exec);

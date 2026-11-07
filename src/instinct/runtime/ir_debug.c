@@ -9,6 +9,7 @@ static const struct debug_named_value ir_debug_options[] = {
    {"novb", IR_DEBUG_NO_VB, "Disable visibility-buffer rasterization"},
    {"novbdepthless", IR_DEBUG_NO_VB_DEPTHLESS, "Disable depth-less visibility-buffer draws"},
    {"nocompactbins", IR_DEBUG_NO_COMPACT_BINS, "Disable stable post-setup bin compaction"},
+   {"hazards", IR_DEBUG_HAZARDS, "Log whether each Vulkan submit is memory-disjoint from the previous one"},
    DEBUG_NAMED_VALUE_END
 };
 

@@ -37,6 +37,9 @@ struct ivk_queue {
    struct ir_hip *hip;
    struct ir_exec_device *exec;
    struct ir_submission *submission;
+   /* INSTINCT_DEBUG=hazards: previous submit's summary (NULL = unknown). */
+   struct ivk_hazard *hazard_prev;
+   uint64_t hazard_submits;
 };
 
 struct ivk_device {
