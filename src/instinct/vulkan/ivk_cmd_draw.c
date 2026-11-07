@@ -194,7 +194,10 @@ ivk_draw_raster_state(struct ivk_cmd_buffer *cmd, struct ir_cmd_draw *draw)
       .clip_distance_slot = VARYING_SLOT_CLIP_DIST0,
       .cull_distance_start = producer->nir->info.clip_distance_array_size,
       .cull_distance_count = producer->nir->info.cull_distance_array_size,
-      .writes_memory = fs->resources.writes_memory || draw->program->vs->resources.writes_memory,
+      .writes_memory = fs->resources.writes_memory || draw->program->vs->resources.writes_memory ||
+                       (draw->program->gs && draw->program->gs->resources.writes_memory) ||
+                       (draw->program->tcs && draw->program->tcs->resources.writes_memory) ||
+                       (draw->program->tes && draw->program->tes->resources.writes_memory),
       .early_fragment_tests = fs->nir->info.fs.early_fragment_tests,
       .point_quad = true, .sprite_upper_left = true, .point_bottom_edge = false,
       .precise_interpolation = true,
