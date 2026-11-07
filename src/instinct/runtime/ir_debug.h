@@ -23,6 +23,7 @@ enum ir_debug_flags {
    IR_DEBUG_NO_PREPASS = 1u << 10, /* disable the setup-group rejection pre-pass */
    IR_DEBUG_PREPASS_VERIFY = 1u << 11, /* run skipped groups anyway and count wrong skips */
    IR_DEBUG_NO_CHUNK_VB = 1u << 12, /* retain uniform batched candidate slices */
+   IR_DEBUG_BATCH_LANES = 1u << 13, /* run disjoint deferred batches on two HIP lanes */
 };
 
 uint32_t ir_debug_flags(void);

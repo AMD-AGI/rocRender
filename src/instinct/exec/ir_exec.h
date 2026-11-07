@@ -454,6 +454,7 @@ bool ir_submission_defer(struct ir_submission *submission,
                          const struct ir_submit_lock *lock);
 bool ir_submission_flush(struct ir_submission *submission);
 bool ir_submission_deferred(const struct ir_submission *submission);
+struct ir_hip_event *ir_submission_event(struct ir_submission *submission);
 /** Release completed submission-owned state and borrowed recordings without a
  * host wait. Call under the owner's submission mutex before resetting/freeing
  * a recording whose uses have completed. Incomplete uses stay borrowed.

@@ -44,11 +44,23 @@ struct ivk_queue {
    /* Summaries of submits deferred for batching, all pairwise disjoint. */
    struct ivk_hazard *batch[IVK_BATCH_MAX];
    unsigned batch_count, batch_max;
+   /* Each lane owns its executor, submission, frame ring and scratch arenas. */
+   struct ir_hip *lane_hip;
+   struct ir_exec_device *lane_exec;
+   struct ir_submission *lane_submission;
+   unsigned active;
+   uint64_t generation[2], seen[2][2], covered[2][2];
+   /* Bounded history: exhaustion forces joins before storage is retired. */
+   struct ivk_hazard *inflight[2][128];
+   uint64_t inflight_generation[2][128];
+   unsigned inflight_count[2];
+   uint64_t lane_batches[2], lane_submits[2], lane_joins;
 };
 
 struct ivk_device {
    struct vk_device vk;
    atomic_bool lost_reported;
+   atomic_uint_fast64_t lanes_memory_drains;
    struct ir_hip *hip;
    struct ir_exec_device *exec;
    struct ir_shader *noop_fs;

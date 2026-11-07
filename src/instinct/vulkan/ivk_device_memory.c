@@ -3,6 +3,8 @@
 #include "ivk_entrypoints.h"
 #include "util/os_misc.h"
 #include "vk_util.h"
+#include "ir_debug.h"
+#include "util/log.h"
 #include <unistd.h>
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -86,6 +88,17 @@ ivk_FreeMemory(VkDevice _device, VkDeviceMemory _memory,
    VK_FROM_HANDLE(ivk_device_memory, memory, _memory);
    if (!memory)
       return;
+   /* Allocations belong to device->hip, but graphics work can use them on
+    * another stream. Flush the threaded queues and cover both lanes before
+    * unmapping or putting storage into the owner's reuse cache. On device loss
+    * retain the allocation rather than recycling possibly live storage. */
+   if (device->queues[0].lane_submission) {
+      atomic_fetch_add_explicit(&device->lanes_memory_drains, 1, memory_order_relaxed);
+      if (ir_debug(IR_DEBUG_HAZARDS))
+         mesa_logi("lanes: memory drain begin");
+      if (device->vk.dispatch_table.DeviceWaitIdle(_device) != VK_SUCCESS)
+         return;
+   }
    if (memory->external)
       ir_hip_memory_destroy(memory->external);
    else if (memory->host)

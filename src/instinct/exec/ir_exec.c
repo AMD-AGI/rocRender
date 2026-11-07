@@ -5612,6 +5612,12 @@ ir_submission_take_slot(struct ir_submission *submission, struct ir_command_stre
    return frame;
 }
 
+struct ir_hip_event *
+ir_submission_event(struct ir_submission *submission)
+{
+   return submission->event;
+}
+
 bool
 ir_submission_deferred(const struct ir_submission *submission)
 {
