@@ -467,6 +467,7 @@ extern "C" __global__ void
 ir_bin_small_kernel(const ir_frame_plane *planes)
 {
    const ir_frame_plane &plane = planes[blockIdx.z];
+   if (plane.vb_post && *plane.vb_post) return;
    const ir_bins &bins = plane.bins;
    extern __shared__ unsigned long long storage[];
    unsigned histogram = (bins.regions_x * bins.regions_y + 1) * bins.chunks;

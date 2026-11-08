@@ -1253,6 +1253,7 @@ ir_setup_kernel(const ir_frame_plane *planes)
    const ir_frame_plane &plane = planes[blockIdx.z];
    if (blockIdx.x >= plane.setup_groups) return;
    const ir_epoch_work &job = plane.setup_work[blockIdx.x];
+   if (plane.vb_post && !threadIdx.x) *plane.vb_post = 0;
    if (job.command == ~0u) return;
 #if IR_PIPELINE_STATISTICS
    if (plane.commands[job.command].statistics)
@@ -1260,6 +1261,52 @@ ir_setup_kernel(const ir_frame_plane *planes)
    else
 #endif
       ir_setup_execute<false>(planes);
+   if (!plane.vb_post) return;
+   __syncthreads();
+   if (threadIdx.x || *plane.error) return;
+   const ir_primitive &primitive = plane.primitives[plane.bins.first];
+   const ir_raster_state &state = plane.commands[primitive.command].state;
+   /* Capacity-one epoch is a conservative host admission, not an app
+    * signature. Actual coverage and primitive existence are proven here. */
+   if (!primitive.count || primitive.layer != plane.layer ||
+       plane.depth || state.depth_test ||
+       state.primitive_kind != IR_PRIMITIVE_TRIANGLE ||
+       primitive.raster_kind != IR_PRIMITIVE_TRIANGLE ||
+       state.stencil_enable || state.alpha_enable || state.sample_count > 1 ||
+       !state.width || !state.height) return;
+   const ir_epoch_command &cmd = plane.commands[primitive.command];
+   const ir_viewport_state &viewport =
+      ((const ir_viewport_state *)(plane.arena + cmd.viewports))[primitive.viewport];
+   if (state.scissor_enable && (viewport.minx > 0 || viewport.miny > 0 ||
+       viewport.maxx < state.width || viewport.maxy < state.height)) return;
+   int xmax = (state.width - 1) * 256 + 128, ymax = (state.height - 1) * 256 + 128;
+   /* For a clipped fan, snapping or triangle rejection can invalidate the
+    * convex-union assumption. Require all four target corners inside every
+    * external half-space. Internal fan edges cancel as opposite equations;
+    * unmatched internal edges conservatively narrow the proof (no holes). */
+   bool full = true;
+   for (unsigned k = 0; k < primitive.count && full; k++) {
+      const ir_setup_triangle &tri = primitive.triangles[k];
+      for (unsigned e = 0; e < 3 && full; e++) {
+         const ir_setup_edge &edge = tri.edges[e];
+         bool internal = false;
+         for (unsigned j = 0; j < primitive.count && !internal; j++) {
+            if (j == k) continue;
+            for (unsigned q = 0; q < 3; q++) {
+               const ir_setup_edge &other = primitive.triangles[j].edges[q];
+               internal |= edge.x == -other.x && edge.y == -other.y &&
+                  edge.constant == -other.constant;
+            }
+         }
+         if (internal) continue;
+         unsigned inclusive = tri.top_left & (1u << e);
+         full &= ir_edge_covered(edge, inclusive, 128, 128) &&
+            ir_edge_covered(edge, inclusive, xmax, 128) &&
+            ir_edge_covered(edge, inclusive, 128, ymax) &&
+            ir_edge_covered(edge, inclusive, xmax, ymax);
+      }
+   }
+   if (full) *plane.vb_post = 1;
 }
 
 /* One block per command carries a segmented phase through bounded chunks.

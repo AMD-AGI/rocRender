@@ -1433,6 +1433,7 @@ ir_raster_vb_work_prefix_body(const typename ir_bin_policy<Compact>::Plane *cons
    using Policy = ir_bin_policy<Compact>;
    const auto *planes = cameras[blockIdx.z];
    const ir_frame_plane &p = Policy::parent(planes[0]);
+   if (p.vb_post && *p.vb_post) return;
    unsigned ranges;
    if constexpr (Compact) ranges = ir_compact_ranges(planes[0]);
    else ranges = p.raster_ranges;
@@ -1491,6 +1492,7 @@ ir_raster_vb_body(const typename ir_bin_policy<Compact>::Plane *planes, unsigned
 {
    using Policy = ir_bin_policy<Compact>;
    const ir_frame_plane &p = Policy::parent(planes[0]);
+   if (p.vb_post && *p.vb_post) return;
    unsigned ranges;
    if constexpr (Compact)
       ranges = ir_compact_ranges(planes[0]);
@@ -1567,6 +1569,7 @@ ir_raster_vb_chunk_batch_body(const typename ir_bin_policy<Compact>::Plane *cons
    using Policy = ir_bin_policy<Compact>;
    const auto *planes = cameras[blockIdx.z];
    const ir_frame_plane &p = Policy::parent(planes[0]);
+   if (p.vb_post && *p.vb_post) return;
    unsigned ranges;
    if constexpr (Compact) ranges = ir_compact_ranges(planes[0]);
    else ranges = p.raster_ranges;
@@ -1643,9 +1646,11 @@ ir_vb_shade_body(const ir_frame_plane *planes, unsigned split)
    unsigned lane = threadIdx.x & 63u;
    bool live = x < p.state.width && y < p.state.height;
    unsigned long long quad = 0x30003ull << (lane & ~17u);
-   unsigned long long key = live ? p.vb_keys[(size_t)y * p.state.width + x] : ~0ull;
+   bool post = p.vb_post && *p.vb_post;
+   unsigned long long key = live && !post ? p.vb_keys[(size_t)y * p.state.width + x] : ~0ull;
    unsigned winner = key == ~0ull ? ~0u :
       p.depth && p.state.depth_func == IR_FUNC_LESS ? (unsigned)key : ~(unsigned)key;
+   if (post && live) winner = p.bins.first;
    bool done = winner == ~0u;
    unsigned pass = 0, part = blockIdx.z % split;
    while (true) {
@@ -1696,7 +1701,7 @@ ir_vb_shade_body(const ir_frame_plane *planes, unsigned split)
             (tri.top_left & IR_SETUP_FRONT) != 0, color, secondary, shader_depth,
             ir_sample_info{0, state.multisample ? (covered ? 1u : 0u) : 1u, .5f, .5f}, mask, ubos, resources,
             ir_draw_id{0,0,0,0,0,state.view_index}, !covered, nullptr, 0, x, y, p.error);
-         if (covered && (!keep || !(mask & 1u)))
+         if (!post && covered && (!keep || !(mask & 1u)))
             atomicOr(p.vb_fallback + (y / p.bins.tile_height) * p.bins.tiles_x + x / 16, 1u);
          if (!covered || !keep || !(mask & 1u)) continue;
          for (unsigned rt = 0; rt < state.nr_cbufs; rt++) {
@@ -1706,6 +1711,10 @@ ir_vb_shade_body(const ir_frame_plane *planes, unsigned split)
             if (!ptr) continue;
             ir_color_value value = ir_color_load(ptr, target.bytes);
             value = ir_color_write(color[rt], secondary, value, target, state);
+            if (post) {
+               ir_color_store(ptr, target.bytes, value);
+               continue;
+            }
             unsigned offset = ir_tile_color_offset(state, rt);
             size_t pixel = (size_t)y * state.width + x;
             for (unsigned w = 0; w < (target.bytes + 3) / 4; w++)
@@ -1736,6 +1745,7 @@ extern "C" __global__ __launch_bounds__(256) void
 ir_vb_clear_batch_kernel(const ir_frame_plane *planes)
 {
    const ir_frame_plane &p = planes[blockIdx.z];
+   if (p.vb_post && *p.vb_post) return;
    size_t pixels = (size_t)p.state.width * p.state.height;
    size_t tiles = (size_t)p.bins.tiles_x * p.bins.tiles_y;
    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < pixels; i += (size_t)gridDim.x * 256) {
@@ -1750,6 +1760,7 @@ extern "C" __global__ __launch_bounds__(64) void
 ir_vb_commit_kernel(const ir_frame_plane *planes)
 {
    const ir_frame_plane &p = planes[blockIdx.z];
+   if (p.vb_post && *p.vb_post) return;
    unsigned x = blockIdx.x * 16 + threadIdx.x % 16;
    unsigned y = blockIdx.y * 4 + threadIdx.x / 16;
    if (x >= p.state.width || y >= p.state.height) return;
@@ -1779,6 +1790,7 @@ ir_vb_replay_body(const typename ir_bin_policy<Compact>::Plane *planes)
 {
    using Policy = ir_bin_policy<Compact>;
    const ir_frame_plane &p = Policy::parent(planes[0]);
+   if (p.vb_post && *p.vb_post) return;
    if (Batched && (blockIdx.x >= p.bins.tiles_x || blockIdx.y >= p.bins.tiles_y)) return;
    unsigned tile = blockIdx.y * p.bins.tiles_x + blockIdx.x;
    if (!p.vb_fallback[tile]) return;

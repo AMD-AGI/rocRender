@@ -2287,7 +2287,7 @@ epoch_complete:
             size_t pixels = (size_t)target->state.width * target->state.height;
             epoch->vb_offset = ir_scratch_alloc(&scratch, pixels * sizeof(uint64_t));
             epoch->vb_fallback_offset = ir_scratch_alloc(&scratch,
-               (size_t)epoch->bins.tiles_x * epoch->bins.tiles_y * sizeof(uint32_t));
+               ((size_t)epoch->bins.tiles_x * epoch->bins.tiles_y + 1) * sizeof(uint32_t));
             epoch->vb_color_offset = ir_scratch_alloc(&scratch,
                pixels * epoch->bins.tile_words * sizeof(uint32_t));
             epoch->vb_depth_offset = ir_scratch_alloc(&scratch, pixels * sizeof(float));
@@ -4053,11 +4053,26 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
       unsigned ranges = DIV_ROUND_UP(e->primitives, IR_BIN_BATCH);
       const struct ir_frame_plane *p = ir_frame_data(frame, e->planes);
       setup[i] = shade[i] = *p;
+      /* Feedback reads of attachments must finish across the entire epoch
+       * before any shade block publishes stores (legacy commit had this join). */
+      bool feedback = ir_epoch_dependency(frame, e->target, e->target);
+      unsigned *post = !feedback && e->primitives == 1 && e->setup_groups == 1 && !p->depth &&
+         !ir_debug(IR_DEBUG_NO_POST_VB) ?
+         p->vb_fallback + (size_t)p->bins.tiles_x * p->bins.tiles_y : NULL;
+      setup[i].vb_post = shade[i].vb_post = post;
       memcpy(bin_host + (size_t)bin_count * bin_plane,
              ir_frame_data(frame, compact ? e->compact_planes : e->planes), ranges * bin_plane);
+      for (unsigned r = 0; r < ranges; r++) {
+         struct ir_frame_plane *bp = compact ?
+            &((struct ir_compact_plane *)(bin_host + (size_t)bin_count * bin_plane))[r].plane :
+            &((struct ir_frame_plane *)(bin_host + (size_t)bin_count * bin_plane))[r];
+         bp->vb_post = post;
+      }
       cameras[i] = device + (bin_host - host) + (size_t)bin_count * bin_plane;
-      for (unsigned r = 0; r < ranges; r++)
-         bin_planes[bin_total++] = p[r];
+      for (unsigned r = 0; r < ranges; r++) {
+         bin_planes[bin_total] = p[r];
+         bin_planes[bin_total++].vb_post = post;
+      }
       bin_count += ranges;
       vertex[i] = (struct ir_vertex_camera){
          .arena = frame->device, .scratch = frame->scratch,
