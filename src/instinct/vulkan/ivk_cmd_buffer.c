@@ -57,10 +57,10 @@ ivk_cmd_buffer_reap(struct vk_command_buffer *vk_cmd)
       simple_mtx_lock(ir_hip_submission_mutex(queue->hip));
       ir_submission_reap(queue->submission);
       simple_mtx_unlock(ir_hip_submission_mutex(queue->hip));
-      if (queue->lane_submission) {
-         simple_mtx_lock(ir_hip_submission_mutex(queue->lane_hip));
-         ir_submission_reap(queue->lane_submission);
-         simple_mtx_unlock(ir_hip_submission_mutex(queue->lane_hip));
+      for (unsigned l = 1; l < queue->lanes; l++) {
+         simple_mtx_lock(ir_hip_submission_mutex(queue->lane_hip[l]));
+         ir_submission_reap(queue->lane_submission[l]);
+         simple_mtx_unlock(ir_hip_submission_mutex(queue->lane_hip[l]));
       }
    }
 }

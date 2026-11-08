@@ -33,6 +33,7 @@
 #define IMAGES 40
 static bool lanes_test;
 static bool held_test;
+static unsigned lane_count = 2;
 static unsigned draw_repeat = 1;
 #define CK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { fprintf(stderr, "%s:%d %s = %d\n", __FILE__, __LINE__, #x, r_); exit(2); } } while (0)
 
@@ -289,27 +290,32 @@ static int batch_test(const char *mode, VkQueue q, VkCommandPool pool, VkImageVi
     * pair[1] flushes first, exactly once; a disjoint one defers too; the
     * unknown copy runs, which flushes without a conflict. */
    unsigned lane0 = 0, lane1 = 0, joins = 0;
+   unsigned lane_submits[4] = {0};
    if (lanes_test) {
       FILE *log = fopen(log_path, "r"); char line[512];
       while (log && fgets(line, sizeof line, log)) {
          unsigned lane, submits;
          char *p = strstr(line, "lanes: emitted lane=");
          if (p && sscanf(p, "lanes: emitted lane=%u submits=%u", &lane, &submits) == 2) {
+            if (lane < 4) lane_submits[lane] += submits;
             if (lane == 0) lane0 += submits; else if (lane == 1) lane1 += submits;
          }
          joins += strstr(line, "lanes: join 1 <- 0") != NULL;
       }
       if (log) fclose(log);
-      printf("lanes: lane0 submits=%u lane1 submits=%u joins-to-lane1=%u\n", lane0, lane1, joins);
+      printf("lanes: lane0 submits=%u lane1 submits=%u lane2 submits=%u lane3 submits=%u joins-to-lane1=%u\n",
+             lane0, lane1, lane_submits[2], lane_submits[3], joins);
    }
    /* Completion pruning may finish A before D is prepared; then no join is
     * necessary. Both a tracker conflict and proven completion are safe, but
     * report which occurred rather than claiming every run forced a race. */
-   unsigned conflicts = count_log(log_path, "lanes: conflict 1 <- 0");
+   unsigned conflicts = count_log(log_path, lane_count == 4 ? "lanes: conflict 3 <- 0" : "lanes: conflict 1 <- 0");
    unsigned completions = count_log(log_path, "lanes: completed lane=0");
    if (lanes_test)
       printf("lanes: cross-lane conflicts=%u source completion retirements=%u\n", conflicts, completions);
-   bool ok = lanes_test ? lane0 >= 16 && lane1 >= 8 &&
+   bool landed = lane_count == 4 ? lane0 >= 8 && lane1 >= 8 && lane_submits[2] >= 8 && lane_submits[3] >= 1 :
+      lane0 >= 16 && lane1 >= 8;
+   bool ok = lanes_test ? landed &&
       (held_test ? conflicts >= 1 : !conflict || conflicts || completions) :
       defers >= 3 && flushes == (conflict ? 1u : 0u) && batched >= 1;
    printf("%-8s deferred %u, conflict flushes %u, batched launches %u %s\n", mode, defers, flushes, batched,
@@ -326,11 +332,15 @@ int main(int argc, char **argv)
    char log_path[64];
    snprintf(log_path, sizeof log_path, "/tmp/ivk_lanes_hazard_%d.log", (int)getpid());
    lanes_test = !strncmp(mode, "lanes-", 6);
-   held_test = !strcmp(mode, "lanes-held-raw");
+   held_test = !strcmp(mode, "lanes-held-raw") || !strcmp(mode, "lanes4-held-raw");
+   if (!strncmp(mode, "lanes4-", 7)) {
+      lanes_test = true;
+      lane_count = 4;
+   }
    /* Ordinary batch modes verify the unchanged single-lane path; lane modes
     * exercise production lanes. Preserve the caller's kill switch for all. */
    const char *debug = getenv("INSTINCT_DEBUG");
-   setenv("INSTINCT_DEBUG", lanes_test ? "hazards,batchlanes" :
+   setenv("INSTINCT_DEBUG", lanes_test ? (lane_count == 4 ? "hazards,batchlanes,lanes4" : "hazards,batchlanes,lanes2") :
           !strncmp(mode, "batch-", 6) || (debug && strstr(debug, "nolanes")) ?
           "hazards,nolanes" : "hazards", 1);
    setenv("MESA_LOG_FILE", log_path, 1);
@@ -414,7 +424,7 @@ int main(int argc, char **argv)
    CK(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}, NULL, &pool));
    const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1}, blue[4] = {0, 0, 1, 1};
    if (lanes_test || !strncmp(mode, "batch-", 6))
-      return batch_test(mode + 6, q, pool, view, img, buf, bufmem, solid, solid_layout, sample, sample_layout, sets, log_path);
+      return batch_test(mode + (lane_count == 4 ? 7 : 6), q, pool, view, img, buf, bufmem, solid, solid_layout, sample, sample_layout, sets, log_path);
    enum { DRAW_A, LOAD_A, DRAW_T, A_TO_B, T_TO_A, T_TO_B, COPY_B };
    /* Each submit's verdict compares it with the previous submit. */
    static const struct { const char *mode, *expect; } checks[] = {

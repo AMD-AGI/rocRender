@@ -90,7 +90,7 @@ ivk_FreeMemory(VkDevice _device, VkDeviceMemory _memory,
       return;
    /* Other-stream work is the only extra obligation introduced by lanes.
     * No other-lane admission means precisely the owner's baseline free path. */
-   if (device->queues[0].lane_submission &&
+   if (device->queues[0].lanes > 1 &&
        atomic_load_explicit(&device->queues[0].other_lane_dirty, memory_order_acquire)) {
       atomic_fetch_add_explicit(&device->lanes_memory_drains, 1, memory_order_relaxed);
       if (ir_debug(IR_DEBUG_HAZARDS))

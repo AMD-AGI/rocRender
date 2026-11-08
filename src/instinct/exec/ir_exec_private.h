@@ -133,6 +133,7 @@ struct ir_exec_context {
    struct ir_frame *frames[IR_MAX_FRAMES];
    struct ir_frame ring[3];
    unsigned frame_count;
+   unsigned frame_limit; /* zero preserves the legacy IR_MAX_FRAMES limit */
    /* Deferred frames in submission order; chain i is frames
     * [chain_first[i], chain_first[i + 1]) of one Vulkan submit. */
    struct ir_frame *deferred[IR_MAX_FRAMES];

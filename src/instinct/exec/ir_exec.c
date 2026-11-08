@@ -4776,7 +4776,8 @@ ir_exec_context_init(struct ir_exec_context *ctx, struct ir_exec_device *screen)
 bool
 ir_exec_context_grow(struct ir_exec_context *ctx)
 {
-   if (ctx->frame_count == ARRAY_SIZE(ctx->frames))
+   unsigned limit = ctx->frame_limit ? ctx->frame_limit : ARRAY_SIZE(ctx->frames);
+   if (ctx->frame_count >= limit)
       return false;
    struct ir_frame *frame = calloc(1, sizeof(*frame));
    if (!frame)
@@ -5599,6 +5600,14 @@ struct ir_submission *ir_submission_create(struct ir_exec_device *device)
    submission->context->submission.context_owned = true;
    return submission;
 }
+void
+ir_submission_set_frame_limit(struct ir_submission *submission, unsigned limit)
+{
+   struct ir_exec_context *ctx = submission->context;
+   assert(ctx->frame_count == ARRAY_SIZE(ctx->ring));
+   ctx->frame_limit = CLAMP(limit, ARRAY_SIZE(ctx->ring), ARRAY_SIZE(ctx->frames));
+}
+
 void
 ir_submission_destroy(struct ir_submission *submission)
 {

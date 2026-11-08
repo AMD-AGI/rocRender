@@ -415,6 +415,9 @@ ir_offset ir_command_stream_resources(struct ir_command_stream *stream, unsigned
 bool ir_command_stream_pending(const struct ir_command_stream *stream);
 struct ir_submission *ir_submission_create(struct ir_exec_device *device);
 void ir_submission_destroy(struct ir_submission *submission);
+/** Limit this submission's independently owned frame ring. Configure before
+ * first submit; exhaustion flushes deferred frames and waits on slot reuse. */
+void ir_submission_set_frame_limit(struct ir_submission *submission, unsigned limit);
 /** Consumable one-shot recordings move into the submission, avoiding an extra
  * arena copy. Reusable sealed recordings remain immutable and must outlive all
  * submissions using them (including wait/reset/destruction). Wait events order

@@ -23,8 +23,12 @@ enum ir_debug_flags {
    IR_DEBUG_NO_PREPASS = 1u << 10, /* disable the setup-group rejection pre-pass */
    IR_DEBUG_PREPASS_VERIFY = 1u << 11, /* run skipped groups anyway and count wrong skips */
    IR_DEBUG_NO_CHUNK_VB = 1u << 12, /* retain uniform batched candidate slices */
-   IR_DEBUG_BATCH_LANES = 1u << 13, /* compatibility: two lanes are now the default */
+   IR_DEBUG_BATCH_LANES = 1u << 13, /* compatibility: multi-lane batching is the default */
    IR_DEBUG_NO_LANES = 1u << 14, /* disable cross-lane Vulkan batching */
+   IR_DEBUG_LANES_2 = 1u << 15, /* use two Vulkan HIP lanes */
+   IR_DEBUG_LANES_3 = 1u << 16, /* use three Vulkan HIP lanes */
+   IR_DEBUG_LANES_4 = 1u << 18, /* fixed four-lane comparison override */
+   IR_DEBUG_NO_LANE_RING_CAP = 1u << 17, /* A/B legacy multi-lane ring growth */
 };
 
 uint32_t ir_debug_flags(void);

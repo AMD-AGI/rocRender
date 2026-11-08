@@ -33,6 +33,7 @@ struct ivk_physical_device {
 };
 
 #define IVK_BATCH_MAX 16
+#define IVK_LANES_MAX 4
 struct ivk_queue {
    struct vk_queue vk;
    struct ir_hip *hip;
@@ -45,16 +46,20 @@ struct ivk_queue {
    struct ivk_hazard *batch[IVK_BATCH_MAX];
    unsigned batch_count, batch_max;
    /* Each lane owns its executor, submission, frame ring and scratch arenas. */
-   struct ir_hip *lane_hip;
-   struct ir_exec_device *lane_exec;
-   struct ir_submission *lane_submission;
-   unsigned active;
-   uint64_t generation[2], seen[2][2], covered[2][2];
+   struct ir_hip *lane_hip[IVK_LANES_MAX];
+   struct ir_exec_device *lane_exec[IVK_LANES_MAX];
+   struct ir_submission *lane_submission[IVK_LANES_MAX];
+   unsigned active, lanes, lane_limit;
+   bool lanes_adaptive, lanes_activated;
+   struct ir_hip_event *adaptive_batch_event;
+   int lane_ordinal;
+   float lane_priority;
+   uint64_t generation[IVK_LANES_MAX], seen[IVK_LANES_MAX][IVK_LANES_MAX], covered[IVK_LANES_MAX][IVK_LANES_MAX];
    /* Bounded history: exhaustion forces joins before storage is retired. */
-   struct ivk_hazard *inflight[2][128];
-   uint64_t inflight_generation[2][128];
-   unsigned inflight_count[2];
-   uint64_t lane_batches[2], lane_submits[2], lane_joins;
+   struct ivk_hazard *inflight[IVK_LANES_MAX][128];
+   uint64_t inflight_generation[IVK_LANES_MAX][128];
+   unsigned inflight_count[IVK_LANES_MAX];
+   uint64_t lane_batches[IVK_LANES_MAX], lane_submits[IVK_LANES_MAX], lane_joins;
    atomic_bool other_lane_dirty;
 };
 
