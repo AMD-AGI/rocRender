@@ -56,6 +56,8 @@ struct ir_frame_plane {
    unsigned long long *fine_count;
    /* Exclusive offsets of bounded visibility work items, one entry per tile. */
    unsigned long long *vb_work_offsets;
+   /* Batched setup publishes stable original-slot membership; null is legacy. */
+   unsigned long long *bin_live;
 };
 
 /* Compact metadata is separate: legacy descriptors and primitive slots retain

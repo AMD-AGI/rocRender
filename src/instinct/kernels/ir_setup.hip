@@ -751,6 +751,19 @@ ir_stream_output_store(const unsigned char *arena, const unsigned char *scratch,
    }
 }
 
+/* Scope exit covers clipped fans and every early rejection without a second
+ * capacity-sized primitive scan. Only survivors touch the dense bitmap. */
+struct ir_setup_bin_live {
+   unsigned long long *bits;
+   const ir_primitive &primitive;
+   unsigned slot;
+   __device__ __forceinline__ ~ir_setup_bin_live()
+   {
+      if (bits && primitive.count)
+         atomicOr(&bits[slot / 64], 1ull << (slot & 63));
+   }
+};
+
 template<bool Statistics>
 static __device__ __forceinline__ void
 ir_setup_execute(const ir_frame_plane *planes)
@@ -840,6 +853,7 @@ ir_setup_execute(const ir_frame_plane *planes)
    primitive.raster_kind = state.primitive_kind;
    primitive.polygon_stipple_reset = 0;
    primitive.count = 0;
+   ir_setup_bin_live live = {plane.bin_live, primitive, slot};
    primitive.layer = 0;
    primitive.viewport = 0;
    primitive.stream = 0;

@@ -570,7 +570,9 @@ ir_bin_compact_count_body(const ir_compact_plane *planes)
 {
    const ir_compact_plane &p = planes[0];
    unsigned i = blockIdx.x * 256 + threadIdx.x;
-   bool live = i < p.compact_capacity && p.plane.primitives[i].count != 0;
+   bool live = i < p.compact_capacity && (p.plane.bin_live ?
+      (p.plane.bin_live[i / 64] & (1ull << (i & 63))) != 0 :
+      p.plane.primitives[i].count != 0);
    __shared__ unsigned waves[4];
    unsigned lane = threadIdx.x & 63, wave = threadIdx.x / 64;
    unsigned n = __popcll(__ballot(live));
@@ -613,7 +615,9 @@ ir_bin_compact_scatter_body(const ir_compact_plane *planes)
 {
    const ir_compact_plane &p = planes[0];
    unsigned i = blockIdx.x * 256 + threadIdx.x;
-   bool live = i < p.compact_capacity && p.plane.primitives[i].count != 0;
+   bool live = i < p.compact_capacity && (p.plane.bin_live ?
+      (p.plane.bin_live[i / 64] & (1ull << (i & 63))) != 0 :
+      p.plane.primitives[i].count != 0);
    unsigned lane = threadIdx.x & 63, wave = threadIdx.x / 64;
    unsigned long long mask = __ballot(live);
    __shared__ unsigned waves[4];
@@ -651,6 +655,17 @@ extern "C" __global__ void
 ir_bin_compact_scatter_compact(const ir_compact_plane *planes)
 {
    ir_bin_compact_scatter_body(planes);
+}
+
+/* Initialize membership before setup, including whole jobs skipped by culling.
+ * The bitmap follows global primitive slots, not command-local setup groups. */
+extern "C" __global__ void
+ir_bin_live_clear_batch(const ir_compact_plane *const *cameras)
+{
+   const ir_compact_plane &p = *cameras[blockIdx.z];
+   unsigned word = blockIdx.x * blockDim.x + threadIdx.x;
+   if (p.plane.bin_live && word < (p.compact_capacity + 63) / 64)
+      p.plane.bin_live[word] = 0;
 }
 
 /* Cross-camera batches: z selects a camera's compact planes. Grids cover the

@@ -410,7 +410,7 @@ struct ir_epoch {
    unsigned indirect;
    size_t primitive_offset, bin_offsets[7], bin_strides[7];
    unsigned bin_ranges;
-   size_t compact_ids, compact_counts, compact_offsets, compact_total, compact_bins;
+   size_t compact_ids, compact_counts, compact_offsets, compact_total, compact_bins, bin_live;
    bool compact;
    unsigned compact_planes;
    struct ir_bins bins;
@@ -2314,7 +2314,8 @@ epoch_complete:
             size_t groups = DIV_ROUND_UP(epoch->primitives, IR_BIN_CHUNK);
             size_t extra = (size_t)epoch->primitives * sizeof(uint32_t) +
                groups * 2 * sizeof(uint32_t) + sizeof(uint32_t) +
-               (size_t)epoch->bin_ranges * sizeof(struct ir_bins) + 5 * IR_EXEC_SCRATCH_ALIGN;
+               (size_t)epoch->bin_ranges * sizeof(struct ir_bins) + 6 * IR_EXEC_SCRATCH_ALIGN +
+               DIV_ROUND_UP(epoch->primitives, 64) * sizeof(uint64_t);
             epoch->compact = epoch->primitives > IR_BIN_BATCH &&
                epoch->primitives <= UINT_MAX - IR_BIN_BATCH &&
                !ir_debug(IR_DEBUG_NO_COMPACT_BINS) &&
@@ -2326,6 +2327,8 @@ epoch_complete:
                epoch->compact_counts = ir_scratch_alloc(&scratch, groups * sizeof(uint32_t));
                epoch->compact_offsets = ir_scratch_alloc(&scratch, groups * sizeof(uint32_t));
                epoch->compact_total = ir_scratch_alloc(&scratch, sizeof(uint32_t));
+               epoch->bin_live = ir_scratch_alloc(&scratch,
+                  DIV_ROUND_UP(epoch->primitives, 64) * sizeof(uint64_t));
                epoch->compact_bins = ir_scratch_alloc(&scratch,
                   (size_t)epoch->bin_ranges * sizeof(struct ir_bins));
             }
@@ -4092,6 +4095,8 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
          !ir_debug(IR_DEBUG_NO_POST_VB) ?
          p->vb_fallback + (size_t)p->bins.tiles_x * p->bins.tiles_y : NULL;
       setup[i].vb_post = shade[i].vb_post = post;
+      if (compact && !ir_debug(IR_DEBUG_NO_BIN_LIVE))
+         setup[i].bin_live = (void *)((uint8_t *)frame->scratch + e->bin_live);
       memcpy(bin_host + (size_t)bin_count * bin_plane,
              ir_frame_data(frame, compact ? e->compact_planes : e->planes), ranges * bin_plane);
       for (unsigned r = 0; r < ranges; r++) {
@@ -4099,6 +4104,7 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
             &((struct ir_compact_plane *)(bin_host + (size_t)bin_count * bin_plane))[r].plane :
             &((struct ir_frame_plane *)(bin_host + (size_t)bin_count * bin_plane))[r];
          bp->vb_post = post;
+         bp->bin_live = setup[i].bin_live;
       }
       cameras[i] = device + (bin_host - host) + (size_t)bin_count * bin_plane;
       for (unsigned r = 0; r < ranges; r++) {
@@ -4160,13 +4166,18 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
    if (vertex_groups && !ir_hip_launch(module, "ir_vertex_batch_kernel",
           vertex_groups, 1, count, IR_EXEC_BLOCK_THREADS, 1, 1, 0, vs_args))
       goto fail;
+   void *compact_args[] = {&camera_table};
+   if (compact && !ir_debug(IR_DEBUG_NO_BIN_LIVE) &&
+       !ir_hip_launch(module, "ir_bin_live_clear_batch",
+                      DIV_ROUND_UP(compact_groups * 4, 256), 1, count,
+                      256, 1, 1, 0, compact_args))
+      goto fail;
    if (!ir_hip_launch(module, "ir_setup_kernel", setup_groups, 1, count,
                       IR_EXEC_BLOCK_THREADS, 1, 1, 0, setup_args))
       goto fail;
    if (!ir_cull_verify_finish())
       goto fail;
    /* Compact tables of every camera are reached through camera_table. */
-   void *compact_args[] = {&camera_table};
    if (compact &&
        (!ir_hip_launch(module, "ir_bin_compact_count_batch", compact_groups, 1, count, 256, 1, 1, 0, compact_args) ||
         !ir_hip_launch(module, "ir_bin_compact_prefix_batch", 1, 1, count, 256, 1, 1, 0, compact_args) ||
