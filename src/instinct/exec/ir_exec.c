@@ -4085,6 +4085,13 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
    /* Batched shade waves still wait on one long FS call each: offer more. */
    unsigned slices = CLAMP(2 * base / count, MIN2(4u, base), base), split = ir_vb_shade_split(hip, blocks, 16);
    unsigned raster_threads = 16 * m[0].epoch->bins.tile_height;
+   /* Chunk workers each contain one wave. Derive one resident scheduling
+    * wave-set from the device SIMD count and raster register budget; the
+    * device work-prefix remains the exact bound for the grid-stride loop. */
+   const struct ir_target *target = ir_hip_target(hip);
+   unsigned chunk_grid = MAX2(ir_hip_compute_units(hip), 1) *
+                         MAX2(target->simds_per_cu, 1) *
+                         MAX2(ir_target_waves_per_eu(target, IR_KERNEL_RASTER), 1);
    void *setup_args[] = {&setup_planes};
    void *shade_args[] = {&shade_planes, &split};
    void *commit_args[] = {&shade_planes};
@@ -4132,7 +4139,7 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
                         256, 1, 1, 0, clear_args) &&
           (chunked ?
            ir_hip_launch(module, compact ? "ir_raster_vb_chunk_batch_kernel_compact" : "ir_raster_vb_chunk_batch_kernel",
-                         2048, 1, count, 64, 1, 1, 0, compact_args) :
+                         chunk_grid, 1, count, 64, 1, 1, 0, compact_args) :
            ir_hip_launch(module, compact ? "ir_raster_vb_batch_kernel_compact" : "ir_raster_vb_batch_kernel",
                          tiles_x, tiles_y, slices * count, raster_threads, 1, 1, 0, raster_args)) &&
           ir_hip_launch(module, "ir_vb_shade_batch_kernel", tiles_x, rows, count * split, 64, 1, 1, 0, shade_args) &&
