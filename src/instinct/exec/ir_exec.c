@@ -1573,6 +1573,19 @@ ir_raster_tile_bytes(unsigned words, unsigned th)
    return (size_t)words * 16 * th * sizeof(uint32_t);
 }
 
+/* Offer one resident raster wave-set, shared by independent planes. Short
+ * tiles use fewer waves per block, so they need correspondingly more workers. */
+static unsigned
+ir_vb_replay_grid(struct ir_hip *hip, unsigned threads, unsigned cameras, unsigned tiles)
+{
+   const struct ir_target *target = ir_hip_target(hip);
+   unsigned waves = MAX2(ir_hip_compute_units(hip), 1) *
+                    MAX2(target->simds_per_cu, 1) *
+                    MAX2(ir_target_waves_per_eu(target, IR_KERNEL_RASTER), 1);
+   unsigned block_waves = DIV_ROUND_UP(threads, MAX2(target->wave_size, 1));
+   return MIN2(tiles, MAX2(DIV_ROUND_UP(waves, block_waves * cameras), 1));
+}
+
 /* Largest tile within the LDS budget that still leaves enough tiles to fill
  * the device; small or multisampled targets keep 16x2 tiles. */
 static unsigned
@@ -2287,7 +2300,8 @@ epoch_complete:
             size_t pixels = (size_t)target->state.width * target->state.height;
             epoch->vb_offset = ir_scratch_alloc(&scratch, pixels * sizeof(uint64_t));
             epoch->vb_fallback_offset = ir_scratch_alloc(&scratch,
-               ((size_t)epoch->bins.tiles_x * epoch->bins.tiles_y + 1) * sizeof(uint32_t));
+               ((size_t)epoch->bins.tiles_x * epoch->bins.tiles_y *
+                  (ir_debug(IR_DEBUG_NO_COMPACT_REPLAY) ? 1 : 2) + 2) * sizeof(uint32_t));
             epoch->vb_color_offset = ir_scratch_alloc(&scratch,
                pixels * epoch->bins.tile_words * sizeof(uint32_t));
             epoch->vb_depth_offset = ir_scratch_alloc(&scratch, pixels * sizeof(float));
@@ -3427,6 +3441,12 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
                .setup_groups = epoch->setup_groups,
                .vb_keys = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_offset) : NULL,
                .vb_fallback = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_fallback_offset) : NULL,
+               .vb_replay_count = epoch->vb && !ir_debug(IR_DEBUG_NO_COMPACT_REPLAY) ?
+                  (void *)((uint8_t *)frame->scratch + epoch->vb_fallback_offset +
+                     ((size_t)bins.tiles_x * bins.tiles_y + 1) * sizeof(uint32_t)) : NULL,
+               .vb_replay_tiles = epoch->vb && !ir_debug(IR_DEBUG_NO_COMPACT_REPLAY) ?
+                  (void *)((uint8_t *)frame->scratch + epoch->vb_fallback_offset +
+                     ((size_t)bins.tiles_x * bins.tiles_y + 2) * sizeof(uint32_t)) : NULL,
                .vb_colors = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_color_offset) : NULL,
                .vb_depth = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_depth_offset) : NULL,
                .vb_work_offsets = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_work_offset) : NULL,
@@ -3764,7 +3784,7 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                         if (!ir_hip_fill_buffer(hip, keys, ~0u,
                                (size_t)target->state.width * target->state.height * sizeof(uint64_t)) ||
                             !ir_hip_fill_buffer(hip, (uintptr_t)frame->scratch + epoch->vb_fallback_offset, 0,
-                               (size_t)bins.tiles_x * bins.tiles_y * sizeof(uint32_t)) ||
+                               ((size_t)bins.tiles_x * bins.tiles_y + 2) * sizeof(uint32_t)) ||
                             !ir_hip_launch(frame->module, epoch->compact ? "ir_raster_vb_kernel_compact" : "ir_raster_vb_kernel",
                                bins.tiles_x, bins.tiles_y, ir_raster_vb_slices(&bins), 16 * bins.tile_height,
                                1, 1, 0, fs_args))
@@ -3786,11 +3806,23 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                                                   bins.tile_height),
                              vb_shade ? shade_args : fs_args))
                         IR_SUBMIT_FAIL("epoch raster submission");
+                     unsigned replay_x = bins.tiles_x, replay_y = bins.tiles_y;
+                     if (!ir_debug(IR_DEBUG_NO_COMPACT_REPLAY)) {
+                        replay_x = ir_vb_replay_grid(hip, 16 * bins.tile_height, 1,
+                                                     bins.tiles_x * bins.tiles_y);
+                        replay_y = 1;
+                     }
+                     if (vb_shade && ir_debug(IR_DEBUG_VB_REPLAY_STATS)) {
+                        void *census_args[] = {&original_planes, &replay_x, &replay_y};
+                        if (!ir_hip_launch(frame->module, "ir_vb_replay_census_kernel",
+                              1, 1, 1, 64, 1, 1, 0, census_args))
+                           IR_SUBMIT_FAIL("visibility replay census submission");
+                     }
                      if (vb_shade &&
                          (!ir_hip_launch(frame->module, "ir_vb_commit_kernel", bins.tiles_x,
                             DIV_ROUND_UP(target->state.height, 4), 1, 64, 1, 1, 0, shade_args) ||
-                          !ir_hip_launch(frame->module, epoch->compact ? "ir_vb_replay_kernel_compact" : "ir_vb_replay_kernel", bins.tiles_x,
-                            bins.tiles_y, 1, 16 * bins.tile_height, 1, 1,
+                          !ir_hip_launch(frame->module, epoch->compact ? "ir_vb_replay_kernel_compact" : "ir_vb_replay_kernel", replay_x,
+                            replay_y, 1, 16 * bins.tile_height, 1, 1,
                             ir_raster_tile_bytes(bins.tile_words, bins.tile_height), fs_args)))
                         IR_SUBMIT_FAIL("visibility commit/replay submission");
                   }
@@ -4149,7 +4181,14 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
        !ir_hip_launch(module, compact ? "ir_raster_vb_work_prefix_batch_compact" : "ir_raster_vb_work_prefix_batch",
                       1, 1, count, 256, 1, 1, 0, compact_args))
       return false;
+   unsigned replay_x = tiles_x, replay_y = tiles_y;
+   if (!ir_debug(IR_DEBUG_NO_COMPACT_REPLAY)) {
+      replay_x = ir_vb_replay_grid(hip, raster_threads, count, tiles_x * tiles_y);
+      replay_y = 1;
+   }
    void *clear_args[] = {&shade_planes};
+   bool census = ir_debug(IR_DEBUG_VB_REPLAY_STATS);
+   void *census_args[] = {&shade_planes, &replay_x, &replay_y};
    return ir_hip_launch(module, "ir_vb_clear_batch_kernel", MIN2(DIV_ROUND_UP(pixels, 256), 2048), 1, count,
                         256, 1, 1, 0, clear_args) &&
           (chunked ?
@@ -4158,9 +4197,11 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
            ir_hip_launch(module, compact ? "ir_raster_vb_batch_kernel_compact" : "ir_raster_vb_batch_kernel",
                          tiles_x, tiles_y, slices * count, raster_threads, 1, 1, 0, raster_args)) &&
           ir_hip_launch(module, "ir_vb_shade_batch_kernel", tiles_x, rows, count * split, 64, 1, 1, 0, shade_args) &&
+          (!census || ir_hip_launch(module, "ir_vb_replay_census_kernel",
+                                   1, 1, count, 64, 1, 1, 0, census_args)) &&
           ir_hip_launch(module, "ir_vb_commit_kernel", tiles_x, rows, count, 64, 1, 1, 0, commit_args) &&
           ir_hip_launch(module, compact ? "ir_vb_replay_batch_kernel_compact" : "ir_vb_replay_batch_kernel",
-                        tiles_x, tiles_y, count, raster_threads, 1, 1, tile_bytes, replay_args);
+                        replay_x, replay_y, count, raster_threads, 1, 1, tile_bytes, replay_args);
 fail:
    free(bin_planes);
    return false;

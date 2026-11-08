@@ -29,6 +29,8 @@ enum ir_debug_flags {
    IR_DEBUG_LANES_2 = 1u << 15, /* use two Vulkan HIP lanes */
    IR_DEBUG_LANES_3 = 1u << 16, /* use three Vulkan HIP lanes */
    IR_DEBUG_LANES_4 = 1u << 18, /* fixed four-lane comparison override */
+   IR_DEBUG_NO_COMPACT_REPLAY = 1u << 21, /* retain full tile replay grid */
+   IR_DEBUG_VB_REPLAY_STATS = 1u << 20, /* device per-epoch fallback census */
    IR_DEBUG_NO_LANE_RING_CAP = 1u << 17, /* A/B legacy multi-lane ring growth */
 };
 

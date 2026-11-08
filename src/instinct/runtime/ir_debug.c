@@ -24,6 +24,8 @@ static const struct debug_named_value ir_debug_options[] = {
    {"prepassverify", IR_DEBUG_PREPASS_VERIFY, "Skip nothing; after setup, print counts of groups the pre-pass would have skipped wrongly"},
    {"nochunkvb", IR_DEBUG_NO_CHUNK_VB, "Disable bounded batched visibility work items"},
    {"nopostvb", IR_DEBUG_NO_POST_VB, "Disable device-proven full-target primitive shortcut"},
+   {"vbreplaystats", IR_DEBUG_VB_REPLAY_STATS, "Print per-epoch VB fallback reasons and replay block census"},
+   {"nocompactreplay", IR_DEBUG_NO_COMPACT_REPLAY, "Retain the full VB replay tile grid"},
    DEBUG_NAMED_VALUE_END
 };
 

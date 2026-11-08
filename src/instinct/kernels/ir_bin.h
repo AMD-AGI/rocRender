@@ -48,6 +48,8 @@ struct ir_frame_plane {
    /* Transactional shade output: flagged legacy tiles retain original storage. */
    unsigned *vb_fallback, *vb_colors;
    unsigned *vb_post;
+   /* Commit appends each fallback tile once; null retains the full replay grid. */
+   unsigned *vb_replay_tiles, *vb_replay_count;
    float *vb_depth;
    const unsigned *active_tiles, *active_tile_count;
    unsigned *active_regions, *active_region_count, *active_region_marks;

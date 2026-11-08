@@ -1702,7 +1702,7 @@ ir_vb_shade_body(const ir_frame_plane *planes, unsigned split)
             ir_sample_info{0, state.multisample ? (covered ? 1u : 0u) : 1u, .5f, .5f}, mask, ubos, resources,
             ir_draw_id{0,0,0,0,0,state.view_index}, !covered, nullptr, 0, x, y, p.error);
          if (!post && covered && (!keep || !(mask & 1u)))
-            atomicOr(p.vb_fallback + (y / p.bins.tile_height) * p.bins.tiles_x + x / 16, 1u);
+            atomicOr(p.vb_fallback + (y / p.bins.tile_height) * p.bins.tiles_x + x / 16, (!keep ? 1u : 0u) | (!(mask & 1u) ? 2u : 0u));
          if (!covered || !keep || !(mask & 1u)) continue;
          for (unsigned rt = 0; rt < state.nr_cbufs; rt++) {
             const ir_color_state &target = state.cbufs[rt];
@@ -1745,6 +1745,8 @@ extern "C" __global__ __launch_bounds__(256) void
 ir_vb_clear_batch_kernel(const ir_frame_plane *planes)
 {
    const ir_frame_plane &p = planes[blockIdx.z];
+   if (!blockIdx.x && !threadIdx.x && p.vb_replay_count)
+      *p.vb_replay_count = 0;
    if (p.vb_post && *p.vb_post) return;
    size_t pixels = (size_t)p.state.width * p.state.height;
    size_t tiles = (size_t)p.bins.tiles_x * p.bins.tiles_y;
@@ -1752,6 +1754,32 @@ ir_vb_clear_batch_kernel(const ir_frame_plane *planes)
       p.vb_keys[i] = ~0ull;
       if (i < tiles) p.vb_fallback[i] = 0;
    }
+}
+
+/* Debug-only launch, after shade and before replay. Reason counts overlap when
+ * a fragment both discards and masks its sample; unknown bits are separate. */
+extern "C" __global__ __launch_bounds__(64) void
+ir_vb_replay_census_kernel(const ir_frame_plane *planes, unsigned launch_x, unsigned launch_y)
+{
+   if (threadIdx.x) return;
+   const ir_frame_plane &p = planes[blockIdx.z];
+   unsigned tiles = p.bins.tiles_x * p.bins.tiles_y;
+   unsigned flagged = 0, discard = 0, masked = 0, other = 0;
+   bool post = p.vb_post && *p.vb_post;
+   if (!post) {
+      for (unsigned i = 0; i < tiles; i++) {
+         unsigned reason = p.vb_fallback[i];
+         flagged += reason != 0;
+         discard += (reason & 1u) != 0;
+         masked += (reason & 2u) != 0;
+         other += (reason & ~3u) != 0;
+      }
+   }
+   unsigned launched = launch_x * launch_y;
+   unsigned work = p.vb_replay_tiles ? min(flagged, launched) : flagged;
+   printf("VB_REPLAY epoch=%p camera=%u tiles=%u discard=%u masked=%u other=%u flagged=%u launched=%u work=%u early=%u post=%u\n",
+          (const void *)p.vb_keys, blockIdx.z, tiles, discard, masked, other,
+          flagged, launched, work, launched - work, (unsigned)post);
 }
 
 /* Publish only complete legacy tiles. A discarded winner needs the next
@@ -1766,7 +1794,16 @@ ir_vb_commit_kernel(const ir_frame_plane *planes)
    if (x >= p.state.width || y >= p.state.height) return;
    unsigned tile = (y / p.bins.tile_height) * p.bins.tiles_x + x / 16;
    size_t pixel = (size_t)y * p.state.width + x;
-   if (p.vb_fallback[tile] || p.vb_keys[pixel] == ~0ull) return;
+   if (p.vb_fallback[tile]) {
+      /* Exactly the top-left lane of each tile owns its list entry. The
+       * kernel boundary publishes the list before any replay worker reads it. */
+      if (p.vb_replay_tiles && !(threadIdx.x % 16) && !(y % p.bins.tile_height)) {
+         unsigned slot = atomicAdd(p.vb_replay_count, 1u);
+         p.vb_replay_tiles[slot] = tile;
+      }
+      return;
+   }
+   if (p.vb_keys[pixel] == ~0ull) return;
    const ir_raster_state &state = p.state;
    for (unsigned rt = 0; rt < state.nr_cbufs; rt++) {
       if (!(state.color_outputs & (1u << rt))) continue;
@@ -1791,17 +1828,27 @@ ir_vb_replay_body(const typename ir_bin_policy<Compact>::Plane *planes)
    using Policy = ir_bin_policy<Compact>;
    const ir_frame_plane &p = Policy::parent(planes[0]);
    if (p.vb_post && *p.vb_post) return;
-   if (Batched && (blockIdx.x >= p.bins.tiles_x || blockIdx.y >= p.bins.tiles_y)) return;
-   unsigned tile = blockIdx.y * p.bins.tiles_x + blockIdx.x;
-   if (!p.vb_fallback[tile]) return;
+   bool listed = p.vb_replay_tiles != nullptr;
+   if (!listed && Batched &&
+       (blockIdx.x >= p.bins.tiles_x || blockIdx.y >= p.bins.tiles_y)) return;
+   unsigned count = listed ? *p.vb_replay_count : 1;
    unsigned ranges;
    if constexpr (Compact)
       ranges = ir_compact_ranges(planes[0]);
    else
       ranges = max(p.raster_ranges, 1u);
-   ir_raster_execute_counted<IR_RASTER_MAX_THREADS, false, Compact>(p.arena, p.scratch,
-      p.commands, p.primitives, Policy::bins(planes[0]), p.depth, p.state, p.error, p.layer,
-      planes, ranges, blockIdx.x, blockIdx.y);
+   for (unsigned i = listed ? blockIdx.x : 0; i < count;
+        i += listed ? gridDim.x : 1) {
+      unsigned tile = listed ? p.vb_replay_tiles[i] :
+         blockIdx.y * p.bins.tiles_x + blockIdx.x;
+      if (!listed && !p.vb_fallback[tile]) return;
+      unsigned tile_x = tile % p.bins.tiles_x, tile_y = tile / p.bins.tiles_x;
+      ir_raster_execute_counted<IR_RASTER_MAX_THREADS, false, Compact>(p.arena, p.scratch,
+         p.commands, p.primitives, Policy::bins(planes[0]), p.depth, p.state, p.error, p.layer,
+         planes, ranges, tile_x, tile_y);
+      /* All waves must finish their tile before shared raster staging is reused. */
+      if (listed) __syncthreads();
+   }
 }
 
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) IR_RASTER_OCCUPANCY void
