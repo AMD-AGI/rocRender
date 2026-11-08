@@ -220,6 +220,8 @@ ir_hip_compile_priority(struct ir_hip *hip, const char *source, char **error, bo
  */
 bool ir_hip_prepare_transfers(struct ir_hip *hip);
 bool ir_hip_copy_buffer(struct ir_hip *hip, uint64_t dst, uint64_t src, uint64_t bytes);
+struct ir_hip_copy_record { uint64_t dst, src, bytes; };
+bool ir_hip_copy_batch(struct ir_hip *hip, void *records, unsigned count, uint64_t bytes);
 bool ir_hip_copy_elements(struct ir_hip *hip, const struct ir_copy *copy);
 bool ir_hip_copy_rows(struct ir_hip *hip, const struct ir_copy *copy);
 bool ir_hip_fill_buffer(struct ir_hip *hip, uint64_t dst, uint32_t value, uint64_t bytes);
@@ -269,6 +271,17 @@ struct ir_hip_clear_batch {
    uint64_t pixels;
    unsigned vector_blocks; /* Nonzero only for packed, whole-resource clears. */
 };
+
+#define IR_HIP_TINY_BATCH 16
+struct ir_hip_clear_camera {
+   uint64_t records, pixels;
+   uint32_t resources, commands, vectorized;
+};
+struct ir_hip_clear_cameras { struct ir_hip_clear_camera camera[IR_HIP_TINY_BATCH]; };
+bool ir_hip_clear_cameras(struct ir_hip *hip, const struct ir_hip_clear_cameras *batch,
+                          unsigned count, unsigned blocks, unsigned resources);
+struct ir_hip_status_batch { uint64_t address[IR_HIP_TINY_BATCH]; };
+bool ir_hip_status_batch(struct ir_hip *hip, const struct ir_hip_status_batch *batch, unsigned count);
 
 /* records has space for 2 * count records; storage belongs to the caller. */
 bool

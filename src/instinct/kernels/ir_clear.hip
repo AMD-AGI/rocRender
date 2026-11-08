@@ -68,8 +68,8 @@ ir_blit_stencil(ir_stencil_blit cmd)
    }
 }
 
-extern "C" __global__ void
-ir_clear_batch(const ir_clear_record *records, unsigned resources,
+static __device__ void
+ir_clear_records(const ir_clear_record *records, unsigned resources,
                unsigned commands, unsigned long long pixels, unsigned vectorized)
 {
    if (vectorized) {
@@ -147,4 +147,34 @@ ir_clear_batch(const ir_clear_record *records, unsigned resources,
             dst[b] = (dst[b] & ~mask[b]) | value[b];
       }
    }
+}
+
+extern "C" __global__ void
+ir_clear_batch(const ir_clear_record *records, unsigned resources,
+               unsigned commands, unsigned long long pixels, unsigned vectorized)
+{
+   ir_clear_records(records, resources, commands, pixels, vectorized);
+}
+struct ir_clear_camera {
+   unsigned long long records, pixels;
+   unsigned resources, commands, vectorized;
+};
+struct ir_clear_camera_table { ir_clear_camera camera[16]; };
+static_assert(sizeof(ir_clear_camera_table) == 512, "clear camera table ABI");
+extern "C" __global__ void
+ir_clear_cameras(ir_clear_camera_table batch)
+{
+   const ir_clear_camera &c = batch.camera[blockIdx.z];
+   if (!c.pixels || blockIdx.y >= (c.vectorized ? c.resources : 1))
+      return;
+   ir_clear_records((const ir_clear_record *)c.records, c.resources, c.commands, c.pixels, c.vectorized);
+}
+struct ir_status_addresses { unsigned long long address[16]; };
+extern "C" __global__ void
+ir_status_batch(ir_status_addresses batch, unsigned count)
+{
+   unsigned status = 0;
+   for (unsigned i = 0; i < count; i++)
+      status |= *(const unsigned *)batch.address[i];
+   *(unsigned *)batch.address[0] = status;
 }

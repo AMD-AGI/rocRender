@@ -68,8 +68,13 @@ struct ir_fence {
    unsigned refs;
    struct ir_hip_event *event;
 };
+struct ir_native_copy_group {
+   unsigned first, end, offset, count;
+   uint64_t bytes;
+};
 struct ir_command_stream {
    struct util_dynarray commands;
+   struct util_dynarray copy_groups;
    struct util_dynarray clears;
    struct util_dynarray resources;
    struct util_dynarray upload;

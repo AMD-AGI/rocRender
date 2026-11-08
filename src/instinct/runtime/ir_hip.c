@@ -144,8 +144,8 @@ struct ir_hip {
    void *primary_context;
    bool preserve_current;
    int (*primary_release)(int);
-   void *clear_batch, *stencil_blit, *timestamp;
-   void *transfer_module, *copy_buffer, *copy_rows, *copy_elements, *copy_elements_rows, *fill_buffer, *wait_value, *query_timestamp, *query_copy, *query_add_dispatch;
+   void *clear_batch, *clear_cameras, *status_batch, *stencil_blit, *timestamp;
+   void *transfer_module, *copy_batch, *copy_buffer, *copy_rows, *copy_elements, *copy_elements_rows, *fill_buffer, *wait_value, *query_timestamp, *query_copy, *query_add_dispatch;
    void *blit_module[2], *blit_kernel[2], *resolve_kernel[2];
    int timestamp_fd;
    uint32_t timestamp_gpu;
@@ -1228,6 +1228,8 @@ ir_hip_create_internal(int ordinal, float priority)
    if (!ir_hip_ok(hip, hip->module_function(&hip->clear_batch, hip->module,
                                        "ir_clear_batch"),
                   "hipModuleGetFunction(clear batch)") ||
+       !ir_hip_ok(hip, hip->module_function(&hip->clear_cameras, hip->module, "ir_clear_cameras"), "clear cameras") ||
+       !ir_hip_ok(hip, hip->module_function(&hip->status_batch, hip->module, "ir_status_batch"), "status batch") ||
        !ir_hip_ok(hip, hip->module_function(&hip->stencil_blit, hip->module,
                                        "ir_blit_stencil"),
                   "hipModuleGetFunction(stencil blit)"))
@@ -2170,7 +2172,8 @@ ir_hip_prepare_transfers(struct ir_hip *hip)
       return false;
    }
    void *copy = NULL, *fill = NULL, *wait = NULL;
-   if (!ir_hip_ok(hip, hip->module_function(&copy, module->module, "ir_copy_buffer"), "hipModuleGetFunction(copy)") ||
+   if (!ir_hip_ok(hip, hip->module_function(&hip->copy_batch, module->module, "ir_copy_buffer_batch"), "hipModuleGetFunction(copy_batch)") ||
+       !ir_hip_ok(hip, hip->module_function(&copy, module->module, "ir_copy_buffer"), "hipModuleGetFunction(copy)") ||
        !ir_hip_ok(hip, hip->module_function(&hip->copy_rows, module->module, "ir_copy_rows"), "hipModuleGetFunction(copy_rows)") ||
        !ir_hip_ok(hip, hip->module_function(&hip->copy_elements_rows, module->module, "ir_copy_elements_rows"), "hipModuleGetFunction(copy_elements_rows)") ||
        !ir_hip_ok(hip, hip->module_function(&hip->copy_elements, module->module, "ir_copy_elements"), "hipModuleGetFunction(copy_elements)") ||
@@ -2358,6 +2361,19 @@ ir_hip_copy_buffer(struct ir_hip *hip, uint64_t dst, uint64_t src, uint64_t byte
    void *args[] = {&dst, &src, &bytes};
    return ir_hip_ok(hip, hip->launch(hip->copy_buffer, blocks, 1, 1, 256, 1, 1, 0,
                                     hip->stream, args, NULL), "hipModuleLaunchKernel(copy)");
+}
+
+bool
+ir_hip_copy_batch(struct ir_hip *hip, void *records, unsigned count, uint64_t bytes)
+{
+   if (!count || !bytes)
+      return true;
+   if (!ir_hip_select_device(hip) || !ir_hip_prepare_transfers(hip))
+      return false;
+   unsigned blocks = MIN2((bytes - 1) / (256 * 16) + 1, 4096);
+   void *args[] = {&records};
+   return ir_hip_ok(hip, hip->launch(hip->copy_batch, blocks, 1, count, 256, 1, 1, 0,
+                                    hip->stream, args, NULL), "copy buffer batch");
 }
 
 bool
@@ -2787,6 +2803,25 @@ ir_hip_clear_batch(struct ir_hip *hip, void *records,
                                 vectorized ? resources : 1, 1,
                                 IR_HIP_CLEAR_BLOCK_SIZE, 1, 1, 0, hip->stream,
                                 args, NULL), "hipModuleLaunchKernel(clear batch)");
+}
+
+bool
+ir_hip_clear_cameras(struct ir_hip *hip, const struct ir_hip_clear_cameras *batch,
+                     unsigned count, unsigned blocks, unsigned resources)
+{
+   void *args[] = {(void *)batch};
+   return !blocks || (ir_hip_select_device(hip) &&
+          ir_hip_ok(hip, hip->launch(hip->clear_cameras, blocks, resources, count,
+                        IR_HIP_CLEAR_BLOCK_SIZE, 1, 1, 0, hip->stream, args, NULL), "clear cameras"));
+}
+
+bool
+ir_hip_status_batch(struct ir_hip *hip, const struct ir_hip_status_batch *batch, unsigned count)
+{
+   void *args[] = {(void *)batch, &count};
+   return ir_hip_select_device(hip) &&
+          ir_hip_ok(hip, hip->launch(hip->status_batch, 1, 1, 1, 1, 1, 1, 0,
+                                    hip->stream, args, NULL), "status batch");
 }
 
 bool

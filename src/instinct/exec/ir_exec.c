@@ -3268,6 +3268,8 @@ ir_epoch_batchable(const struct ir_epoch *e)
           DIV_ROUND_UP(e->primitives, IR_BIN_BATCH) <= e->bin_ranges;
 }
 
+static bool ir_copy_record(const struct ir_copy *c, struct ir_hip_copy_record *r);
+
 /* Per-epoch batch tables: setup and shade planes, camera bases, vertex
  * cameras, bin planes. */
 static size_t
@@ -3276,7 +3278,8 @@ ir_epoch_batch_bytes(const struct ir_epoch *e, unsigned slots)
    size_t bin_plane = e->compact ? sizeof(struct ir_compact_plane) : sizeof(struct ir_frame_plane);
    return align64((size_t)slots * (2 * sizeof(struct ir_frame_plane) + sizeof(void *) +
                   sizeof(struct ir_vertex_camera) +
-                  DIV_ROUND_UP(e->primitives, IR_BIN_BATCH) * bin_plane), 64);
+                  DIV_ROUND_UP(e->primitives, IR_BIN_BATCH) * bin_plane +
+                  e->cull_count * sizeof(struct ir_cull_ref)), 64);
 }
 
 /* Builds the frame's epochs and descriptors and queues its upload; launches
@@ -3310,7 +3313,12 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
       ir_reject("batch eligibility/executor mismatch");
    size_t upload_capacity = ir_frame_upload_size(frame) + (plane ? 8 * sizeof(*plane) : 0);
    util_dynarray_foreach(&frame->epochs, struct ir_epoch, epoch) {
-      if (frame->batch_slots && ir_epoch_batchable(epoch)) {
+      struct ir_hip_copy_record copy;
+      if (frame->batch_slots && epoch->transfer && epoch->transfer->type == IR_CMD_COPY &&
+          ir_copy_record(&epoch->transfer->copy, &copy)) {
+         epoch->batch_table = align64(upload_capacity, 64);
+         upload_capacity = epoch->batch_table + frame->batch_slots * sizeof(copy);
+      } else if (frame->batch_slots && ir_epoch_batchable(epoch)) {
          epoch->batch_table = align64(upload_capacity, 64);
          upload_capacity = epoch->batch_table + ir_epoch_batch_bytes(epoch, frame->batch_slots);
       }
@@ -3459,7 +3467,8 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
 }
 
 static bool ir_cull_emit(struct ir_exec_context *ctx, struct ir_frame *const *frames,
-                         struct ir_epoch *const *epochs, unsigned count);
+                         struct ir_epoch *const *epochs, unsigned count,
+                         void *upload_device, void *upload_host, size_t upload_bytes);
 static bool ir_cull_verify_finish(void);
 
 /* Classified cull launches awaiting their debug verification (INSTINCT_DEBUG=
@@ -3586,7 +3595,7 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
          void *gs_args[] = {&frame->device, &frame->scratch, &commands, &geometry_work, &error};
          void *setup_planes = (uint8_t *)frame->device + epoch->planes;
          void *setup_args[] = {&setup_planes};
-         if (epoch->cull_count && !ir_cull_emit(ctx, &frame, &epoch, 1))
+         if (epoch->cull_count && !ir_cull_emit(ctx, &frame, &epoch, 1, NULL, NULL, 0))
             IR_SUBMIT_FAIL("draw cull submission");
          if (epoch->vertex_groups && !ir_hip_launch(frame->module, "ir_vertex_kernel",
                epoch->vertex_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, vs_args))
@@ -3855,7 +3864,8 @@ ir_cull_key(struct ir_frame *frame, const struct ir_epoch_command *c, unsigned i
  * frame module; a frame without one does not cull. */
 static bool
 ir_cull_emit(struct ir_exec_context *ctx, struct ir_frame *const *frames,
-             struct ir_epoch *const *epochs, unsigned count)
+             struct ir_epoch *const *epochs, unsigned count,
+             void *upload_device, void *upload_host, size_t upload_bytes)
 {
    struct ir_hip *hip = ctx->screen->hip;
    struct ir_hip_module *module = NULL;
@@ -3865,6 +3875,7 @@ ir_cull_emit(struct ir_exec_context *ctx, struct ir_frame *const *frames,
    struct ir_cull_ref key_owner[256];
    unsigned key_count = 0, vertices = 0, draws = 0, work = 0;
    unsigned classify = 0, classify_setup = 0, classify_vertex = 0;
+   size_t owner_bytes = 0;
    for (unsigned i = 0; i < count; i++) {
       struct ir_frame *frame = frames[i];
       struct ir_epoch *e = epochs[i];
@@ -3903,13 +3914,22 @@ ir_cull_emit(struct ir_exec_context *ctx, struct ir_frame *const *frames,
          }
       }
       size_t table = e->cull_draws + e->cull_count * sizeof(struct ir_cull_draw);
-      if (!ir_hip_copy_h2d_async(hip, (uint8_t *)frame->device + table, (uint8_t *)frame->host + table,
-                                 e->cull_count * sizeof(struct ir_cull_ref)))
+      if (upload_device) {
+         size_t bytes = e->cull_count * sizeof(struct ir_cull_ref);
+         memcpy((uint8_t *)upload_host + upload_bytes + owner_bytes,
+                (uint8_t *)frame->host + table, bytes);
+         batch.owners[i] = (uintptr_t)upload_device + upload_bytes + owner_bytes;
+         owner_bytes += bytes;
+      } else if (!ir_hip_copy_h2d_async(hip, (uint8_t *)frame->device + table,
+                                       (uint8_t *)frame->host + table,
+                                       e->cull_count * sizeof(struct ir_cull_ref))) {
          return false;
+      }
       batch.arena[i] = (uintptr_t)frame->device;
       batch.commands[i] = (uintptr_t)frame->device + e->commands;
       batch.draws[i] = (uintptr_t)frame->device + e->cull_draws;
-      batch.owners[i] = (uintptr_t)frame->device + table;
+      if (!upload_device)
+         batch.owners[i] = (uintptr_t)frame->device + table;
       batch.vertex_work[i] = (uintptr_t)frame->device + e->vertex_work;
       batch.setup_work[i] = (uintptr_t)frame->device + e->setup_work;
       batch.primitives[i] = (uintptr_t)frame->scratch + e->primitive_offset;
@@ -3927,6 +3947,9 @@ ir_cull_emit(struct ir_exec_context *ctx, struct ir_frame *const *frames,
       draws = MAX2(draws, e->cull_count);
       work = MAX2(work, e->cull_work);
    }
+   if (upload_device && !ir_hip_copy_h2d_async(hip, upload_device, upload_host,
+                                              upload_bytes + owner_bytes))
+      return false;
    if (!module || !draws)
       return true;
    if (classify && ir_debug(IR_DEBUG_PREPASS_VERIFY)) {
@@ -3972,6 +3995,28 @@ struct ir_batch_member {
    struct ir_frame *frame;
    struct ir_epoch *epoch;
 };
+
+/* Admission already proves distinct chains disjoint. A clear stage can keep
+ * its ordered resource/rectangle interpreter and simply add a camera axis. */
+static bool
+ir_emit_clear_cameras(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned count)
+{
+   struct ir_hip_clear_cameras batch = {0};
+   unsigned blocks = 0, resources = 1;
+   STATIC_ASSERT(IR_MAX_BATCH <= IR_HIP_TINY_BATCH);
+   for (unsigned i = 0; i < count; i++) {
+      const struct ir_cmd *cmd = m[i].epoch->clear;
+      const struct ir_hip_clear_batch *b = &cmd->clear.batch;
+      batch.camera[i] = (struct ir_hip_clear_camera){
+         (uintptr_t)m[i].frame->device + cmd->clear.offset,
+         b->pixels, b->resources, b->commands, b->vector_blocks != 0};
+      unsigned n = b->vector_blocks ? b->vector_blocks :
+         MIN2(DIV_ROUND_UP(b->pixels, 256), 65535);
+      blocks = MAX2(blocks, n);
+      resources = MAX2(resources, b->vector_blocks ? b->resources : 1);
+   }
+   return ir_hip_clear_cameras(ctx->screen->hip, &batch, count, blocks, resources);
+}
 
 /* Launches one stage of a group of disjoint cameras sharing a module, one
  * launch per kernel. The
@@ -4044,10 +4089,6 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
    void *commit_args[] = {&shade_planes};
    void *raster_args[] = {&camera_table, &slices};
    void *replay_args[] = {&camera_table};
-   if (!ir_hip_copy_h2d_async(hip, device, host, bytes)) {
-      free(bin_planes);
-      return false;
-   }
    /* Per-group work that must precede vertex shading goes here. */
    {
       struct ir_frame *frames[IR_MAX_BATCH];
@@ -4056,7 +4097,7 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
          frames[i] = m[i].frame;
          epochs[i] = m[i].epoch;
       }
-      if (!ir_cull_emit(ctx, frames, epochs, count))
+      if (!ir_cull_emit(ctx, frames, epochs, count, device, host, bytes))
          goto fail;
    }
    void *vertex_table = device + ((uint8_t *)vertex - host);
@@ -4107,10 +4148,15 @@ fail:
 static bool
 ir_frame_batchable(const struct ir_frame *frame)
 {
-   util_dynarray_foreach(&frame->epochs, struct ir_epoch, e)
-      if (e->transfer || e->compute || e->device_draw_count || e->indirect ||
-          e->tess_batched || e->fs_split)
+   util_dynarray_foreach(&frame->epochs, struct ir_epoch, e) {
+      if (e->transfer) {
+         struct ir_hip_copy_record copy;
+         if (e->transfer->type != IR_CMD_COPY || !ir_copy_record(&e->transfer->copy, &copy))
+            return false;
+      }
+      if (e->compute || e->device_draw_count || e->indirect || e->tess_batched || e->fs_split)
          return false;
+   }
    return true;
 }
 
@@ -4138,6 +4184,7 @@ ir_chain_epoch(struct ir_exec_context *ctx, unsigned c, unsigned s, struct ir_fr
 static bool
 ir_submit_emit_deferred(struct ir_exec_context *ctx)
 {
+   struct ir_hip *hip = ctx->screen->hip;
    bool wavefront = ctx->deferred_chains > 1;
    for (unsigned i = 0; wavefront && i < ctx->deferred_count; i++)
       wavefront = ir_frame_batchable(ctx->deferred[i]);
@@ -4160,11 +4207,50 @@ ir_submit_emit_deferred(struct ir_exec_context *ctx)
          any = true;
          struct ir_batch_member group[IR_MAX_BATCH] = {{leader, e}};
          unsigned count = 1;
+         if (e->transfer && e->batch_table && e->transfer->type == IR_CMD_COPY) {
+            struct ir_hip_copy_record *host = (void *)((uint8_t *)leader->host + e->batch_table);
+            void *device = (uint8_t *)leader->device + e->batch_table;
+            if (!ir_copy_record(&e->transfer->copy, &host[0]))
+               return false;
+            uint64_t bytes = host[0].bytes;
+            for (unsigned d = c + 1; d < chains && count < IR_MAX_BATCH; d++) {
+               struct ir_frame *frame;
+               struct ir_epoch *o = done[d] ? NULL : ir_chain_epoch(ctx, d, s, &frame);
+               if (o && o->transfer && o->batch_table && o->transfer->type == IR_CMD_COPY &&
+                   ir_copy_record(&o->transfer->copy, &host[count])) {
+                  bytes = MAX2(bytes, host[count].bytes);
+                  done[d] = true;
+                  count++;
+               }
+            }
+            if (count > 1) {
+               if (!ir_hip_copy_h2d_async(hip, device, host, count * sizeof(*host)) ||
+                   !ir_hip_copy_batch(hip, device, count, bytes))
+                  return false;
+               continue;
+            }
+         }
+         if (e->clear) {
+            for (unsigned d = c + 1; d < chains && count < IR_MAX_BATCH; d++) {
+               struct ir_frame *frame;
+               struct ir_epoch *o = done[d] ? NULL : ir_chain_epoch(ctx, d, s, &frame);
+               if (o && o->clear) {
+                  done[d] = true;
+                  group[count++] = (struct ir_batch_member){frame, o};
+               }
+            }
+            if (count > 1) {
+               if (!ir_emit_clear_cameras(ctx, group, count))
+                  return false;
+               continue;
+            }
+         }
          bool batchable = e->batch_table && ir_epoch_batchable(e);
          for (unsigned d = c + 1; batchable && d < chains && count < IR_MAX_BATCH; d++) {
             struct ir_frame *frame;
             struct ir_epoch *o = done[d] ? NULL : ir_chain_epoch(ctx, d, s, &frame);
             if (o && o->batch_table && ir_epoch_batchable(o) && frame->module == leader->module &&
+                o->cull_count <= e->cull_count &&
                 o->compact == e->compact &&
                 o->bins.tile_height == e->bins.tile_height && o->bins.tile_words == e->bins.tile_words &&
                 ir_raster_vb_slices(&o->bins) == ir_raster_vb_slices(&e->bins) &&
@@ -4657,6 +4743,7 @@ ir_exec_context_finish(struct ir_exec_context *ctx)
       struct ir_frame *frame = ctx->frames[i];
       ir_frame_recycle(ctx->screen, frame);
       util_dynarray_fini(&frame->stream.commands);
+      util_dynarray_fini(&frame->stream.copy_groups);
       util_dynarray_fini(&frame->stream.clears);
       util_dynarray_fini(&frame->stream.resources);
       util_dynarray_fini(&frame->stream.upload);
@@ -4717,6 +4804,7 @@ ir_command_stream_reset(struct ir_command_stream *stream)
    }
    util_dynarray_clear(&stream->resources);
    util_dynarray_clear(&stream->commands);
+   util_dynarray_clear(&stream->copy_groups);
    util_dynarray_clear(&stream->clears);
    util_dynarray_clear(&stream->upload);
    memset(stream->last_resources, 0, sizeof(stream->last_resources));
@@ -4736,6 +4824,7 @@ ir_command_stream_destroy(struct ir_command_stream *stream)
       ir_hip_release(stream->resident_hip);
    }
    util_dynarray_fini(&stream->commands);
+   util_dynarray_fini(&stream->copy_groups);
    util_dynarray_fini(&stream->clears);
    util_dynarray_fini(&stream->resources);
    util_dynarray_fini(&stream->upload);
@@ -5171,11 +5260,84 @@ ir_command_stream_inherit_statistics(struct ir_command_stream *stream, uint32_t 
    }
 }
 
+/* Normalize only packed byte copies. Padded rows and element masks keep their
+ * existing kernels; overflow and arena-relative sources are not admitted. */
+static bool
+ir_copy_record(const struct ir_copy *c, struct ir_hip_copy_record *r)
+{
+   if (c->src_offset || c->element_bytes || !c->size)
+      return false;
+   uint64_t bytes = c->size;
+   if (c->rows) {
+      if (!c->layers || c->size > UINT64_MAX / c->rows ||
+          c->src_row_stride != c->size || c->dst_row_stride != c->size ||
+          c->src_layer_stride != c->size * c->rows ||
+          c->dst_layer_stride != c->size * c->rows ||
+          c->size * c->rows > UINT64_MAX / c->layers)
+         return false;
+      bytes *= (uint64_t)c->rows * c->layers;
+   }
+   if (!c->src || !c->dst || bytes > UINT64_MAX - c->src || bytes > UINT64_MAX - c->dst)
+      return false;
+   *r = (struct ir_hip_copy_record){c->dst, c->src, bytes};
+   return true;
+}
+
+static bool
+ir_copy_overlap(uint64_t a, uint64_t an, uint64_t b, uint64_t bn)
+{
+   return a < b + bn && b < a + an;
+}
+
+/* Copy-only command buffers have no shader/query/wait side effects. Barriers
+ * in this path only order memory on our coherent single stream: independent
+ * copies can cross them, but RAW, WAR and WAW overlap split the run. Preserve
+ * the original commands for every non-native/unbatched executor. Tables are
+ * immutable resident upload bytes, reused safely by overlapping submissions. */
+static void
+ir_stream_pack_copies(struct ir_command_stream *stream)
+{
+   util_dynarray_foreach(&stream->commands, struct ir_cmd, cmd)
+      if (cmd->type != IR_CMD_COPY && cmd->type != IR_CMD_BARRIER)
+         return;
+   unsigned total = util_dynarray_num_elements(&stream->commands, struct ir_cmd);
+   for (unsigned first = 0; first < total;) {
+      struct ir_hip_copy_record records[512];
+      unsigned n = 0, end = first;
+      uint64_t bytes = 0;
+      for (; end < total; end++) {
+         const struct ir_cmd *cmd = util_dynarray_element(&stream->commands, struct ir_cmd, end);
+         if (cmd->type == IR_CMD_BARRIER)
+            continue;
+         struct ir_hip_copy_record r;
+         if (n == ARRAY_SIZE(records) || !ir_copy_record(&cmd->copy, &r) ||
+             ir_copy_overlap(r.dst, r.bytes, r.src, r.bytes))
+            break;
+         bool independent = true;
+         for (unsigned i = 0; i < n && independent; i++)
+            independent = !ir_copy_overlap(r.dst, r.bytes, records[i].src, records[i].bytes) &&
+                          !ir_copy_overlap(r.src, r.bytes, records[i].dst, records[i].bytes) &&
+                          !ir_copy_overlap(r.dst, r.bytes, records[i].dst, records[i].bytes);
+         if (!independent)
+            break;
+         records[n++] = r;
+         bytes = MAX2(bytes, r.bytes);
+      }
+      if (n > 1) {
+         unsigned offset = ir_command_stream_alloc(stream, records, n * sizeof(*records));
+         util_dynarray_append(&stream->copy_groups,
+                              ((struct ir_native_copy_group){first, end, offset, n, bytes}));
+      }
+      first = end > first ? end : first + 1;
+   }
+}
+
 bool
 ir_command_stream_seal(struct ir_command_stream *stream)
 {
    if (stream->sealed) return false;
    ir_command_stream_finish_clears(stream);
+   ir_stream_pack_copies(stream);
    stream->sealed = true;
    return true;
 }
@@ -5468,7 +5630,22 @@ ir_submission_native(struct ir_submission *submission, struct ir_command_stream 
       struct ir_command_stream *stream = streams[i];
       if (!ir_stream_make_resident(stream, hip))
          return ir_submission_fail(submission->device, "native stream residency");
-      util_dynarray_foreach(&stream->commands, struct ir_cmd, cmd) {
+      unsigned total = util_dynarray_num_elements(&stream->commands, struct ir_cmd);
+      unsigned group_index = 0;
+      for (unsigned command = 0; command < total; command++) {
+         if (group_index < util_dynarray_num_elements(&stream->copy_groups, struct ir_native_copy_group)) {
+            const struct ir_native_copy_group *group = util_dynarray_element(
+               &stream->copy_groups, struct ir_native_copy_group, group_index);
+            if (command == group->first) {
+               void *records = (uint8_t *)stream->resident_device + group->offset;
+               if (!ir_hip_copy_batch(hip, records, group->count, group->bytes))
+                  return ir_submission_fail(submission->device, "native copy batch");
+               command = group->end - 1;
+               group_index++;
+               continue;
+            }
+         }
+         struct ir_cmd *cmd = util_dynarray_element(&stream->commands, struct ir_cmd, command);
          switch (cmd->type) {
          case IR_CMD_DISPATCH: {
             struct ir_cmd_dispatch *cs = &cmd->cs;
@@ -5638,8 +5815,20 @@ ir_submission_flush(struct ir_submission *submission)
    if (ir_debug(IR_DEBUG_HAZARDS))
       mesa_logi("batch: flush %u submits, %u frames", ctx->deferred_chains, ctx->deferred_count);
    bool ok = !ir_hip_device_reset(hip) && ir_submit_emit_deferred(ctx);
-   for (unsigned i = 0; ok && i < ctx->deferred_count; i++)
-      ok = ir_hip_copy_d2h_async(hip, ctx->deferred[i]->host, ctx->deferred[i]->device, sizeof(uint32_t));
+   for (unsigned first = 0; ok && first < ctx->deferred_count; first += IR_HIP_TINY_BATCH) {
+      unsigned count = MIN2(ctx->deferred_count - first, IR_HIP_TINY_BATCH);
+      struct ir_hip_status_batch batch = {0};
+      for (unsigned i = 0; i < count; i++) {
+         batch.address[i] = (uintptr_t)ctx->deferred[first + i]->device;
+         if (i)
+            memset(ctx->deferred[first + i]->host, 0, sizeof(uint32_t));
+      }
+      /* All frames share the completion event. OR preserves any error, which
+       * the first frame checks before its storage is recycled. */
+      ok = (count == 1 || ir_hip_status_batch(hip, &batch, count)) &&
+           ir_hip_copy_d2h_async(hip, ctx->deferred[first]->host,
+                                 ctx->deferred[first]->device, sizeof(uint32_t));
+   }
    struct ir_fence *f = ok ? CALLOC_STRUCT(ir_fence) : NULL;
    if (f) {
       f->refs = 1;

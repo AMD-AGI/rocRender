@@ -163,3 +163,25 @@ ir_wait_value(unsigned long long address, unsigned long long value, unsigned bit
    }
    __threadfence();
 }
+
+/* Disjoint records only: one z plane per independent contiguous copy. */
+struct ir_copy_record { unsigned long long dst, src, bytes; };
+static_assert(sizeof(ir_copy_record) == 24, "copy record ABI");
+extern "C" __global__ void
+ir_copy_buffer_batch(const ir_copy_record *records)
+{
+   const ir_copy_record &r = records[blockIdx.z];
+   unsigned char *dst = (unsigned char *)r.dst;
+   const unsigned char *src = (const unsigned char *)r.src;
+   unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+   unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+   if (!((r.dst | r.src) & 15)) {
+      for (unsigned long long i = index; i < r.bytes / 16; i += stride)
+         ((uint4 *)dst)[i] = ((const uint4 *)src)[i];
+      for (unsigned long long i = r.bytes / 16 * 16 + index; i < r.bytes; i += stride)
+         dst[i] = src[i];
+   } else {
+      for (unsigned long long i = index; i < r.bytes; i += stride)
+         dst[i] = src[i];
+   }
+}
