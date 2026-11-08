@@ -3461,7 +3461,8 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
       void *ptr = (uint8_t *)frame->device + rel->target;
       memcpy((uint8_t *)frame->host + rel->offset, &ptr, sizeof(ptr));
    }
-   if (!ir_hip_copy_h2d_async(hip, frame->device, frame->host, ir_frame_upload_size(frame)))
+   if (!frame->batch_slots &&
+       !ir_hip_copy_h2d_async(hip, frame->device, frame->host, ir_frame_upload_size(frame)))
       IR_SUBMIT_FAIL("frame upload");
    return true;
 }
@@ -4175,6 +4176,58 @@ ir_chain_epoch(struct ir_exec_context *ctx, unsigned c, unsigned s, struct ir_fr
    return NULL;
 }
 
+/* Preparation fixes every arena-relative pointer before this pack. Upload the
+ * immutable frame arenas in one pinned block, then scatter to their original
+ * addresses in one launch. Keeping those addresses avoids rebasing descriptors
+ * and preserves scratch/recording ABI. The leader shares every frame's fence,
+ * so neither host staging nor the device block can be reused while in flight. */
+static bool
+ir_deferred_upload(struct ir_exec_context *ctx)
+{
+   struct ir_hip *hip = ctx->screen->hip;
+   for (unsigned first = 0; first < ctx->deferred_count; first += IR_HIP_TINY_BATCH) {
+      unsigned count = MIN2(ctx->deferred_count - first, IR_HIP_TINY_BATCH);
+      struct ir_frame *leader = ctx->deferred[first];
+      if (count == 1) {
+         if (!ir_hip_copy_h2d_async(hip, leader->device, leader->host, ir_frame_upload_size(leader)))
+            return false;
+         continue;
+      }
+      size_t bytes = align64(count * sizeof(struct ir_hip_copy_record), 64);
+      for (unsigned i = 0; i < count; i++) {
+         size_t n = align64(ir_frame_upload_size(ctx->deferred[first + i]), 64);
+         if (n > SIZE_MAX - bytes)
+            return false;
+         bytes += n;
+      }
+      if (leader->batch_upload_capacity < bytes) {
+         ir_hip_free(hip, leader->batch_upload_device);
+         ir_hip_free_pinned(hip, leader->batch_upload_host);
+         leader->batch_upload_host = ir_hip_alloc_pinned(hip, bytes);
+         leader->batch_upload_device = ir_hip_alloc(hip, bytes);
+         leader->batch_upload_capacity = bytes;
+      }
+      if (!leader->batch_upload_host || !leader->batch_upload_device)
+         return false;
+      struct ir_hip_copy_record *records = leader->batch_upload_host;
+      size_t offset = align64(count * sizeof(*records), 64);
+      uint64_t max_bytes = 0;
+      for (unsigned i = 0; i < count; i++) {
+         struct ir_frame *frame = ctx->deferred[first + i];
+         size_t n = ir_frame_upload_size(frame);
+         memcpy((uint8_t *)leader->batch_upload_host + offset, frame->host, n);
+         records[i] = (struct ir_hip_copy_record){(uintptr_t)frame->device,
+            (uintptr_t)leader->batch_upload_device + offset, n};
+         max_bytes = MAX2(max_bytes, n);
+         offset += align64(n, 64);
+      }
+      if (!ir_hip_copy_h2d_async(hip, leader->batch_upload_device, leader->batch_upload_host, bytes) ||
+          !ir_hip_copy_batch(hip, leader->batch_upload_device, count, max_bytes))
+         return false;
+   }
+   return true;
+}
+
 /* Emits deferred submits as a wavefront: epoch s of every submit, then s + 1.
  * Each submit's epochs still run in order on the one stream, so per-camera
  * scratch aliasing and intra-submit order are unchanged; submits are disjoint
@@ -4185,6 +4238,8 @@ static bool
 ir_submit_emit_deferred(struct ir_exec_context *ctx)
 {
    struct ir_hip *hip = ctx->screen->hip;
+   if (!ir_deferred_upload(ctx))
+      return false;
    bool wavefront = ctx->deferred_chains > 1;
    for (unsigned i = 0; wavefront && i < ctx->deferred_count; i++)
       wavefront = ir_frame_batchable(ctx->deferred[i]);
@@ -4749,6 +4804,8 @@ ir_exec_context_finish(struct ir_exec_context *ctx)
       util_dynarray_fini(&frame->stream.upload);
       util_dynarray_fini(&frame->stream.relocations);
       ir_hip_free(ctx->screen->hip, frame->device);
+      ir_hip_free(ctx->screen->hip, frame->batch_upload_device);
+      ir_hip_free_pinned(ctx->screen->hip, frame->batch_upload_host);
       ir_hip_free(ctx->screen->hip, frame->scratch);
       util_dynarray_foreach(&frame->indirect_allocations, struct ir_indirect_allocation, allocation) {
          ir_hip_free(ctx->screen->hip, allocation->pointer);

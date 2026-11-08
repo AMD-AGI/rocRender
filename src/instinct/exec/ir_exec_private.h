@@ -100,6 +100,9 @@ struct ir_frame {
    struct ir_command_stream stream;
    const struct ir_command_stream *recorded;
    void *host, *device, *scratch;
+   /* Leader-owned staging survives until the shared deferred completion. */
+   void *batch_upload_host, *batch_upload_device;
+   size_t batch_upload_capacity;
    size_t capacity, scratch_capacity, scratch_bytes;
    struct util_dynarray indirect_allocations, indirect_metadata, indirect_retired;
    unsigned indirect_allocation_cursor;
