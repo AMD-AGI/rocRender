@@ -302,6 +302,43 @@ ir_target_logicop_enabled(const ir_raster_state &state, const ir_color_state &ta
           !((state.logicop_enable & IR_LOGICOP_DISABLE_SRGB) && target.srgb);
 }
 
+/* Full opaque writes have no dependency on the previous attachment value.
+ * Keep admission outside the generic blend/codec call so its callee-save live
+ * set and destination load are absent on the common path. No application or
+ * submit-pattern assumptions: partial masks, sRGB, blend and logic ops retain
+ * the original implementation. */
+#ifndef IR_OPAQUE_COLOR_WRITE
+#define IR_OPAQUE_COLOR_WRITE 1
+#endif
+static __device__ __forceinline__ bool
+ir_color_opaque(const ir_color_state &target, const ir_raster_state &state)
+{
+   bool rgba8 = target.format <= IR_COLOR_BGRX8 && target.bytes == 4;
+   bool floating = (target.format & IR_TEXTURE_BUFFER) &&
+      (target.format & IR_TEXTURE_BUFFER_TYPE) == IR_TEXTURE_BUFFER_FLOAT &&
+      (target.format & 7u) == 4 && ((target.format >> 4) & 7u) == 4 &&
+      target.bytes == 16;
+   return IR_OPAQUE_COLOR_WRITE && !target.blend_enable && !target.srgb &&
+      !ir_target_logicop_enabled(state, target) && (target.mask & 15u) == 15u &&
+      (rgba8 || floating);
+}
+
+static __device__ __forceinline__ ir_color_value
+ir_color_write_opaque(float4 source, unsigned format)
+{
+   ir_color_value value = {};
+   if (format & IR_TEXTURE_BUFFER) {
+      source = ir_plain_order(source, format);
+      value.words[0] = __float_as_uint(source.x);
+      value.words[1] = __float_as_uint(source.y);
+      value.words[2] = __float_as_uint(source.z);
+      value.words[3] = __float_as_uint(source.w);
+   } else {
+      value.words[0] = ir_pack_color(source, format);
+   }
+   return value;
+}
+
 static __device__ ir_color_value
 ir_color_write(float4 source, float4 secondary, ir_color_value dest, const ir_color_state &target,
                const ir_raster_state &state)
@@ -1709,8 +1746,12 @@ ir_vb_shade_body(const ir_frame_plane *planes, unsigned split)
             if (!(state.color_outputs & (1u << rt))) continue;
             unsigned char *ptr = ir_color_pointer(target, x, y, 1, true, p.layer);
             if (!ptr) continue;
-            ir_color_value value = ir_color_load(ptr, target.bytes);
-            value = ir_color_write(color[rt], secondary, value, target, state);
+            ir_color_value value;
+            if (ir_color_opaque(target, state))
+               value = ir_color_write_opaque(color[rt], target.format);
+            else
+               value = ir_color_write(color[rt], secondary,
+                  ir_color_load(ptr, target.bytes), target, state);
             if (post) {
                ir_color_store(ptr, target.bytes, value);
                continue;
