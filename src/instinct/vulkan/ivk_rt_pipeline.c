@@ -225,6 +225,9 @@ struct ivk_ray_tracing_pipeline_compiler {
    nir_variable *launch_id;
    /* INSTINCT_DEBUG=rtstats lane counters (IVK_RT_STAT_*), NULL otherwise. */
    nir_variable *stats[IVK_RT_STAT_COUNT];
+   /* Suspendable traversal: lane has an unfinished traversal / left it this time. */
+   nir_variable *trav_live, *trav_suspended;
+   unsigned suspend_percent;
 };
 
 static uint32_t
@@ -720,6 +723,9 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
       nir_store_deref(b, nir_build_deref_array_imm(b, nir_build_deref_var(b, state->traversal.stack), i),
                       nir_imm_int(b, IVK_BVH_INVALID_NODE), 1);
    b->cursor = traversal_cursor;
+   /* A lane resuming a suspended traversal keeps all traversal state. */
+   if (compiler->trav_live)
+      nir_push_if(b, nir_inot(b, nir_load_var(b, compiler->trav_live)));
    nir_store_var(b, state->traversal.bvh_base, accel_struct, 0x1);
    nir_store_var(b, state->traversal.origin, origin, 0x7);
    nir_store_var(b, state->traversal.dir, dir, 0x7);
@@ -729,6 +735,10 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
    nir_store_var(b, state->traversal.stack_ptr, nir_imm_int(b, 0), 0x1);
 
    nir_store_var(b, state->traversal.hit, nir_imm_false(b), 0x1);
+   if (compiler->trav_live) {
+      nir_store_var(b, compiler->trav_live, nir_imm_true(b), 1);
+      nir_pop_if(b, NULL);
+   }
 
    struct ivk_ray_traversal_vars vars = {
       .tmax = nir_build_deref_var(b, state->tmax),
@@ -770,11 +780,27 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
                      NULL : ivk_handle_triangle_intersection,
       .data = compiler,
    };
+   if (compiler->trav_live) {
+      /* Leave once fewer than this share of the lanes that entered are still
+       * traversing: finished lanes shade and return with new rays, and the
+       * park vote merges them with the suspended ones. */
+      nir_def *mask = nir_ballot(b, 2, 32, nir_imm_true(b));
+      nir_def *entered = nir_iadd(b, nir_bit_count(b, nir_channel(b, mask, 0)), nir_bit_count(b, nir_channel(b, mask, 1)));
+      args.suspend_below = nir_udiv_imm(b, nir_imul_imm(b, entered, compiler->suspend_percent), 100);
+      args.suspended = nir_build_deref_var(b, compiler->trav_suspended);
+      nir_store_var(b, compiler->trav_suspended, nir_imm_false(b), 1);
+   }
 
    nir_push_if(b, nir_ine_imm(b, accel_struct, 0));
    ivk_build_ray_traversal(b, &args);
    nir_pop_if(b, NULL);
 
+   if (compiler->trav_live) {
+      nir_push_if(b, nir_load_var(b, compiler->trav_suspended));
+      nir_store_var(b, compiler->next_pc, nir_imm_int(b, compiler->traversal_pc), 1);
+      nir_push_else(b, NULL);
+      nir_store_var(b, compiler->trav_live, nir_imm_false(b), 1);
+   }
    nir_push_if(b, nir_load_var(b, state->traversal.hit));
    {
       nir_def *skip_chit = nir_test_mask(b, flags, SpvRayFlagsSkipClosestHitShaderKHRMask);
@@ -827,6 +853,8 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
       }
    }
    nir_pop_if(b, NULL);
+   if (compiler->trav_live)
+      nir_pop_if(b, NULL);
 
 
 }
@@ -1851,6 +1879,11 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
             compiler.ss_fresh[field] = nir_variable_create(b.shader, nir_var_shader_temp, glsl_uint_type(), "ss fresh payload write");
    compiler.functions = _mesa_pointer_hash_table_create(NULL);
    compiler.next_pc = nir_variable_create(b.shader, nir_var_shader_temp, glsl_uint_type(), "next stage");
+   compiler.suspend_percent = getenv("INSTINCT_EXP_RT_SUSPEND") ? atoi(getenv("INSTINCT_EXP_RT_SUSPEND")) : 0; /* EXPERIMENT */
+   if (compiler.suspend_percent) {
+      compiler.trav_live = nir_variable_create(b.shader, nir_var_shader_temp, glsl_bool_type(), "traversal live");
+      compiler.trav_suspended = nir_variable_create(b.shader, nir_var_shader_temp, glsl_bool_type(), "traversal suspended");
+   }
    compiler.call_depth = nir_variable_create(b.shader, nir_var_shader_temp, glsl_uint_type(), "call depth");
    bool has_callable = false;
    for (uint32_t i = 0; i < pipeline->stage_count; i++)
@@ -1913,6 +1946,8 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    nir_store_var(&b, compiler.state.stack_ptr, nir_load_ray_tracing_stack_base_lvp(&b), 1);
    nir_store_var(&b, compiler.call_depth, nir_imm_int(&b, 0), 1);
    nir_store_var(&b, compiler.state.shader_call_data_offset, nir_imm_int(&b, 0), 1);
+   if (compiler.trav_live)
+      nir_store_var(&b, compiler.trav_live, nir_imm_false(&b), 1);
    struct ivk_sbt_entry raygen = ivk_load_sbt_entry(&b, NULL, offsetof(VkTraceRaysIndirectCommand2KHR, raygenShaderRecordAddress), 0);
    nir_store_var(&b, compiler.state.shader_record_ptr, raygen.shader_record_ptr, 1);
    nir_store_var(&b, compiler.next_pc, nir_imm_int(&b, 0), 1);
@@ -1995,6 +2030,8 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
       nir_store_var(&b, compiler.next_pc, raygen_pc, 1);
       nir_store_var(&b, park_wait, nir_imm_int(&b, 0), 1);
       nir_store_var(&b, need, nir_imm_false(&b), 1);
+      if (compiler.trav_live)
+         nir_store_var(&b, compiler.trav_live, nir_imm_false(&b), 1);
       if (compiler.stats[0])
          ivk_rt_stat_add(&b, nir_build_deref_var(&b, compiler.stats[IVK_RT_STAT_LAUNCHES]), nir_imm_int(&b, 1));
       nir_pop_if(&b, NULL);

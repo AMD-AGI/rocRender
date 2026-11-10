@@ -640,6 +640,15 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *arg
    {
       nir_loop_add_continue_construct(loop);
 
+      if (args->suspend_below) {
+         nir_def *mask = nir_ballot(b, 2, 32, nir_imm_true(b));
+         nir_def *active = nir_iadd(b, nir_bit_count(b, nir_channel(b, mask, 0)), nir_bit_count(b, nir_channel(b, mask, 1)));
+         nir_push_if(b, nir_ult(b, active, args->suspend_below));
+         nir_store_deref(b, args->suspended, nir_imm_true(b), 1);
+         nir_jump(b, nir_jump_break);
+         nir_pop_if(b, NULL);
+      }
+
       nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.current_node), IVK_BVH_INVALID_NODE));
       {
          nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.stack_ptr), 0));

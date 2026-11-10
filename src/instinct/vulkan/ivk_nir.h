@@ -115,6 +115,13 @@ struct ivk_ray_traversal_args {
    ivk_aabb_intersection_cb aabb_cb;
    ivk_triangle_intersection_cb triangle_cb;
 
+   /* Optional suspension (RT pipelines): at the top of an iteration, if fewer
+    * than suspend_below lanes of the wave are still traversing, every
+    * remaining lane sets *suspended and leaves with its traversal state
+    * intact; calling again without re-initializing the vars resumes it. */
+   nir_def *suspend_below;
+   nir_deref_instr *suspended;
+
    void *data;
 };
 
