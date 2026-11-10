@@ -2093,6 +2093,16 @@ ivk_rt_specialize_lds(nir_shader *nir, const struct ir_hip_device_info *info, un
             break;
          }
       }
+      /* A ring shallower than 16 entries spills deep traversals to scratch
+       * (measured at four waves per SIMD: 15 entries beat 8 by 3%); any
+       * size works (ivk_rt_lds_slot), so use what the occupancy leaves. */
+      for (unsigned candidate = 15; n && n < 16 && candidate > n; candidate--) {
+         uint64_t bytes = (uint64_t)candidate * 4 * lanes + existing;
+         if (bytes <= info->shared_size && bytes * resident <= info->shared_size_per_cu) {
+            n = candidate;
+            break;
+         }
+      }
    }
    /* Pipeline traversal finishes before CH/miss dispatch. Eligible RQ stages
     * have a single scalar query and no trace/callable suspension; AH/IS are

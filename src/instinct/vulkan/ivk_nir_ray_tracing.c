@@ -641,7 +641,7 @@ ivk_rt_lds_entries(nir_builder *b, nir_deref_instr *stack)
 static nir_deref_instr *
 ivk_rt_lds_slot(nir_builder *b, nir_deref_instr *stack, nir_def *sp, nir_def *n)
 {
-   nir_def *slot = nir_iand(b, sp, nir_iadd_imm(b, n, -1));
+   nir_def *slot = nir_umod(b, sp, n);
    nir_def *index = nir_iadd(b, nir_imul_imm(b, slot, IVK_RT_WORKGROUP_LANES),
                             nir_load_local_invocation_index(b));
    return nir_build_deref_array(b, stack, index);
