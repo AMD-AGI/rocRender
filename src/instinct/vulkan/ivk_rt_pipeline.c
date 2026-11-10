@@ -889,7 +889,8 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
                  NULL : ivk_handle_aabb_intersection,
       .triangle_cb = (compiler->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR) ?
                      NULL : ivk_handle_triangle_intersection,
-      .outline = true,
+      /* The call boundary costs an uncapped kernel more than it saves. */
+      .outline = compiler->lean,
       /* Pays only at the occupancy of a register-capped kernel. */
       .defer_callbacks = compiler->lean && !ir_debug(IR_DEBUG_NO_RT_DEFER),
       .data = compiler,
