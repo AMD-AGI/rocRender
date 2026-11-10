@@ -121,6 +121,13 @@ ivk_load_vertex_position(nir_builder *b, nir_def *primitive_addr, uint32_t index
 }
 
 static nir_def *
+ivk_box_inv_dir(nir_builder *b, nir_def *dir, nir_def *inv_dir)
+{
+   return nir_bcsel(b, nir_feq_imm(b, dir, 0), nir_imm_float(b, FLT_MAX), inv_dir);
+}
+
+/* dir == NULL: inv_dir is already ivk_box_inv_dir(). */
+static nir_def *
 ivk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tmax,
                             nir_def *origin, nir_def *dir, nir_def *inv_dir)
 {
@@ -135,7 +142,8 @@ ivk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tm
       nir_variable_create(b->shader, nir_var_shader_temp, uvec2_type, "child_indices");
    nir_store_var(b, child_indices, nir_imm_ivec2(b, 0xffffffffu, 0xffffffffu), 0xf);
 
-   inv_dir = nir_bcsel(b, nir_feq_imm(b, dir, 0), nir_imm_float(b, FLT_MAX), inv_dir);
+   if (dir)
+      inv_dir = ivk_box_inv_dir(b, dir, inv_dir);
 
    /* Box entry distances and triangle hit distances round differently, so a
     * box can report an entry a few ULP beyond the committed hit of a triangle
@@ -248,9 +256,56 @@ struct ivk_triangle_numerators {
    nir_def *valid;
 };
 
+struct ivk_tri_setup {
+   nir_def *kx, *ky, *kz, *sx, *sy, *sz;
+};
+
+/* The per-ray part of the watertight test, in its exact arithmetic. */
+static struct ivk_tri_setup
+ivk_build_tri_setup(nir_builder *b, nir_def *dir)
+{
+   nir_fp_math_control saved_fp = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
+   /* Calculate the dimension where the ray direction is largest */
+   nir_def *abs_dir = nir_fabs(b, dir);
+
+   nir_def *abs_dirs[3] = {
+      nir_channel(b, abs_dir, 0),
+      nir_channel(b, abs_dir, 1),
+      nir_channel(b, abs_dir, 2),
+   };
+   /* Find index of greatest value of abs_dir and put that as kz. */
+   nir_def *kz = nir_bcsel(
+      b, nir_fge(b, abs_dirs[0], abs_dirs[1]),
+      nir_bcsel(b, nir_fge(b, abs_dirs[0], abs_dirs[2]), nir_imm_int(b, 0), nir_imm_int(b, 2)),
+      nir_bcsel(b, nir_fge(b, abs_dirs[1], abs_dirs[2]), nir_imm_int(b, 1), nir_imm_int(b, 2)));
+   nir_def *kx = nir_imod_imm(b, nir_iadd_imm(b, kz, 1), 3);
+   nir_def *ky = nir_imod_imm(b, nir_iadd_imm(b, kx, 1), 3);
+   nir_def *k_indices[3] = {kx, ky, kz};
+   nir_def *k = nir_vec(b, k_indices, 3);
+
+   /* Swap kx and ky dimensions to preserve winding order */
+   unsigned swap_xy_swizzle[4] = {1, 0, 2, 3};
+   k = nir_bcsel(b, nir_flt_imm(b, nir_vector_extract(b, dir, kz), 0.0f),
+                 nir_swizzle(b, k, swap_xy_swizzle, 3), k);
+
+   kx = nir_channel(b, k, 0);
+   ky = nir_channel(b, k, 1);
+   kz = nir_channel(b, k, 2);
+
+   /* Calculate shear constants */
+   nir_def *sz = nir_frcp(b, nir_vector_extract(b, dir, kz));
+   nir_def *sx = nir_fmul(b, nir_vector_extract(b, dir, kx), sz);
+   nir_def *sy = nir_fmul(b, nir_vector_extract(b, dir, ky), sz);
+
+   b->fp_math_ctrl = saved_fp;
+   return (struct ivk_tri_setup){kx, ky, kz, sx, sy, sz};
+}
+
+/* pre == NULL: compute the per-ray setup from dir here. */
 static struct ivk_triangle_numerators
 ivk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data,
-                            nir_def *origin, nir_def *dir)
+                            nir_def *origin, nir_def *dir, const struct ivk_tri_setup *pre)
 {
    nir_fp_math_control saved_fp = b->fp_math_ctrl;
    /* Shared edges must evaluate opposite products identically. Contracting
@@ -284,37 +339,9 @@ ivk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data,
    /* Based on watertight Ray/Triangle intersection from
     * http://jcgt.org/published/0002/01/05/paper.pdf */
 
-   /* Calculate the dimension where the ray direction is largest */
-   nir_def *abs_dir = nir_fabs(b, dir);
-
-   nir_def *abs_dirs[3] = {
-      nir_channel(b, abs_dir, 0),
-      nir_channel(b, abs_dir, 1),
-      nir_channel(b, abs_dir, 2),
-   };
-   /* Find index of greatest value of abs_dir and put that as kz. */
-   nir_def *kz = nir_bcsel(
-      b, nir_fge(b, abs_dirs[0], abs_dirs[1]),
-      nir_bcsel(b, nir_fge(b, abs_dirs[0], abs_dirs[2]), nir_imm_int(b, 0), nir_imm_int(b, 2)),
-      nir_bcsel(b, nir_fge(b, abs_dirs[1], abs_dirs[2]), nir_imm_int(b, 1), nir_imm_int(b, 2)));
-   nir_def *kx = nir_imod_imm(b, nir_iadd_imm(b, kz, 1), 3);
-   nir_def *ky = nir_imod_imm(b, nir_iadd_imm(b, kx, 1), 3);
-   nir_def *k_indices[3] = {kx, ky, kz};
-   nir_def *k = nir_vec(b, k_indices, 3);
-
-   /* Swap kx and ky dimensions to preserve winding order */
-   unsigned swap_xy_swizzle[4] = {1, 0, 2, 3};
-   k = nir_bcsel(b, nir_flt_imm(b, nir_vector_extract(b, dir, kz), 0.0f),
-                 nir_swizzle(b, k, swap_xy_swizzle, 3), k);
-
-   kx = nir_channel(b, k, 0);
-   ky = nir_channel(b, k, 1);
-   kz = nir_channel(b, k, 2);
-
-   /* Calculate shear constants */
-   nir_def *sz = nir_frcp(b, nir_vector_extract(b, dir, kz));
-   nir_def *sx = nir_fmul(b, nir_vector_extract(b, dir, kx), sz);
-   nir_def *sy = nir_fmul(b, nir_vector_extract(b, dir, ky), sz);
+   struct ivk_tri_setup setup = pre ? *pre : ivk_build_tri_setup(b, dir);
+   nir_def *kx = setup.kx, *ky = setup.ky, *kz = setup.kz;
+   nir_def *sx = setup.sx, *sy = setup.sy, *sz = setup.sz;
 
    /* Calculate vertices relative to ray origin */
    nir_def *v_a = nir_fsub(b, node_coords[0], origin);
@@ -603,6 +630,26 @@ ivk_build_pop_stack(nir_builder *b, const struct ivk_ray_traversal_args *args)
    return nir_if_phi(b, node, scratch);
 }
 
+struct ivk_ray_setup_vars {
+   nir_variable *inv_dir, *k, *s;
+};
+
+/* A TLAS holds no triangles: leaving a BLAS restores only the box setup, and
+ * the next instance entry recomputes the triangle setup before any use. */
+static void
+ivk_store_ray_setup(nir_builder *b, const struct ivk_ray_setup_vars *h, nir_def *dir, nir_def *inv_dir,
+                    bool triangles)
+{
+   if (!h->inv_dir)
+      return;
+   nir_store_var(b, h->inv_dir, ivk_box_inv_dir(b, dir, inv_dir), 0x7);
+   if (!triangles)
+      return;
+   struct ivk_tri_setup t = ivk_build_tri_setup(b, dir);
+   nir_store_var(b, h->k, nir_vec3(b, t.kx, t.ky, t.kz), 0x7);
+   nir_store_var(b, h->s, nir_vec3(b, t.sx, t.sy, t.sz), 0x7);
+}
+
 void
 ivk_rt_stat_add(nir_builder *b, nir_deref_instr *counter, nir_def *value)
 {
@@ -636,6 +683,16 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *arg
       .no_skip_aabbs = nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsSkipAABBsKHRMask), 0),
    };
 
+   /* Per-ray setup for the current (world or object space) ray. The vars may
+    * hold a resumed traversal's object-space ray. */
+   struct ivk_ray_setup_vars hoist = {0};
+   if (args->hoist_ray_setup) {
+      hoist.inv_dir = nir_local_variable_create(b->impl, glsl_vec_type(3), "traversal.box_inv_dir");
+      hoist.k = nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_INT, 3), "traversal.tri_k");
+      hoist.s = nir_local_variable_create(b->impl, glsl_vec_type(3), "traversal.tri_s");
+      ivk_store_ray_setup(b, &hoist, nir_load_deref(b, args->vars.dir), nir_load_deref(b, args->vars.inv_dir), true);
+   }
+
    nir_loop *loop = nir_push_loop(b);
    {
       nir_loop_add_continue_construct(loop);
@@ -665,7 +722,9 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *arg
             nir_store_deref(b, args->vars.bvh_base, args->root_bvh_base, 1);
             nir_store_deref(b, args->vars.origin, args->origin, 7);
             nir_store_deref(b, args->vars.dir, args->dir, 7);
-            nir_store_deref(b, args->vars.inv_dir, nir_fdiv(b, vec3ones, args->dir), 7);
+            nir_def *inv_dir = nir_fdiv(b, vec3ones, args->dir);
+            nir_store_deref(b, args->vars.inv_dir, inv_dir, 7);
+            ivk_store_ray_setup(b, &hoist, args->dir, inv_dir, false);
          }
          nir_pop_if(b, NULL);
 
@@ -743,17 +802,19 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *arg
                                ivk_mul_vec3_mat(b, args->origin, wto_matrix, true), 7);
                nir_store_deref(b, args->vars.dir,
                                ivk_mul_vec3_mat(b, args->dir, wto_matrix, false), 7);
-               nir_store_deref(b, args->vars.inv_dir,
-                               nir_fdiv(b, vec3ones, nir_load_deref(b, args->vars.dir)), 7);
+               nir_def *obj_dir = nir_load_deref(b, args->vars.dir);
+               nir_def *obj_inv_dir = nir_fdiv(b, vec3ones, obj_dir);
+               nir_store_deref(b, args->vars.inv_dir, obj_inv_dir, 7);
+               ivk_store_ray_setup(b, &hoist, obj_dir, obj_inv_dir, true);
             }
             nir_pop_if(b, NULL);
          }
          nir_push_else(b, NULL);
          {
             nir_def *result = ivk_build_intersect_ray_box(
-               b, node_data, tmax,
-               nir_load_deref(b, args->vars.origin), nir_load_deref(b, args->vars.dir),
-               nir_load_deref(b, args->vars.inv_dir));
+               b, node_data, tmax, nir_load_deref(b, args->vars.origin),
+               hoist.inv_dir ? NULL : nir_load_deref(b, args->vars.dir),
+               hoist.inv_dir ? nir_load_var(b, hoist.inv_dir) : nir_load_deref(b, args->vars.inv_dir));
 
             nir_store_deref(b, args->vars.current_node, nir_channel(b, result, 0), 0x1);
 
@@ -767,9 +828,15 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *arg
       }
       nir_push_else(b, NULL);
       {
+         struct ivk_tri_setup pre;
+         if (hoist.k) {
+            nir_def *k = nir_load_var(b, hoist.k), *sh = nir_load_var(b, hoist.s);
+            pre = (struct ivk_tri_setup){nir_channel(b, k, 0), nir_channel(b, k, 1), nir_channel(b, k, 2),
+                                         nir_channel(b, sh, 0), nir_channel(b, sh, 1), nir_channel(b, sh, 2)};
+         }
          struct ivk_triangle_numerators result = ivk_build_intersect_ray_tri(
             b, node_data, nir_load_deref(b, args->vars.origin),
-            nir_load_deref(b, args->vars.dir));
+            nir_load_deref(b, args->vars.dir), hoist.k ? &pre : NULL);
 
          ivk_build_triangle_case(b, args, &ray_flags, &result, node_addr, node_data);
       }

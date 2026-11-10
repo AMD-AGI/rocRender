@@ -41,6 +41,7 @@ enum ir_debug_flags {
    IR_DEBUG_RT_STATS = 1u << 27, /* per-device RT ray/traversal counters, printed at device teardown */
    IR_DEBUG_NO_RT_PERSIST = 1u << 26, /* one RT launch index per lane (no persistent lanes) */
    IR_DEBUG_NO_COHERENT_SYNC = 1u << 30, /* keep cached global accesses in device-scope-synchronizing compute */
+   IR_DEBUG_NO_RT_LATENCY = 1u << 31, /* RT traversal recomputes per-ray setup at every node */
 };
 
 uint32_t ir_debug_flags(void);

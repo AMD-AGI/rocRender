@@ -800,6 +800,7 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
       .triangle_cb = (compiler->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR) ?
                      NULL : ivk_handle_triangle_intersection,
       .data = compiler,
+      .hoist_ray_setup = !ir_debug(IR_DEBUG_NO_RT_LATENCY),
    };
    if (trav_live) {
       /* Leave once fewer than this share of the lanes that entered are still

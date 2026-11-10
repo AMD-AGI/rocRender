@@ -122,6 +122,11 @@ struct ivk_ray_traversal_args {
    nir_def *suspend_below;
    nir_deref_instr *suspended;
 
+   /* Compute the slab-test reciprocal fixup and the watertight triangle
+    * shear constants when the ray or its object-space transform changes,
+    * not at every node. Bit-identical results. */
+   bool hoist_ray_setup;
+
    void *data;
 };
 
