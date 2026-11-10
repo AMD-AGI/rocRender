@@ -2449,7 +2449,14 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
             nir_store_var(&b, compiler.state.shader_record_ptr,
                           nir_iadd_imm(&b, record, IVK_RAY_TRACING_GROUP_HANDLE_SIZE), 1);
          }
+         /* A register-capped kernel outlines each stage (see
+          * ir_nir_plan_regions): its spills stay in its own function, and
+          * the dispatcher loop keeps its state in registers. */
+         if (lean)
+            ivk_rt_outline_marker(&b, false);
          ivk_rt_inline_stage(&b, &compiler, j ? stage->resumes[j - 1] : stage->nir, stage->resume_base);
+         if (lean)
+            ivk_rt_outline_marker(&b, true);
          /* Entries are mutually exclusive for the immutable dispatch PC.
           * Remove selected lanes from the remaining compare chain. */
          nir_push_else(&b, NULL);
