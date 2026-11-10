@@ -64,6 +64,8 @@ struct ivk_rt_pipeline {
    struct ivk_device *device;
    struct ivk_shader *shader, *ss_shader, *ss_fix_shader, *ss_reduce_shader, *ss_repair_shader, *ss_reduce_list_shader;
    bool ss_enabled;
+   /* Closest-hit-skipping traces may run in place (no library, call-free miss shaders). */
+   bool inline_traces;
    uint32_t ss_words, ss_carry_fields;
    struct ivk_shader *ss_wave2_shader;
    VkAllocationCallbacks allocator;

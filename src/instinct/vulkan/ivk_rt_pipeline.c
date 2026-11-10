@@ -18,6 +18,8 @@
 
 /* Bound traversal parking so long shading chains cannot stall parked lanes. */
 #define IVK_RT_PARK_MAX 8
+/* rt_trace_ray call index of a trace executed in place (ivk_inline_trace). */
+#define IVK_RT_INLINE_TRACE 0xFFFFu
 
 static bool
 ivk_lower_ray_tracing_derefs(nir_shader *shader)
@@ -299,9 +301,20 @@ ivk_ray_traversal_state_init(nir_function_impl *impl, struct ivk_ray_traversal_s
 static bool ivk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data);
 
 static void
+ivk_call_ray_tracing_stage_sync(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compiler, nir_shader *stage,
+                                bool synchronous);
+static void
 ivk_call_ray_tracing_stage(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compiler, nir_shader *stage)
 {
-   if (stage->info.stage != MESA_SHADER_ANY_HIT && stage->info.stage != MESA_SHADER_INTERSECTION) {
+   ivk_call_ray_tracing_stage_sync(b, compiler, stage, false);
+}
+/* synchronous: call the stage as a function (any-hit/intersection always; a
+ * miss shader without shader calls for an inline trace). */
+static void
+ivk_call_ray_tracing_stage_sync(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compiler, nir_shader *stage,
+                                bool synchronous)
+{
+   if (!synchronous && stage->info.stage != MESA_SHADER_ANY_HIT && stage->info.stage != MESA_SHADER_INTERSECTION) {
       for (uint32_t i = 0; i < compiler->pipeline->stage_count; i++)
          if (compiler->pipeline->stages[i].nir == stage) {
             nir_store_var(b, compiler->next_pc, nir_imm_int(b, compiler->pipeline->stages[i].pc), 1);
@@ -702,7 +715,7 @@ ivk_trace_ray(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compiler
 
 /* Every trace continuation dispatches to one shared traversal body. */
 static void
-ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compiler)
+ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compiler, bool inline_call)
 {
    struct ivk_ray_tracing_state *state = &compiler->state;
    nir_def *accel_struct = nir_load_var(b, state->bvh_base);
@@ -717,15 +730,18 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
     * may speculate its loads through the flattened dispatch CFG; undefined
     * slots can otherwise poison even traversals that never pop empty slots.
     * Later traversals need only reset their logical stack pointer. */
+   /* An inline trace runs inside a stage: the dispatcher's traversal already
+    * defines the array at kernel entry. */
    nir_cursor traversal_cursor = b->cursor;
    b->cursor = nir_before_impl(b->impl);
-   for (unsigned i = 0; i < IVK_BVH_STACK_ENTRIES; i++)
+   for (unsigned i = 0; !inline_call && i < IVK_BVH_STACK_ENTRIES; i++)
       nir_store_deref(b, nir_build_deref_array_imm(b, nir_build_deref_var(b, state->traversal.stack), i),
                       nir_imm_int(b, IVK_BVH_INVALID_NODE), 1);
    b->cursor = traversal_cursor;
+   nir_variable *trav_live = inline_call ? NULL : compiler->trav_live;
    /* A lane resuming a suspended traversal keeps all traversal state. */
-   if (compiler->trav_live)
-      nir_push_if(b, nir_inot(b, nir_load_var(b, compiler->trav_live)));
+   if (trav_live)
+      nir_push_if(b, nir_inot(b, nir_load_var(b, trav_live)));
    nir_store_var(b, state->traversal.bvh_base, accel_struct, 0x1);
    nir_store_var(b, state->traversal.origin, origin, 0x7);
    nir_store_var(b, state->traversal.dir, dir, 0x7);
@@ -735,8 +751,8 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
    nir_store_var(b, state->traversal.stack_ptr, nir_imm_int(b, 0), 0x1);
 
    nir_store_var(b, state->traversal.hit, nir_imm_false(b), 0x1);
-   if (compiler->trav_live) {
-      nir_store_var(b, compiler->trav_live, nir_imm_true(b), 1);
+   if (trav_live) {
+      nir_store_var(b, trav_live, nir_imm_true(b), 1);
       nir_pop_if(b, NULL);
    }
 
@@ -780,7 +796,7 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
                      NULL : ivk_handle_triangle_intersection,
       .data = compiler,
    };
-   if (compiler->trav_live) {
+   if (trav_live) {
       /* Leave once fewer than this share of the lanes that entered are still
        * traversing: finished lanes shade and return with new rays, and the
        * park vote merges them with the suspended ones. */
@@ -795,15 +811,16 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
    ivk_build_ray_traversal(b, &args);
    nir_pop_if(b, NULL);
 
-   if (compiler->trav_live) {
+   if (trav_live) {
       nir_push_if(b, nir_load_var(b, compiler->trav_suspended));
       nir_store_var(b, compiler->next_pc, nir_imm_int(b, compiler->traversal_pc), 1);
       nir_push_else(b, NULL);
-      nir_store_var(b, compiler->trav_live, nir_imm_false(b), 1);
+      nir_store_var(b, trav_live, nir_imm_false(b), 1);
    }
    nir_push_if(b, nir_load_var(b, state->traversal.hit));
    {
-      nir_def *skip_chit = nir_test_mask(b, flags, SpvRayFlagsSkipClosestHitShaderKHRMask);
+      /* Inline traces have constant SkipClosestHitShader flags. */
+      nir_def *skip_chit = inline_call ? nir_imm_true(b) : nir_test_mask(b, flags, SpvRayFlagsSkipClosestHitShaderKHRMask);
       nir_push_if(b, nir_inot(b, skip_chit));
 
       struct ivk_sbt_entry chit_entry = ivk_load_sbt_entry(
@@ -848,15 +865,59 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
             continue;
 
          nir_push_if(b, nir_ieq_imm(b, miss_entry.value, group->handle.index));
-         ivk_call_ray_tracing_stage(b, compiler, stage);
+         ivk_call_ray_tracing_stage_sync(b, compiler, stage, inline_call);
          nir_pop_if(b, NULL);
       }
    }
    nir_pop_if(b, NULL);
-   if (compiler->trav_live)
+   if (trav_live)
       nir_pop_if(b, NULL);
 
 
+}
+
+/* A trace whose constant flags skip the closest-hit shader runs only traversal
+ * (with synchronous any-hit/intersection calls) and then, without a hit, a
+ * miss shader which itself makes no shader calls. Run it in place instead of
+ * as a continuation: no frame spills around it, no dispatcher round trip. The
+ * callee frames sit above the caller's frame exactly as for a continuation, and
+ * every caller-visible traversal/hit variable is restored afterwards. */
+static void
+ivk_inline_trace(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compiler,
+                 nir_intrinsic_instr *instr)
+{
+   struct ivk_ray_tracing_state *state = &compiler->state;
+   nir_variable *saved_vars[] = {
+      state->bvh_base, state->flags, state->cull_mask, state->sbt_offset, state->sbt_stride,
+      state->miss_index, state->origin, state->tmin, state->dir, state->tmax,
+      state->instance_addr, state->primitive_addr, state->primitive_id, state->geometry_id_and_flags,
+      state->hit_kind, state->sbt_index, state->shader_record_ptr, state->stack_ptr,
+      state->shader_call_data_offset, state->accept, state->terminate, state->opaque,
+   };
+   nir_def *saved[ARRAY_SIZE(saved_vars)];
+   for (unsigned i = 0; i < ARRAY_SIZE(saved_vars); i++)
+      saved[i] = saved_vars[i] ? nir_load_var(b, saved_vars[i]) : NULL;
+
+   uint32_t stack_size = nir_intrinsic_stack_size(instr);
+   nir_def *stack_ptr = saved[17];
+   nir_store_var(b, state->stack_ptr, nir_iadd_imm(b, stack_ptr, stack_size), 0x1);
+   nir_store_var(b, state->shader_call_data_offset, nir_iadd_imm(b, instr->src[10].ssa, -stack_size), 0x1);
+   nir_store_var(b, state->bvh_base, instr->src[0].ssa, 0x1);
+   nir_store_var(b, state->flags, instr->src[1].ssa, 0x1);
+   nir_store_var(b, state->cull_mask, instr->src[2].ssa, 0x1);
+   nir_store_var(b, state->sbt_offset, nir_iand_imm(b, instr->src[3].ssa, 0xF), 0x1);
+   nir_store_var(b, state->sbt_stride, nir_iand_imm(b, instr->src[4].ssa, 0xF), 0x1);
+   nir_store_var(b, state->miss_index, nir_iand_imm(b, instr->src[5].ssa, 0xFFFF), 0x1);
+   nir_store_var(b, state->origin, instr->src[6].ssa, 0x7);
+   nir_store_var(b, state->tmin, instr->src[7].ssa, 0x1);
+   nir_store_var(b, state->dir, instr->src[8].ssa, 0x7);
+   nir_store_var(b, state->tmax, instr->src[9].ssa, 0x1);
+
+   ivk_rt_traverse(b, compiler, true);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(saved_vars); i++)
+      if (saved_vars[i])
+         nir_store_var(b, saved_vars[i], saved[i], nir_component_mask(saved[i]->num_components));
 }
 
 static bool
@@ -890,6 +951,10 @@ ivk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
       ivk_execute_callable(b, compiler, intr);
       break;
    case nir_intrinsic_rt_trace_ray:
+      if (nir_intrinsic_call_idx(intr) == IVK_RT_INLINE_TRACE) {
+         ivk_inline_trace(b, compiler, intr);
+         break;
+      }
       compiler->current_resume = compiler->pipeline->current_resume_base + nir_intrinsic_call_idx(intr);
       compiler->current_frame = nir_intrinsic_stack_size(intr);
       ivk_trace_ray(b, compiler, intr);
@@ -1586,8 +1651,44 @@ out:
    return reason;
 }
 
+static void
+ivk_rt_set_inline_frames(nir_shader *nir, unsigned frame)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_rt_trace_ray &&
+             nir_intrinsic_call_idx(nir_instr_as_intrinsic(instr)) == IVK_RT_INLINE_TRACE)
+            nir_intrinsic_set_stack_size(nir_instr_as_intrinsic(instr), frame);
+      }
+   }
+}
+
+/* Replace traces that can never invoke a closest-hit shader by in-place
+ * markers before the continuation split (see ivk_inline_trace). */
+static void
+ivk_rt_mark_inline_traces(nir_shader *nir)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *call = nir_instr_as_intrinsic(instr);
+         if (call->intrinsic != nir_intrinsic_trace_ray || !nir_src_is_const(call->src[1]) ||
+             !(nir_src_as_uint(call->src[1]) & SpvRayFlagsSkipClosestHitShaderKHRMask))
+            continue;
+         nir_builder b = nir_builder_at(nir_before_instr(instr));
+         nir_rt_trace_ray(&b, call->src[0].ssa, call->src[1].ssa, call->src[2].ssa, call->src[3].ssa,
+                          call->src[4].ssa, call->src[5].ssa, call->src[6].ssa, call->src[7].ssa,
+                          call->src[8].ssa, call->src[9].ssa, call->src[10].ssa,
+                          .call_idx = IVK_RT_INLINE_TRACE, .stack_size = 0);
+         nir_instr_remove(instr);
+      }
+   }
+}
+
 static VkResult
-ivk_rt_lower_stage(struct ivk_rt_stage *stage)
+ivk_rt_lower_stage(struct ivk_rt_stage *stage, bool inline_traces)
 {
    nir_shader *nir = stage->nir;
    bool synchronous = nir->info.stage == MESA_SHADER_ANY_HIT || nir->info.stage == MESA_SHADER_INTERSECTION;
@@ -1621,6 +1722,9 @@ ivk_rt_lower_stage(struct ivk_rt_stage *stage)
    nir_shader_intrinsics_pass(nir, ivk_move_ray_tracing_intrinsic, nir_metadata_control_flow, NULL);
    ivk_rt_optimize(nir);
    unsigned frame_prefix = nir->scratch_size;
+   bool marked = inline_traces && nir->info.stage != MESA_SHADER_ANY_HIT && nir->info.stage != MESA_SHADER_INTERSECTION;
+   if (marked)
+      ivk_rt_mark_inline_traces(nir);
    if (nir->info.stage != MESA_SHADER_ANY_HIT && nir->info.stage != MESA_SHADER_INTERSECTION) {
       const nir_lower_shader_calls_options calls = {.address_format = nir_address_format_32bit_offset, .stack_alignment = 16};
       nir_lower_shader_calls(nir, &calls, &stage->resumes, &stage->resume_count, nir);
@@ -1628,6 +1732,12 @@ ivk_rt_lower_stage(struct ivk_rt_stage *stage)
    unsigned frame_before = nir->scratch_size;
    const char *pack_skip = ivk_rt_pack_frames(stage, frame_prefix);
    stage->stack_size = nir->scratch_size;
+   if (marked) {
+      /* In-place callees start above the caller's whole frame. */
+      ivk_rt_set_inline_frames(nir, nir->scratch_size);
+      for (unsigned i = 0; i < stage->resume_count; i++)
+         ivk_rt_set_inline_frames(stage->resumes[i], nir->scratch_size);
+   }
    if (ir_debug(IR_DEBUG_RT))
       fprintf(stderr, "IVK_RT_STAGE stage=%s stack_size=%u frame_before=%u frame_after=%u frame_prefix=%u pack_skip=%s frame_vars=%u local_vars=%u\n",
               _mesa_shader_stage_to_string(nir->info.stage), stage->stack_size,
@@ -2061,7 +2171,7 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    nir_store_var(&b, compiler.next_pc, nir_imm_int(&b, 0), 1);
    nir_push_if(&b, run_trav);
    ivk_rt_stage_entry(&b);
-   ivk_rt_traverse(&b, &compiler);
+   ivk_rt_traverse(&b, &compiler, false);
    nir_pop_if(&b, NULL);
    unsigned dispatch_ifs = 0;
    for (uint32_t i = 0; i < pipeline->stage_count; i++) {
@@ -2231,13 +2341,13 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
       stages[i].resumes = NULL;
       stages[i].resume_count = 0;
       ivk_rt_ss_instrument(stages[i].nir, pipeline->ss_carry_fields);
-      result = ivk_rt_lower_stage(&stages[i]);
+      result = ivk_rt_lower_stage(&stages[i], pipeline->inline_traces);
       if (result != VK_SUCCESS) break;
    }
    stages[rg].nir = split;
    stages[rg].resumes = NULL;
    stages[rg].resume_count = 0;
-   if (result == VK_SUCCESS) result = ivk_rt_lower_stage(&stages[rg]);
+   if (result == VK_SUCCESS) result = ivk_rt_lower_stage(&stages[rg], pipeline->inline_traces);
    pipeline->stages = stages;
    if (result == VK_SUCCESS)
       result = ivk_rt_compile_variant(device, pipeline, alloc, IVK_RT_VARIANT_SPLIT, false, &pipeline->ss_shader);
@@ -2248,7 +2358,7 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
    stages[rg].nir = repair;
    stages[rg].resumes = NULL;
    stages[rg].resume_count = 0;
-   if (result == VK_SUCCESS) result = ivk_rt_lower_stage(&stages[rg]);
+   if (result == VK_SUCCESS) result = ivk_rt_lower_stage(&stages[rg], pipeline->inline_traces);
    if (result == VK_SUCCESS) result = ivk_rt_compile_variant(device, pipeline, alloc, IVK_RT_VARIANT_REPAIR, false, &pipeline->ss_repair_shader);
    pipeline->stages = legacy;
    ralloc_free(repair);
@@ -2489,14 +2599,39 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
          vk_pipeline_hash_shader_stage(pipeline->vk.flags, info->pStages + i, NULL, stage->hash);
          for (uint32_t j = 0; j < i; j++) {
             if (!memcmp(stage->hash, pipeline->stages[j].hash, sizeof(stage->hash))) {
-               *stage = pipeline->stages[j];
+               stage->canonical = j;
                break;
             }
          }
-         if (stage->canonical == i) {
+         if (stage->canonical == i)
             error = ivk_rt_compile_stage(device, pipeline, info->pStages + i, stage);
-            if (error == VK_SUCCESS)
-               error = ivk_rt_lower_stage(stage);
+      }
+      /* In-place traces need every miss shader they could call to be known
+       * now and free of shader calls itself. */
+      pipeline->inline_traces = error == VK_SUCCESS && !info->pLibraryInfo &&
+         !(pipeline->vk.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) && !ir_debug(IR_DEBUG_NO_RT_INLINE);
+      for (uint32_t i = 0; pipeline->inline_traces && i < info->stageCount; i++) {
+         nir_shader *nir = pipeline->stages[i].canonical == i ? pipeline->stages[i].nir : NULL;
+         if (!nir || nir->info.stage != MESA_SHADER_MISS)
+            continue;
+         nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_trace_ray ||
+                    nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_execute_callable))
+                  pipeline->inline_traces = false;
+            }
+         }
+      }
+      for (uint32_t i = 0; error == VK_SUCCESS && i < info->stageCount; i++) {
+         struct ivk_rt_stage *stage = pipeline->stages + i;
+         if (stage->canonical != i) {
+            unsigned char hash[BLAKE3_OUT_LEN];
+            memcpy(hash, stage->hash, sizeof(hash));
+            *stage = pipeline->stages[stage->canonical];
+            memcpy(stage->hash, hash, sizeof(hash));
+         } else {
+            error = ivk_rt_lower_stage(stage, pipeline->inline_traces);
          }
          /* Distinct SPIR-V modules can optimize to identical non-suspending
           * stages. Their SBT records still retain independent record data. */
