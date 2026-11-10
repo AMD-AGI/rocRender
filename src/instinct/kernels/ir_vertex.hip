@@ -79,28 +79,30 @@ ir_vertex_shade(const unsigned char *arena, const unsigned char *scratch,
    const ir_vertex_state *state = (const ir_vertex_state *)(pull ? pull :
       (unsigned long long)arena + ir_uniform_load_aligned<unsigned>((unsigned long long)&cmd.vertex_state));
 #define IR_PULL(field) ir_uniform_load_aligned<decltype(state->field)>((unsigned long long)&state->field)
-   const unsigned char *const *ubos = cmd.device_ubos ?
-      (const unsigned char *const *)cmd.device_ubos : (const unsigned char *const *)(arena + cmd.ubos[0]);
-   const ir_shader_resources *resources = cmd.resources[0] ?
-      (const ir_shader_resources *)(arena + cmd.resources[0]) : nullptr;
-   unsigned instance = cmd.instance;
+/* A field of a wave-uniform command (vertex and triangle kernels). */
+#define IR_CMD(field) ir_uniform_load_aligned<__typeof__(cmd.field)>((unsigned long long)&cmd.field)
+   const unsigned char *const *ubos = IR_CMD(device_ubos) ?
+      (const unsigned char *const *)IR_CMD(device_ubos) : (const unsigned char *const *)(arena + IR_CMD(ubos[0]));
+   const ir_shader_resources *resources = IR_CMD(resources[0]) ?
+      (const ir_shader_resources *)(arena + IR_CMD(resources[0])) : nullptr;
+   unsigned instance = IR_CMD(instance);
    if (v >=
-       (cmd.indirect
-            ? (cmd.tess_patches
-                   ? ((const unsigned *)(scratch + cmd.tess_patch_map))[0] *
-                         cmd.tess_input
-               : cmd.gs_vertices ? cmd.gs_primitives * cmd.gs_inputs
-                                 : cmd.state.vertex_count)
-            : cmd.device_draw ? cmd.input_vertex_count : IR_PULL(count)))
+       (IR_CMD(indirect)
+            ? (IR_CMD(tess_patches)
+                   ? ((const unsigned *)(scratch + IR_CMD(tess_patch_map)))[0] *
+                         IR_CMD(tess_input)
+               : IR_CMD(gs_vertices) ? IR_CMD(gs_primitives) * IR_CMD(gs_inputs)
+                                 : IR_CMD(state.vertex_count))
+            : IR_CMD(device_draw) ? IR_CMD(input_vertex_count) : IR_PULL(count)))
       return false;
 
    output_vertex = v;
-   if (cmd.device_draw) {
-      instance = v / cmd.instance_vertices;
-      v %= cmd.instance_vertices;
+   if (IR_CMD(device_draw)) {
+      instance = v / IR_CMD(instance_vertices);
+      v %= IR_CMD(instance_vertices);
    }
-   unsigned source = cmd.indirect ?
-      ((const unsigned *)(scratch + cmd.fetch))[v] : v;
+   unsigned source = IR_CMD(indirect) ?
+      ((const unsigned *)(scratch + IR_CMD(fetch)))[v] : v;
    unsigned long long source_vertex = (unsigned long long)IR_PULL(start) + source;
    unsigned raw = (unsigned)source_vertex;
    unsigned zero_base = source;
@@ -181,7 +183,7 @@ ir_vertex_shade(const unsigned char *arena, const unsigned char *scratch,
          if (elem.slot == slot)
             input[slot] = value;
    }
-   if (!ir_run_vs(cmd.vs, input, output, ubos, resources, ids, false))
+   if (!ir_run_vs(IR_CMD(vs), input, output, ubos, resources, ids, false))
       atomicOr(error, IR_RASTER_ERROR_STATE);
    return true;
 }
@@ -201,22 +203,22 @@ ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
    const ir_epoch_command &cmd = *(const ir_epoch_command *)ir_uniform_u64((unsigned long long)&commands[job.command]);
    if (Triangles && ir_uniform_load_aligned<unsigned>((unsigned long long)&cmd.vertex_triangles))
       return;
-   float4 *outputs = (float4 *)(scratch + ((cmd.gs_vertices || cmd.tess_patches)
-                                               ? cmd.vs_output
-                                               : cmd.output));
+   float4 *outputs = (float4 *)(scratch + ((IR_CMD(gs_vertices) || IR_CMD(tess_patches))
+                                               ? IR_CMD(vs_output)
+                                               : IR_CMD(output)));
    float4 output[IR_RASTER_SLOTS] = {};
    unsigned output_vertex;
    if (!ir_vertex_shade(arena, scratch, cmd, job.first + threadIdx.x, output, error, output_vertex))
       return;
    if (Statistics) {
-      ir_statistics_add(cmd.statistics, 2);
+      ir_statistics_add(IR_CMD(statistics), 2);
       /* Direct pulls execute once per submitted non-restart index. The
        * indirect continuation expands shared vertices, so IA is counted
        * by its argument cursor instead. */
-      if (!cmd.indirect) ir_statistics_add(cmd.statistics, 0);
+      if (!IR_CMD(indirect)) ir_statistics_add(IR_CMD(statistics), 0);
    }
-   unsigned long long mask = (cmd.gs_vertices || cmd.tess_patches) ? ~0ull : cmd.state.output_mask;
-   unsigned stride = (cmd.gs_vertices || cmd.tess_patches) ? IR_RASTER_SLOTS : cmd.state.output_stride;
+   unsigned long long mask = (IR_CMD(gs_vertices) || IR_CMD(tess_patches)) ? ~0ull : IR_CMD(state.output_mask);
+   unsigned stride = (IR_CMD(gs_vertices) || IR_CMD(tess_patches)) ? IR_RASTER_SLOTS : IR_CMD(state.output_stride);
    unsigned compact = 0;
 #pragma unroll
    for (unsigned slot = 0; slot < IR_RASTER_SLOTS; slot++)
@@ -225,6 +227,7 @@ ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
 }
 
 #undef IR_PULL
+#undef IR_CMD
 /* Triangles: skip vertex_triangles commands (single-frame launches, where
  * ir_vertex_triangles_kernel shades them); batches shade everything here. */
 template<bool Triangles>

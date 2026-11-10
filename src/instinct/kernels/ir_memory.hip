@@ -58,15 +58,19 @@ ir_uniform_load(unsigned long long address)
  * fields of the 16-byte aligned arenas, or NIR-proven alignment): the backend
  * may issue it on the scalar unit (cached, counted apart from vector loads).
  * INSTINCT_DEBUG=bytealigneduniform builds use the byte-aligned load. */
+template <typename T> struct ir_unqualified { typedef T type; };
+template <typename T> struct ir_unqualified<const T> { typedef T type; };
+
 template <typename T>
-static __device__ __attribute__((always_inline)) T
+static __device__ __attribute__((always_inline)) typename ir_unqualified<T>::type
 ir_uniform_load_aligned(unsigned long long address)
 {
+   typedef typename ir_unqualified<T>::type U;
 #if IR_BYTE_ALIGNED_UNIFORM
-   return ir_uniform_load<T>(address);
+   return ir_uniform_load<U>(address);
 #else
    address = ir_uniform_u64(address);
-   return *(const __attribute__((address_space(4))) T *)address;
+   return *(const __attribute__((address_space(4))) U *)address;
 #endif
 }
 

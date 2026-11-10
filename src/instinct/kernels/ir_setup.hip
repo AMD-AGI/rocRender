@@ -797,10 +797,13 @@ ir_vertex_triangles_kernel(const unsigned char *arena, unsigned char *scratch,
    if (!threadIdx.x)
       unshaded = 0;
    __syncthreads();
+   /* The block's command is uniform: its fields load on the scalar unit. */
+#define IR_CMD(field) ir_uniform_load_aligned<__typeof__(cmd.field)>((unsigned long long)&cmd.field)
+   unsigned count = IR_CMD(count), triangle_count = IR_CMD(state.triangle_count);
    {
-      float4 *outputs = (float4 *)(scratch + cmd.output);
-      unsigned long long mask = cmd.state.output_mask;
-      unsigned stride = cmd.state.output_stride;
+      float4 *outputs = (float4 *)(scratch + IR_CMD(output));
+      unsigned long long mask = IR_CMD(state.output_mask);
+      unsigned stride = IR_CMD(state.output_stride);
       float4 output[IR_RASTER_SLOTS] = {};
       unsigned output_vertex;
       unsigned v = job.first * 3 + threadIdx.x;
@@ -818,15 +821,18 @@ ir_vertex_triangles_kernel(const unsigned char *arena, unsigned char *scratch,
    __syncthreads();
    unsigned t = job.first + threadIdx.x;
    bool reject = true;
-   if (threadIdx.x < IR_VERTEX_TRIANGLE_GROUP && t < cmd.count && t < cmd.state.triangle_count) {
-      const ir_raster_state &rs = cmd.state;
+   if (threadIdx.x < IR_VERTEX_TRIANGLE_GROUP && t < count && t < triangle_count) {
+      const ir_raster_state rs = ir_uniform_load_aligned<ir_raster_state>((unsigned long long)&cmd.state);
       float4 p[3] = {positions[threadIdx.x * 3], positions[threadIdx.x * 3 + 1],
                      positions[threadIdx.x * 3 + 2]};
-      const ir_viewport_state *viewport = cmd.viewports ?
-         (const ir_viewport_state *)(arena + cmd.viewports) : nullptr;
-      reject = !unshaded && ir_cull_rejects(p, rs, viewport ? viewport->scale : rs.viewport_scale,
-                                            viewport ? viewport->translate : rs.viewport_translate);
+      unsigned viewports = IR_CMD(viewports);
+      ir_viewport_state viewport = {};
+      if (viewports)
+         viewport = ir_uniform_load_aligned<ir_viewport_state>((unsigned long long)(arena + viewports));
+      reject = !unshaded && ir_cull_rejects(p, rs, viewports ? viewport.scale : rs.viewport_scale,
+                                            viewports ? viewport.translate : rs.viewport_translate);
    }
+#undef IR_CMD
    if (list) {
       /* Survivors go to setup's list (one append per wave); setup never
        * visits rejected triangles, so they get their empty records here. */
@@ -840,7 +846,7 @@ ir_vertex_triangles_kernel(const unsigned char *arena, unsigned char *scratch,
          unsigned at = base + __popcll(wave & ((1ull << lane) - 1));
          list[2 * at] = job.command;
          list[2 * at + 1] = t;
-      } else if (primitives && threadIdx.x < IR_VERTEX_TRIANGLE_GROUP && t < cmd.count) {
+      } else if (primitives && threadIdx.x < IR_VERTEX_TRIANGLE_GROUP && t < count) {
          ir_primitive &primitive = primitives[cmd.first + t];
          primitive.command = job.command;
          primitive.count = 0;
@@ -851,7 +857,7 @@ ir_vertex_triangles_kernel(const unsigned char *arena, unsigned char *scratch,
       return;
    if (!threadIdx.x)
       setup_work[blockIdx.x].command = ~0u;
-   if (primitives && threadIdx.x < IR_VERTEX_TRIANGLE_GROUP && t < cmd.count) {
+   if (primitives && threadIdx.x < IR_VERTEX_TRIANGLE_GROUP && t < count) {
       ir_primitive &primitive = primitives[cmd.first + t];
       primitive.command = job.command;
       primitive.count = 0;

@@ -961,6 +961,13 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       /* The table evaluator has no original address SSA: keep it flat. */
       bool global_address = !e->generic && ir_nir_address_is_global(in->src[address].ssa);
       const char *space = global_address ? "__attribute__((address_space(1))) " : "";
+      bool uniform_vector = global_load && global_address && !e->generic &&
+         e->nir->info.stage != MESA_SHADER_TESS_CTRL &&
+         e->nir->info.stage != MESA_SHADER_TESS_EVAL &&
+         !nir_src_is_divergent(&in->src[0]) &&
+         !(nir_intrinsic_access(in) & (ACCESS_VOLATILE | ACCESS_COHERENT)) &&
+         in->intrinsic == nir_intrinsic_load_global_constant &&
+         !ir_rdebug(IR_RDEBUG_BYTE_ALIGNED_UNIFORM);
       if (global_load && !e->generic && bits == 32 && n > 1 &&
           !(access & ACCESS_VOLATILE) && nir_intrinsic_align(in) >= 8) {
          /* Copy exactly the requested components, including vec3, without
@@ -971,7 +978,14 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
           * ordinary uint4 would incorrectly promise sixteen-byte alignment.
           * vec3 stays a byte-exact memcpy (vector types have padded size).
           */
-         if (n == 2 || n == 4) {
+         if ((n == 2 || n == 4) && uniform_vector) {
+            /* Uniform constant vector (e.g. a descriptor): scalar unit. */
+            ir_nir_printf(e, "{ typedef unsigned global_vector "
+                             "__attribute__((ext_vector_type(%u), aligned(%u), may_alias)); "
+                             "global_vector value = *(const global_vector "
+                             "__attribute__((address_space(4)))*)ir_uniform_u64(%s);\n",
+                          n, nir_intrinsic_align(in), x);
+         } else if (n == 2 || n == 4) {
             ir_nir_printf(e, "{ typedef unsigned global_vector "
                              "__attribute__((ext_vector_type(%u), aligned(%u), may_alias)); "
                              "global_vector value = *(const global_vector "

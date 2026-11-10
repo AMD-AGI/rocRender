@@ -9,8 +9,9 @@
 static nir_def *
 ivk_load_root(nir_builder *b, unsigned components, unsigned bits, nir_def *offset)
 {
+   /* Root fields are naturally aligned (set pointers 8, buffers 16). */
    return nir_load_ubo(b, components, bits, nir_imm_int(b, 0), offset,
-                       .align_mul = 4, .range = sizeof(struct ir_descriptor_root));
+                       .align_mul = MAX2(4, bits / 8), .range = sizeof(struct ir_descriptor_root));
 }
 
 static nir_def *
