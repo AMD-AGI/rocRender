@@ -2324,8 +2324,13 @@ epoch_complete:
             epoch->compact = epoch->primitives > IR_BIN_BATCH &&
                epoch->primitives <= UINT_MAX - IR_BIN_BATCH &&
                !ir_debug(IR_DEBUG_NO_COMPACT_BINS) &&
-               scratch <= IR_EPOCH_SCRATCH_BUDGET &&
-               extra <= IR_EPOCH_SCRATCH_BUDGET - scratch;
+               ((scratch <= IR_EPOCH_SCRATCH_BUDGET &&
+                 extra <= IR_EPOCH_SCRATCH_BUDGET - scratch) ||
+                /* Static depth epochs already retain capacity-sized bin
+                 * storage above the soft draw-boundary budget. A small
+                 * sidecar avoids penalizing precisely those large draws. */
+                (epoch->depth_only && extra <= IR_EPOCH_SCRATCH_BUDGET / 64 &&
+                 scratch <= SIZE_MAX - extra));
             if (epoch->compact) {
                epoch->compact_ids = ir_scratch_alloc(&scratch,
                   (size_t)epoch->primitives * sizeof(uint32_t));
