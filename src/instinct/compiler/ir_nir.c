@@ -40,6 +40,8 @@ struct ir_nir_emitter {
    bool null_descriptors;
    bool rt_megakernel, rt_occupancy;
    bool draw_cull;
+   /* Compute shader synchronizes workgroups through device-scope barriers. */
+   bool device_coherent;
    nir_shader *nir;
    const struct ir_target *target;
    unsigned scratch_pad;
@@ -938,6 +940,16 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                       in->intrinsic == nir_intrinsic_load_global_constant;
    bool global_store = in->intrinsic == nir_intrinsic_store_global;
    if (global_load || global_store) {
+      /* MI300-class devices have one L2 per XCD; plain accesses may hit a
+       * line another XCD has rewritten. Mesa's global-sync BVH builders
+       * (PLOC fetch_task, prefix-scan look-back) read peer workgroups' data
+       * with plain loads after device-scope barriers. In shaders that use
+       * such barriers, route writable global accesses through the same
+       * volatile (device-coherent) path SSBO accesses already use. */
+      unsigned access = nir_intrinsic_access(in);
+      if (e->device_coherent && in->intrinsic != nir_intrinsic_load_global_constant &&
+          !(access & ACCESS_NON_WRITEABLE))
+         access |= ACCESS_VOLATILE;
       unsigned address = global_store ? 1 : 0;
       unsigned bits = global_store ? in->src[0].ssa->bit_size : in->def.bit_size;
       if ((bits != 8 && bits != 16 && bits != 32 && bits != 64) || in->src[address].ssa->bit_size != 64 ||
@@ -950,7 +962,7 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       bool global_address = !e->generic && ir_nir_address_is_global(in->src[address].ssa);
       const char *space = global_address ? "__attribute__((address_space(1))) " : "";
       if (global_load && !e->generic && bits == 32 && n > 1 &&
-          !(nir_intrinsic_access(in) & ACCESS_VOLATILE) && nir_intrinsic_align(in) >= 8) {
+          !(access & ACCESS_VOLATILE) && nir_intrinsic_align(in) >= 8) {
          /* Copy exactly the requested components, including vec3, without
           * vector-type padding or stronger alignment than NIR guarantees.
           */
@@ -984,14 +996,14 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          e->nir->info.stage != MESA_SHADER_TESS_CTRL &&
          e->nir->info.stage != MESA_SHADER_TESS_EVAL &&
          !nir_src_is_divergent(&in->src[0]) &&
-         !(nir_intrinsic_access(in) & (ACCESS_VOLATILE | ACCESS_COHERENT)) &&
+         !(access & (ACCESS_VOLATILE | ACCESS_COHERENT)) &&
          (in->intrinsic == nir_intrinsic_load_global_constant ||
-          (nir_intrinsic_access(in) & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
+          (access & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
           (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
       for (unsigned c = 0; c < (global_store ? in->num_components : n); c++) {
          if (global_store && !(nir_intrinsic_write_mask(in) & (1u << c)))
             continue;
-         if (nir_intrinsic_access(in) & ACCESS_VOLATILE) {
+         if (access & ACCESS_VOLATILE) {
             const char *type = bits == 64 ? "unsigned long long" : bits == 32 ? "unsigned" :
                                bits == 16 ? "unsigned short" : "unsigned char";
             if (global_store) {
@@ -3582,6 +3594,10 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
    nir_foreach_function_impl(function, e.nir) nir_foreach_block(block, function) nir_foreach_instr(instr, block) {
       if (instr->type != nir_instr_type_intrinsic) continue;
       nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+      if (op == nir_intrinsic_barrier && e.nir->info.stage == MESA_SHADER_COMPUTE && !e.rt_megakernel &&
+          !ir_debug(IR_DEBUG_NO_COHERENT_SYNC) &&
+          nir_intrinsic_memory_scope(nir_instr_as_intrinsic(instr)) > SCOPE_WORKGROUP)
+         e.device_coherent = true;
       if (op == nir_intrinsic_load_global || op == nir_intrinsic_load_global_constant ||
           op == nir_intrinsic_store_global || op == nir_intrinsic_global_atomic ||
           op == nir_intrinsic_global_atomic_swap || op == nir_intrinsic_load_tess_param_buffer_poly ||

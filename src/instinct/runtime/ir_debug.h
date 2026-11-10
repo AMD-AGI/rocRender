@@ -40,6 +40,7 @@ enum ir_debug_flags {
    IR_DEBUG_NO_RT_INLINE = 1u << 28, /* occlusion traces (SkipClosestHit) remain continuations */
    IR_DEBUG_RT_STATS = 1u << 27, /* per-device RT ray/traversal counters, printed at device teardown */
    IR_DEBUG_NO_RT_PERSIST = 1u << 26, /* one RT launch index per lane (no persistent lanes) */
+   IR_DEBUG_NO_COHERENT_SYNC = 1u << 30, /* keep cached global accesses in device-scope-synchronizing compute */
 };
 
 uint32_t ir_debug_flags(void);
