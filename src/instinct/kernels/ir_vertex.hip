@@ -142,9 +142,26 @@ ir_vertex_shade(const unsigned char *arena, const unsigned char *scratch,
        */
       const unsigned char *p = valid ? (const unsigned char *)elem.address + offset : nullptr;
       unsigned channels[4] = {0, 0, 0, 0};
+      /* Byte-aligned 32-bit float or pure-integer channels are their raw
+       * dword: issue every channel's load before decoding any of them. */
+      bool raw = true;
 #pragma unroll
       for (unsigned c = 0; c < 4; c++)
-         channels[c] = valid ? ir_vertex_channel_value(p, elem.channel[c]) : 0;
+         raw &= elem.channel[c].type == IR_VERTEX_VOID ||
+                (elem.channel[c].size == 32 && !(elem.channel[c].shift % 8) &&
+                 (elem.channel[c].type == IR_VERTEX_FLOAT || elem.channel[c].pure_integer));
+      if (raw) {
+         if (valid) {
+#pragma unroll
+            for (unsigned c = 0; c < 4; c++)
+               if (elem.channel[c].type != IR_VERTEX_VOID)
+                  channels[c] = ir_vertex_load(p + elem.channel[c].shift / 8, 4);
+         }
+      } else {
+#pragma unroll
+         for (unsigned c = 0; c < 4; c++)
+            channels[c] = valid ? ir_vertex_channel_value(p, elem.channel[c]) : 0;
+      }
       /* Swizzle by selects, not a dynamically indexed array: the latter is
        * promoted to LDS sized for 1024-thread groups, which caps occupancy. */
       unsigned one = elem.pure_integer ? 1u : __float_as_uint(1.f);
