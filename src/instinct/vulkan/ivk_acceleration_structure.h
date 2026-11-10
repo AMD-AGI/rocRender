@@ -18,6 +18,28 @@
 #define IVK_SBVH_MIN_PRIMITIVES 1024u
 #define IVK_SBVH_SCAN_SIZE 64u
 
+/* INSTINCT_DEBUG=bvhstats record, written by the encoder's last phase.
+ * SAH terms are relative to the root surface area, in units of 2^-20:
+ * internal = sum over internal nodes, leaf = sum over leaves (as bounded by
+ * their parents). ir_depth is the builder's tree depth before the depth
+ * repair, saturated past the limit. */
+#define IVK_BVH_STATS_RECORDS 4096u
+#define IVK_BVH_STATS_SAH_SCALE 1048576.0
+/* Encoder scratch accumulators after the three repair counters. */
+#define IVK_BVH_STATS_SCRATCH 28
+struct ivk_bvh_stats {
+   uint32_t written;
+   uint32_t geometry_type;
+   uint32_t leaf_count;
+   uint32_t internal_count;
+   uint32_t ir_depth;
+   uint32_t repaired;
+   uint32_t sah_internal[2];
+   uint32_t sah_leaf[2];
+   uint32_t hash[2];
+   uint32_t padding[4];
+};
+
 /* The first 24 bytes are VkAabbPositionsKHR. Mesa retains the proxy index in
  * vk_ir_aabb_node.primitive_id; the remaining words recover the original leaf. */
 struct ivk_sbvh_proxy {

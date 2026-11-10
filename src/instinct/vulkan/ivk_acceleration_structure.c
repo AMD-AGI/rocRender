@@ -80,14 +80,15 @@ ivk_get_as_size(VkDevice device, const struct vk_acceleration_structure_build_st
 }
 
 /* Per internal node: depth, leaf count, parent and gathered slot.
- * Per leaf: encoded child ID and its already-expanded bounds. */
+ * Per leaf: encoded child ID and its already-expanded bounds.
+ * Repair counters, then bvhstats accumulators. */
 static VkDeviceSize
 ivk_get_encode_scratch_size(VkDevice device, const struct vk_acceleration_structure_build_state *state)
 {
    uint64_t leaves = state->leaf_node_count;
    if (ivk_split_eligible(state->build_info, leaves))
       leaves *= IVK_SBVH_BUDGET;
-   return (MAX2(leaves, 2) - 1) * 20 + leaves * 28 + 12;
+   return (MAX2(leaves, 2) - 1) * 20 + leaves * 28 + 12 + IVK_BVH_STATS_SCRATCH;
 }
 
 static void
@@ -121,6 +122,65 @@ ivk_cmd_dispatch_unaligned(VkCommandBuffer buffer, uint32_t x, uint32_t y, uint3
    ivk_dispatch_unaligned(cmd, x, y, z);
 }
 
+/* Print INSTINCT_DEBUG=bvhstats records the device has written (all of
+ * them at teardown). Applications may exit without destroying the device,
+ * so records are also printed whenever a later build is recorded; a record
+ * is printed again if its command buffer executes again. Caller holds
+ * as_mutex or owns the device. */
+static void
+ivk_bvh_stats_print(struct ivk_device *device, bool all)
+{
+   if (device->bvh_stats_count - device->bvh_stats_printed > IVK_BVH_STATS_RECORDS)
+      device->bvh_stats_printed = device->bvh_stats_count - IVK_BVH_STATS_RECORDS;
+   bool contiguous = true;
+   for (uint32_t i = device->bvh_stats_printed; i < device->bvh_stats_count; i++) {
+      struct ivk_bvh_stats *r = (struct ivk_bvh_stats *)device->bvh_stats + i % IVK_BVH_STATS_RECORDS;
+      if (r->written == 1) {
+         static const char *types[] = {"triangles", "aabbs", "instances"};
+         double sah_internal = (r->sah_internal[0] + ((uint64_t)r->sah_internal[1] << 32)) / IVK_BVH_STATS_SAH_SCALE;
+         double sah_leaf = (r->sah_leaf[0] + ((uint64_t)r->sah_leaf[1] << 32)) / IVK_BVH_STATS_SAH_SCALE;
+         fprintf(stderr, "IVK_BVH_STATS build=%u type=%s leaves=%u internal=%u ir_depth=%u%s repaired=%u"
+                 " sah_internal=%.3f sah_leaf=%.3f hash=%08x%08x\n",
+                 i, types[MIN2(r->geometry_type, 2)], r->leaf_count, r->internal_count, r->ir_depth,
+                 r->ir_depth > IVK_MAX_BLAS_DEPTH ? "+" : "", r->repaired, sah_internal, sah_leaf,
+                 r->hash[1], r->hash[0]);
+         r->written = 2;
+      } else if (r->written == 0 && all) {
+         fprintf(stderr, "IVK_BVH_STATS build=%u not executed\n", i);
+      }
+      contiguous = contiguous && r->written == 2;
+      if (contiguous)
+         device->bvh_stats_printed = i + 1;
+   }
+}
+
+/* Address of the next INSTINCT_DEBUG=bvhstats record, or 0. A re-executed
+ * command buffer overwrites its records. */
+static uint64_t
+ivk_bvh_stats_record(struct ivk_device *device)
+{
+   if (!ir_debug(IR_DEBUG_BVH_STATS))
+      return 0;
+   uint64_t record = 0;
+   simple_mtx_lock(&device->as_mutex);
+   if (!device->bvh_stats) {
+      void *dev = NULL;
+      size_t size = IVK_BVH_STATS_RECORDS * sizeof(struct ivk_bvh_stats);
+      device->bvh_stats = ir_hip_alloc_coherent(device->hip, size, &dev);
+      if (device->bvh_stats) {
+         memset(device->bvh_stats, 0, size);
+         device->bvh_stats_device = (uintptr_t)dev;
+      }
+   }
+   if (device->bvh_stats) {
+      ivk_bvh_stats_print(device, false);
+      record = device->bvh_stats_device +
+               (device->bvh_stats_count++ % IVK_BVH_STATS_RECORDS) * sizeof(struct ivk_bvh_stats);
+   }
+   simple_mtx_unlock(&device->as_mutex);
+   return record;
+}
+
 static void
 ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_device *meta,
            const struct vk_acceleration_structure_build_args *args,
@@ -132,7 +192,7 @@ ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_devi
    struct encode_args {
       uint64_t src, dst, header, scratch;
       uint32_t leaf_count, geometry_type, size, phase, split_primitives, canonical;
-      uint64_t triangles, proxies, total;
+      uint64_t triangles, proxies, total, stats;
    } push = {0};
    VkResult result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_DRIVER_OFFSET,
       encode_spv, sizeof(encode_spv), sizeof(push), args, 0, &pipeline, false);
@@ -152,6 +212,7 @@ ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_devi
       push.header = state->build_info->scratchData.deviceAddress + state->scratch.header_offset;
       push.scratch = push.header + sizeof(struct vk_ir_header);
       push.canonical = !ir_debug(IR_DEBUG_NO_BVH_CANONICAL);
+      push.stats = ivk_bvh_stats_record(container_of(device, struct ivk_device, vk));
       push.leaf_count = state->leaf_node_count;
       push.geometry_type = vk_get_as_geometry_type(state->build_info);
       VK_FROM_HANDLE(ivk_cmd_buffer, cmd, buffer);
@@ -172,7 +233,9 @@ ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_devi
        * depth check needs every parent link published by phase 0: a workgroup
        * barrier cannot replace this dispatch-wide dependency. The serial
        * restructuring fallback completes before any subsequent AS use. */
-      for (push.phase = 1; push.phase <= 6; push.phase++) {
+      for (push.phase = 1; push.phase <= (push.stats ? 11 : 6); push.phase++) {
+         if (push.phase >= 7 && push.phase <= 9)
+            continue;
          device->dispatch_table.CmdPushConstants(buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
          ivk_CmdDispatchBase(buffer, 0, 0, 0, DIV_ROUND_UP(MAX2(push.leaf_count, 1), 64), 1, 1);
       }
@@ -250,6 +313,10 @@ ivk_device_finish_accel_struct_state(struct ivk_device *device)
                  s[IVK_RT_STAT_TRAV_LANES] ? (double)s[IVK_RT_STAT_ITERS] / s[IVK_RT_STAT_TRAV_LANES] : 0);
       ir_hip_free_pinned(device->hip, device->rt_stats);
    }
+   if (device->bvh_stats) {
+      ivk_bvh_stats_print(device, true);
+      ir_hip_free_pinned(device->hip, device->bvh_stats);
+   }
    simple_mtx_destroy(&device->as_mutex);
    vk_meta_device_finish(&device->vk, &device->as_meta);
 }
@@ -273,7 +340,7 @@ ivk_as_scratch_size(struct ivk_device *device,
    uint64_t internal = MAX2(leaves, 2) - 1;
    return sizeof(struct vk_ir_header) + 2 * requirements.keyvals_size +
       MAX3(requirements.internal_size, internal * sizeof(struct lbvh_node_info),
-           internal * 20 + leaves * 28 + 12) +
+           internal * 20 + leaves * 28 + 12 + IVK_BVH_STATS_SCRATCH) +
       leaves * leaf_size + internal * sizeof(struct vk_ir_box_node);
 }
 

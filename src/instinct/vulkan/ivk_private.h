@@ -81,6 +81,11 @@ struct ivk_device {
    atomic_uint rt_work_next;
    /* INSTINCT_DEBUG=rtstats: host-visible uint64 counters (ivk_rt_stat), printed at teardown. */
    uint64_t *rt_stats, rt_stats_device;
+   /* INSTINCT_DEBUG=bvhstats: host-visible ring of per-build records
+    * (struct ivk_bvh_stats), printed at teardown. */
+   uint32_t *bvh_stats;
+   uint64_t bvh_stats_device;
+   uint32_t bvh_stats_count, bvh_stats_printed;
 };
 
 VK_DEFINE_HANDLE_CASTS(ivk_instance, vk.base, VkInstance,

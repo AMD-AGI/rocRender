@@ -10,6 +10,7 @@
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #include "ivk_acceleration_structure.h"
 TYPE(ivk_sbvh_proxy, 8);
 TYPE(ivk_bvh_header, 8);
@@ -17,6 +18,7 @@ TYPE(ivk_bvh_box_node, 8);
 TYPE(ivk_bvh_triangle_node, 8);
 TYPE(ivk_bvh_aabb_node, 8);
 TYPE(ivk_bvh_instance_node, 8);
+TYPE(ivk_bvh_stats, 4);
 layout(local_size_x = 64) in;
 layout(push_constant, scalar) uniform Args {
    uint64_t src;
@@ -29,7 +31,7 @@ layout(push_constant, scalar) uniform Args {
    uint phase;
    uint split_primitives;
    uint canonical;
-   uint64_t triangles, proxies, total;
+   uint64_t triangles, proxies, total, stats;
 } args;
 struct node_info {
    uint depth;
@@ -207,6 +209,32 @@ uint ir_internal_child(uint child, uint root_offset)
    return ((child & ~3u) - root_offset) / SIZEOF(vk_ir_box_node);
 }
 
+float surface_area(vk_aabb box)
+{
+   vec3 d = box.max - box.min;
+   return 2.0 * (d.x * d.y + d.y * d.z + d.z * d.x);
+}
+
+uint64_t hash_words(uint64_t address, uint words, uint64_t seed)
+{
+   uint64_t h = 0xcbf29ce484222325ul ^ (seed * 0x9e3779b97f4a7c15ul);
+   for (uint i = 0; i < words; i++)
+      h = (h ^ DEREF(INDEX(uint32_t, address, i))) * 0x100000001b3ul;
+   h ^= h >> 33;
+   h *= 0xff51afd7ed558ccdul;
+   return h ^ (h >> 33);
+}
+
+/* 64-bit sum from 32-bit atomics: each addition carries exactly once. */
+void add64(uint64_t address, uint64_t value)
+{
+   uint low = uint(value);
+   uint previous = atomicAdd(DEREF(REF(uint32_t)(address)), low);
+   uint high = uint(value >> 32) + (previous + low < previous ? 1 : 0);
+   if (high != 0)
+      atomicAdd(DEREF(REF(uint32_t)(address + 4)), high);
+}
+
 void main()
 {
    uint id = gl_GlobalInvocationID.x;
@@ -224,6 +252,81 @@ void main()
     * internal nodes. */
    bool canonical = args.canonical != 0 && internal_count > 1;
    uint64_t canon = args.scratch + internal_count * SIZEOF(node_info);
+   uint64_t counters = args.scratch + internal_count * 20 + args.leaf_count * 28;
+   bool split = args.split_primitives != 0;
+   uint written_leaves = split ? args.split_primitives + DEREF(REF(uint32_t)(args.total)) : args.leaf_count;
+   uint leaf_size = (split || args.geometry_type == 0) ? SIZEOF(ivk_bvh_triangle_node) :
+                    args.geometry_type == 1 ? SIZEOF(ivk_bvh_aabb_node) : SIZEOF(ivk_bvh_instance_node);
+   uint leaf_offset = SIZEOF(ivk_bvh_header) + internal_count * SIZEOF(ivk_bvh_box_node);
+   if (args.phase == 10) {
+      /* INSTINCT_DEBUG=bvhstats: SAH terms, builder depth and an
+       * order-independent hash (XOR of index-seeded node hashes; instance
+       * leaves without their BLAS address) of the final structure. */
+      float sah_internal = 0, sah_leaf = 0;
+      uint64_t hash = 0;
+      uint depth = 0;
+      if (id < internal_count) {
+         ivk_bvh_box_node box = load_box(id);
+         float root_area = surface_area(DEREF(REF(ivk_bvh_header)(args.dst)).bounds);
+         if (id == 0)
+            sah_internal = 1;
+         for (uint c = 0; c < 2; c++) {
+            if (box.children[c] == IVK_BVH_INVALID_NODE) continue;
+            float area = root_area > 0 ? surface_area(box.bounds[c]) / root_area : 0;
+            if ((box.children[c] & 3u) == ivk_bvh_node_internal)
+               sah_internal += area;
+            else
+               sah_leaf += area;
+         }
+         hash = hash_words(args.dst + SIZEOF(ivk_bvh_header) + id * SIZEOF(ivk_bvh_box_node),
+                           SIZEOF(ivk_bvh_box_node) / 4, id);
+         uint d = DEREF(INDEX(node_info, args.scratch, id)).depth;
+         depth = d == IVK_BVH_INVALID_NODE ? 0 : d;
+      }
+      if (id < written_leaves) {
+         uint skip = (!split && args.geometry_type == 2) ? 8 : 0;
+         hash ^= hash_words(args.dst + leaf_offset + id * leaf_size + skip, (leaf_size - skip) / 4,
+                            uint64_t(id) | (1ul << 40));
+      }
+      if (id == 0)
+         hash ^= hash_words(args.dst, SIZEOF(ivk_bvh_header) / 4, 1ul << 41);
+      sah_internal = subgroupAdd(sah_internal);
+      sah_leaf = subgroupAdd(sah_leaf);
+      uint hash_low = subgroupXor(uint(hash));
+      uint hash_high = subgroupXor(uint(hash >> 32));
+      depth = subgroupMax(depth);
+      if (subgroupElect()) {
+         uint64_t acc = counters + 12;
+         add64(acc, uint64_t(sah_internal * IVK_BVH_STATS_SAH_SCALE));
+         add64(acc + 8, uint64_t(sah_leaf * IVK_BVH_STATS_SAH_SCALE));
+         atomicXor(DEREF(REF(uint32_t)(acc + 16)), hash_low);
+         atomicXor(DEREF(REF(uint32_t)(acc + 20)), hash_high);
+         atomicMax(DEREF(REF(uint32_t)(acc + 24)), depth);
+      }
+      return;
+   }
+   if (args.phase == 11) {
+      if (id != 0) return;
+      uint64_t acc = counters + 12;
+      ivk_bvh_stats record;
+      record.written = 0;
+      record.geometry_type = args.geometry_type;
+      record.leaf_count = written_leaves;
+      record.internal_count = internal_count;
+      record.ir_depth = DEREF(REF(uint32_t)(acc + 24));
+      record.repaired = DEREF(REF(uint32_t)(counters + 8));
+      for (uint i = 0; i < 2; i++) {
+         record.sah_internal[i] = DEREF(INDEX(uint32_t, acc, i));
+         record.sah_leaf[i] = DEREF(INDEX(uint32_t, acc + 8, i));
+         record.hash[i] = DEREF(INDEX(uint32_t, acc + 16, i));
+      }
+      record.padding = uint32_t[4](0, 0, 0, 0);
+      DEREF(REF(ivk_bvh_stats)(args.stats)) = record;
+      /* The host polls written: publish it after the payload. */
+      memoryBarrierBuffer();
+      DEREF(REF(ivk_bvh_stats)(args.stats)).written = 1;
+      return;
+   }
    if (args.phase >= 7) {
       if (!canonical || id >= internal_count)
          return;
@@ -279,7 +382,6 @@ void main()
     * arrival reset and bottom-up ancestor bounds. */
    if (args.phase >= 1) {
       uint limit = args.geometry_type == 2 ? IVK_MAX_TLAS_DEPTH : IVK_MAX_BLAS_DEPTH;
-      uint64_t counters = args.scratch + internal_count * 20 + args.leaf_count * 28;
       if (args.phase > 1 && DEREF(REF(uint32_t)(counters + 8)) == 0)
          return;
       if (args.phase == 1) {
@@ -363,13 +465,11 @@ void main()
       }
       return;
    }
-   bool split = args.split_primitives != 0;
-   uint written_leaves = split ? args.split_primitives + DEREF(REF(uint32_t)(args.total)) : args.leaf_count;
-   uint leaf_size = (split || args.geometry_type == 0) ? SIZEOF(ivk_bvh_triangle_node) :
-                    args.geometry_type == 1 ? SIZEOF(ivk_bvh_aabb_node) : SIZEOF(ivk_bvh_instance_node);
-   uint leaf_offset = SIZEOF(ivk_bvh_header) + internal_count * SIZEOF(ivk_bvh_box_node);
    if (id == 0) {
-      DEREF(REF(uint32_t)(args.scratch + internal_count * 20 + args.leaf_count * 28 + 8)) = 0;
+      DEREF(REF(uint32_t)(counters + 8)) = 0;
+      if (args.stats != 0)
+         for (uint i = 0; i < IVK_BVH_STATS_SCRATCH / 4; i++)
+            DEREF(INDEX(uint32_t, counters + 12, i)) = 0;
       ivk_bvh_header out_header;
       out_header.bounds = DEREF(INDEX(vk_ir_box_node, args.src + root_offset, internal_count - 1)).base.aabb;
       uint real_size = split ? SIZEOF(ivk_bvh_header) +
