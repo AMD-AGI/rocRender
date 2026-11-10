@@ -57,7 +57,8 @@ enum ir_debug_flags {
 #define IR_DEBUG_RASTER_DEPTH   (UINT64_C(1) << 45) /* every atomic-depth raster switch */
 #define IR_DEBUG_RASTER_BATCH   (UINT64_C(1) << 46) /* every cull/compaction/scratch raster switch */
 #define IR_DEBUG_RASTER_UNIFORM (UINT64_C(1) << 47) /* every uniform-load raster switch */
-#define IR_RDEBUG_VERTEX_GROUP (UINT64_C(0))
+#define IR_RDEBUG_ALL_VERTEX_INPUTS (UINT64_C(1) << 0) /* pull every bound attribute, read or not */
+#define IR_RDEBUG_VERTEX_GROUP (IR_RDEBUG_ALL_VERTEX_INPUTS)
 #define IR_RDEBUG_DEPTH_GROUP (UINT64_C(0))
 #define IR_RDEBUG_BATCH_GROUP (UINT64_C(0))
 #define IR_RDEBUG_UNIFORM_GROUP (UINT64_C(0))

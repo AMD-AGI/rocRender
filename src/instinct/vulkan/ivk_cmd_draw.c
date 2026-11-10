@@ -4,6 +4,7 @@
 #include "ivk_image.h"
 #include "ivk_memory.h"
 #include "ivk_shader.h"
+#include "ir_debug.h"
 #include "ir_state.h"
 #include "nir.h"
 #include "poly/prim.h"
@@ -127,10 +128,19 @@ ivk_draw_vertex_state(struct ivk_cmd_buffer *cmd, bool indexed, unsigned count,
       .restart_index = dyn->ia.primitive_restart_index,
       .mode = ivk_topology(dyn->ia.primitive_topology),
    };
+   /* Attributes the vertex shader never reads are not pulled. Each element is
+    * fetched independently, so dropping dead ones changes no shader input.
+    * 64-bit formats may span two locations and are always kept. */
+   const struct ir_shader *vs = cmd->shaders[MESA_SHADER_VERTEX] ?
+      container_of(cmd->shaders[MESA_SHADER_VERTEX], struct ivk_shader, vk)->core : NULL;
+   uint64_t read = vs && !ir_rdebug(IR_RDEBUG_ALL_VERTEX_INPUTS) ? vs->inputs : ~UINT64_C(0);
    u_foreach_bit(location, dyn->vi->attributes_valid) {
       const struct vk_vertex_attribute_state *attribute = &dyn->vi->attributes[location];
       const struct vk_vertex_binding_state *binding = &dyn->vi->bindings[attribute->binding];
       const struct util_format_description *format = vk_format_description(attribute->format);
+      if (!(read & BITFIELD64_BIT(VERT_ATTRIB_GENERIC0 + location)) && format->block.bits <= 128 &&
+          format->channel[0].size < 64)
+         continue;
       struct ir_vertex_element *element = &vertex.elements[vertex.num_elements++];
       element->address = cmd->vertex_buffers[attribute->binding].address;
       element->size = cmd->vertex_buffers[attribute->binding].size;
