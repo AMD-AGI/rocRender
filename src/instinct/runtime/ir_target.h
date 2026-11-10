@@ -21,7 +21,9 @@ enum ir_target_quirk {
 };
 enum ir_kernel_kind {
    IR_KERNEL_RASTER, IR_KERNEL_RASTER_ACTIVE, IR_KERNEL_DEPTH,
-   IR_KERNEL_VERTEX, IR_KERNEL_RT, IR_KERNEL_COMPUTE, IR_KERNEL_KIND_COUNT,
+   IR_KERNEL_VERTEX, IR_KERNEL_RT, IR_KERNEL_COMPUTE,
+   /* Register-capped RT megakernel (INSTINCT_DEBUG=nortcap disables). */
+   IR_KERNEL_RT_LEAN, IR_KERNEL_KIND_COUNT,
 };
 struct ir_target {
    char id[64], processor[32];

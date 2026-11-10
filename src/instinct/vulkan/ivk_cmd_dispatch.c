@@ -317,7 +317,7 @@ ivk_record_rt_launch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
 static void
 ivk_record_rt_legacy(struct ivk_cmd_buffer *cmd, struct ivk_device *device, struct ivk_shader *shader,
                      const VkTraceRaysIndirectCommand2KHR *trace, uint64_t indirect, uint64_t P,
-                     uint32_t simd_count)
+                     uint32_t simd_count, uint32_t waves)
 {
    struct ivk_rt_ss_args args = {0};
    if (ir_debug(IR_DEBUG_RT_STATS)) {
@@ -333,7 +333,8 @@ ivk_record_rt_legacy(struct ivk_cmd_buffer *cmd, struct ivk_device *device, stru
       simple_mtx_unlock(&device->as_mutex);
       args.stats = device->rt_stats_device;
    }
-   uint64_t lane_cap = (uint64_t)2 * simd_count * IR_TARGET_WAVE_SIZE;
+   /* Persistent lanes fill the waves per SIMD the kernel can keep resident. */
+   uint64_t lane_cap = (uint64_t)MAX2(waves, 2) * simd_count * IR_TARGET_WAVE_SIZE;
    unsigned exp_k = getenv("INSTINCT_EXP_RT_PIXELS_PER_LANE") ? atoi(getenv("INSTINCT_EXP_RT_PIXELS_PER_LANE")) : 0; /* EXPERIMENT */
    if (exp_k)
       lane_cap = MAX2(IR_TARGET_WAVE_SIZE, ALIGN_POT(DIV_ROUND_UP(P, exp_k), IR_TARGET_WAVE_SIZE)) * 2;
@@ -415,7 +416,8 @@ ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipel
          legacy = variant;
    }
    if (!split) {
-      ivk_record_rt_legacy(cmd, device, legacy, trace, indirect, P, simd_count);
+      ivk_record_rt_legacy(cmd, device, legacy, trace, indirect, P, simd_count,
+                           legacy == pipeline->shader ? pipeline->lean_waves : 2);
       return;
    }
    struct ivk_rt_ss_cache *entry = ivk_rt_ss_cache_get(cmd, pipeline, P, S);

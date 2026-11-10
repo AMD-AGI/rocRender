@@ -38,7 +38,7 @@ struct ir_nir_emitter {
    bool failed;
    bool derivatives;
    bool null_descriptors;
-   bool rt_megakernel, rt_occupancy;
+   bool rt_megakernel, rt_occupancy, rt_lean;
    bool draw_cull;
    /* Compute shader synchronizes workgroups through device-scope barriers. */
    bool device_coherent;
@@ -3419,8 +3419,8 @@ ir_nir_emit_compute_kernel(struct ir_nir_emitter *e, const char *kernel, const c
     * unconstrained; shader-specific Vulkan/GL kernels use exact bounds. */
    char bounds[128] = "";
    char occupancy[96] = "";
-   unsigned waves = ir_target_waves_per_eu(e->target, IR_KERNEL_RT);
-   if (waves && e->rt_occupancy)
+   unsigned waves = ir_target_waves_per_eu(e->target, e->rt_lean ? IR_KERNEL_RT_LEAN : IR_KERNEL_RT);
+   if (waves && (e->rt_occupancy || e->rt_lean))
       snprintf(occupancy, sizeof(occupancy), "__attribute__((amdgpu_waves_per_eu(%u))) ", waves);
    if (threads)
       snprintf(bounds, sizeof(bounds), "__launch_bounds__(%u) %s", threads,
@@ -3936,6 +3936,7 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
                               .null_descriptors = emit_options->null_descriptors,
                               .rt_megakernel = emit_options->rt_megakernel,
                               .rt_occupancy = emit_options->rt_occupancy,
+                              .rt_lean = emit_options->rt_lean,
                               .draw_cull = emit_options->draw_cull,
                               .target = emit_options->target ? emit_options->target : ir_target_conservative() };
    if (generic)

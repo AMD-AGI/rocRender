@@ -9,6 +9,7 @@
 #include "ivk_descriptor_set.h"
 #include "ivk_entrypoints.h"
 #include "ir_debug.h"
+#include "ir_target.h"
 #include "vk_pipeline_layout.h"
 #include "compiler/spirv/spirv.h"
 #include "util/hash_table.h"
@@ -2040,8 +2041,10 @@ ivk_rt_is_lds_tier(const nir_variable *var)
           !strcmp(var->name, IVK_RT_LDS_STACK_NAME);
 }
 
+/* waves_per_simd: occupancy the kernel's register budget allows, 0 when
+ * uncapped (see below). */
 static void
-ivk_rt_specialize_lds(nir_shader *nir, const struct ir_hip_device_info *info, bool wave2)
+ivk_rt_specialize_lds(nir_shader *nir, const struct ir_hip_device_info *info, unsigned waves_per_simd)
 {
    unsigned lanes = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
                     nir->info.workgroup_size[2];
@@ -2071,8 +2074,8 @@ ivk_rt_specialize_lds(nir_shader *nir, const struct ir_hip_device_info *info, bo
       /* An uncapped megakernel takes the registers it needs; RT megakernels
        * need more than half the register file, so one wave per SIMD is
        * resident and an LDS stack sized for that costs no occupancy. */
-      if (wave2)
-         waves = MIN2(waves, 2 * simds);
+      if (waves_per_simd)
+         waves = MIN2(waves, waves_per_simd * simds);
       else if (!ir_debug(IR_DEBUG_NO_RT_LDS))
          waves = MIN2(waves, simds);
       unsigned waves_per_wg = DIV_ROUND_UP(lanes, info->subgroup_size);
@@ -2132,8 +2135,8 @@ ivk_rt_specialize_lds(nir_shader *nir, const struct ir_hip_device_info *info, bo
    ivk_rt_optimize(nir);
    nir_remove_dead_variables(nir, nir_var_mem_shared, NULL);
    if (ir_debug(IR_DEBUG_RT))
-      fprintf(stderr, "IVK_RT_STACK variant=%s lds_entries=%u lanes=%u resident_wg=%u lds_per_cu=%u existing_lds=%llu\n",
-              wave2 ? "wave2" : "uncapped", n, lanes, resident,
+      fprintf(stderr, "IVK_RT_STACK waves_per_simd=%u lds_entries=%u lanes=%u resident_wg=%u lds_per_cu=%u existing_lds=%llu\n",
+              waves_per_simd, n, lanes, resident,
               info->shared_size_per_cu, (unsigned long long)existing);
 }
 
@@ -2206,14 +2209,24 @@ ivk_rt_localize_stage_inputs(nir_shader *nir)
    nir_progress(true, impl, nir_metadata_control_flow);
 }
 
+/* Waves per SIMD of the register-capped megakernel, 0 = uncapped. */
+static unsigned
+ivk_rt_lean_waves(struct ivk_device *device)
+{
+   if (ir_debug(IR_DEBUG_NO_RT_CAP))
+      return 0;
+   return ir_target_waves_per_eu(ir_hip_target(device->hip), IR_KERNEL_RT_LEAN);
+}
+
 static VkResult
 ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
                        const VkAllocationCallbacks *alloc, enum ivk_rt_variant_mode mode, bool wave2,
                        struct ivk_shader **output)
 {
    const nir_shader_compiler_options *options = device->vk.shader_ops->get_nir_options(device->vk.physical, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
+   unsigned lean = wave2 ? 0 : ivk_rt_lean_waves(device);
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options, wave2 ?
-      IVK_RT_MEGAKERNEL_WAVE2_NAME : IVK_RT_MEGAKERNEL_NAME);
+      IVK_RT_MEGAKERNEL_WAVE2_NAME : lean ? IVK_RT_MEGAKERNEL_LEAN_NAME : IVK_RT_MEGAKERNEL_NAME);
    b.shader->info.workgroup_size[0] = IVK_RT_WORKGROUP_LANES;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.first_ubo_is_default_ubo = true;
@@ -2489,7 +2502,7 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
       ivk_rt_optimize(b.shader);
    }
    struct ivk_physical_device *physical = container_of(device->vk.physical, struct ivk_physical_device, vk);
-   ivk_rt_specialize_lds(b.shader, &physical->info, wave2);
+   ivk_rt_specialize_lds(b.shader, &physical->info, wave2 ? 2 : lean);
    nir_lower_vars_to_scratch(b.shader, 0, glsl_get_word_size_align_bytes, glsl_get_word_size_align_bytes);
    nir_inline_sysval(b.shader, nir_intrinsic_load_ray_tracing_stack_base_lvp, b.shader->scratch_size);
    uint32_t stack_bytes = align(raygen_frame, 16) +
@@ -2535,7 +2548,7 @@ ivk_rt_compile_reduce(struct ivk_device *device, struct ivk_rt_pipeline *pipelin
    nir_lower_global_vars_to_local(nir);
    ivk_rt_optimize(nir);
    struct ivk_physical_device *physical = container_of(device->vk.physical, struct ivk_physical_device, vk);
-   ivk_rt_specialize_lds(nir, &physical->info, false);
+   ivk_rt_specialize_lds(nir, &physical->info, 0);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    struct vk_shader_compile_info ci = {.nir = nir, .stage = MESA_SHADER_COMPUTE};
    struct vk_shader *shader = NULL;
@@ -2561,6 +2574,7 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
    VkResult result = ivk_rt_compile_variant(device, pipeline, alloc, IVK_RT_VARIANT_LEGACY, false, &pipeline->shader);
    if (result != VK_SUCCESS)
       return result;
+   pipeline->lean_waves = ivk_rt_lean_waves(device);
    unsigned rg = UINT_MAX;
    for (unsigned i = 0; i < pipeline->stage_count; i++) {
       if (pipeline->stages[i].nir->info.stage != MESA_SHADER_RAYGEN)
@@ -2952,7 +2966,9 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
          error = ivk_rt_compile(device, pipeline, alloc);
       if (error == VK_SUCCESS) {
          struct util_queue *queue = ir_exec_device_background_queue(device->exec);
-         if (pipeline->shader && pipeline->simd_count && util_queue_is_initialized(queue)) {
+         /* A register-capped megakernel already runs at two or more waves. */
+         if (pipeline->shader && pipeline->simd_count && pipeline->lean_waves < 2 &&
+             util_queue_is_initialized(queue)) {
             pipeline->variant_queue = queue;
             util_queue_add_job(queue, pipeline, &pipeline->variant_fence,
                                ivk_rt_compile_wave2, NULL, sizeof(*pipeline));

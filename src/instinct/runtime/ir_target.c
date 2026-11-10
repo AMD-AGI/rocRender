@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
 
@@ -122,12 +123,13 @@ struct target_row {
  * AGPR pool to these limits. Unmeasured targets retain uncapped codegen. */
 static const struct target_row targets[] = {
    {"gfx90a", 90010, 4, 512, IR_TARGET_DOT4,
-    {{0,64},{0,64},{0,64},{0,64},{0,64},{0,64}}},
+    {{0,64},{0,64},{0,64},{0,64},{0,64},{0,64},{0,64}}},
    {"gfx942", 90402, 4, 512, IR_TARGET_DOT4,
-    {{0,64},{0,64},{0,64},{0,64},{0,64},{0,64}}},
+    /* RT_LEAN: 256 = two waves per SIMD, measured on MI325X (results/RT-LEAN.md). */
+    {{0,64},{0,64},{0,64},{0,64},{0,64},{0,64},{256,64}}},
    {"gfx950", 90500, 4, 512, IR_TARGET_DOT4,
     /* Only IR_KERNEL_RASTER (ir_raster_kernel) and RT carry occupancy attributes. */
-    {{256,64},{0,64},{0,64},{0,64},{256,64},{0,64}}},
+    {{256,64},{0,64},{0,64},{0,64},{256,64},{0,64},{0,64}}},
 };
 static const struct target_row *row_for(const struct ir_target *t)
 {
@@ -204,6 +206,8 @@ const struct ir_target_tuning *ir_target_tuning(const struct ir_target *t, enum 
 unsigned ir_target_waves_per_eu(const struct ir_target *t, enum ir_kernel_kind kind)
 {
    unsigned budget = ir_target_tuning(t, kind)->vgprs_per_wave;
+   if (kind == IR_KERNEL_RT_LEAN && getenv("INSTINCT_EXP_RT_LEAN_VGPRS")) /* EXPERIMENT */
+      budget = atoi(getenv("INSTINCT_EXP_RT_LEAN_VGPRS"));
    if (!t || !budget || !t->simds_per_cu) return 0;
    unsigned waves_per_cu = t->max_vgprs_per_simd * t->simds_per_cu / budget;
    return waves_per_cu / t->simds_per_cu;

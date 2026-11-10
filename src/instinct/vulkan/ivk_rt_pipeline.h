@@ -11,6 +11,8 @@
  * emission off the flags ivk_compile_core derives from them. */
 #define IVK_RT_MEGAKERNEL_NAME "software ray tracing pipeline"
 #define IVK_RT_MEGAKERNEL_WAVE2_NAME "software ray tracing pipeline wave2"
+/* Register-capped to the target's IR_KERNEL_RT_LEAN budget. */
+#define IVK_RT_MEGAKERNEL_LEAN_NAME "software ray tracing pipeline lean"
 
 /* Tuning target for split-sample partials per SIMD, not an architecture limit. */
 #define IVK_RT_SS_TARGET_WAVES 128
@@ -69,6 +71,8 @@ struct ivk_rt_pipeline {
    bool ss_enabled;
    /* Closest-hit-skipping traces may run in place (no library, call-free miss shaders). */
    bool inline_traces;
+   /* Waves per SIMD the register-capped megakernel targets, 0 = uncapped. */
+   uint32_t lean_waves;
    uint32_t ss_words, ss_carry_fields;
    struct ivk_shader *ss_wave2_shader;
    VkAllocationCallbacks allocator;

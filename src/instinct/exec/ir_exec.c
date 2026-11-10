@@ -299,6 +299,7 @@ ir_shader_emit_execute(void *data, void *gdata, int index)
       .null_descriptors = shader->null_descriptors,
       .rt_megakernel = shader->rt_megakernel,
       .rt_occupancy = shader->rt_occupancy,
+      .rt_lean = shader->rt_lean,
    };
    shader->source = ir_nir_emit(shader->nir, name, &shader->resources, &options, &shader->emit_error);
    if (shader->source) {
@@ -578,8 +579,9 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
          /* The direct entry is what non-indirect dispatches launch: it needs the
           * same occupancy attribute as the kernel_ entry emitted with the shader. */
          char occupancy[96] = "";
-         unsigned waves = (*shader)->rt_occupancy ?
-            ir_target_waves_per_eu(ir_hip_target(screen->hip), IR_KERNEL_RT) : 0;
+         unsigned waves = (*shader)->rt_occupancy || (*shader)->rt_lean ?
+            ir_target_waves_per_eu(ir_hip_target(screen->hip),
+                                   (*shader)->rt_lean ? IR_KERNEL_RT_LEAN : IR_KERNEL_RT) : 0;
          if (waves)
             snprintf(occupancy, sizeof(occupancy), "__attribute__((amdgpu_waves_per_eu(%u))) ", waves);
          snprintf(wrapper, sizeof(wrapper),
@@ -5989,6 +5991,7 @@ struct ir_shader *ir_shader_create(struct ir_exec_device *device, struct nir_sha
       shader->null_descriptors = opts->null_descriptors;
       shader->rt_megakernel = opts->rt_megakernel;
       shader->rt_occupancy = opts->rt_occupancy;
+      shader->rt_lean = opts->rt_lean;
    }
    atomic_init(&shader->refs, 1);
    atomic_init(&shader->emitted, false);

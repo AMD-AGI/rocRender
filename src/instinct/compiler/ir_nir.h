@@ -59,7 +59,7 @@ struct ir_shader {
    atomic_bool emitted;
    bool emit_queued;
    bool null_descriptors;
-   bool rt_megakernel, rt_occupancy;
+   bool rt_megakernel, rt_occupancy, rt_lean;
    char *emit_error;
    struct ir_exec_device *emit_screen;
    struct nir_shader *nir;
@@ -97,6 +97,7 @@ struct ir_shader_options {
    bool null_descriptors;
    bool rt_megakernel;
    bool rt_occupancy;
+   bool rt_lean;        /* apply IR_KERNEL_RT_LEAN waves_per_eu */
 };
 struct ir_shader *ir_shader_create(struct ir_exec_device *device, struct nir_shader *nir,
                                    const struct ir_shader_options *opts);
@@ -123,6 +124,7 @@ struct ir_nir_emit_options {
    bool null_descriptors;
    bool rt_megakernel;  /* software RT megakernel: stage-entry root laundering */
    bool rt_occupancy;   /* apply IR_KERNEL_RT waves_per_eu */
+   bool rt_lean;        /* apply IR_KERNEL_RT_LEAN waves_per_eu instead */
    /* Emit the draw-cull variant instead: same function, plus the outward
     * interval enclosure of an affine position (position_affine_input). The
     * rendering variant is emitted without this and is unchanged by it. */

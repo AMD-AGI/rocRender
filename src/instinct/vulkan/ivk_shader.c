@@ -129,8 +129,10 @@ ivk_compile_core(struct ivk_device *device, nir_shader *nir, bool uses_global,
       .null_descriptors = device->vk.enabled_features.nullDescriptor,
       .rt_megakernel = nir->info.name &&
          (!strcmp(nir->info.name, IVK_RT_MEGAKERNEL_NAME) ||
-          !strcmp(nir->info.name, IVK_RT_MEGAKERNEL_WAVE2_NAME)),
+          !strcmp(nir->info.name, IVK_RT_MEGAKERNEL_WAVE2_NAME) ||
+          !strcmp(nir->info.name, IVK_RT_MEGAKERNEL_LEAN_NAME)),
       .rt_occupancy = nir->info.name && !strcmp(nir->info.name, IVK_RT_MEGAKERNEL_WAVE2_NAME),
+      .rt_lean = nir->info.name && !strcmp(nir->info.name, IVK_RT_MEGAKERNEL_LEAN_NAME),
    };
    shader->core = ir_shader_create(device->exec, nir, &core_options);
    if (!shader->core) {
