@@ -17,6 +17,7 @@ static const struct debug_named_value ir_debug_options[] = {
    {"nortlean", IR_DEBUG_NO_RT_LEAN, "In-place traces keep the general traversal instead of the lean any-hit walk"},
    {"rtcoop", IR_DEBUG_RT_COOP, "Experiment: wave-cooperative lean any-hit walk (idle lanes steal BLAS stack entries)"},
    {"rtordered", IR_DEBUG_RT_ORDERED, "Lean any-hit walk keeps near-first child order"},
+   {"nobvhcanonical", IR_DEBUG_NO_BVH_CANONICAL, "Number encoded BVH nodes in the builder's (scheduling-dependent) allocation order"},
    {"nir", IR_DEBUG_NIR, "Print the RT megakernel NIR"},
    {"novb", IR_DEBUG_NO_VB, "Disable visibility-buffer rasterization"},
    {"novbdepthless", IR_DEBUG_NO_VB_DEPTHLESS, "Disable depth-less visibility-buffer draws"},

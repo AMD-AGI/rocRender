@@ -4,6 +4,7 @@
 #include "ivk_rt_pipeline.h"
 #include <inttypes.h>
 #include <stdio.h>
+#include "ir_debug.h"
 #include "ir_target.h"
 #include "ivk_cmd_buffer.h"
 #include "ivk_shader.h"
@@ -130,7 +131,7 @@ ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_devi
    VkPipelineLayout layout;
    struct encode_args {
       uint64_t src, dst, header, scratch;
-      uint32_t leaf_count, geometry_type, size, phase, split_primitives, reserved;
+      uint32_t leaf_count, geometry_type, size, phase, split_primitives, canonical;
       uint64_t triangles, proxies, total;
    } push = {0};
    VkResult result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_DRIVER_OFFSET,
@@ -150,7 +151,7 @@ ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_devi
       push.dst = vk_acceleration_structure_get_va(dst);
       push.header = state->build_info->scratchData.deviceAddress + state->scratch.header_offset;
       push.scratch = push.header + sizeof(struct vk_ir_header);
-      push.phase = 0;
+      push.canonical = !ir_debug(IR_DEBUG_NO_BVH_CANONICAL);
       push.leaf_count = state->leaf_node_count;
       push.geometry_type = vk_get_as_geometry_type(state->build_info);
       VK_FROM_HANDLE(ivk_cmd_buffer, cmd, buffer);
@@ -160,8 +161,13 @@ ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_devi
       push.total = cmd->as_split_total;
       push.size = push.split_primitives ? ivk_node_size(push.leaf_count, sizeof(struct ivk_bvh_triangle_node)) :
          ivk_get_as_size(vk_device_to_handle(device), state);
-      device->dispatch_table.CmdPushConstants(buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-      ivk_CmdDispatchBase(buffer, 0, 0, 0, DIV_ROUND_UP(MAX2(push.leaf_count, 1), 64), 1, 1);
+      /* Phases 7-9 number the IR nodes canonically (encode is otherwise
+       * deterministic given the topology); phase 0 encodes with it. */
+      for (uint32_t i = push.canonical ? 0 : 3; i < 4; i++) {
+         push.phase = i < 3 ? 7 + i : 0;
+         device->dispatch_table.CmdPushConstants(buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+         ivk_CmdDispatchBase(buffer, 0, 0, 0, DIV_ROUND_UP(MAX2(push.leaf_count, 1), 64), 1, 1);
+      }
       /* Native commands execute in order on the HIP stream. The parallel
        * depth check needs every parent link published by phase 0: a workgroup
        * barrier cannot replace this dispatch-wide dependency. The serial

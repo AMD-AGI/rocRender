@@ -28,7 +28,7 @@ layout(push_constant, scalar) uniform Args {
    uint size;
    uint phase;
    uint split_primitives;
-   uint reserved;
+   uint canonical;
    uint64_t triangles, proxies, total;
 } args;
 struct node_info {
@@ -41,8 +41,21 @@ struct gathered_leaf {
    uint id;
    vk_aabb bounds;
 };
+/* Canonical numbering of the IR tree (phases 7-9), indexed by IR node index.
+ * parent: (parent IR index << 1) | side, or IVK_BVH_INVALID_NODE at the root.
+ * arrivals: bit 31 marks the first child arrival, the low bits accumulate
+ * the children's internal node counts.
+ * left: internal nodes in the left child's subtree.
+ * index: DFS preorder index. */
+struct canon_info {
+   uint parent;
+   uint arrivals;
+   uint left;
+   uint index;
+};
 TYPE(node_info, 4);
 TYPE(gathered_leaf, 4);
+TYPE(canon_info, 4);
 
 uint node_index(uint id)
 {
@@ -185,11 +198,82 @@ void check_depth(uint limit)
 }
 #endif
 
+/* IR index of internal child `child`, or IVK_BVH_INVALID_NODE for leaves
+ * and missing children. */
+uint ir_internal_child(uint child, uint root_offset)
+{
+   if (child == VK_BVH_INVALID_NODE || (child & ~3u) < root_offset)
+      return IVK_BVH_INVALID_NODE;
+   return ((child & ~3u) - root_offset) / SIZEOF(vk_ir_box_node);
+}
+
 void main()
 {
    uint id = gl_GlobalInvocationID.x;
    vk_ir_header header = DEREF(REF(vk_ir_header)(args.header));
    uint internal_count = header.ir_internal_node_count;
+   uint ir_leaf_size = args.geometry_type == 0 ? SIZEOF(vk_ir_triangle_node) :
+                       args.geometry_type == 1 ? SIZEOF(vk_ir_aabb_node) : SIZEOF(vk_ir_instance_node);
+   uint root_offset = args.leaf_count * ir_leaf_size;
+   /* The common builders allocate IR nodes with atomics, so IR indices depend
+    * on scheduling; the topology does not. Number output nodes in DFS preorder
+    * of the IR tree instead (root 0, left child next), making the encoded
+    * bytes a function of the topology. The per-node state lives in the
+    * gathered-leaf scratch, unused before the repair (phase 4); it fits
+    * because a tree of two or more internal nodes has more leaves than
+    * internal nodes. */
+   bool canonical = args.canonical != 0 && internal_count > 1;
+   uint64_t canon = args.scratch + internal_count * SIZEOF(node_info);
+   if (args.phase >= 7) {
+      if (!canonical || id >= internal_count)
+         return;
+      if (args.phase == 7) {
+         /* Parent links, as the IR only has child links. */
+         vk_ir_box_node node = DEREF(INDEX(vk_ir_box_node, args.src + root_offset, id));
+         for (uint c = 0; c < 2; c++) {
+            uint child = ir_internal_child(node.children[c], root_offset);
+            if (child != IVK_BVH_INVALID_NODE)
+               DEREF(INDEX(canon_info, canon, child)).parent = (id << 1) | c;
+         }
+         DEREF(INDEX(canon_info, canon, id)).arrivals = 0;
+         if (id == internal_count - 1)
+            DEREF(INDEX(canon_info, canon, id)).parent = IVK_BVH_INVALID_NODE;
+      } else if (args.phase == 8) {
+         /* Bottom-up subtree sizes: every child arrives once at its parent
+          * (leaves and missing children on behalf of the parent's own
+          * invocation). The size travels in the atomic itself, so the second
+          * arrival completes the node without device-scope fences. */
+         vk_ir_box_node node = DEREF(INDEX(vk_ir_box_node, args.src + root_offset, id));
+         for (uint c = 0; c < 2; c++) {
+            if (ir_internal_child(node.children[c], root_offset) != IVK_BVH_INVALID_NODE)
+               continue;
+            uint index = id, side = c, size = 0;
+            while (true) {
+               uint previous = atomicAdd(DEREF(INDEX(canon_info, canon, index)).arrivals, size | 0x80000000u);
+               if ((previous & 0x80000000u) == 0) break;
+               uint other = previous & 0x7fffffffu;
+               DEREF(INDEX(canon_info, canon, index)).left = side == 0 ? size : other;
+               uint parent = DEREF(INDEX(canon_info, canon, index)).parent;
+               if (parent == IVK_BVH_INVALID_NODE) break;
+               size += other + 1;
+               side = parent & 1;
+               index = parent >> 1;
+            }
+         }
+      } else {
+         /* Preorder index: every ancestor precedes the node, and a right
+          * child additionally follows its left sibling's subtree. */
+         uint index = 0;
+         uint parent = DEREF(INDEX(canon_info, canon, id)).parent;
+         while (parent != IVK_BVH_INVALID_NODE) {
+            canon_info info = DEREF(INDEX(canon_info, canon, parent >> 1));
+            index += 1 + ((parent & 1) != 0 ? info.left : 0);
+            parent = info.parent;
+         }
+         DEREF(INDEX(canon_info, canon, id)).index = index;
+      }
+      return;
+   }
    /* Separate stream-ordered dispatches publish each phase before the next:
     * depth check, leaf counts, candidate roots, disjoint subtree repair,
     * arrival reset and bottom-up ancestor bounds. */
@@ -279,13 +363,10 @@ void main()
       }
       return;
    }
-   uint ir_leaf_size = args.geometry_type == 0 ? SIZEOF(vk_ir_triangle_node) :
-                       args.geometry_type == 1 ? SIZEOF(vk_ir_aabb_node) : SIZEOF(vk_ir_instance_node);
    bool split = args.split_primitives != 0;
    uint written_leaves = split ? args.split_primitives + DEREF(REF(uint32_t)(args.total)) : args.leaf_count;
    uint leaf_size = (split || args.geometry_type == 0) ? SIZEOF(ivk_bvh_triangle_node) :
                     args.geometry_type == 1 ? SIZEOF(ivk_bvh_aabb_node) : SIZEOF(ivk_bvh_instance_node);
-   uint root_offset = args.leaf_count * ir_leaf_size;
    uint leaf_offset = SIZEOF(ivk_bvh_header) + internal_count * SIZEOF(ivk_bvh_box_node);
    if (id == 0) {
       DEREF(REF(uint32_t)(args.scratch + internal_count * 20 + args.leaf_count * 28 + 8)) = 0;
@@ -359,7 +440,16 @@ void main()
       }
    }
    if (id < internal_count) {
-      vk_ir_box_node node = DEREF(INDEX(vk_ir_box_node, args.src + root_offset, internal_count - id - 1));
+      /* Without canonical numbering, invocation id encodes output node id
+       * from the reversed IR allocation order (root first). */
+      uint ir = canonical ? id : internal_count - id - 1;
+      uint out_index = id, left = 0;
+      if (canonical) {
+         canon_info info = DEREF(INDEX(canon_info, canon, ir));
+         out_index = info.index;
+         left = info.left;
+      }
+      vk_ir_box_node node = DEREF(INDEX(vk_ir_box_node, args.src + root_offset, ir));
       ivk_bvh_box_node out_node;
       for (uint c = 0; c < 2; c++) {
          uint offset = node.children[c] & ~3u;
@@ -377,12 +467,12 @@ void main()
                out_node.children[c] = (leaf_offset + offset / ir_leaf_size * leaf_size) | type;
             } else {
                uint index = (offset - root_offset) / SIZEOF(vk_ir_box_node);
-               uint child_index = internal_count - index - 1;
+               uint child_index = canonical ? out_index + 1 + (c == 0 ? 0 : left) : internal_count - index - 1;
                out_node.children[c] = node_id(child_index);
-               DEREF(INDEX(node_info, args.scratch, child_index)).parent = node_id(id);
+               DEREF(INDEX(node_info, args.scratch, child_index)).parent = node_id(out_index);
             }
          }
       }
-      DEREF(INDEX(ivk_bvh_box_node, args.dst + SIZEOF(ivk_bvh_header), id)) = out_node;
+      DEREF(INDEX(ivk_bvh_box_node, args.dst + SIZEOF(ivk_bvh_header), out_index)) = out_node;
    }
 }

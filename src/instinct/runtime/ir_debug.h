@@ -49,6 +49,7 @@ enum ir_debug_flags {
 #define IR_DEBUG_NO_RT_LEAN  (UINT64_C(1) << 36) /* in-place traces keep the general traversal (no lean any-hit walk) */
 #define IR_DEBUG_RT_COOP     (UINT64_C(1) << 37) /* EXPERIMENT: wave-cooperative lean any-hit walk (stack-entry stealing) */
 #define IR_DEBUG_RT_ORDERED  (UINT64_C(1) << 38) /* lean any-hit walk keeps near-first child order */
+#define IR_DEBUG_NO_BVH_CANONICAL (UINT64_C(1) << 48) /* encode BVH nodes in IR allocation order */
 
 /* Raster kill switches: one per mechanism in INSTINCT_RASTER_DEBUG (their own
  * bit space, IR_RDEBUG_*); each INSTINCT_DEBUG raster group bit below sets
