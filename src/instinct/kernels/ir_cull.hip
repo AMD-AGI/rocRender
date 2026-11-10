@@ -279,19 +279,6 @@ ir_cull_apply_kernel(struct ir_cull_batch batch)
  * checks them against the real setup output (ir_cull_verify_kernel). */
 #pragma clang fp contract(off)
 
-static __device__ __forceinline__ float
-ir_cull_clip_distance(float4 p, unsigned plane, unsigned halfz)
-{
-   switch (plane) {
-   case 0: return p.w - p.x;
-   case 1: return p.w + p.x;
-   case 2: return p.w - p.y;
-   case 3: return p.w + p.y;
-   case 4: return halfz ? p.z : p.w + p.z;
-   default: return p.w - p.z;
-   }
-}
-
 /* Position of dense output vertex v, as ir_vertex_execute computes it for a
  * direct, non-restart, single-instance draw. False keeps the triangle. */
 static __device__ bool
@@ -363,100 +350,6 @@ ir_cull_position(const unsigned char *arena, const ir_epoch_command &cmd,
    return true;
 }
 
-/* Setup's triangle rejection for one unclipped fill-mode triangle: true only
- * if setup provably produces no triangle and raises no error. */
-static __device__ bool
-ir_cull_rejects(const float4 p[3], const ir_raster_state &state)
-{
-   /* ir_clip_triangle: nonfinite positions return no polygon (keep here,
-    * conservatively); with the guard band, x/y planes are not tested. */
-   bool guard_band = !state.depth_format && !state.stencil_bytes;
-   for (unsigned i = 0; i < 3; i++) {
-      if (!isfinite(p[i].x) || !isfinite(p[i].y) || !isfinite(p[i].z) || !isfinite(p[i].w) ||
-          !(p[i].w > 0.f))
-         return false;
-      float gx = p[i].x / p[i].w * state.viewport_scale[0] + state.viewport_translate[0];
-      float gy = p[i].y / p[i].w * state.viewport_scale[1] + state.viewport_translate[1];
-      guard_band &= isfinite(gx) && isfinite(gy) && fabsf(gx) <= 1048576.f && fabsf(gy) <= 1048576.f;
-   }
-   /* Any tested plane with all three corners outside rejects; otherwise a
-    * partly outside plane clips the triangle, which this copy keeps. */
-   bool partial = false;
-   for (unsigned plane = guard_band ? 4 : 0; plane < 6; plane++) {
-      if ((plane == 4 && !state.depth_clip_near) || (plane == 5 && !state.depth_clip_far))
-         continue;
-      unsigned outside = 0;
-      for (unsigned i = 0; i < 3; i++)
-         outside += ir_cull_clip_distance(p[i], plane, state.clip_halfz) < 0.f;
-      if (outside == 3)
-         return true;
-      partial |= outside != 0;
-   }
-   if (partial)
-      return false;
-   float sx[3], sy[3];
-   int ix[3], iy[3];
-   for (unsigned j = 0; j < 3; j++) {
-      float iw = 1.f / p[j].w;
-      sx[j] = p[j].x * iw * state.viewport_scale[0] + state.viewport_translate[0];
-      sy[j] = p[j].y * iw * state.viewport_scale[1] + state.viewport_translate[1];
-      float sz = p[j].z * iw * state.viewport_scale[2] + state.viewport_translate[2];
-      if (!isfinite(iw) || !isfinite(sx[j]) || !isfinite(sy[j]) || !isfinite(sz) ||
-          fabsf(sx[j]) > 1048576.f || fabsf(sy[j]) > 1048576.f)
-         return false; /* setup raises a range error */
-      ix[j] = __float2int_rn(sx[j] * 256.f);
-      iy[j] = __float2int_rn(sy[j] * 256.f);
-   }
-   long long area = ((long long)ix[1] - ix[0]) * ((long long)iy[2] - iy[0]) -
-                    ((long long)iy[1] - iy[0]) * ((long long)ix[2] - ix[0]);
-   bool front = area && (area > 0) == (state.front_ccw != 0);
-   if ((front && (state.cull_face & 1)) || (!front && (state.cull_face & 2)))
-      return true;
-   if (!area)
-      return true; /* fill mode: zero area rejects */
-   if (area < 0) {
-      int t;
-      float f;
-      t = ix[1]; ix[1] = ix[2]; ix[2] = t;
-      t = iy[1]; iy[1] = iy[2]; iy[2] = t;
-      f = sx[1]; sx[1] = sx[2]; sx[2] = f;
-      f = sy[1]; sy[1] = sy[2]; sy[2] = f;
-   }
-   float denom = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sy[1] - sy[0]) * (sx[2] - sx[0]);
-   if (denom == 0.f)
-      return true;
-   ir_setup_triangle tri = {};
-   tri.top_left = 0;
-   for (unsigned j = 0; j < 3; j++) {
-      unsigned a = (j + 1) % 3, b = (j + 2) % 3;
-      tri.edges[j].x = iy[a] - iy[b];
-      tri.edges[j].y = ix[b] - ix[a];
-      tri.edges[j].constant = (long long)ix[a] * iy[b] - (long long)iy[a] * ix[b];
-      if (iy[b] < iy[a] || (iy[b] == iy[a] && ix[b] > ix[a]))
-         tri.top_left |= 1u << j;
-   }
-   int minx = min(ix[0], min(ix[1], ix[2])), maxx = max(ix[0], max(ix[1], ix[2]));
-   int miny = min(iy[0], min(iy[1], iy[2])), maxy = max(iy[0], max(iy[1], iy[2]));
-   auto floor256 = [](int value) {
-      int q = value / 256;
-      return q - (value % 256 < 0);
-   };
-   bool ms = state.sample_count > 1 && state.multisample;
-   unsigned samples = ms ? state.sample_count : 1, inside = 0;
-   int px = 0, py = 0;
-   for (unsigned s = 0; s < samples; s++) {
-      float2 pos = ms ? ir_sample_position(s, samples, state) : make_float2(.5f, .5f);
-      int ox = (int)(pos.x * 256), oy = (int)(pos.y * 256);
-      int x0 = floor256(minx + 255 - ox), x1 = floor256(maxx - ox);
-      int y0 = floor256(miny + 255 - oy), y1 = floor256(maxy - oy);
-      if (x0 > x1 || y0 > y1)
-         continue;
-      inside += x0 == x1 && y0 == y1 ? 1 : 2;
-      px = x0 * 256 + ox;
-      py = y0 * 256 + oy;
-   }
-   return !inside || (inside == 1 && !ir_sample_covered(tri, IR_PRIMITIVE_TRIANGLE, px, py));
-}
 
 /* x = setup group of the draw, y = classified draw, z = camera. */
 extern "C" __global__ __launch_bounds__(256) void
@@ -505,7 +398,7 @@ ir_cull_classify_kernel(struct ir_cull_batch batch)
          bool ok = true;
          for (unsigned j = 0; j < 3 && ok; j++)
             ok = ir_cull_position(arena, cmd, state, draw.input, ids[j], p[j]);
-         keep |= !ok || !ir_cull_rejects(p, vs_state);
+         keep |= !ok || !ir_cull_rejects(p, vs_state, vs_state.viewport_scale, vs_state.viewport_translate);
       }
    }
    __shared__ unsigned any;

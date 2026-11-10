@@ -415,6 +415,7 @@ struct ir_epoch {
    size_t compact_ids, compact_counts, compact_offsets, compact_total, compact_bins, bin_live;
    bool compact;
    unsigned depth_atomic;
+   bool vertex_triangles;
    size_t depth_work_offsets;
    unsigned compact_planes;
    struct ir_bins bins;
@@ -1774,6 +1775,29 @@ ir_vb_draw_safe(const struct ir_cmd_draw *d, const struct ir_cmd_draw *target,
    return color_write;
 }
 
+/* A plain direct triangle-list command whose setup takes viewport 0 and only
+ * the unclipped tests of ir_cull_rejects (no clip/cull distances, queries,
+ * unfilled modes or per-primitive outputs): ir_vertex_triangles_kernel may
+ * shade it per setup group and skip groups setup would reject entirely. */
+static bool
+ir_vertex_triangles_command(struct ir_frame *frame, const struct ir_epoch_command *c)
+{
+   const struct ir_raster_state *s = &c->state;
+   STATIC_ASSERT(VARYING_SLOT_POS == 0);
+   if (c->indirect || c->device_draw || c->restart || c->gs_vertices || c->tess_patches ||
+       c->continuation || c->clear || c->stream_output || c->statistics ||
+       c->device_vertex_state || c->indices || c->tess_batch || c->fs_split_queue || !c->vs)
+      return false;
+   if (s->primitive_kind != IR_PRIMITIVE_TRIANGLE || s->fill_front != IR_POLYGON_MODE_FILL ||
+       s->fill_back != IR_POLYGON_MODE_FILL || s->rasterizer_discard ||
+       s->cull_distance_count || s->clip_plane_enable || s->multiview || s->layered ||
+       s->viewport_slot || s->generated_primitives || s->position_slot != VARYING_SLOT_POS ||
+       !(s->output_mask & 1) || s->writes_memory)
+      return false;
+   const struct ir_vertex_state *v = ir_frame_data(frame, c->vertex_state);
+   return v->mode == MESA_PRIM_TRIANGLES && !v->restart && v->count == 3 * c->count;
+}
+
 static bool
 ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                   struct util_dynarray *variants, bool allow_fs_split, bool allow_vb,
@@ -2265,6 +2289,15 @@ epoch_complete:
             epoch->cull_work = epoch_cull_work;
          }
          ir_epoch_storage(frame, epoch, &scratch);
+         if (!ir_rdebug(IR_RDEBUG_NO_VERTEX_TRIANGLES) && !epoch->tess_groups && !epoch->geometry_groups &&
+             !epoch->indirect && !epoch->device_draw_count && !epoch->restart) {
+            struct ir_epoch_command *cmds = ir_frame_data(frame, epoch->commands);
+            for (unsigned i = 0; i < epoch->command_count; i++)
+               if (ir_vertex_triangles_command(frame, &cmds[i])) {
+                  cmds[i].vertex_triangles = 1;
+                  epoch->vertex_triangles = true;
+               }
+         }
          epoch->vb &= epoch->command_count && epoch->primitives &&
             !epoch->depth_only && !epoch->indirect &&
             !epoch->tess_groups && !epoch->geometry_groups && !epoch->device_draw_count &&
@@ -3743,6 +3776,17 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
          void *setup_args[] = {&setup_planes};
          if (epoch->cull_count && !ir_cull_emit(ctx, &frame, &epoch, 1, NULL, NULL, 0))
             IR_SUBMIT_FAIL("draw cull submission");
+         if (epoch->vertex_triangles) {
+            /* Empty records only where some reader scans slots: atomic depth
+             * epochs read survivors only through the setup bitmap. */
+            void *records = epoch->compact && epoch->depth_atomic && !ir_debug(IR_DEBUG_NO_BIN_LIVE) &&
+               !ir_debug(IR_DEBUG_DEPTH_STATS) && !ir_rdebug(IR_RDEBUG_CULL_RECORDS) ? NULL : primitives;
+            void *setup_work = (uint8_t *)frame->device + epoch->setup_work;
+            void *tri_args[] = {&frame->device, &frame->scratch, &commands, &setup_work, &records, &error};
+            if (!ir_hip_launch(frame->module, "ir_vertex_triangles_kernel", epoch->setup_groups, 1, 1,
+                               3 * IR_EXEC_BLOCK_THREADS, 1, 1, 0, tri_args))
+               IR_SUBMIT_FAIL("triangle vertex submission");
+         }
          if (epoch->vertex_groups && !ir_hip_launch(frame->module, "ir_vertex_kernel",
                epoch->vertex_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, vs_args))
             IR_SUBMIT_FAIL("epoch vertex submission");
@@ -4227,7 +4271,8 @@ ir_cull_emit(struct ir_exec_context *ctx, struct ir_frame *const *frames,
       /* Classify the setup groups of large draws (ir_cull_classify_kernel). */
       for (unsigned d = 0; d < e->cull_count && !ir_debug(IR_DEBUG_NO_PREPASS); d++) {
          const struct ir_epoch_command *c = &commands[records[d].command];
-         if (c->count < IR_CULL_CLASSIFY_TRIANGLES || batch.classify_count[i] >= IR_CULL_CLASSIFY)
+         if (c->count < IR_CULL_CLASSIFY_TRIANGLES || batch.classify_count[i] >= IR_CULL_CLASSIFY ||
+             c->vertex_triangles)
             continue;
          batch.classify[i][batch.classify_count[i]++] = d;
          classify = MAX2(classify, batch.classify_count[i]);

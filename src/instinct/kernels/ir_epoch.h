@@ -69,6 +69,9 @@ struct ir_epoch_command {
    /* Zero disables the proven single-primitive, two-phase fragment path. */
    unsigned long long fs_split_queue, fs_split_primitives;
    unsigned fs_split_capacity;
+   /* Plain triangle list: ir_vertex_triangles_kernel shades its vertices per
+    * setup group (and rejects whole groups); ir_vertex_kernel skips it. */
+   unsigned vertex_triangles;
 };
 
 /* One packed quad record: x/2 (14 bits), y/2 (14 bits), covered lanes (4 bits).

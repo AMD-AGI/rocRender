@@ -770,6 +770,73 @@ struct ir_setup_bin_live {
 __device__ bool ir_depth_inline(const ir_frame_plane &plane, const ir_epoch_command &cmd,
                                 const ir_primitive &primitive, const ir_setup_triangle &tri);
 
+/* Vertex work of triangle-list commands flagged vertex_triangles, by setup
+ * group: 768 threads shade the group's 3 x 256 output vertices (one each,
+ * with the vertex kernel's own code) and store them exactly as
+ * ir_vertex_kernel would (it skips these commands). Triangle t then repeats
+ * setup's unclipped rejection on its corners' positions; a group whose
+ * triangles all reject is skipped by setup. Empty primitive records are
+ * written for epochs whose readers scan them (primitives non-null). */
+/* Setup groups hold 256 triangles (the host's IR_EXEC_BLOCK_THREADS). */
+#define IR_VERTEX_TRIANGLE_GROUP 256
+#define IR_VERTEX_TRIANGLE_THREADS (3 * IR_VERTEX_TRIANGLE_GROUP)
+extern "C" __global__ __launch_bounds__(IR_VERTEX_TRIANGLE_THREADS) void
+ir_vertex_triangles_kernel(const unsigned char *arena, unsigned char *scratch,
+                           const ir_epoch_command *commands, ir_epoch_work *setup_work,
+                           ir_primitive *primitives, unsigned *error)
+{
+   const ir_epoch_work job = ir_uniform_load<ir_epoch_work>((unsigned long long)&setup_work[blockIdx.x]);
+   if (job.command == ~0u)
+      return;
+   const ir_epoch_command &cmd = *(const ir_epoch_command *)ir_uniform_u64((unsigned long long)&commands[job.command]);
+   if (!ir_uniform_load<unsigned>((unsigned long long)&cmd.vertex_triangles))
+      return;
+   __shared__ float4 positions[IR_VERTEX_TRIANGLE_THREADS];
+   __shared__ unsigned unshaded;
+   if (!threadIdx.x)
+      unshaded = 0;
+   __syncthreads();
+   {
+      float4 *outputs = (float4 *)(scratch + cmd.output);
+      unsigned long long mask = cmd.state.output_mask;
+      unsigned stride = cmd.state.output_stride;
+      float4 output[IR_RASTER_SLOTS] = {};
+      unsigned output_vertex;
+      unsigned v = job.first * 3 + threadIdx.x;
+      if (ir_vertex_shade(arena, scratch, cmd, v, output, error, output_vertex)) {
+         unsigned compact = 0;
+#pragma unroll
+         for (unsigned slot = 0; slot < IR_RASTER_SLOTS; slot++)
+            if (mask & (1ull << slot))
+               outputs[(size_t)output_vertex * stride + compact++] = output[slot];
+         positions[threadIdx.x] = ir_setup_opaque(output[0]); /* position_slot == VARYING_SLOT_POS */
+      } else {
+         atomicOr(&unshaded, 1u);
+      }
+   }
+   __syncthreads();
+   unsigned t = job.first + threadIdx.x;
+   bool reject = true;
+   if (threadIdx.x < IR_VERTEX_TRIANGLE_GROUP && t < cmd.count && t < cmd.state.triangle_count) {
+      const ir_raster_state &rs = cmd.state;
+      float4 p[3] = {positions[threadIdx.x * 3], positions[threadIdx.x * 3 + 1],
+                     positions[threadIdx.x * 3 + 2]};
+      const ir_viewport_state *viewport = cmd.viewports ?
+         (const ir_viewport_state *)(arena + cmd.viewports) : nullptr;
+      reject = !unshaded && ir_cull_rejects(p, rs, viewport ? viewport->scale : rs.viewport_scale,
+                                            viewport ? viewport->translate : rs.viewport_translate);
+   }
+   if (!__syncthreads_and(reject))
+      return;
+   if (!threadIdx.x)
+      setup_work[blockIdx.x].command = ~0u;
+   if (primitives && threadIdx.x < IR_VERTEX_TRIANGLE_GROUP && t < cmd.count) {
+      ir_primitive &primitive = primitives[cmd.first + t];
+      primitive.command = job.command;
+      primitive.count = 0;
+   }
+}
+
 template<bool Statistics>
 static __device__ __forceinline__ void
 ir_setup_execute(const ir_frame_plane *planes)

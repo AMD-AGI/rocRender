@@ -169,7 +169,7 @@ ir_vertex_shade(const unsigned char *arena, const unsigned char *scratch,
    return true;
 }
 
-template<bool Statistics>
+template<bool Statistics, bool Triangles>
 static __device__ __forceinline__ void
 ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
                  const ir_epoch_command *commands, const ir_epoch_work *work,
@@ -182,6 +182,8 @@ ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
    if (job.command == ~0u)
       return;
    const ir_epoch_command &cmd = *(const ir_epoch_command *)ir_uniform_u64((unsigned long long)&commands[job.command]);
+   if (Triangles && ir_uniform_load<unsigned>((unsigned long long)&cmd.vertex_triangles))
+      return;
    float4 *outputs = (float4 *)(scratch + ((cmd.gs_vertices || cmd.tess_patches)
                                                ? cmd.vs_output
                                                : cmd.output));
@@ -206,6 +208,9 @@ ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
 }
 
 #undef IR_PULL
+/* Triangles: skip vertex_triangles commands (single-frame launches, where
+ * ir_vertex_triangles_kernel shades them); batches shade everything here. */
+template<bool Triangles>
 static __device__ __forceinline__ void
 ir_vertex_body(const unsigned char *arena, unsigned char *scratch,
                const ir_epoch_command *commands, const ir_epoch_work *work,
@@ -215,10 +220,10 @@ ir_vertex_body(const unsigned char *arena, unsigned char *scratch,
    if (job.command == ~0u) return;
 #if IR_PIPELINE_STATISTICS
    if (commands[job.command].statistics)
-      ir_vertex_execute<true>(arena, scratch, commands, work, error);
+      ir_vertex_execute<true, Triangles>(arena, scratch, commands, work, error);
    else
 #endif
-      ir_vertex_execute<false>(arena, scratch, commands, work, error);
+      ir_vertex_execute<false, Triangles>(arena, scratch, commands, work, error);
 }
 
 extern "C" __global__ void
@@ -226,7 +231,7 @@ ir_vertex_kernel(const unsigned char *arena, unsigned char *scratch,
                  const ir_epoch_command *commands, const ir_epoch_work *work,
                  unsigned *error)
 {
-   ir_vertex_body(arena, scratch, commands, work, error);
+   ir_vertex_body<true>(arena, scratch, commands, work, error);
 }
 
 /* Cross-camera batches: z selects a camera; x covers the largest camera. */
@@ -235,7 +240,7 @@ ir_vertex_batch_kernel(const ir_vertex_camera *cameras)
 {
    const ir_vertex_camera &c = cameras[blockIdx.z];
    if (blockIdx.x >= c.groups) return;
-   ir_vertex_body(c.arena, c.scratch, c.commands, c.work, c.error);
+   ir_vertex_body<false>(c.arena, c.scratch, c.commands, c.work, c.error);
 }
 
 /* Segment the device index stream; topology templates remain Mesa-generated. */

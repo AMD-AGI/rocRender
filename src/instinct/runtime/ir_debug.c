@@ -65,6 +65,7 @@ static const struct debug_named_value ir_raster_debug_options[] = {
    {"depthreturn", IR_RDEBUG_DEPTH_RETURN, "Atomic depth raster always uses returning atomics (no NaN pre-scan, no fire-and-forget min/max)"},
    {"nodepthinline", IR_RDEBUG_NO_DEPTH_INLINE, "Setup keeps small atomic-depth triangles for the work-item raster instead of updating depth itself"},
    {"branchyubo", IR_RDEBUG_BRANCHY_UBO, "Lower bounded Vulkan UBO loads with one branch per component instead of branch-free selects"},
+   {"novertextriangles", IR_RDEBUG_NO_VERTEX_TRIANGLES, "Shade triangle lists per index (no per-setup-group vertex shading and rejection)"},
    DEBUG_NAMED_VALUE_END
 };
 
