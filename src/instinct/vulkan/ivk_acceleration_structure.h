@@ -110,11 +110,12 @@ struct ivk_bvh_box_node {
 
 /* 4-wide layout (default; INSTINCT_DEBUG=nobvh4 keeps the binary one).
  * 128 bytes, SoA child bounds so the four slab tests share every operand
- * pattern; children[] are node ids as in the binary layout. A triangle leaf
- * id holds 1-4 contiguous ivk_bvh_triangle_nodes: bits 3:2 are count - 1
- * (triangle records are 16-byte aligned). Instance and AABB leaves keep one
- * record each, at their IR leaf index. Unused children: NaN bounds and
- * IVK_BVH_INVALID_NODE. */
+ * pattern; children[] are node ids as in the binary layout, except that a
+ * triangle leaf id is (index of its first triangle record << 5) |
+ * (count - 1) << 2: a leaf holds 1-8 contiguous ivk_bvh_triangle_nodes at
+ * IVK_BVH4_LEAF_OFFSET + 48 * index (32-bit offsets bound the index to 2^27).
+ * Instance and AABB leaves keep one record each, at their IR leaf index (ids
+ * are byte offsets). Unused children: NaN bounds and IVK_BVH_INVALID_NODE. */
 struct ivk_bvh4_node {
    float lo_x[4], lo_y[4], lo_z[4];
    float hi_x[4], hi_y[4], hi_z[4];
@@ -127,7 +128,8 @@ struct ivk_bvh4_node {
 #define IVK_BVH4_ROOT_NODE        (IVK_BVH4_ROOT_NODE_OFFSET | ivk_bvh_node_internal)
 #define IVK_BVH4_LEAF_OFFSET      256
 #define IVK_BVH4_NODE_PREFETCH_SIZE 128
-#define IVK_BVH4_MAX_LEAF_TRIANGLES 4
+#define IVK_BVH4_MAX_LEAF_TRIANGLES 8
+#define IVK_BVH4_TRIANGLE_SHIFT 5
 /* The encoder keeps every 4-wide node at binary depth >= 2 * its 4-wide
  * level; binary depth < 64 bounds a hierarchy to 32 levels of at most three
  * pushes each. */

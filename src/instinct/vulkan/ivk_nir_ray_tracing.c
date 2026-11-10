@@ -1157,7 +1157,7 @@ ivk_build_tri_candidate(nir_builder *b, const struct ivk_ray_traversal_args *arg
    return c;
 }
 
-/* Triangle leaf of 1-4 contiguous records: one step tests the first two
+/* Triangle leaf of 1-8 contiguous records: one step tests the first two
  * (both are in the 128-byte batch) and continues with the rest as the
  * current node (the id of the record two further, count - 2). At most one
  * candidate is reported per step, so a callback that leaves the loop (ray
@@ -1170,8 +1170,9 @@ ivk_build_triangle_leaf4(nir_builder *b, const struct ivk_ray_traversal_args *ar
                          const struct ivk_ray_flags *ray_flags, nir_def *node, nir_def *node_addr,
                          nir_def **node_data, const struct ivk_tri_setup *pre)
 {
-   nir_def *count = nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, node, 2), 3), 1);
-   nir_def *rest = nir_bcsel(b, nir_ugt_imm(b, count, 2), nir_iadd_imm(b, node, 2 * 48 - 2 * 4),
+   nir_def *count = nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, node, 2), 7), 1);
+   const int record = 1 << IVK_BVH4_TRIANGLE_SHIFT, one = 1 << 2;
+   nir_def *rest = nir_bcsel(b, nir_ugt_imm(b, count, 2), nir_iadd_imm(b, node, 2 * record - 2 * one),
                              nir_imm_int(b, IVK_BVH_INVALID_NODE));
    if (!args->triangle_cb)
       return;
@@ -1197,7 +1198,7 @@ ivk_build_triangle_leaf4(nir_builder *b, const struct ivk_ray_traversal_args *ar
    nir_def *both = nir_iand(b, c0.pass, c1.pass);
    /* the second record onward: offset + 48, count - 1 */
    nir_store_deref(b, args->vars.current_node,
-                   nir_bcsel(b, both, nir_iadd_imm(b, node, 48 - 4), rest), 1);
+                   nir_bcsel(b, both, nir_iadd_imm(b, node, record - one), rest), 1);
    nir_push_if(b, any);
    {
       struct ivk_triangle_intersection intersection;
@@ -1359,10 +1360,12 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
       }
 
       nir_def *node_offset = nir_iand_imm(b, bvh_node, ~3u);
-      /* 4-wide: a triangle leaf id carries its triangle count in bits 3:2. */
+      /* 4-wide: a triangle leaf id is a record index and a count. */
       if (bvh4)
-         node_offset = nir_iand(b, bvh_node, nir_bcsel(b, nir_test_mask(b, bvh_node, 3), nir_imm_int(b, ~3u),
-                                                       nir_imm_int(b, ~15u)));
+         node_offset = nir_bcsel(b, nir_test_mask(b, bvh_node, 3), node_offset,
+                                 nir_iadd_imm(b, nir_imul_imm(b, nir_ushr_imm(b, bvh_node, IVK_BVH4_TRIANGLE_SHIFT),
+                                                              sizeof(struct ivk_bvh_triangle_node)),
+                                              IVK_BVH4_LEAF_OFFSET));
       nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, node_offset));
 
       nir_def *node_data[IVK_BVH4_NODE_PREFETCH_SIZE / 4];

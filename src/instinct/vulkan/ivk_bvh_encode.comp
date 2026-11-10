@@ -290,7 +290,7 @@ void add64(uint64_t address, uint64_t value)
  * the encoded bytes are a function of the binary tree's topology.
  * Temporary node: bounds as final; children[i]: collapse id (4-wide child),
  * binary id of the leaf's subtree (triangle leaf) or the final id (AABB or
- * instance leaf); padding[0]: 4 bits per slot (kind, triangle count - 1);
+ * instance leaf); padding[0]: 8 bits per slot (kind, triangle count - 1);
  * padding[1], padding[2]: nodes and triangles in the subtree.
  * map item: binary index, binary depth, preorder index, first triangle. */
 #define MAP_COUNTS 0
@@ -383,9 +383,9 @@ ivk_bvh_triangle_node ir_triangle(uint id)
 
 /* Leaves (depth-first) of the binary subtree at id if there are at most
  * leaf_max of them, else 0. */
-uint gather_leaves(uint id, out uint leaves[4])
+uint gather_leaves(uint id, out uint leaves[IVK_BVH4_MAX_LEAF_TRIANGLES])
 {
-   uint stack[4];
+   uint stack[IVK_BVH4_MAX_LEAF_TRIANGLES];
    uint sp = 0, count = 0;
    stack[sp++] = id;
    while (sp > 0) {
@@ -478,22 +478,22 @@ void collapse(uint n, uint level, uint first, uint internal_count)
       bool internal = (id & 3u) == ivk_bvh_node_internal;
       uint m = 0;
       if (triangle_geometry()) {
-         uint leaves[4];
+         uint leaves[IVK_BVH4_MAX_LEAF_TRIANGLES];
          m = internal ? gather_leaves(id, leaves) : 1;
       } else if (!internal) {
          uint ir = bin_leaf_index(id, internal_count);
          node.children[i] = (IVK_BVH4_LEAF_OFFSET + ir * bin_leaf_size()) | (id & 3u);
-         kinds |= SLOT_FIXED << (4 * i);
+         kinds |= SLOT_FIXED << (8 * i);
          continue;
       }
       if (m != 0) {
          node.children[i] = id;
-         kinds |= (SLOT_TRIANGLES | ((m - 1) << 2)) << (4 * i);
+         kinds |= (SLOT_TRIANGLES | ((m - 1) << 2)) << (8 * i);
       } else {
          uint c = first + atomicAdd(DEREF(REF(uint32_t)(map_word(MAP_COUNTS + level + 1))), 1);
          DEREF(REF(uvec2)(map_item(c))) = uvec2(node_index(id), depth[i]);
          node.children[i] = c;
-         kinds |= SLOT_NODE << (4 * i);
+         kinds |= SLOT_NODE << (8 * i);
       }
    }
    node.padding[0] = kinds;
@@ -506,9 +506,9 @@ void bottom_up(uint n)
    ivk_bvh4_node node = DEREF(REF(ivk_bvh4_node)(temp_node(n)));
    uint nodes = 1, triangles = 0;
    for (uint i = 0; i < 4; i++) {
-      uint kind = (node.padding[0] >> (4 * i)) & 3u;
+      uint kind = (node.padding[0] >> (8 * i)) & 3u;
       if (kind == SLOT_TRIANGLES) {
-         triangles += ((node.padding[0] >> (4 * i + 2)) & 3u) + 1;
+         triangles += ((node.padding[0] >> (8 * i + 2)) & 7u) + 1;
       } else if (kind == SLOT_NODE) {
          nodes += DEREF(REF(ivk_bvh4_node)(temp_node(node.children[i]))).padding[1];
          triangles += DEREF(REF(ivk_bvh4_node)(temp_node(node.children[i]))).padding[2];
@@ -527,11 +527,11 @@ void top_down(uint n, uint internal_count)
    uvec4 item = DEREF(REF(uvec4)(map_item(n)));
    uint next = item.z + 1, triangle = item.w;
    for (uint i = 0; i < 4; i++) {
-      uint kind = (node.padding[0] >> (4 * i)) & 3u;
+      uint kind = (node.padding[0] >> (8 * i)) & 3u;
       if (kind == SLOT_TRIANGLES) {
-         uint leaves[4];
+         uint leaves[IVK_BVH4_MAX_LEAF_TRIANGLES];
          uint id = node.children[i];
-         uint m = ((node.padding[0] >> (4 * i + 2)) & 3u) + 1;
+         uint m = ((node.padding[0] >> (8 * i + 2)) & 7u) + 1;
          if ((id & 3u) == ivk_bvh_node_internal)
             gather_leaves(id, leaves);
          else
@@ -540,7 +540,7 @@ void top_down(uint n, uint internal_count)
          for (uint j = 0; j < m; j++)
             DEREF(REF(ivk_bvh_triangle_node)(args.dst + offset + j * SIZEOF(ivk_bvh_triangle_node))) =
                ir_triangle(bin_leaf_index(leaves[j], internal_count));
-         node.children[i] = offset | ((m - 1) << 2) | ivk_bvh_node_triangle;
+         node.children[i] = (triangle << IVK_BVH4_TRIANGLE_SHIFT) | ((m - 1) << 2) | ivk_bvh_node_triangle;
          triangle += m;
       } else if (kind == SLOT_NODE) {
          uint c = node.children[i];
@@ -671,7 +671,7 @@ void bvh4_stats(uint id, uint internal_count, uint written_leaves, uint64_t coun
          if ((node.children[c] & 3u) == ivk_bvh_node_internal)
             sah_internal += area;
          else
-            sah_leaf += area * (triangles ? float(((node.children[c] >> 2) & 3u) + 1) : 1.0);
+            sah_leaf += area * (triangles ? float(((node.children[c] >> 2) & 7u) + 1) : 1.0);
       }
       hash = hash_words(args.dst + node4_offset(id), SIZEOF(ivk_bvh4_node) / 4, id);
    }
