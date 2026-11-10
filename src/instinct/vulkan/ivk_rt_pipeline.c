@@ -1837,14 +1837,18 @@ ivk_rt_specialize_lds(nir_shader *nir, const struct ir_hip_device_info *info, bo
        info->max_threads_per_cu && info->subgroup_size && info->compute_units && info->simd_count &&
        !(info->simd_count % info->compute_units)) {
       unsigned waves = info->max_threads_per_cu / info->subgroup_size;
+      unsigned simds = info->simd_count / info->compute_units;
+      /* An uncapped megakernel takes the registers it needs; RT megakernels
+       * need more than half the register file, so one wave per SIMD is
+       * resident and an LDS stack sized for that costs no occupancy. */
       if (wave2)
-         waves = MIN2(waves, 2 * (info->simd_count / info->compute_units));
-      if (getenv("INSTINCT_EXP_RT_LDS_WAVES")) /* EXPERIMENT: assumed resident waves per CU */
-         waves = MIN2(waves, (unsigned)atoi(getenv("INSTINCT_EXP_RT_LDS_WAVES")));
+         waves = MIN2(waves, 2 * simds);
+      else if (!ir_debug(IR_DEBUG_NO_RT_LDS))
+         waves = MIN2(waves, simds);
       unsigned waves_per_wg = DIV_ROUND_UP(lanes, info->subgroup_size);
       /* Round up to avoid understating residency for a fractional WG target. */
       resident = DIV_ROUND_UP(waves, waves_per_wg);
-      for (unsigned candidate = getenv("INSTINCT_EXP_RT_LDS_WAVES") ? 64 : 32; resident && candidate >= 8; candidate >>= 1) {
+      for (unsigned candidate = 64; resident && candidate >= 8; candidate >>= 1) {
          uint64_t bytes = (uint64_t)candidate * 4 * lanes + existing;
          if (bytes <= info->shared_size && bytes * resident <= info->shared_size_per_cu) {
             n = candidate;
