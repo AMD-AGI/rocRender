@@ -3866,6 +3866,16 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                      if (!ir_depth_census(frame, epoch, original_planes, device_planes))
                         IR_SUBMIT_FAIL("depth census");
                      if (epoch->compact && epoch->depth_atomic) {
+                        static unsigned verify_count;
+                        bool verify = ir_debug(IR_DEBUG_DEPTH_VERIFY) &&
+                           __atomic_fetch_add(&verify_count, 1, __ATOMIC_RELAXED) < 26;
+                        size_t depth_bytes = (size_t)target->state.depth_stride * target->state.height;
+                        void *before = verify ? malloc(depth_bytes) : NULL;
+                        void *atomic_depth = verify ? malloc(depth_bytes) : NULL;
+                        void *ordered_depth = verify ? malloc(depth_bytes) : NULL;
+                        if (verify && (!before || !atomic_depth || !ordered_depth ||
+                            !ir_hip_copy_d2h(hip, before, (void *)(uintptr_t)target->depth, depth_bytes)))
+                           IR_SUBMIT_FAIL("depth verify allocation/copy");
                         unsigned groups = DIV_ROUND_UP(epoch->primitives, 256);
                         if (!ir_hip_launch(frame->module, "ir_depth_work_count", groups, 1, 1,
                               256, 1, 1, 0, fs_args) ||
@@ -3876,6 +3886,26 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                             !ir_hip_launch(frame->module, "ir_raster_depth_atomic_kernel",
                               MAX2(ir_hip_compute_units(hip) * 8, 1), 1, 1, 256, 1, 1, 0, fs_args))
                            IR_SUBMIT_FAIL("atomic depth work submission");
+                        if (verify) {
+                           bool ok = ir_hip_copy_d2h(hip, atomic_depth,
+                              (void *)(uintptr_t)target->depth, depth_bytes) &&
+                              ir_hip_copy_h2d(hip, (void *)(uintptr_t)target->depth, before, depth_bytes) &&
+                              ir_hip_launch(frame->module, "ir_raster_depth_kernel_compact",
+                                 bins.tiles_x, bins.tiles_y, 1, 16 * bins.tile_height,
+                                 1, 1, 0, fs_args) &&
+                              ir_hip_copy_d2h(hip, ordered_depth,
+                                 (void *)(uintptr_t)target->depth, depth_bytes);
+                           if (ok) {
+                              size_t differing = 0;
+                              for (size_t i = 0; i < depth_bytes; i++)
+                                 differing += ((uint8_t *)atomic_depth)[i] != ((uint8_t *)ordered_depth)[i];
+                              mesa_logi("DEPTH_VERIFY submitted=%u bytes=%zu differences=%zu\n",
+                                 epoch->primitives, depth_bytes, differing);
+                              ok = differing == 0;
+                           }
+                           free(before); free(atomic_depth); free(ordered_depth);
+                           if (!ok) IR_SUBMIT_FAIL("atomic depth byte mismatch");
+                        }
                         first += bins.count;
                         continue;
                      }

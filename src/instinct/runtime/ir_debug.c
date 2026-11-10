@@ -4,6 +4,7 @@
 
 static const struct debug_named_value ir_debug_options[] = {
    {"compile", IR_DEBUG_COMPILE, "Log compiler and module activity"},
+   {"depthverify", IR_DEBUG_DEPTH_VERIFY, "Compare first 26 atomic depth epochs to ordered raster bytes"},
    {"nodepthatomic", IR_DEBUG_NO_DEPTH_ATOMIC, "Retain ordered compact depth raster"},
    {"depthstats", IR_DEBUG_DEPTH_STATS, "Census the first large depth-only epoch (synchronous)"},
    {"rt", IR_DEBUG_RT, "Report RT stack, LDS and sample-split decisions"},
