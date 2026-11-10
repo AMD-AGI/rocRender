@@ -1116,7 +1116,12 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          snprintf(y, sizeof(y), "(__ffsll(__ballot(true)) - 1)");
       for (unsigned c = 0; c < n; c++) {
          ir_nir_source(x, sizeof(x), in->src[0], c, 'u');
-         ir_nir_printf(e, "s%u[%u] = __shfl(%s, %s, 64);\n", id, c, x, y);
+         /* read_invocation requires a dynamically uniform index (SPIR-V
+          * Broadcast): a scalar lane read keeps the result in an SGPR. */
+         if (in->intrinsic == nir_intrinsic_read_invocation && in->def.bit_size <= 32)
+            ir_nir_printf(e, "s%u[%u] = (unsigned)__builtin_amdgcn_readlane((int)%s, (int)%s);\n", id, c, x, y);
+         else
+            ir_nir_printf(e, "s%u[%u] = __shfl(%s, %s, 64);\n", id, c, x, y);
       }
       return;
    case nir_intrinsic_load_tess_param_buffer_poly:
