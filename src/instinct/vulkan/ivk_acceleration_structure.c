@@ -42,9 +42,46 @@ ivk_split_eligible(const VkAccelerationStructureBuildGeometryInfoKHR *info, uint
    return true;
 }
 
+/* Largest triangle count of a 4-wide leaf (INSTINCT_BVH4_LEAF=1..4 for
+ * experiments). */
+static uint32_t
+ivk_bvh4_leaf_max(void)
+{
+   static int value = -1;
+   if (value < 0) {
+      const char *env = getenv("INSTINCT_BVH4_LEAF");
+      int v = env ? atoi(env) : IVK_BVH4_MAX_LEAF_TRIANGLES;
+      value = CLAMP(v, 1, IVK_BVH4_MAX_LEAF_TRIANGLES);
+   }
+   return value;
+}
+
+/* Every non-root 4-wide node has at least min(4, leaf_max + 1) children
+ * (it covers more leaves than a leaf may hold, and slots are filled while a
+ * binary child remains); AABB and instance leaves hold one primitive. */
+static uint64_t
+ivk_bvh4_max_nodes(uint64_t leaves, bool triangles)
+{
+   uint32_t children = triangles ? MIN2(4, ivk_bvh4_leaf_max() + 1) : 2;
+   return (MAX2(leaves, 2) - 1) / (children - 1) + 2;
+}
+
+static uint64_t
+ivk_bvh4_nodes_offset(uint64_t leaves, uint32_t leaf_size)
+{
+   return ALIGN_POT(IVK_BVH4_LEAF_OFFSET + leaves * leaf_size, sizeof(struct ivk_bvh4_node));
+}
+
 static uint64_t
 ivk_node_size(uint64_t leaves, uint32_t leaf_size)
 {
+   if (ivk_bvh4()) {
+      bool triangles = leaf_size == sizeof(struct ivk_bvh_triangle_node);
+      /* the last node is followed by one node of padding: 128-byte node
+       * loads at any leaf record stay inside */
+      return ivk_bvh4_nodes_offset(leaves, leaf_size) +
+         ivk_bvh4_max_nodes(leaves, triangles) * sizeof(struct ivk_bvh4_node);
+   }
    uint64_t nodes = (MAX2(leaves, 2) - 1) * sizeof(struct ivk_bvh_box_node) + leaves * leaf_size;
    return sizeof(struct ivk_bvh_header) + util_align_npot(nodes, IVK_BVH_NODE_PREFETCH_SIZE);
 }
@@ -79,16 +116,39 @@ ivk_get_as_size(VkDevice device, const struct vk_acceleration_structure_build_st
    return ivk_node_size(leaves, leaf_size);
 }
 
-/* Per internal node: depth, leaf count, parent and gathered slot.
- * Per leaf: encoded child ID and its already-expanded bounds.
- * Repair counters, then bvhstats accumulators. */
+/* Encode scratch: per internal node depth, leaf count, parent and gathered
+ * slot; per leaf its encoded child ID and already-expanded bounds; repair
+ * counters, then bvhstats accumulators. 4-wide only: the binary tree, the
+ * collapse bookkeeping (1 KiB of level counters, 16 bytes per node) and the
+ * temporary nodes. */
+struct ivk_encode_scratch {
+   uint64_t bin, map, temp, size;
+};
+
+static struct ivk_encode_scratch
+ivk_encode_scratch_layout(uint64_t leaves, bool triangles)
+{
+   struct ivk_encode_scratch l = {0};
+   uint64_t internal = MAX2(leaves, 2) - 1;
+   l.size = internal * 20 + leaves * 28 + 12 + IVK_BVH_STATS_SCRATCH;
+   if (!ivk_bvh4())
+      return l;
+   uint64_t nodes = ivk_bvh4_max_nodes(leaves, triangles);
+   l.bin = ALIGN_POT(l.size, 16);
+   l.map = ALIGN_POT(l.bin + sizeof(struct ivk_bvh_header) + internal * sizeof(struct ivk_bvh_box_node), 16);
+   l.temp = l.map + 1024 + nodes * 16;
+   l.size = l.temp + nodes * sizeof(struct ivk_bvh4_node);
+   return l;
+}
+
 static VkDeviceSize
 ivk_get_encode_scratch_size(VkDevice device, const struct vk_acceleration_structure_build_state *state)
 {
    uint64_t leaves = state->leaf_node_count;
    if (ivk_split_eligible(state->build_info, leaves))
       leaves *= IVK_SBVH_BUDGET;
-   return (MAX2(leaves, 2) - 1) * 20 + leaves * 28 + 12 + IVK_BVH_STATS_SCRATCH;
+   return ivk_encode_scratch_layout(leaves, vk_get_as_geometry_type(state->build_info) ==
+                                    VK_GEOMETRY_TYPE_TRIANGLES_KHR).size;
 }
 
 static void
@@ -181,6 +241,56 @@ ivk_bvh_stats_record(struct ivk_device *device)
    return record;
 }
 
+/* Collapse the repaired binary tree into the 4-wide layout (phases 16-21 of
+ * ivk_bvh_encode.comp; push points at its arguments). Small trees take one
+ * single-workgroup dispatch; larger ones one dispatch per level and pass:
+ * each level's collapse ids are allocated by the previous dispatch. */
+#define IVK_BVH4_SMALL_NODES 4096
+
+/* Push constants of ivk_bvh_encode.comp. */
+struct ivk_encode_args {
+   uint64_t src, dst, header, scratch;
+   uint32_t leaf_count, geometry_type, size, phase, split_primitives, canonical;
+   uint64_t triangles, proxies, total, stats;
+   uint64_t bin, map, temp;
+   uint32_t bvh4, level, leaf_max, nodes_offset;
+};
+
+static void
+ivk_encode_bvh4(VkCommandBuffer buffer, struct vk_device *device, VkPipelineLayout layout,
+                struct ivk_encode_args *push)
+{
+   const uint32_t size = sizeof(*push);
+   uint32_t saved = push->phase;
+   bool triangles = push->split_primitives || push->geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+   uint64_t max_nodes = ivk_bvh4_max_nodes(push->leaf_count, triangles);
+#define IVK_BVH4_DISPATCH(groups) do { \
+      device->dispatch_table.CmdPushConstants(buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, size, push); \
+      ivk_CmdDispatchBase(buffer, 0, 0, 0, (groups), 1, 1); } while (0)
+   if (max_nodes <= IVK_BVH4_SMALL_NODES) {
+      push->phase = 21;
+      IVK_BVH4_DISPATCH(1);
+   } else {
+      push->phase = 16;
+      IVK_BVH4_DISPATCH(1);
+      for (uint32_t pass = 17; pass <= 20; pass++) {
+         if (pass == 18)
+            continue;
+         push->phase = pass;
+         for (uint32_t i = 0; i < IVK_BVH4_MAX_LEVELS; i++) {
+            push->level = pass == 19 ? IVK_BVH4_MAX_LEVELS - 1 - i : i;
+            /* level l holds at most 4^l nodes */
+            uint64_t nodes = push->level < 16 ? MIN2(max_nodes, UINT64_C(1) << (2 * push->level)) : max_nodes;
+            IVK_BVH4_DISPATCH(DIV_ROUND_UP(nodes, 64));
+         }
+      }
+      push->phase = 18;
+      IVK_BVH4_DISPATCH(1);
+   }
+#undef IVK_BVH4_DISPATCH
+   push->phase = saved;
+}
+
 static void
 ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_device *meta,
            const struct vk_acceleration_structure_build_args *args,
@@ -189,11 +299,7 @@ ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_devi
 {
    VkPipeline pipeline;
    VkPipelineLayout layout;
-   struct encode_args {
-      uint64_t src, dst, header, scratch;
-      uint32_t leaf_count, geometry_type, size, phase, split_primitives, canonical;
-      uint64_t triangles, proxies, total, stats;
-   } push = {0};
+   struct ivk_encode_args push = {0};
    VkResult result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_DRIVER_OFFSET,
       encode_spv, sizeof(encode_spv), sizeof(push), args, 0, &pipeline, false);
    if (result == VK_SUCCESS)
@@ -222,6 +328,19 @@ ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_devi
       push.total = cmd->as_split_total;
       push.size = push.split_primitives ? ivk_node_size(push.leaf_count, sizeof(struct ivk_bvh_triangle_node)) :
          ivk_get_as_size(vk_device_to_handle(device), state);
+      if (ivk_bvh4()) {
+         bool triangles = push.split_primitives || push.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+         uint32_t leaf_size = triangles ? sizeof(struct ivk_bvh_triangle_node) :
+            push.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR ? sizeof(struct ivk_bvh_aabb_node) :
+            sizeof(struct ivk_bvh_instance_node);
+         struct ivk_encode_scratch layout4 = ivk_encode_scratch_layout(push.leaf_count, triangles);
+         push.bvh4 = 1;
+         push.bin = push.scratch + layout4.bin;
+         push.map = push.scratch + layout4.map;
+         push.temp = push.scratch + layout4.temp;
+         push.leaf_max = triangles ? ivk_bvh4_leaf_max() : 1;
+         push.nodes_offset = ivk_bvh4_nodes_offset(push.leaf_count, leaf_size);
+      }
       /* Phases 7-9 number the IR nodes canonically (encode is otherwise
        * deterministic given the topology); phase 0 encodes with it. */
       for (uint32_t i = push.canonical ? 0 : 3; i < 4; i++) {
@@ -236,9 +355,13 @@ ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_devi
       for (push.phase = 1; push.phase <= (push.stats ? 11 : 6); push.phase++) {
          if (push.phase >= 7 && push.phase <= 9)
             continue;
+         if (push.phase == 10 && push.bvh4)
+            ivk_encode_bvh4(buffer, device, layout, &push);
          device->dispatch_table.CmdPushConstants(buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
          ivk_CmdDispatchBase(buffer, 0, 0, 0, DIV_ROUND_UP(MAX2(push.leaf_count, 1), 64), 1, 1);
       }
+      if (push.bvh4 && !push.stats)
+         ivk_encode_bvh4(buffer, device, layout, &push);
    }
 }
 
@@ -338,9 +461,10 @@ ivk_as_scratch_size(struct ivk_device *device,
    radix_sort_vk_memory_requirements_t requirements;
    radix_sort_vk_get_memory_requirements(device->radix_sort, leaves, &requirements);
    uint64_t internal = MAX2(leaves, 2) - 1;
+   uint64_t encode = ivk_encode_scratch_layout(leaves, vk_get_as_geometry_type(info) ==
+                                               VK_GEOMETRY_TYPE_TRIANGLES_KHR).size;
    return sizeof(struct vk_ir_header) + 2 * requirements.keyvals_size +
-      MAX3(requirements.internal_size, internal * sizeof(struct lbvh_node_info),
-           internal * 20 + leaves * 28 + 12 + IVK_BVH_STATS_SCRATCH) +
+      MAX3(requirements.internal_size, internal * sizeof(struct lbvh_node_info), encode) +
       leaves * leaf_size + internal * sizeof(struct vk_ir_box_node);
 }
 
@@ -601,7 +725,15 @@ static const uint32_t copy_spv[] = {
 #include "ivk_bvh_copy.spv.h"
 };
 
-static const uint8_t ivk_as_compat[VK_UUID_SIZE] = {'I','n','s','t','i','n','c','t','B','V','H',1,0,0,0,0};
+/* byte 11: node format (1 binary, 2 4-wide) */
+static uint8_t ivk_as_compat[VK_UUID_SIZE] = {'I','n','s','t','i','n','c','t','B','V','H',1,0,0,0,0};
+
+static const uint8_t *
+ivk_as_compat_uuid(void)
+{
+   ivk_as_compat[11] = ivk_bvh4() ? 2 : 1;
+   return ivk_as_compat;
+}
 
 static void
 ivk_copy_as(VkCommandBuffer buffer, uint64_t src, uint64_t dst, uint32_t mode)
@@ -613,7 +745,7 @@ ivk_copy_as(VkCommandBuffer buffer, uint64_t src, uint64_t dst, uint32_t mode)
       .src = src, .dst = dst, .mode = mode,
    };
    memcpy(push.uuid, instance->driver_uuid, 16);
-   memcpy(push.compat, ivk_as_compat, 16);
+   memcpy(push.compat, ivk_as_compat_uuid(), 16);
    VkPipeline pipeline;
    VkPipelineLayout layout;
    VkResult result = vk_get_bvh_build_pipeline_spv(&device->vk, &device->as_meta,
@@ -665,7 +797,7 @@ ivk_GetDeviceAccelerationStructureCompatibilityKHR(VkDevice handle,
    VK_FROM_HANDLE(ivk_device, device, handle);
    struct ivk_instance *instance = container_of(device->vk.physical->instance, struct ivk_instance, vk);
    bool compatible = !memcmp(version->pVersionData, instance->driver_uuid, 16) &&
-                     !memcmp(version->pVersionData + 16, ivk_as_compat, 16);
+                     !memcmp(version->pVersionData + 16, ivk_as_compat_uuid(), 16);
    *compatibility = compatible ? VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR :
                                  VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
 }

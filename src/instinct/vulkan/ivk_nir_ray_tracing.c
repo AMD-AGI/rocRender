@@ -77,10 +77,17 @@ ivk_load_instance_wto_column(nir_builder *b, nir_def *instance_addr, unsigned co
    return nir_vec(b, vals, 3);
 }
 
+/* Bytes loaded at every traversal step (one batch, before any use). */
+static unsigned
+ivk_node_prefetch_size(void)
+{
+   return ivk_bvh4() ? IVK_BVH4_NODE_PREFETCH_SIZE : IVK_BVH_NODE_PREFETCH_SIZE;
+}
+
 static nir_def *
 ivk_load_node_data(nir_builder *b, nir_def *addr, nir_def **node_data, uint32_t offset)
 {
-   if (offset < IVK_BVH_NODE_PREFETCH_SIZE && node_data)
+   if (offset < ivk_node_prefetch_size() && node_data)
       return node_data[offset / 4];
 
    return nir_load_global(b, 1, 32, nir_iadd_imm(b, addr, offset));
@@ -97,7 +104,7 @@ ivk_load_wto_matrix(nir_builder *b, nir_def *instance_addr, nir_def **node_data,
                                  .align_mul = 8);
       } else {
          nir_def *components[4];
-         unsigned cached = MIN2(4, (IVK_BVH_NODE_PREFETCH_SIZE - row_offset) / 4);
+         unsigned cached = MIN2(4, (ivk_node_prefetch_size() - row_offset) / 4);
          for (unsigned c = 0; c < cached; c++)
             components[c] = node_data[row_offset / 4 + c];
          if (cached < 4) {
@@ -914,7 +921,7 @@ ivk_coop_round(nir_builder *b, const struct ivk_ray_traversal_args *args, struct
             nir_store_var(b, cw->blo, nir_imm_int(b, 0), 1);
             nir_store_var(b, cw->tmin, cw->own_tmin, 1);
             nir_store_var(b, cw->tmax, nir_load_deref(b, cw->own_tmax), 1);
-            nir_store_deref(b, v->current_node, nir_imm_int(b, IVK_BVH_ROOT_NODE), 1);
+            nir_store_deref(b, v->current_node, nir_imm_int(b, ivk_bvh_root_node()), 1);
             nir_store_deref(b, v->stack_ptr, nir_imm_int(b, 0), 1);
             nir_store_deref(b, v->stack_base, nir_imm_int(b, -1), 1);
             nir_store_deref(b, v->bvh_base, args->root_bvh_base, 1);
@@ -1004,6 +1011,214 @@ ivk_rt_outline_marker(nir_builder *b, bool end)
                .memory_modes = end ? nir_var_mem_task_payload : nir_var_mem_push_const);
 }
 
+/* ---- 4-wide nodes (struct ivk_bvh4_node) ---- */
+
+static void
+ivk_cmp_swap(nir_builder *b, nir_def **key, nir_def **ref, unsigned i, unsigned j)
+{
+   nir_def *swap = nir_flt(b, key[j], key[i]);
+   nir_def *ki = key[i], *ri = ref[i];
+   key[i] = nir_bcsel(b, swap, key[j], ki);
+   ref[i] = nir_bcsel(b, swap, ref[j], ri);
+   key[j] = nir_bcsel(b, swap, ki, key[j]);
+   ref[j] = nir_bcsel(b, swap, ri, ref[j]);
+}
+
+/* Slab test of the four children, bit-identical per child to
+ * ivk_build_intersect_ray_box (the per-axis products run on child pairs, so
+ * they can issue as packed FP32). refs[] returns the intersected children
+ * nearest first, then IVK_BVH_INVALID_NODE. dir == NULL: inv_dir is already
+ * ivk_box_inv_dir(). */
+static void
+ivk_build_intersect_ray_box4(nir_builder *b, nir_def **node_data, nir_def *ray_tmax,
+                             nir_def *origin, nir_def *dir, nir_def *inv_dir, nir_def **refs)
+{
+   if (dir)
+      inv_dir = ivk_box_inv_dir(b, dir, inv_dir);
+   nir_def *cull_tmax = nir_fmax(b, nir_fmul_imm(b, ray_tmax, 1.0 + 0x1p-20), ray_tmax);
+   nir_def *key[4];
+   for (unsigned pair = 0; pair < 2; pair++) {
+      nir_fp_math_control saved_fp = b->fp_math_ctrl;
+      b->fp_math_ctrl = nir_fp_exact;
+      nir_def *near[3], *far[3];
+      for (unsigned c = 0; c < 3; c++) {
+         nir_def *o = nir_channel(b, origin, c);
+         nir_def *inv = nir_channel(b, inv_dir, c);
+         nir_def *o2 = nir_vec2(b, o, o), *inv2 = nir_vec2(b, inv, inv);
+         nir_def *lo = nir_vec2(b, node_data[c * 4 + pair * 2], node_data[c * 4 + pair * 2 + 1]);
+         nir_def *hi = nir_vec2(b, node_data[12 + c * 4 + pair * 2], node_data[12 + c * 4 + pair * 2 + 1]);
+         nir_def *t0 = nir_fmul(b, nir_fsub(b, lo, o2), inv2);
+         nir_def *t1 = nir_fmul(b, nir_fsub(b, hi, o2), inv2);
+         near[c] = nir_fmin(b, t0, t1);
+         far[c] = nir_fmax(b, t0, t1);
+      }
+      nir_def *tmin = nir_fmax(b, nir_fmax(b, near[0], near[1]), near[2]);
+      nir_def *tmax = nir_fmin(b, nir_fmin(b, far[0], far[1]), far[2]);
+      b->fp_math_ctrl = saved_fp;
+      for (unsigned k = 0; k < 2; k++) {
+         unsigned i = pair * 2 + k;
+         nir_def *t_near = nir_channel(b, tmin, k), *t_far = nir_channel(b, tmax, k);
+         nir_def *min_x = node_data[i];
+         /* NaN min.x: unused child (or inactive AABB) */
+         nir_def *hit = nir_iand(b, nir_feq(b, min_x, min_x),
+                                 nir_iand(b, nir_fge(b, t_far, nir_fmax(b, nir_imm_float(b, 0.0f), t_near)),
+                                          nir_flt(b, t_near, cull_tmax)));
+         key[i] = nir_bcsel(b, hit, t_near, nir_imm_float(b, INFINITY));
+         refs[i] = nir_bcsel(b, hit, node_data[24 + i], nir_imm_int(b, IVK_BVH_INVALID_NODE));
+      }
+   }
+   /* A hit's entry distance is below cull_tmax <= +inf: hits sort first. */
+   ivk_cmp_swap(b, key, refs, 0, 1);
+   ivk_cmp_swap(b, key, refs, 2, 3);
+   ivk_cmp_swap(b, key, refs, 0, 2);
+   ivk_cmp_swap(b, key, refs, 1, 3);
+   ivk_cmp_swap(b, key, refs, 1, 2);
+}
+
+/* Push refs[3], refs[2], refs[1] (each if valid; valid ones are a prefix of
+ * refs[1..3]) so that refs[1] is on top. One stack-pointer update; the
+ * LDS/scratch invariant of ivk_build_push_stack holds for every new entry:
+ * all evictions of the overwritten LDS slots happen before the stores. */
+static void
+ivk_build_push_stack3(nir_builder *b, const struct ivk_ray_traversal_args *args, nir_def **refs)
+{
+   nir_def *sp = nir_load_deref(b, args->vars.stack_ptr);
+   nir_def *valid[4];
+   nir_def *count = nir_imm_int(b, 0);
+   for (unsigned k = 1; k < 4; k++) {
+      valid[k] = nir_ine_imm(b, refs[k], IVK_BVH_INVALID_NODE);
+      count = nir_iadd(b, count, nir_b2i32(b, valid[k]));
+   }
+   nir_def *top = nir_iadd(b, sp, count);
+   if (args->vars.lds_stack) {
+      nir_def *n = ivk_rt_lds_entries(b, args->vars.lds_stack);
+      nir_push_if(b, nir_ine(b, n, nir_imm_int(b, 0)));
+      {
+         nir_push_if(b, nir_ult(b, n, top));
+         for (unsigned j = 0; j < 3; j++) {
+            nir_def *p = nir_iadd_imm(b, sp, j);
+            nir_push_if(b, nir_iand(b, nir_ult(b, p, top), nir_uge(b, p, n)));
+            nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, nir_isub(b, p, n)),
+                            nir_load_deref(b, ivk_rt_lds_slot(b, args->vars.lds_stack, p, n)), 1);
+            nir_pop_if(b, NULL);
+         }
+         nir_pop_if(b, NULL);
+         for (unsigned k = 1; k < 4; k++) {
+            nir_push_if(b, valid[k]);
+            nir_store_deref(b, ivk_rt_lds_slot(b, args->vars.lds_stack, nir_iadd_imm(b, top, -(int)k), n),
+                            refs[k], 1);
+            nir_pop_if(b, NULL);
+         }
+      }
+      nir_push_else(b, NULL);
+   }
+   for (unsigned k = 1; k < 4; k++) {
+      nir_push_if(b, valid[k]);
+      nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, nir_iadd_imm(b, top, -(int)k)), refs[k], 1);
+      nir_pop_if(b, NULL);
+   }
+   if (args->vars.lds_stack)
+      nir_pop_if(b, NULL);
+   nir_store_deref(b, args->vars.stack_ptr, top, 1);
+}
+
+struct ivk_tri_candidate {
+   nir_def *pass, *t, *frontface, *opaque, *primitive_id, *geometry_id_and_flags;
+   struct ivk_triangle_numerators num;
+};
+
+/* Every test of ivk_build_triangle_case ahead of its callback, side-effect
+ * free, for the triangle record whose dwords start at data. */
+static struct ivk_tri_candidate
+ivk_build_tri_candidate(nir_builder *b, const struct ivk_ray_traversal_args *args,
+                        const struct ivk_ray_flags *ray_flags, nir_def **data,
+                        const struct ivk_tri_setup *pre)
+{
+   struct ivk_tri_candidate c;
+   c.num = ivk_build_intersect_ray_tri(b, data, nir_load_deref(b, args->vars.origin),
+                                       nir_load_deref(b, args->vars.dir), pre);
+   nir_fp_math_control saved_fp = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
+   c.t = nir_bcsel(b, c.num.valid, nir_fdiv(b, c.num.t, c.num.det), nir_imm_float(b, INFINITY));
+   b->fp_math_ctrl = saved_fp;
+   nir_def *sbt_flags = nir_load_deref(b, args->vars.sbt_offset_and_flags);
+   c.frontface = nir_ixor(b, nir_fgt_imm(b, c.num.det, 0),
+                          nir_test_mask(b, sbt_flags, IVK_INSTANCE_TRIANGLE_FLIP_FACING));
+   nir_def *not_facing_cull = nir_bcsel(b, c.frontface, ray_flags->no_cull_front, ray_flags->no_cull_back);
+   nir_def *not_cull = nir_iand(b, ray_flags->no_skip_triangles,
+                                nir_ior(b, not_facing_cull,
+                                        nir_test_mask(b, sbt_flags, IVK_INSTANCE_TRIANGLE_FACING_CULL_DISABLE)));
+   c.primitive_id = data[offsetof(struct ivk_bvh_triangle_node, primitive_id) / 4];
+   c.geometry_id_and_flags = data[offsetof(struct ivk_bvh_triangle_node, geometry_id_and_flags) / 4];
+   c.opaque = ivk_build_hit_is_opaque(b, sbt_flags, ray_flags, c.geometry_id_and_flags);
+   not_cull = nir_iand(b, not_cull, nir_bcsel(b, c.opaque, ray_flags->no_cull_opaque, ray_flags->no_cull_no_opaque));
+   c.pass = nir_iand(b, nir_iand(b, nir_flt(b, c.t, nir_load_deref(b, args->vars.tmax)), nir_flt(b, args->tmin, c.t)),
+                     not_cull);
+   return c;
+}
+
+/* Triangle leaf of 1-4 contiguous records: one step tests the first two
+ * (both are in the 128-byte batch) and continues with the rest as the
+ * current node (the id of the record two further, count - 2). At most one
+ * candidate is reported per step, so a callback that leaves the loop (ray
+ * queries) or ends the traversal sees a consistent continuation: if both
+ * pass, the first is reported and the continuation starts at the second,
+ * which is tested again against the then current tmax. No candidate is
+ * reported twice. */
+static void
+ivk_build_triangle_leaf4(nir_builder *b, const struct ivk_ray_traversal_args *args,
+                         const struct ivk_ray_flags *ray_flags, nir_def *node, nir_def *node_addr,
+                         nir_def **node_data, const struct ivk_tri_setup *pre)
+{
+   nir_def *count = nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, node, 2), 3), 1);
+   nir_def *rest = nir_bcsel(b, nir_ugt_imm(b, count, 2), nir_iadd_imm(b, node, 2 * 48 - 2 * 4),
+                             nir_imm_int(b, IVK_BVH_INVALID_NODE));
+   if (!args->triangle_cb)
+      return;
+   const unsigned stride = sizeof(struct ivk_bvh_triangle_node) / 4;
+   struct ivk_tri_candidate c0 = ivk_build_tri_candidate(b, args, ray_flags, node_data, pre);
+   struct ivk_tri_candidate c1 = ivk_build_tri_candidate(b, args, ray_flags, node_data + stride, pre);
+   c1.pass = nir_iand(b, c1.pass, nir_uge_imm(b, count, 2));
+   nir_def *any = nir_ior(b, c0.pass, c1.pass);
+
+   if (args->found) {
+      nir_store_deref(b, args->vars.current_node, rest, 1);
+      nir_push_if(b, any);
+      nir_store_deref(b, args->found_now ? args->found_now : args->found, nir_imm_true(b), 1);
+      if (!args->found_now) {
+         nir_store_deref(b, args->vars.stack_ptr, nir_imm_int(b, 0), 1);
+         nir_store_deref(b, args->vars.current_node, nir_imm_int(b, IVK_BVH_INVALID_NODE), 1);
+      }
+      nir_pop_if(b, NULL);
+      return;
+   }
+
+   nir_def *first = c0.pass;
+   nir_def *both = nir_iand(b, c0.pass, c1.pass);
+   /* the second record onward: offset + 48, count - 1 */
+   nir_store_deref(b, args->vars.current_node,
+                   nir_bcsel(b, both, nir_iadd_imm(b, node, 48 - 4), rest), 1);
+   nir_push_if(b, any);
+   {
+      struct ivk_triangle_intersection intersection;
+#define SEL(f) nir_bcsel(b, first, c0.f, c1.f)
+      intersection.t = SEL(t);
+      intersection.frontface = SEL(frontface);
+      intersection.base.opaque = SEL(opaque);
+      intersection.base.primitive_id = SEL(primitive_id);
+      intersection.base.geometry_id_and_flags = SEL(geometry_id_and_flags);
+      intersection.base.node_addr = nir_bcsel(b, first, node_addr, nir_iadd_imm(b, node_addr, 48));
+      nir_def *v = SEL(num.v), *w = SEL(num.w), *det = SEL(num.det);
+#undef SEL
+      nir_fp_math_control saved_fp = b->fp_math_ctrl;
+      b->fp_math_ctrl = nir_fp_exact;
+      intersection.barycentrics = nir_vec2(b, nir_fdiv(b, v, det), nir_fdiv(b, w, det));
+      b->fp_math_ctrl = saved_fp;
+      args->triangle_cb(b, &intersection, args, ray_flags);
+   }
+   nir_pop_if(b, NULL);
+}
+
 nir_def *
 ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_args)
 {
@@ -1012,6 +1227,7 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
    struct ivk_ray_traversal_args *args = &a;
    const bool coop = a.found && a.cooperative;
    const bool ordered = !(a.found && a.unordered);
+   const bool bvh4 = ivk_bvh4();
    assert(!coop || !a.suspend_below);
    nir_variable *incomplete = nir_local_variable_create(b->impl, glsl_bool_type(), "incomplete");
    nir_store_var(b, incomplete, nir_imm_true(b), 0x1);
@@ -1142,14 +1358,21 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
                                                                        nir_ieq_imm(b, type, ivk_bvh_node_aabb))));
       }
 
-      nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, nir_iand_imm(b, bvh_node, ~3u)));
+      nir_def *node_offset = nir_iand_imm(b, bvh_node, ~3u);
+      /* 4-wide: a triangle leaf id carries its triangle count in bits 3:2. */
+      if (bvh4)
+         node_offset = nir_iand(b, bvh_node, nir_bcsel(b, nir_test_mask(b, bvh_node, 3), nir_imm_int(b, ~3u),
+                                                       nir_imm_int(b, ~15u)));
+      nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, node_offset));
 
-      nir_def *node_data[IVK_BVH_NODE_PREFETCH_SIZE / 4];
+      nir_def *node_data[IVK_BVH4_NODE_PREFETCH_SIZE / 4];
       /* Header (40 B) and all encoded node strides (56/48/32/120 B)
        * are multiples of eight, not sixteen; see ivk_bvh_encode.comp.
+       * 4-wide: 128 B at any node or leaf record, padded at the end.
        */
-      for (uint32_t i = 0; i < ARRAY_SIZE(node_data); i += 4) {
-         unsigned count = MIN2(4, ARRAY_SIZE(node_data) - i);
+      const unsigned node_dwords = ivk_node_prefetch_size() / 4;
+      for (uint32_t i = 0; i < node_dwords; i += 4) {
+         unsigned count = MIN2(4, node_dwords - i);
          nir_def *data = nir_load_global(b, count, 32, nir_iadd_imm(b, node_addr, i * 4),
                                         .align_mul = 8);
          for (unsigned c = 0; c < count; c++)
@@ -1194,7 +1417,7 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
                   nir_store_var(b, cw.blo, nir_load_deref(b, args->vars.stack_ptr), 1);
 
                /* Push the instance root node onto the stack */
-               nir_store_deref(b, args->vars.current_node, nir_imm_int(b, IVK_BVH_ROOT_NODE), 0x1);
+               nir_store_deref(b, args->vars.current_node, nir_imm_int(b, ivk_bvh_root_node()), 0x1);
 
                /* Transform the ray into object space */
                nir_store_deref(b, args->vars.origin,
@@ -1209,7 +1432,16 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
             nir_pop_if(b, NULL);
          }
          nir_push_else(b, NULL);
-         {
+         if (bvh4) {
+            nir_def *refs[4];
+            ivk_build_intersect_ray_box4(
+               b, node_data, tmax, nir_load_deref(b, args->vars.origin),
+               hoist.inv_dir ? NULL : nir_load_deref(b, args->vars.dir),
+               hoist.inv_dir ? nir_load_var(b, hoist.inv_dir) : nir_load_deref(b, args->vars.inv_dir), refs);
+            /* nearest descended, the others pushed far to near */
+            nir_store_deref(b, args->vars.current_node, refs[0], 0x1);
+            ivk_build_push_stack3(b, args, refs);
+         } else {
             nir_def *result = ivk_build_intersect_ray_box(
                b, node_data, tmax, nir_load_deref(b, args->vars.origin),
                hoist.inv_dir ? NULL : nir_load_deref(b, args->vars.dir),
@@ -1226,7 +1458,15 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
          nir_pop_if(b, NULL);
       }
       nir_push_else(b, NULL);
-      {
+      if (bvh4) {
+         struct ivk_tri_setup pre;
+         if (hoist.k) {
+            nir_def *k = nir_load_var(b, hoist.k), *sh = nir_load_var(b, hoist.s);
+            pre = (struct ivk_tri_setup){nir_channel(b, k, 0), nir_channel(b, k, 1), nir_channel(b, k, 2),
+                                         nir_channel(b, sh, 0), nir_channel(b, sh, 1), nir_channel(b, sh, 2)};
+         }
+         ivk_build_triangle_leaf4(b, args, &ray_flags, bvh_node, node_addr, node_data, hoist.k ? &pre : NULL);
+      } else {
          struct ivk_tri_setup pre;
          if (hoist.k) {
             nir_def *k = nir_load_var(b, hoist.k), *sh = nir_load_var(b, hoist.s);

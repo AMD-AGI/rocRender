@@ -108,6 +108,32 @@ struct ivk_bvh_box_node {
 
 #define IVK_BVH_NODE_PREFETCH_SIZE 56
 
+/* 4-wide layout (default; INSTINCT_DEBUG=nobvh4 keeps the binary one).
+ * 128 bytes, SoA child bounds so the four slab tests share every operand
+ * pattern; children[] are node ids as in the binary layout. A triangle leaf
+ * id holds 1-4 contiguous ivk_bvh_triangle_nodes: bits 3:2 are count - 1
+ * (triangle records are 16-byte aligned). Instance and AABB leaves keep one
+ * record each, at their IR leaf index. Unused children: NaN bounds and
+ * IVK_BVH_INVALID_NODE. */
+struct ivk_bvh4_node {
+   float lo_x[4], lo_y[4], lo_z[4];
+   float hi_x[4], hi_y[4], hi_z[4];
+   uint32_t children[4];
+   uint32_t padding[4];
+};
+
+/* header (padded) | root node | leaves (IR leaf count records) | other nodes */
+#define IVK_BVH4_ROOT_NODE_OFFSET 128
+#define IVK_BVH4_ROOT_NODE        (IVK_BVH4_ROOT_NODE_OFFSET | ivk_bvh_node_internal)
+#define IVK_BVH4_LEAF_OFFSET      256
+#define IVK_BVH4_NODE_PREFETCH_SIZE 128
+#define IVK_BVH4_MAX_LEAF_TRIANGLES 4
+/* The encoder keeps every 4-wide node at binary depth >= 2 * its 4-wide
+ * level; binary depth < 64 bounds a hierarchy to 32 levels of at most three
+ * pushes each. */
+#define IVK_BVH4_MAX_LEVELS 32
+#define IVK_BVH4_STACK_ENTRIES (2 * 3 * IVK_BVH4_MAX_LEVELS)
+
 struct ivk_bvh_header {
    vk_aabb bounds;
 
@@ -134,6 +160,24 @@ struct ivk_bvh_header {
 #include "nir.h"
 #include "nir_builder.h"
 #include "vk_acceleration_structure.h"
+#include "ir_debug.h"
+/* The node format is a process-wide choice: the encoder and every traversal
+ * must agree. */
+static inline bool
+ivk_bvh4(void)
+{
+   return !ir_debug(IR_DEBUG_NO_BVH4);
+}
+static inline uint32_t
+ivk_bvh_root_node(void)
+{
+   return ivk_bvh4() ? IVK_BVH4_ROOT_NODE : IVK_BVH_ROOT_NODE;
+}
+static inline unsigned
+ivk_bvh_stack_entries(void)
+{
+   return ivk_bvh4() ? IVK_BVH4_STACK_ENTRIES : IVK_BVH_STACK_ENTRIES;
+}
 struct ivk_device;
 VkResult ivk_device_init_accel_struct_state(struct ivk_device *device);
 void ivk_device_finish_accel_struct_state(struct ivk_device *device);

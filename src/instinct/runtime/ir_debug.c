@@ -23,6 +23,7 @@ static const struct debug_named_value ir_debug_options[] = {
    {"rtordered", IR_DEBUG_RT_ORDERED, "Lean any-hit walk keeps near-first child order"},
    {"bvhstats", IR_DEBUG_BVH_STATS, "Record SAH cost, depth and a content hash of every BVH build; print at device teardown"},
    {"nobvhcanonical", IR_DEBUG_NO_BVH_CANONICAL, "Number encoded BVH nodes in the builder's (scheduling-dependent) allocation order"},
+   {"nobvh4", IR_DEBUG_NO_BVH4, "Build binary acceleration structures (56-byte box nodes) instead of 4-wide 128-byte nodes"},
    {"nir", IR_DEBUG_NIR, "Print the RT megakernel NIR"},
    {"novb", IR_DEBUG_NO_VB, "Disable visibility-buffer rasterization"},
    {"novbdepthless", IR_DEBUG_NO_VB_DEPTHLESS, "Disable depth-less visibility-buffer draws"},

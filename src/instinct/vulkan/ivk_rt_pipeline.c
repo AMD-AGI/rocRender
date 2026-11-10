@@ -319,7 +319,7 @@ ivk_ray_traversal_state_init(nir_function_impl *impl, struct ivk_ray_traversal_s
    state->current_node = nir_local_variable_create(impl, glsl_uint_type(), "traversal.current_node");
    state->stack_base = nir_local_variable_create(impl, glsl_uint_type(), "traversal.stack_base");
    state->stack_ptr = nir_local_variable_create(impl, glsl_uint_type(), "traversal.stack_ptr");
-   state->stack = nir_local_variable_create(impl, glsl_array_type(glsl_uint_type(), IVK_BVH_STACK_ENTRIES, 0), "traversal.stack");
+   state->stack = nir_local_variable_create(impl, glsl_array_type(glsl_uint_type(), ivk_bvh_stack_entries(), 0), "traversal.stack");
    state->lds_stack = ivk_rt_create_lds_stack(impl->function->shader);
    state->hit = nir_local_variable_create(impl, glsl_bool_type(), "traversal.hit");
 
@@ -824,7 +824,7 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
     * defines the array at kernel entry. */
    nir_cursor traversal_cursor = b->cursor;
    b->cursor = nir_before_impl(b->impl);
-   for (unsigned i = 0; !inline_call && i < IVK_BVH_STACK_ENTRIES; i++)
+   for (unsigned i = 0; !inline_call && i < ivk_bvh_stack_entries(); i++)
       nir_store_deref(b, nir_build_deref_array_imm(b, nir_build_deref_var(b, state->traversal.stack), i),
                       nir_imm_int(b, IVK_BVH_INVALID_NODE), 1);
    b->cursor = traversal_cursor;
@@ -836,7 +836,7 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
    nir_store_var(b, state->traversal.origin, origin, 0x7);
    nir_store_var(b, state->traversal.dir, dir, 0x7);
    nir_store_var(b, state->traversal.inv_dir, nir_frcp(b, dir), 0x7);
-   nir_store_var(b, state->traversal.current_node, nir_imm_int(b, IVK_BVH_ROOT_NODE), 0x1);
+   nir_store_var(b, state->traversal.current_node, nir_imm_int(b, ivk_bvh_root_node()), 0x1);
    nir_store_var(b, state->traversal.stack_base, nir_imm_int(b, -1), 0x1);
    nir_store_var(b, state->traversal.stack_ptr, nir_imm_int(b, 0), 0x1);
 

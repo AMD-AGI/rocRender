@@ -19,6 +19,8 @@ TYPE(ivk_bvh_triangle_node, 8);
 TYPE(ivk_bvh_aabb_node, 8);
 TYPE(ivk_bvh_instance_node, 8);
 TYPE(ivk_bvh_stats, 4);
+TYPE(ivk_bvh4_node, 8);
+TYPE(uvec2, 8);
 layout(local_size_x = 64) in;
 layout(push_constant, scalar) uniform Args {
    uint64_t src;
@@ -32,6 +34,12 @@ layout(push_constant, scalar) uniform Args {
    uint split_primitives;
    uint canonical;
    uint64_t triangles, proxies, total, stats;
+   /* 4-wide layout only (bvh4 != 0): the binary tree, built and repaired as
+    * for the binary layout, then collapsed (ivk_bvh4_*); collapse
+    * bookkeeping, temporary nodes, the current 4-wide level, the triangle
+    * leaf size limit and the offset of the first non-root node. */
+   uint64_t bin, map, temp;
+   uint bvh4, level, leaf_max, nodes_offset;
 } args;
 struct node_info {
    uint depth;
@@ -59,6 +67,9 @@ TYPE(node_info, 4);
 TYPE(gathered_leaf, 4);
 TYPE(canon_info, 4);
 
+/* Binary tree base: the final structure, or scratch to be collapsed. */
+#define BIN (args.bvh4 != 0 ? args.bin : args.dst)
+
 uint node_index(uint id)
 {
    return ((id & ~3u) - SIZEOF(ivk_bvh_header)) / SIZEOF(ivk_bvh_box_node);
@@ -69,7 +80,7 @@ uint node_id(uint index)
 }
 ivk_bvh_box_node load_box(uint index)
 {
-   return DEREF(INDEX(ivk_bvh_box_node, args.dst + SIZEOF(ivk_bvh_header), index));
+   return DEREF(INDEX(ivk_bvh_box_node, BIN + SIZEOF(ivk_bvh_header), index));
 }
 uint balanced_levels(uint leaves)
 {
@@ -144,11 +155,11 @@ void rebuild(uint root, uint internal_count)
          uint index = node_index(slots[level]);
          if (count == 1) {
             gathered_leaf leaf = DEREF(INDEX(gathered_leaf, leaf_scratch, begin));
-            DEREF(INDEX(ivk_bvh_box_node, args.dst + SIZEOF(ivk_bvh_header), index)).children[c] = leaf.id;
-            DEREF(INDEX(ivk_bvh_box_node, args.dst + SIZEOF(ivk_bvh_header), index)).bounds[c] = leaf.bounds;
+            DEREF(INDEX(ivk_bvh_box_node, BIN + SIZEOF(ivk_bvh_header), index)).children[c] = leaf.id;
+            DEREF(INDEX(ivk_bvh_box_node, BIN + SIZEOF(ivk_bvh_header), index)).bounds[c] = leaf.bounds;
          } else {
             uint slot = DEREF(INDEX(uint32_t, slot_scratch, next_slot++));
-            DEREF(INDEX(ivk_bvh_box_node, args.dst + SIZEOF(ivk_bvh_header), index)).children[c] = slot;
+            DEREF(INDEX(ivk_bvh_box_node, BIN + SIZEOF(ivk_bvh_header), index)).children[c] = slot;
             level++;
             slots[level] = slot;
             starts[level] = begin;
@@ -162,7 +173,7 @@ void rebuild(uint root, uint internal_count)
          bounds.min = min(box.bounds[0].min, box.bounds[1].min);
          bounds.max = max(box.bounds[0].max, box.bounds[1].max);
          level--;
-         DEREF(INDEX(ivk_bvh_box_node, args.dst + SIZEOF(ivk_bvh_header), node_index(slots[level]))).bounds[states[level] - 1] = bounds;
+         DEREF(INDEX(ivk_bvh_box_node, BIN + SIZEOF(ivk_bvh_header), node_index(slots[level]))).bounds[states[level] - 1] = bounds;
       }
    }
 }
@@ -262,11 +273,444 @@ void add64(uint64_t address, uint64_t value)
       atomicAdd(DEREF(REF(uint32_t)(address + 4)), high);
 }
 
+/* ---- 4-wide collapse (bvh4 != 0) ----
+ * Collapse, level-synchronous from the root: a node of 4-wide level l is an
+ * item (binary node, binary depth) of map[]; its slots start as the binary
+ * node's children, and a binary internal slot is repeatedly replaced by its
+ * two children until four slots are used, the largest surface area first.
+ * Slots at binary depth < 2(l + 1) are expanded first, so every node keeps
+ * binary depth >= 2 * level: binary depth < 64 bounds a hierarchy to
+ * IVK_BVH4_MAX_LEVELS levels, i.e. 3 * IVK_BVH4_MAX_LEVELS stack entries. A
+ * triangle slot whose subtree has at most leaf_max leaves becomes one leaf of
+ * that many contiguous records (depth-first order). Collapse ids are
+ * allocated with atomics, level after level (counts[], bases[]); each writes
+ * a temporary node (temp[]). Then, also level by level, subtree node and
+ * triangle counts (bottom-up) give every node its DFS preorder index and
+ * every leaf its triangle slots (top-down), which write the final nodes:
+ * the encoded bytes are a function of the binary tree's topology.
+ * Temporary node: bounds as final; children[i]: collapse id (4-wide child),
+ * binary id of the leaf's subtree (triangle leaf) or the final id (AABB or
+ * instance leaf); padding[0]: 4 bits per slot (kind, triangle count - 1);
+ * padding[1], padding[2]: nodes and triangles in the subtree.
+ * map item: binary index, binary depth, preorder index, first triangle. */
+#define MAP_COUNTS 0
+#define MAP_BASES 64
+#define MAP_ITEMS 256 /* words: 1024 bytes of counters (ivk_encode_scratch_layout) */
+#define SLOT_NONE 0u
+#define SLOT_NODE 1u
+#define SLOT_TRIANGLES 2u
+#define SLOT_FIXED 3u
+
+uint64_t map_word(uint i)
+{
+   return args.map + i * 4;
+}
+
+uint64_t map_item(uint n)
+{
+   return map_word(MAP_ITEMS) + n * 16;
+}
+
+uint64_t temp_node(uint n)
+{
+   return args.temp + n * SIZEOF(ivk_bvh4_node);
+}
+
+uint node4_offset(uint n)
+{
+   return n == 0 ? IVK_BVH4_ROOT_NODE_OFFSET : args.nodes_offset + (n - 1) * SIZEOF(ivk_bvh4_node);
+}
+
+/* Level counts are incremented with atomics, possibly by the same
+ * workgroup (phase 21): read them atomically too. */
+uint level_count(uint level)
+{
+   return atomicOr(DEREF(REF(uint32_t)(map_word(MAP_COUNTS + level))), 0);
+}
+
+uint bvh4_count(uint base)
+{
+   uint nodes = 0;
+   for (uint l = 0; l < IVK_BVH4_MAX_LEVELS; l++)
+      nodes += level_count(l);
+   return nodes;
+}
+
+float half_area(vk_aabb b)
+{
+   vec3 d = b.max - b.min;
+   return d.x * d.y + d.y * d.z + d.z * d.x;
+}
+
+bool triangle_geometry()
+{
+   return args.split_primitives != 0 || args.geometry_type == 0;
+}
+
+uint bin_leaf_size()
+{
+   return triangle_geometry() ? SIZEOF(ivk_bvh_triangle_node) :
+          args.geometry_type == 1 ? SIZEOF(ivk_bvh_aabb_node) : SIZEOF(ivk_bvh_instance_node);
+}
+
+/* IR leaf index of a binary leaf id. */
+uint bin_leaf_index(uint id, uint internal_count)
+{
+   uint bin_leaf_offset = SIZEOF(ivk_bvh_header) + internal_count * SIZEOF(ivk_bvh_box_node);
+   return ((id & ~3u) - bin_leaf_offset) / bin_leaf_size();
+}
+
+ivk_bvh_triangle_node ir_triangle(uint id)
+{
+   vk_ir_triangle_node leaf;
+   if (args.split_primitives != 0) {
+      /* as the binary encode: IR leaves are proxies of triangles */
+      ivk_sbvh_proxy proxy = DEREF(INDEX(ivk_sbvh_proxy, args.proxies, id));
+      uint reference = isnan(proxy.bounds.min.x) ? id :
+         DEREF(REF(vk_ir_aabb_node)(args.src + id * SIZEOF(vk_ir_aabb_node))).primitive_id;
+      uint triangle = DEREF(INDEX(ivk_sbvh_proxy, args.proxies, reference)).triangle;
+      leaf = DEREF(INDEX(vk_ir_triangle_node, args.triangles, triangle));
+   } else {
+      leaf = DEREF(INDEX(vk_ir_triangle_node, args.src, id));
+   }
+   ivk_bvh_triangle_node out_leaf;
+   out_leaf.coords = leaf.coords;
+   out_leaf.padding = 0;
+   out_leaf.primitive_id = leaf.triangle_id;
+   out_leaf.geometry_id_and_flags = leaf.geometry_id_and_flags;
+   return out_leaf;
+}
+
+/* Leaves (depth-first) of the binary subtree at id if there are at most
+ * leaf_max of them, else 0. */
+uint gather_leaves(uint id, out uint leaves[4])
+{
+   uint stack[4];
+   uint sp = 0, count = 0;
+   stack[sp++] = id;
+   while (sp > 0) {
+      uint x = stack[--sp];
+      if ((x & 3u) != ivk_bvh_node_internal) {
+         leaves[count++] = x;
+         continue;
+      }
+      ivk_bvh_box_node box = load_box(node_index(x));
+      uint valid = (box.children[0] != IVK_BVH_INVALID_NODE ? 1 : 0) + (box.children[1] != IVK_BVH_INVALID_NODE ? 1 : 0);
+      /* every pending entry holds at least one leaf */
+      if (count + sp + valid > args.leaf_max)
+         return 0;
+      if (box.children[1] != IVK_BVH_INVALID_NODE) stack[sp++] = box.children[1];
+      if (box.children[0] != IVK_BVH_INVALID_NODE) stack[sp++] = box.children[0];
+   }
+   return count;
+}
+
+void collapse(uint n, uint level, uint first, uint internal_count)
+{
+   uvec2 item = DEREF(REF(uvec2)(map_item(n)));
+   uint ids[4];
+   vk_aabb bounds[4];
+   uint depth[4];
+   uint count = 0;
+   ivk_bvh_box_node box = load_box(item.x);
+   for (uint c = 0; c < 2; c++) {
+      if (box.children[c] == IVK_BVH_INVALID_NODE) continue;
+      ids[count] = box.children[c];
+      bounds[count] = box.bounds[c];
+      depth[count] = item.y + 1;
+      count++;
+   }
+   uint due = 2 * level + 2;
+   while (count < 4) {
+      int pick = -1;
+      bool forced = false;
+      float best = 0;
+      for (uint i = 0; i < count; i++) {
+         if ((ids[i] & 3u) != ivk_bvh_node_internal) continue;
+         bool f = depth[i] < due;
+         float a = half_area(bounds[i]);
+         if (pick < 0 || (f && !forced) || (f == forced && a > best)) {
+            pick = int(i);
+            forced = f;
+            best = a;
+         }
+      }
+      if (pick < 0) break;
+      ivk_bvh_box_node child = load_box(node_index(ids[pick]));
+      uint d = depth[pick] + 1;
+      uint c0 = child.children[0] != IVK_BVH_INVALID_NODE ? 0 : 1;
+      if (child.children[c0] == IVK_BVH_INVALID_NODE) {
+         /* no children: drop the slot */
+         count--;
+         ids[pick] = ids[count];
+         bounds[pick] = bounds[count];
+         depth[pick] = depth[count];
+         continue;
+      }
+      ids[pick] = child.children[c0];
+      bounds[pick] = child.bounds[c0];
+      depth[pick] = d;
+      if (c0 == 0 && child.children[1] != IVK_BVH_INVALID_NODE) {
+         ids[count] = child.children[1];
+         bounds[count] = child.bounds[1];
+         depth[count] = d;
+         count++;
+      }
+   }
+
+   ivk_bvh4_node node;
+   uint kinds = 0;
+   for (uint i = 0; i < 4; i++) {
+      node.padding[i] = 0;
+      if (i >= count) {
+         node.lo_x[i] = node.lo_y[i] = node.lo_z[i] = NAN;
+         node.hi_x[i] = node.hi_y[i] = node.hi_z[i] = NAN;
+         node.children[i] = IVK_BVH_INVALID_NODE;
+         continue;
+      }
+      node.lo_x[i] = bounds[i].min.x;
+      node.lo_y[i] = bounds[i].min.y;
+      node.lo_z[i] = bounds[i].min.z;
+      node.hi_x[i] = bounds[i].max.x;
+      node.hi_y[i] = bounds[i].max.y;
+      node.hi_z[i] = bounds[i].max.z;
+      uint id = ids[i];
+      bool internal = (id & 3u) == ivk_bvh_node_internal;
+      uint m = 0;
+      if (triangle_geometry()) {
+         uint leaves[4];
+         m = internal ? gather_leaves(id, leaves) : 1;
+      } else if (!internal) {
+         uint ir = bin_leaf_index(id, internal_count);
+         node.children[i] = (IVK_BVH4_LEAF_OFFSET + ir * bin_leaf_size()) | (id & 3u);
+         kinds |= SLOT_FIXED << (4 * i);
+         continue;
+      }
+      if (m != 0) {
+         node.children[i] = id;
+         kinds |= (SLOT_TRIANGLES | ((m - 1) << 2)) << (4 * i);
+      } else {
+         uint c = first + atomicAdd(DEREF(REF(uint32_t)(map_word(MAP_COUNTS + level + 1))), 1);
+         DEREF(REF(uvec2)(map_item(c))) = uvec2(node_index(id), depth[i]);
+         node.children[i] = c;
+         kinds |= SLOT_NODE << (4 * i);
+      }
+   }
+   node.padding[0] = kinds;
+   DEREF(REF(ivk_bvh4_node)(temp_node(n))) = node;
+}
+
+/* Subtree node and triangle counts, children (the next level) first. */
+void bottom_up(uint n)
+{
+   ivk_bvh4_node node = DEREF(REF(ivk_bvh4_node)(temp_node(n)));
+   uint nodes = 1, triangles = 0;
+   for (uint i = 0; i < 4; i++) {
+      uint kind = (node.padding[0] >> (4 * i)) & 3u;
+      if (kind == SLOT_TRIANGLES) {
+         triangles += ((node.padding[0] >> (4 * i + 2)) & 3u) + 1;
+      } else if (kind == SLOT_NODE) {
+         nodes += DEREF(REF(ivk_bvh4_node)(temp_node(node.children[i]))).padding[1];
+         triangles += DEREF(REF(ivk_bvh4_node)(temp_node(node.children[i]))).padding[2];
+      }
+   }
+   DEREF(REF(ivk_bvh4_node)(temp_node(n))).padding[1] = nodes;
+   DEREF(REF(ivk_bvh4_node)(temp_node(n))).padding[2] = triangles;
+}
+
+/* Final node at its preorder index (parents first): children in slot order,
+ * a child's subtree right after the earlier slots' subtrees; triangles of
+ * the subtree from its first triangle in the same order. */
+void top_down(uint n, uint internal_count)
+{
+   ivk_bvh4_node node = DEREF(REF(ivk_bvh4_node)(temp_node(n)));
+   uvec4 item = DEREF(REF(uvec4)(map_item(n)));
+   uint next = item.z + 1, triangle = item.w;
+   for (uint i = 0; i < 4; i++) {
+      uint kind = (node.padding[0] >> (4 * i)) & 3u;
+      if (kind == SLOT_TRIANGLES) {
+         uint leaves[4];
+         uint id = node.children[i];
+         uint m = ((node.padding[0] >> (4 * i + 2)) & 3u) + 1;
+         if ((id & 3u) == ivk_bvh_node_internal)
+            gather_leaves(id, leaves);
+         else
+            leaves[0] = id;
+         uint offset = IVK_BVH4_LEAF_OFFSET + triangle * SIZEOF(ivk_bvh_triangle_node);
+         for (uint j = 0; j < m; j++)
+            DEREF(REF(ivk_bvh_triangle_node)(args.dst + offset + j * SIZEOF(ivk_bvh_triangle_node))) =
+               ir_triangle(bin_leaf_index(leaves[j], internal_count));
+         node.children[i] = offset | ((m - 1) << 2) | ivk_bvh_node_triangle;
+         triangle += m;
+      } else if (kind == SLOT_NODE) {
+         uint c = node.children[i];
+         ivk_bvh4_node child = DEREF(REF(ivk_bvh4_node)(temp_node(c)));
+         DEREF(REF(uvec2)(map_item(c) + 8)) = uvec2(next, triangle);
+         node.children[i] = node4_offset(next) | ivk_bvh_node_internal;
+         next += child.padding[1];
+         triangle += child.padding[2];
+      }
+   }
+   node.padding = uint32_t[4](0, 0, 0, 0);
+   DEREF(REF(ivk_bvh4_node)(args.dst + node4_offset(item.z))) = node;
+}
+
+void bvh4_init()
+{
+   for (uint l = 0; l < 64; l++) {
+      DEREF(REF(uint32_t)(map_word(MAP_COUNTS + l))) = l == 0 ? 1 : 0;
+      DEREF(REF(uint32_t)(map_word(MAP_BASES + l))) = 0;
+   }
+   DEREF(REF(uvec4)(map_item(0))) = uvec4(0, 0, 0, 0);
+   ivk_bvh_header header = DEREF(REF(ivk_bvh_header)(args.bin));
+   header.instance_count = args.geometry_type == 2 ? args.leaf_count : 0;
+   header.leaf_nodes_offset = IVK_BVH4_LEAF_OFFSET;
+   DEREF(REF(ivk_bvh_header)(args.dst)) = header;
+}
+
+void bvh4_finish()
+{
+   uint nodes = bvh4_count(MAP_COUNTS);
+   /* every 128-byte node load stays inside: pad one node past the end */
+   uint size = args.nodes_offset + (nodes - 1) * SIZEOF(ivk_bvh4_node) + SIZEOF(ivk_bvh4_node);
+   DEREF(REF(ivk_bvh_header)(args.dst)).compacted_size = size;
+   DEREF(REF(ivk_bvh_header)(args.dst)).serialization_size =
+      56 + 8 * DEREF(REF(ivk_bvh_header)(args.dst)).instance_count + size;
+}
+
+/* Phases: 16 init; per level 17 collapse, 19 bottom-up (deepest first),
+ * 20 top-down; 18 sizes. 21: all of them in one workgroup (small trees). */
+void bvh4_phase(uint id, uint internal_count)
+{
+   uint level = args.level;
+   if (args.phase == 21) {
+      if (id == 0)
+         bvh4_init();
+      memoryBarrierBuffer();
+      barrier();
+      uint levels = 0;
+      for (; levels < IVK_BVH4_MAX_LEVELS; levels++) {
+         uint first = DEREF(REF(uint32_t)(map_word(MAP_BASES + levels)));
+         uint count = level_count(levels);
+         if (count == 0)
+            break;
+         for (uint k = id; k < count; k += gl_WorkGroupSize.x)
+            collapse(first + k, levels, first + count, internal_count);
+         if (id == 0 && levels + 1 < 64)
+            DEREF(REF(uint32_t)(map_word(MAP_BASES + levels + 1))) = first + count;
+         memoryBarrierBuffer();
+         barrier();
+      }
+      for (uint l = levels; l-- > 0;) {
+         uint first = DEREF(REF(uint32_t)(map_word(MAP_BASES + l)));
+         uint count = level_count(l);
+         for (uint k = id; k < count; k += gl_WorkGroupSize.x)
+            bottom_up(first + k);
+         memoryBarrierBuffer();
+         barrier();
+      }
+      for (uint l = 0; l < levels; l++) {
+         uint first = DEREF(REF(uint32_t)(map_word(MAP_BASES + l)));
+         uint count = level_count(l);
+         for (uint k = id; k < count; k += gl_WorkGroupSize.x)
+            top_down(first + k, internal_count);
+         memoryBarrierBuffer();
+         barrier();
+      }
+      if (id == 0)
+         bvh4_finish();
+      return;
+   }
+   if (args.phase == 16) {
+      if (id == 0)
+         bvh4_init();
+      return;
+   }
+   if (args.phase == 18) {
+      if (id == 0)
+         bvh4_finish();
+      return;
+   }
+   uint first = DEREF(REF(uint32_t)(map_word(MAP_BASES + level)));
+   uint count = level_count(level);
+   if (id >= count)
+      return;
+   if (args.phase == 17) {
+      if (id == 0 && level + 1 < 64)
+         DEREF(REF(uint32_t)(map_word(MAP_BASES + level + 1))) = first + count;
+      collapse(first + id, level, first + count, internal_count);
+   } else if (args.phase == 19) {
+      bottom_up(first + id);
+   } else if (args.phase == 20) {
+      top_down(first + id, internal_count);
+   }
+}
+
+/* INSTINCT_DEBUG=bvhstats for the 4-wide structure: SAH terms (each child
+ * area relative to the root's; the root counts 1), the builder's depth and an
+ * order-independent hash of the header, nodes and leaf records. */
+void bvh4_stats(uint id, uint internal_count, uint written_leaves, uint64_t counters)
+{
+   float sah_internal = 0, sah_leaf = 0;
+   uint64_t hash = 0;
+   uint depth = 0;
+   uint nodes = bvh4_count(MAP_COUNTS);
+   bool triangles = triangle_geometry();
+   uint leaves = triangles ? DEREF(INDEX(ivk_bvh4_node, args.temp, 0)).padding[2] : written_leaves;
+   if (id < nodes) {
+      ivk_bvh4_node node = DEREF(REF(ivk_bvh4_node)(args.dst + node4_offset(id)));
+      float root_area = surface_area(DEREF(REF(ivk_bvh_header)(args.dst)).bounds);
+      if (id == 0)
+         sah_internal = 1;
+      for (uint c = 0; c < 4; c++) {
+         if (node.children[c] == IVK_BVH_INVALID_NODE) continue;
+         vk_aabb b;
+         b.min = vec3(node.lo_x[c], node.lo_y[c], node.lo_z[c]);
+         b.max = vec3(node.hi_x[c], node.hi_y[c], node.hi_z[c]);
+         float area = root_area > 0 ? surface_area(b) / root_area : 0;
+         if ((node.children[c] & 3u) == ivk_bvh_node_internal)
+            sah_internal += area;
+         else
+            sah_leaf += area * (triangles ? float(((node.children[c] >> 2) & 3u) + 1) : 1.0);
+      }
+      hash = hash_words(args.dst + node4_offset(id), SIZEOF(ivk_bvh4_node) / 4, id);
+   }
+   if (id < internal_count) {
+      uint d = DEREF(INDEX(node_info, args.scratch, id)).depth;
+      depth = d == IVK_BVH_INVALID_NODE ? 0 : d;
+   }
+   if (id < leaves) {
+      uint size = bin_leaf_size();
+      uint skip = (!triangles && args.geometry_type == 2) ? 8 : 0;
+      hash ^= hash_words(args.dst + IVK_BVH4_LEAF_OFFSET + id * size + skip, (size - skip) / 4,
+                         uint64_t(id) | (1ul << 40));
+   }
+   if (id == 0)
+      hash ^= hash_words(args.dst, SIZEOF(ivk_bvh_header) / 4, 1ul << 41);
+   sah_internal = subgroupAdd(sah_internal);
+   sah_leaf = subgroupAdd(sah_leaf);
+   uint hash_low = subgroupXor(uint(hash));
+   uint hash_high = subgroupXor(uint(hash >> 32));
+   depth = subgroupMax(depth);
+   if (subgroupElect()) {
+      uint64_t acc = counters + 12;
+      add64(acc, uint64_t(sah_internal * IVK_BVH_STATS_SAH_SCALE));
+      add64(acc + 8, uint64_t(sah_leaf * IVK_BVH_STATS_SAH_SCALE));
+      atomicXor(DEREF(REF(uint32_t)(acc + 16)), hash_low);
+      atomicXor(DEREF(REF(uint32_t)(acc + 20)), hash_high);
+      atomicMax(DEREF(REF(uint32_t)(acc + 24)), depth);
+   }
+}
+
 void main()
 {
    uint id = gl_GlobalInvocationID.x;
    vk_ir_header header = DEREF(REF(vk_ir_header)(args.header));
    uint internal_count = header.ir_internal_node_count;
+   if (args.phase >= 16) {
+      bvh4_phase(id, internal_count);
+      return;
+   }
    uint ir_leaf_size = args.geometry_type == 0 ? SIZEOF(vk_ir_triangle_node) :
                        args.geometry_type == 1 ? SIZEOF(vk_ir_aabb_node) : SIZEOF(vk_ir_instance_node);
    uint root_offset = args.leaf_count * ir_leaf_size;
@@ -285,6 +729,10 @@ void main()
    uint leaf_size = (split || args.geometry_type == 0) ? SIZEOF(ivk_bvh_triangle_node) :
                     args.geometry_type == 1 ? SIZEOF(ivk_bvh_aabb_node) : SIZEOF(ivk_bvh_instance_node);
    uint leaf_offset = SIZEOF(ivk_bvh_header) + internal_count * SIZEOF(ivk_bvh_box_node);
+   if (args.phase == 10 && args.bvh4 != 0) {
+      bvh4_stats(id, internal_count, written_leaves, counters);
+      return;
+   }
    if (args.phase == 10) {
       /* INSTINCT_DEBUG=bvhstats: SAH terms, builder depth and an
        * order-independent hash (XOR of index-seeded node hashes; instance
@@ -338,8 +786,9 @@ void main()
       ivk_bvh_stats record;
       record.written = 0;
       record.geometry_type = args.geometry_type;
-      record.leaf_count = written_leaves;
-      record.internal_count = internal_count;
+      record.leaf_count = args.bvh4 != 0 && (split || args.geometry_type == 0) ?
+         DEREF(INDEX(ivk_bvh4_node, args.temp, 0)).padding[2] : written_leaves;
+      record.internal_count = args.bvh4 != 0 ? bvh4_count(MAP_COUNTS) : internal_count;
       record.ir_depth = DEREF(REF(uint32_t)(acc + 24));
       record.repaired = DEREF(REF(uint32_t)(counters + 8));
       for (uint i = 0; i < 2; i++) {
@@ -479,13 +928,13 @@ void main()
                bounds.min = min(node.bounds[0].min, node.bounds[1].min);
                bounds.max = max(node.bounds[0].max, node.bounds[1].max);
                if (index == 0) {
-                  DEREF(REF(ivk_bvh_header)(args.dst)).bounds = bounds;
+                  DEREF(REF(ivk_bvh_header)(BIN)).bounds = bounds;
                   break;
                }
                uint parent = node_index(DEREF(INDEX(node_info, args.scratch, index)).parent);
                ivk_bvh_box_node parent_box = load_box(parent);
                uint side = parent_box.children[0] == node_id(index) ? 0 : 1;
-               DEREF(INDEX(ivk_bvh_box_node, args.dst + SIZEOF(ivk_bvh_header), parent)).bounds[side] = bounds;
+               DEREF(INDEX(ivk_bvh_box_node, BIN + SIZEOF(ivk_bvh_header), parent)).bounds[side] = bounds;
                index = parent;
             }
          }
@@ -505,11 +954,15 @@ void main()
       out_header.instance_count = args.geometry_type == 2 ? args.leaf_count : 0;
       out_header.serialization_size = 56 + 8 * out_header.instance_count + real_size;
       out_header.leaf_nodes_offset = leaf_offset;
-      DEREF(REF(ivk_bvh_header)(args.dst)) = out_header;
+      DEREF(REF(ivk_bvh_header)(BIN)) = out_header;
    }
-   if (id < written_leaves) {
+   /* 4-wide: triangles are written per leaf by the collapse; AABB and
+    * instance records keep their IR leaf index. */
+   bool write_leaf = args.bvh4 == 0 || (!split && args.geometry_type != 0);
+   if (id < written_leaves && write_leaf) {
       uint64_t src = args.src + id * ir_leaf_size;
-      uint64_t dst = args.dst + leaf_offset + id * leaf_size;
+      uint64_t dst = args.bvh4 != 0 ? args.dst + IVK_BVH4_LEAF_OFFSET + id * leaf_size :
+                                      args.dst + leaf_offset + id * leaf_size;
       if (split) {
          /* IR leaves retain their original (unsorted) proxy slots. Trailing
           * inactive references need not be read or encoded. */
@@ -598,6 +1051,6 @@ void main()
             }
          }
       }
-      DEREF(INDEX(ivk_bvh_box_node, args.dst + SIZEOF(ivk_bvh_header), out_index)) = out_node;
+      DEREF(INDEX(ivk_bvh_box_node, BIN + SIZEOF(ivk_bvh_header), out_index)) = out_node;
    }
 }

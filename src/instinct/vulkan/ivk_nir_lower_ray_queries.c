@@ -146,7 +146,7 @@ init_ray_query_traversal_vars(void *ctx, nir_shader *shader, unsigned array_leng
       rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_stack_base"));
    result.stack_ptr = rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_stack_ptr"));
    result.stack = rq_variable_create(ctx, shader, array_length,
-                                     glsl_array_type(glsl_uint_type(), IVK_BVH_STACK_ENTRIES, 0), VAR_NAME("_stack"));
+                                     glsl_array_type(glsl_uint_type(), ivk_bvh_stack_entries(), 0), VAR_NAME("_stack"));
    result.lds_stack = NULL;
    /* Synchronous AH/IS execute inside pipeline traversal. Shader calls can
     * suspend a query across recursion; multiple queries can be interleaved.
@@ -334,7 +334,7 @@ lower_rq_initialize(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    rq_store_var(b, index, vars->root_bvh_base, accel_struct, 0x1);
    rq_store_var(b, index, vars->trav.bvh_base, accel_struct, 1);
 
-   rq_store_var(b, index, vars->trav.current_node, nir_imm_int(b, IVK_BVH_ROOT_NODE), 0x1);
+   rq_store_var(b, index, vars->trav.current_node, nir_imm_int(b, ivk_bvh_root_node()), 0x1);
    rq_store_var(b, index, vars->trav.stack_ptr, nir_imm_int(b, 0), 0x1);
    rq_store_var(b, index, vars->trav.stack_base, nir_imm_int(b, -1), 0x1);
 
