@@ -54,6 +54,21 @@ ivk_cmd_buffer_reap(struct vk_command_buffer *vk_cmd)
       struct ivk_queue *queue = &device->queues[i];
       if (!device->has_queue[i])
          continue;
+      /* A threaded submit retains the recording until driver_submit returns.
+       * Do not reset its bytes while an accepted CPU submit still refers to
+       * this command buffer. Wait only for those submits, not queue idle. */
+      mtx_lock(&queue->vk.submit.mutex);
+      for (;;) {
+         bool pending = false;
+         list_for_each_entry(struct vk_queue_submit, submit, &queue->vk.submit.submits, link) {
+            for (unsigned c = 0; c < submit->command_buffer_count; c++)
+               pending |= submit->command_buffers[c] == vk_cmd;
+         }
+         if (!pending || vk_device_is_lost(&device->vk))
+            break;
+         cnd_wait(&queue->vk.submit.pop, &queue->vk.submit.mutex);
+      }
+      mtx_unlock(&queue->vk.submit.mutex);
       simple_mtx_lock(ir_hip_submission_mutex(queue->hip));
       ir_submission_reap(queue->submission);
       simple_mtx_unlock(ir_hip_submission_mutex(queue->hip));
