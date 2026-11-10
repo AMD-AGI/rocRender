@@ -2193,6 +2193,9 @@ ir_depth_work_count(const ir_compact_plane *planes)
    const ir_compact_plane &p = planes[0];
    unsigned i = blockIdx.x * 256 + threadIdx.x;
    unsigned total = *p.compact_total;
+   /* Offsets past the survivors are never read: only blocks holding
+    * survivors count (block-uniform exit). */
+   if (blockIdx.x * 256 >= total) return;
    unsigned long long n = 0;
    if (i < total) {
       uint4 b = ir_depth_work_bounds(p, i);
@@ -2216,7 +2219,7 @@ extern "C" __global__ void
 ir_depth_work_prefix(const ir_compact_plane *planes)
 {
    const ir_compact_plane &p = planes[0];
-   unsigned groups = (p.compact_capacity + 255) / 256;
+   unsigned groups = (*p.compact_total + 255) / 256;
    unsigned span = (groups + 255) / 256;
    unsigned first = threadIdx.x * span, end = min(first + span, groups);
    unsigned long long sum = 0;
@@ -2243,6 +2246,7 @@ ir_depth_work_prefix_add(const ir_compact_plane *planes)
 {
    const ir_compact_plane &p = planes[0];
    unsigned i = blockIdx.x * 256 + threadIdx.x;
+   if (blockIdx.x * 256 >= *p.compact_total) return;
    unsigned long long prefix = p.depth_work_offsets[blockIdx.x * 256];
    if (threadIdx.x && i < p.compact_capacity)
       p.depth_work_offsets[i] += prefix;
