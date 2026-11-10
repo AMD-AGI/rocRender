@@ -83,7 +83,7 @@ ivk_get_encode_scratch_size(VkDevice device, const struct vk_acceleration_struct
    uint64_t leaves = state->leaf_node_count;
    if (ivk_split_eligible(state->build_info, leaves))
       leaves *= IVK_SBVH_BUDGET;
-   return (MAX2(leaves, 2) - 1) * 16 + leaves * 28;
+   return (MAX2(leaves, 2) - 1) * 20 + leaves * 28 + 12;
 }
 
 static void
@@ -163,9 +163,10 @@ ivk_encode(VkCommandBuffer buffer, struct vk_device *device, struct vk_meta_devi
        * depth check needs every parent link published by phase 0: a workgroup
        * barrier cannot replace this dispatch-wide dependency. The serial
        * restructuring fallback completes before any subsequent AS use. */
-      push.phase = 1;
-      device->dispatch_table.CmdPushConstants(buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-      ivk_CmdDispatchBase(buffer, 0, 0, 0, 1, 1, 1);
+      for (push.phase = 1; push.phase <= 6; push.phase++) {
+         device->dispatch_table.CmdPushConstants(buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+         ivk_CmdDispatchBase(buffer, 0, 0, 0, DIV_ROUND_UP(MAX2(push.leaf_count, 1), 64), 1, 1);
+      }
    }
 }
 
@@ -243,7 +244,7 @@ ivk_as_scratch_size(struct ivk_device *device,
    uint64_t internal = MAX2(leaves, 2) - 1;
    return sizeof(struct vk_ir_header) + 2 * requirements.keyvals_size +
       MAX3(requirements.internal_size, internal * sizeof(struct lbvh_node_info),
-           internal * 16 + leaves * 28) +
+           internal * 20 + leaves * 28 + 12) +
       leaves * leaf_size + internal * sizeof(struct vk_ir_box_node);
 }
 

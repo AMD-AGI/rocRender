@@ -43,7 +43,6 @@ struct gathered_leaf {
 };
 TYPE(node_info, 4);
 TYPE(gathered_leaf, 4);
-shared uint guard_maximum[64];
 
 uint node_index(uint id)
 {
@@ -64,7 +63,11 @@ uint balanced_levels(uint leaves)
 
 void rebuild(uint root, uint internal_count)
 {
-   uint64_t leaf_scratch = args.scratch + internal_count * SIZEOF(node_info);
+   uint64_t counters = args.scratch + internal_count * 20 + args.leaf_count * 28;
+   uint leaf_base = atomicAdd(DEREF(REF(uint32_t)(counters)), DEREF(INDEX(node_info, args.scratch, root)).leaves);
+   uint slot_base = atomicAdd(DEREF(REF(uint32_t)(counters + 4)), DEREF(INDEX(node_info, args.scratch, root)).leaves - 1);
+   uint64_t leaf_scratch = args.scratch + internal_count * SIZEOF(node_info) + leaf_base * 28;
+   uint64_t slot_scratch = args.scratch + internal_count * SIZEOF(node_info) + args.leaf_count * 28 + slot_base * 4;
    uint leaf_count = 0;
    uint slot_count = 0;
    uint current = node_id(root);
@@ -83,7 +86,7 @@ void rebuild(uint root, uint internal_count)
           * so its remaining ancestors can update their bounds below. */
          if (index != root)
             DEREF(INDEX(node_info, args.scratch, index)).depth = IVK_BVH_INVALID_NODE;
-         DEREF(INDEX(node_info, args.scratch, slot_count)).slot = current;
+         DEREF(INDEX(uint32_t, slot_scratch, slot_count)) = current;
          slot_count++;
          child = 0;
       } else if (previous == box.children[0]) {
@@ -129,7 +132,7 @@ void rebuild(uint root, uint internal_count)
             DEREF(INDEX(ivk_bvh_box_node, args.dst + SIZEOF(ivk_bvh_header), index)).children[c] = leaf.id;
             DEREF(INDEX(ivk_bvh_box_node, args.dst + SIZEOF(ivk_bvh_header), index)).bounds[c] = leaf.bounds;
          } else {
-            uint slot = DEREF(INDEX(node_info, args.scratch, next_slot++)).slot;
+            uint slot = DEREF(INDEX(uint32_t, slot_scratch, next_slot++));
             DEREF(INDEX(ivk_bvh_box_node, args.dst + SIZEOF(ivk_bvh_header), index)).children[c] = slot;
             level++;
             slots[level] = slot;
@@ -182,122 +185,97 @@ void check_depth(uint limit)
 }
 #endif
 
-void guard_depth(uint internal_count)
-{
-   /* LBVH allocates a parent after both children finish; PLOC and HPLOC
-    * merge previously allocated clusters. Reversing those IR indices in
-    * encode therefore puts parents before children for all three builders. */
-   DEREF(INDEX(node_info, args.scratch, 0)).depth = 0;
-   DEREF(INDEX(node_info, args.scratch, 0)).parent = IVK_BVH_INVALID_NODE;
-   uint maximum = 0;
-   for (uint i = 0; i < internal_count; i++) {
-      ivk_bvh_box_node box = load_box(i);
-      uint depth = DEREF(INDEX(node_info, args.scratch, i)).depth;
-      maximum = max(maximum, depth);
-      for (uint c = 0; c < 2; c++) {
-         uint child = box.children[c];
-         if (child == IVK_BVH_INVALID_NODE || (child & 3u) != ivk_bvh_node_internal) continue;
-         uint index = node_index(child);
-         DEREF(INDEX(node_info, args.scratch, index)).depth = depth + 1;
-         DEREF(INDEX(node_info, args.scratch, index)).parent = node_id(i);
-      }
-   }
-   uint limit = args.geometry_type == 2 ? IVK_MAX_TLAS_DEPTH : IVK_MAX_BLAS_DEPTH;
-   /* A depth-d internal node can leave d+1 far children pending. TLAS
-    * and BLAS share the array, without an extra instance-root push. */
-   if (maximum < limit) {
-#ifdef IVK_BVH_DEBUG_DEPTH
-      check_depth(limit);
-#endif
-      return;
-   }
-
-   for (uint i = internal_count; i-- > 0;) {
-      ivk_bvh_box_node box = load_box(i);
-      uint leaves = 0;
-      for (uint c = 0; c < 2; c++) {
-         uint child = box.children[c];
-         if (child == IVK_BVH_INVALID_NODE) continue;
-         if ((child & 3u) == ivk_bvh_node_internal) {
-            node_info info = DEREF(INDEX(node_info, args.scratch, node_index(child)));
-            leaves += info.leaves;
-         } else {
-            leaves++;
-         }
-      }
-      DEREF(INDEX(node_info, args.scratch, i)).leaves = leaves;
-   }
-   /* Descend to the deepest level at which both child subtrees can still
-    * fit if balanced. A fixed cutoff is not sufficient: the number of
-    * leaves determines how many levels rebuilding needs. */
-   for (uint i = 0; i < internal_count; i++) {
-      node_info info = DEREF(INDEX(node_info, args.scratch, i));
-      if (info.depth == IVK_BVH_INVALID_NODE) continue;
-      ivk_bvh_box_node box = load_box(i);
-      bool flatten = false;
-      for (uint c = 0; c < 2; c++) {
-         uint child = box.children[c];
-         if (child == IVK_BVH_INVALID_NODE || (child & 3u) != ivk_bvh_node_internal) continue;
-         node_info child_info = DEREF(INDEX(node_info, args.scratch, node_index(child)));
-         flatten = flatten || info.depth + 1 + balanced_levels(child_info.leaves) > limit;
-      }
-      /* Gathering marks descendants before overwriting their topology. */
-      if (flatten)
-         rebuild(i, internal_count);
-   }
-   /* Rebuilt nodes already have exact child unions. Update their remaining
-    * ancestors bottom-up, skipping the reordered slots in rebuilt subtrees. */
-   for (uint i = internal_count; i-- > 0;) {
-      if (DEREF(INDEX(node_info, args.scratch, i)).depth == IVK_BVH_INVALID_NODE) continue;
-      for (uint c = 0; c < 2; c++) {
-         uint child = load_box(i).children[c];
-         if (child == IVK_BVH_INVALID_NODE || (child & 3u) != ivk_bvh_node_internal) continue;
-         ivk_bvh_box_node box = load_box(node_index(child));
-         vk_aabb bounds;
-         bounds.min = min(box.bounds[0].min, box.bounds[1].min);
-         bounds.max = max(box.bounds[0].max, box.bounds[1].max);
-         DEREF(INDEX(ivk_bvh_box_node, args.dst + SIZEOF(ivk_bvh_header), i)).bounds[c] = bounds;
-      }
-   }
-   ivk_bvh_box_node root = load_box(0);
-   DEREF(REF(ivk_bvh_header)(args.dst)).bounds.min = min(root.bounds[0].min, root.bounds[1].min);
-   DEREF(REF(ivk_bvh_header)(args.dst)).bounds.max = max(root.bounds[0].max, root.bounds[1].max);
-#ifdef IVK_BVH_DEBUG_DEPTH
-   check_depth(limit);
-#endif
-}
-
 void main()
 {
    uint id = gl_GlobalInvocationID.x;
    vk_ir_header header = DEREF(REF(vk_ir_header)(args.header));
    uint internal_count = header.ir_internal_node_count;
-   if (args.phase == 1) {
-      /* Phase 0 publishes each internal child's unique parent. Its separate
-       * dispatch must finish before any lane walks these links. Check all
-       * internal nodes in parallel, stopping at the first unsafe depth. */
+   /* Separate stream-ordered dispatches publish each phase before the next:
+    * depth check, leaf counts, candidate roots, disjoint subtree repair,
+    * arrival reset and bottom-up ancestor bounds. */
+   if (args.phase >= 1) {
       uint limit = args.geometry_type == 2 ? IVK_MAX_TLAS_DEPTH : IVK_MAX_BLAS_DEPTH;
-      uint maximum = 0;
-      for (uint i = id; i < internal_count; i += gl_WorkGroupSize.x) {
-         uint depth = 0;
-         uint index = i;
-         while (index != 0 && depth < limit) {
-            index = node_index(DEREF(INDEX(node_info, args.scratch, index)).parent);
-            depth++;
+      uint64_t counters = args.scratch + internal_count * 20 + args.leaf_count * 28;
+      if (args.phase > 1 && DEREF(REF(uint32_t)(counters + 8)) == 0)
+         return;
+      if (args.phase == 1) {
+         if (id < internal_count) {
+            uint depth = 0, index = id;
+            while (index != 0 && depth <= limit) {
+               index = node_index(DEREF(INDEX(node_info, args.scratch, index)).parent);
+               depth++;
+            }
+            if (depth >= limit)
+               atomicOr(DEREF(REF(uint32_t)(counters + 8)), 1);
+            DEREF(INDEX(node_info, args.scratch, id)).depth = depth;
+            DEREF(INDEX(node_info, args.scratch, id)).leaves = 0;
+            DEREF(INDEX(node_info, args.scratch, id)).slot = 0;
          }
-         maximum = max(maximum, depth);
-      }
-      guard_maximum[id] = maximum;
-      barrier();
-      if (id == 0) {
-         for (uint i = 1; i < gl_WorkGroupSize.x; i++)
-            maximum = max(maximum, guard_maximum[i]);
-         if (maximum >= limit)
-            guard_depth(internal_count);
-#ifdef IVK_BVH_DEBUG_DEPTH
-         else
-            check_depth(limit);
-#endif
+         if (id == 0) {
+            DEREF(REF(uint32_t)(counters)) = 0;
+            DEREF(REF(uint32_t)(counters + 4)) = 0;
+         }
+      } else if (args.phase == 2 && id < internal_count) {
+         /* Each original leaf contributes once to every ancestor. */
+         ivk_bvh_box_node box = load_box(id);
+         uint leaves = 0;
+         for (uint c = 0; c < 2; c++)
+            if (box.children[c] != IVK_BVH_INVALID_NODE && (box.children[c] & 3u) != ivk_bvh_node_internal)
+               leaves++;
+         uint index = id;
+         while (leaves != 0) {
+            atomicAdd(DEREF(INDEX(node_info, args.scratch, index)).leaves, leaves);
+            if (index == 0) break;
+            index = node_index(DEREF(INDEX(node_info, args.scratch, index)).parent);
+         }
+      } else if (args.phase == 3 && id < internal_count) {
+         node_info info = DEREF(INDEX(node_info, args.scratch, id));
+         ivk_bvh_box_node box = load_box(id);
+         bool flatten = false;
+         for (uint c = 0; c < 2; c++) {
+            uint child = box.children[c];
+            if (child == IVK_BVH_INVALID_NODE || (child & 3u) != ivk_bvh_node_internal) continue;
+            flatten = flatten || info.depth + 1 + balanced_levels(DEREF(INDEX(node_info, args.scratch, node_index(child))).leaves) > limit;
+         }
+         DEREF(INDEX(node_info, args.scratch, id)).slot = flatten ? 1 : 0;
+      } else if (args.phase == 4 && id < internal_count) {
+         /* Only the highest unsafe ancestor repairs: selected subtrees are
+          * disjoint and retain the serial repair's DFS order/topology. */
+         node_info info = DEREF(INDEX(node_info, args.scratch, id));
+         bool root = info.slot != 0;
+         uint index = id;
+         while (root && index != 0) {
+            index = node_index(DEREF(INDEX(node_info, args.scratch, index)).parent);
+            root = DEREF(INDEX(node_info, args.scratch, index)).slot == 0;
+         }
+         if (root) rebuild(id, internal_count);
+      } else if (args.phase == 5 && id < internal_count) {
+         DEREF(INDEX(node_info, args.scratch, id)).leaves = 0;
+      } else if (args.phase == 6 && id < internal_count && DEREF(INDEX(node_info, args.scratch, id)).depth != IVK_BVH_INVALID_NODE) {
+         ivk_bvh_box_node box = load_box(id);
+         for (uint c = 0; c < 2; c++) {
+            uint child = box.children[c];
+            if (child != IVK_BVH_INVALID_NODE && (child & 3u) == ivk_bvh_node_internal && DEREF(INDEX(node_info, args.scratch, node_index(child))).depth != IVK_BVH_INVALID_NODE) continue;
+            uint index = id;
+            while (true) {
+               memoryBarrierBuffer();
+               if (atomicAdd(DEREF(INDEX(node_info, args.scratch, index)).leaves, 1) != 1) break;
+               memoryBarrierBuffer();
+               ivk_bvh_box_node node = load_box(index);
+               vk_aabb bounds;
+               bounds.min = min(node.bounds[0].min, node.bounds[1].min);
+               bounds.max = max(node.bounds[0].max, node.bounds[1].max);
+               if (index == 0) {
+                  DEREF(REF(ivk_bvh_header)(args.dst)).bounds = bounds;
+                  break;
+               }
+               uint parent = node_index(DEREF(INDEX(node_info, args.scratch, index)).parent);
+               ivk_bvh_box_node parent_box = load_box(parent);
+               uint side = parent_box.children[0] == node_id(index) ? 0 : 1;
+               DEREF(INDEX(ivk_bvh_box_node, args.dst + SIZEOF(ivk_bvh_header), parent)).bounds[side] = bounds;
+               index = parent;
+            }
+         }
       }
       return;
    }
@@ -310,6 +288,7 @@ void main()
    uint root_offset = args.leaf_count * ir_leaf_size;
    uint leaf_offset = SIZEOF(ivk_bvh_header) + internal_count * SIZEOF(ivk_bvh_box_node);
    if (id == 0) {
+      DEREF(REF(uint32_t)(args.scratch + internal_count * 20 + args.leaf_count * 28 + 8)) = 0;
       ivk_bvh_header out_header;
       out_header.bounds = DEREF(INDEX(vk_ir_box_node, args.src + root_offset, internal_count - 1)).base.aabb;
       uint real_size = split ? SIZEOF(ivk_bvh_header) +
