@@ -696,6 +696,8 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *arg
    nir_loop *loop = nir_push_loop(b);
    {
       nir_loop_add_continue_construct(loop);
+      if (args->loop)
+         *args->loop = loop;
 
       if (args->suspend_below) {
          nir_def *mask = nir_ballot(b, 2, 32, nir_imm_true(b));

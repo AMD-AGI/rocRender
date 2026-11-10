@@ -127,6 +127,9 @@ struct ivk_ray_traversal_args {
     * not at every node. Bit-identical results. */
    bool hoist_ray_setup;
 
+   /* Optional output: the traversal loop. */
+   nir_loop **loop;
+
    void *data;
 };
 

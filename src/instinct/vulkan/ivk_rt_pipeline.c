@@ -254,6 +254,8 @@ struct ivk_ray_tracing_pipeline_compiler {
    /* Hit SBT region (address lo/hi, size lo/hi, stride) loaded before a
     * pipeline traversal loop, for its any-hit/intersection lookups. */
    nir_def *hit_sbt_region;
+   /* The pipeline (non-inline) traversal loop, for ivk_rt_hoist_root_loads. */
+   nir_loop *traversal_loop;
 };
 
 static uint32_t
@@ -827,6 +829,7 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
                      NULL : ivk_handle_triangle_intersection,
       .data = compiler,
       .hoist_ray_setup = !ir_debug(IR_DEBUG_NO_RT_LATENCY),
+      .loop = inline_call ? NULL : &compiler->traversal_loop,
    };
    if (trav_live) {
       /* Leave once fewer than this share of the lanes that entered are still
@@ -1146,6 +1149,108 @@ ivk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
+
+/* Binding 0, possibly behind ivk_rt_localize_stage_inputs' barrier. */
+static bool
+ivk_rt_is_binding_zero(nir_scalar s)
+{
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s) == 0;
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd)
+      return ivk_rt_is_binding_zero(nir_scalar_chase_alu_src(s, 0)) &&
+             ivk_rt_is_binding_zero(nir_scalar_chase_alu_src(s, 1));
+   nir_intrinsic_instr *in = nir_scalar_as_intrinsic(s);
+   return in && in->intrinsic == nir_intrinsic_optimization_barrier_sgpr_amd &&
+          ivk_rt_is_binding_zero(nir_scalar_resolved(in->src[0].ssa, s.comp));
+}
+
+/* Root (UBO 0) loads are bounds-checked by the emitter, so any constant
+ * offset may be read speculatively. */
+static bool
+ivk_rt_is_root_load(nir_def *def, uint32_t lo, uint32_t hi)
+{
+   nir_intrinsic_instr *in = nir_def_as_intrinsic_or_null(def);
+   if (!in || in->intrinsic != nir_intrinsic_load_ubo ||
+       !ivk_rt_is_binding_zero(nir_scalar_resolved(in->src[0].ssa, 0)) ||
+       !nir_src_is_const(in->src[1]))
+      return false;
+   uint64_t offset = nir_src_as_uint(in->src[1]);
+   return offset >= lo && offset < hi;
+}
+
+/* A descriptor read: a set's memory at a constant offset from the set's root
+ * pointer. A pipeline's statically used sets are bound for every dispatch, so
+ * reading their descriptor memory is valid even where the shader would not. */
+static bool
+ivk_rt_is_descriptor_load(nir_intrinsic_instr *in)
+{
+   if (in->intrinsic != nir_intrinsic_load_global_constant)
+      return false;
+   nir_scalar addr = nir_scalar_resolved(in->src[0].ssa, 0);
+   while (nir_scalar_is_alu(addr) && nir_scalar_alu_op(addr) == nir_op_iadd) {
+      nir_scalar a = nir_scalar_chase_alu_src(addr, 0), c = nir_scalar_chase_alu_src(addr, 1);
+      if (nir_scalar_is_const(a)) {
+         nir_scalar t = a; a = c; c = t;
+      }
+      if (!nir_scalar_is_const(c))
+         return false;
+      addr = a;
+   }
+   return addr.comp == 0 &&
+          ivk_rt_is_root_load(addr.def, offsetof(struct ir_descriptor_root, sets),
+                              offsetof(struct ir_descriptor_root, sets) +
+                              sizeof(((struct ir_descriptor_root *)0)->sets));
+}
+
+static _Thread_local nir_loop *ivk_rt_licm_loop;
+
+static bool
+ivk_rt_licm_filter(nir_instr *instr, nir_loop *loop, bool dominates_exit)
+{
+   if (loop != ivk_rt_licm_loop)
+      return false;
+   switch (instr->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+      return ivk_rt_is_root_load(&in->def, 0, sizeof(struct ir_descriptor_root)) ||
+             ivk_rt_is_descriptor_load(in);
+   }
+   default:
+      return false;
+   }
+}
+
+/* Any-hit and intersection shaders run inside the traversal loop, once per
+ * candidate. Their descriptor-set pointers and fixed descriptors are
+ * per-dispatch constants, each otherwise a chain of dependent loads per call:
+ * hoist them, with the address arithmetic, out of the pipeline traversal
+ * loop. Other loops and loads are left alone. */
+static void
+ivk_rt_hoist_root_loads(nir_shader *nir, nir_loop *loop)
+{
+   if (!loop)
+      return;
+   bool found = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_cf_node *next = nir_cf_node_next(&block->cf_node);
+         found |= next && next->type == nir_cf_node_loop && nir_cf_node_as_loop(next) == loop;
+      }
+   }
+   bool progress = false;
+   if (found) {
+      ivk_rt_licm_loop = loop;
+      progress = nir_opt_licm(nir, ivk_rt_licm_filter);
+      ivk_rt_licm_loop = NULL;
+   }
+   if (ir_debug(IR_DEBUG_RT))
+      fprintf(stderr, "IVK_RT_LICM traversal loop %s, hoisted %s\n", found ? "found" : "missing",
+              progress ? "yes" : "no");
+}
 
 static void
 ivk_rt_optimize(nir_shader *nir)
@@ -2303,6 +2408,10 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    nir_lower_global_vars_to_local(b.shader);
    ivk_rt_localize_stage_inputs(b.shader);
    ivk_rt_optimize(b.shader);
+   if (!ir_debug(IR_DEBUG_NO_RT_LATENCY)) {
+      ivk_rt_hoist_root_loads(b.shader, compiler.traversal_loop);
+      ivk_rt_optimize(b.shader);
+   }
    struct ivk_physical_device *physical = container_of(device->vk.physical, struct ivk_physical_device, vk);
    ivk_rt_specialize_lds(b.shader, &physical->info, wave2);
    nir_lower_vars_to_scratch(b.shader, 0, glsl_get_word_size_align_bytes, glsl_get_word_size_align_bytes);
