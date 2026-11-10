@@ -124,6 +124,8 @@ struct ir_frame {
     * by bounds key (struct ir_cull_key -> device record address). */
    void *cull_cache_mem;
    struct hash_table *cull_cache;
+   /* scratch is the context's shared_scratch (not owned by this frame). */
+   bool scratch_shared;
 };
 struct ir_relocation {
    unsigned offset, target;
@@ -151,6 +153,11 @@ struct ir_exec_context {
     * Slot zero is setup/output scratch, slots 1..7 are bin wave storage,
     * and slot 8 is the tile-sized active list. */
    struct ir_indirect_allocation device_draw_arena[9];
+   /* Epoch scratch of every non-batched frame of this context. Their kernels
+    * run in stream order and every epoch initializes what it reads, so one
+    * buffer serves them all; growth goes through ir_hip_free's retire path. */
+   void *shared_scratch;
+   size_t shared_scratch_capacity;
    unsigned current_frame;
    bool robust, submit_failed, out_of_memory;
    unsigned active_occlusion, active_primitive_queries;

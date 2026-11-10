@@ -443,7 +443,9 @@ ir_reclaim_completed_frames(struct ir_exec_context *ctx, struct ir_frame *active
             ir_frame_recycle(ctx->screen, frame);
          ir_hip_free(hip, frame->device);
          ir_hip_free_pinned(hip, frame->host);
-         ir_hip_free(hip, frame->scratch);
+         if (!frame->scratch_shared)
+            ir_hip_free(hip, frame->scratch);
+         frame->scratch_shared = false;
          frame->device = frame->host = frame->scratch = NULL;
          frame->capacity = frame->scratch_capacity = 0;
          util_dynarray_foreach(&frame->indirect_allocations, struct ir_indirect_allocation, allocation) {
@@ -3505,9 +3507,35 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
          IR_SUBMIT_FAIL("frame upload allocation");
       }
    }
+   /* Batched (deferred) frames run their epochs side by side: private
+    * scratch. Every other frame borrows the context's shared scratch. */
+   bool share = !frame->batch_slots && !ir_rdebug(IR_RDEBUG_NO_SHARED_SCRATCH);
+   if (share != frame->scratch_shared) {
+      if (!frame->scratch_shared)
+         ir_hip_free(hip, frame->scratch);
+      frame->scratch = NULL;
+      frame->scratch_capacity = 0;
+      frame->scratch_shared = false;
+   }
+   if (share) {
+      frame->scratch = ctx->shared_scratch;
+      frame->scratch_capacity = ctx->shared_scratch_capacity;
+      frame->scratch_shared = true;
+   }
    if (frame->scratch_capacity < frame->scratch_bytes) {
       ir_hip_free(hip, frame->scratch);
       frame->scratch = NULL;
+      if (share) {
+         /* Frames still holding the old pointer have all been emitted before
+          * this one; ir_hip_free retired the buffer behind their work. */
+         for (unsigned i = 0; i < ctx->frame_count; i++)
+            if (ctx->frames[i]->scratch_shared && ctx->frames[i] != frame) {
+               ctx->frames[i]->scratch = NULL;
+               ctx->frames[i]->scratch_capacity = 0;
+            }
+         ctx->shared_scratch = NULL;
+         ctx->shared_scratch_capacity = 0;
+      }
       uint64_t available = 0, reserve = 0;
       bool have_memory = ir_hip_owner_memory_info(hip, &available, &reserve);
       available -= MIN2(available, reserve);
@@ -3551,6 +3579,10 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
          frame->scratch_capacity = 0;
          ctx->out_of_memory = !ir_hip_device_reset(hip);
          IR_SUBMIT_FAIL("frame scratch allocation");
+      }
+      if (share) {
+         ctx->shared_scratch = frame->scratch;
+         ctx->shared_scratch_capacity = frame->scratch_capacity;
       }
    }
    /* Immutable descriptors are uploaded with the frame. Separate
@@ -5180,7 +5212,8 @@ ir_exec_context_finish(struct ir_exec_context *ctx)
       ir_hip_free(ctx->screen->hip, frame->device);
       ir_hip_free(ctx->screen->hip, frame->batch_upload_device);
       ir_hip_free_pinned(ctx->screen->hip, frame->batch_upload_host);
-      ir_hip_free(ctx->screen->hip, frame->scratch);
+      if (!frame->scratch_shared)
+         ir_hip_free(ctx->screen->hip, frame->scratch);
       util_dynarray_foreach(&frame->indirect_allocations, struct ir_indirect_allocation, allocation) {
          ir_hip_free(ctx->screen->hip, allocation->pointer);
          if (allocation->raster && allocation->pointer)
@@ -5197,6 +5230,7 @@ ir_exec_context_finish(struct ir_exec_context *ctx)
       if (frame < ctx->ring || frame >= ctx->ring + ARRAY_SIZE(ctx->ring))
          free(frame);
    }
+   ir_hip_free(ctx->screen->hip, ctx->shared_scratch);
 }
 
 void

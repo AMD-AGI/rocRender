@@ -66,6 +66,7 @@ static const struct debug_named_value ir_raster_debug_options[] = {
    {"nodepthinline", IR_RDEBUG_NO_DEPTH_INLINE, "Setup keeps small atomic-depth triangles for the work-item raster instead of updating depth itself"},
    {"branchyubo", IR_RDEBUG_BRANCHY_UBO, "Lower bounded Vulkan UBO loads with one branch per component instead of branch-free selects"},
    {"novertextriangles", IR_RDEBUG_NO_VERTEX_TRIANGLES, "Shade triangle lists per index (no per-setup-group vertex shading and rejection)"},
+   {"nosharedscratch", IR_RDEBUG_NO_SHARED_SCRATCH, "Give every frame its own epoch scratch instead of one stream-ordered buffer per context"},
    DEBUG_NAMED_VALUE_END
 };
 

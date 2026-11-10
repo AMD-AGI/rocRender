@@ -68,9 +68,10 @@ enum ir_debug_flags {
 #define IR_RDEBUG_NO_DEPTH_INLINE (UINT64_C(1) << 8) /* setup never rasterizes small atomic-depth triangles itself */
 #define IR_RDEBUG_BRANCHY_UBO (UINT64_C(1) << 9) /* bounded UBO loads keep one branch per component */
 #define IR_RDEBUG_NO_VERTEX_TRIANGLES (UINT64_C(1) << 10) /* triangle lists keep per-index vertex groups and classify */
+#define IR_RDEBUG_NO_SHARED_SCRATCH (UINT64_C(1) << 11) /* every frame owns its epoch scratch */
 #define IR_RDEBUG_VERTEX_GROUP (IR_RDEBUG_ALL_VERTEX_INPUTS | IR_RDEBUG_NO_VERTEX_TRIANGLES)
 #define IR_RDEBUG_DEPTH_GROUP (IR_RDEBUG_DEPTH_BINS | IR_RDEBUG_DEPTH_ATOMIC_ITEMS | IR_RDEBUG_DEPTH_CAS | IR_RDEBUG_CULL_RECORDS | IR_RDEBUG_DEPTH_RETURN | IR_RDEBUG_NO_DEPTH_INLINE)
-#define IR_RDEBUG_BATCH_GROUP (IR_RDEBUG_NO_CULL_REUSE | IR_RDEBUG_NO_VB_COMPACT_LARGE)
+#define IR_RDEBUG_BATCH_GROUP (IR_RDEBUG_NO_CULL_REUSE | IR_RDEBUG_NO_VB_COMPACT_LARGE | IR_RDEBUG_NO_SHARED_SCRATCH)
 #define IR_RDEBUG_UNIFORM_GROUP (IR_RDEBUG_BRANCHY_UBO)
 
 uint64_t ir_raster_debug_flags(void);
