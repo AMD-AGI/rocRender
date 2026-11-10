@@ -132,13 +132,23 @@ struct ivk_ray_traversal_args {
 
    /* Optional any-hit walk, for traces whose only observable result is
     * hit/miss (no closest-hit or any-hit shader can run): the first accepted
-    * triangle sets *found and ends the walk; triangle_cb is not called
-    * (non-NULL only enables triangles). A non-NULL aabb_cb (an intersection
-    * shader may run) must set *found and end the walk on acceptance. vars.tmax is
-    * read, never written. Since the answer does not depend on the visit
-    * order, children may be visited unordered. */
+    * triangle sets *found and ends the walk; triangle_cb is not
+    * called (non-NULL only enables triangles). A non-NULL aabb_cb (an
+    * intersection shader may run) must set *found and end the walk on acceptance;
+    * the cooperative walk calls it only from the ray's own lane (see
+    * ivk_coop_walk). vars.tmax is read, never
+    * written. Since the answer does not depend on the visit order, children
+    * may be visited unordered. */
    nir_deref_instr *found;
    bool unordered;
+   /* With found: the lanes of a wave walk until all of them are done; a lane
+    * without work adopts the bottom pending BLAS stack entry of another lane
+    * (and that instance-local ray), and an accepted triangle decides its
+    * owner's ray. */
+   bool cooperative;
+   /* internal state of the cooperative walk */
+   nir_deref_instr *found_now, *redo_now, *coop_serial;
+   ivk_aabb_intersection_cb coop_aabb_cb;
 
    void *data;
 };

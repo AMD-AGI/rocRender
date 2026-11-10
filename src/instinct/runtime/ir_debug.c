@@ -15,6 +15,7 @@ static const struct debug_named_value ir_debug_options[] = {
    {"nortpersist", IR_DEBUG_NO_RT_PERSIST, "Launch one RT lane per launch index instead of persistent lanes"},
    {"nortlatency", IR_DEBUG_NO_RT_LATENCY, "RT traversal recomputes per-ray setup at every node and reloads SBT fields and descriptors per candidate"},
    {"nortlean", IR_DEBUG_NO_RT_LEAN, "In-place traces keep the general traversal instead of the lean any-hit walk"},
+   {"rtcoop", IR_DEBUG_RT_COOP, "Experiment: wave-cooperative lean any-hit walk (idle lanes steal BLAS stack entries)"},
    {"rtordered", IR_DEBUG_RT_ORDERED, "Lean any-hit walk keeps near-first child order"},
    {"nir", IR_DEBUG_NIR, "Print the RT megakernel NIR"},
    {"novb", IR_DEBUG_NO_VB, "Disable visibility-buffer rasterization"},

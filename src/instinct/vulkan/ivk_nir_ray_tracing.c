@@ -524,10 +524,13 @@ ivk_build_triangle_case(nir_builder *b, const struct ivk_ray_traversal_args *arg
          nir_push_if(b, not_cull);
          if (args->found) {
             /* Only hit/miss is observable: the first accepted triangle decides.
-             * Leave through the loop's own exit (empty stack, no node). */
-            nir_store_deref(b, args->found, nir_imm_true(b), 1);
-            nir_store_deref(b, args->vars.stack_ptr, nir_imm_int(b, 0), 1);
-            nir_store_deref(b, args->vars.current_node, nir_imm_int(b, IVK_BVH_INVALID_NODE), 1);
+             * A cooperative walk reports it to the owner at the next round;
+             * otherwise leave through the loop's own exit (empty stack, no node). */
+            nir_store_deref(b, args->found_now ? args->found_now : args->found, nir_imm_true(b), 1);
+            if (!args->found_now) {
+               nir_store_deref(b, args->vars.stack_ptr, nir_imm_int(b, 0), 1);
+               nir_store_deref(b, args->vars.current_node, nir_imm_int(b, IVK_BVH_INVALID_NODE), 1);
+            }
          } else {
             /* Both RT and ray-query callbacks consume finalized barycentrics. */
             b->fp_math_ctrl = nir_fp_exact;
@@ -674,12 +677,307 @@ ivk_rt_stat_add(nir_builder *b, nir_deref_instr *counter, nir_def *value)
       nir_store_deref(b, counter, nir_iadd(b, nir_load_deref(b, counter), value), 1);
 }
 
-nir_def *
-ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *args)
+/* Pending entry at logical index i of this lane's stack (see the push/pop
+ * invariant above: [max(0, sp-N), sp) is in LDS, older entries in scratch). */
+static nir_def *
+ivk_build_read_stack(nir_builder *b, const struct ivk_ray_traversal_args *args, nir_def *sp, nir_def *i)
 {
+   if (!args->vars.lds_stack)
+      return nir_load_deref(b, nir_build_deref_array(b, args->vars.stack, i));
+   nir_def *n = ivk_rt_lds_entries(b, args->vars.lds_stack);
+   nir_push_if(b, nir_iand(b, nir_ine_imm(b, n, 0), nir_ige(b, i, nir_isub(b, sp, n))));
+   nir_def *lds = nir_load_deref(b, ivk_rt_lds_slot(b, args->vars.lds_stack, i, n));
+   nir_push_else(b, NULL);
+   nir_def *scratch = nir_load_deref(b, nir_build_deref_array(b, args->vars.stack, i));
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, lds, scratch);
+}
+
+static nir_def *
+ivk_ballot64(nir_builder *b, nir_def *cond)
+{
+   return nir_pack_64_2x32(b, nir_ballot(b, 2, 32, cond));
+}
+
+static nir_def *
+ivk_popcount64(nir_builder *b, nir_def *m)
+{
+   return nir_iadd(b, nir_bit_count(b, nir_unpack_64_2x32_split_x(b, m)),
+                   nir_bit_count(b, nir_unpack_64_2x32_split_y(b, m)));
+}
+
+static nir_def *
+ivk_lsb64(nir_builder *b, nir_def *m)
+{
+   nir_def *lo = nir_unpack_64_2x32_split_x(b, m);
+   return nir_bcsel(b, nir_ine_imm(b, lo, 0), nir_find_lsb(b, lo),
+                    nir_iadd_imm(b, nir_find_lsb(b, nir_unpack_64_2x32_split_y(b, m)), 32));
+}
+
+/* Position of the r-th (from 0) set bit of m; r < popcount(m). */
+static nir_def *
+ivk_nth_bit64(nir_builder *b, nir_def *m, nir_def *r)
+{
+   nir_def *pos = nir_imm_int(b, 0);
+   for (unsigned w = 32; w; w >>= 1) {
+      nir_def *c = ivk_popcount64(b, nir_iand_imm(b, m, (UINT64_C(1) << w) - 1));
+      nir_def *skip = nir_uge(b, r, c);
+      r = nir_bcsel(b, skip, nir_isub(b, r, c), r);
+      m = nir_bcsel(b, skip, nir_ushr_imm(b, m, w), m);
+      pos = nir_bcsel(b, skip, nir_iadd_imm(b, pos, w), pos);
+   }
+   return pos;
+}
+
+static nir_def *
+ivk_shfl(nir_builder *b, nir_def *v, nir_def *lane)
+{
+   if (v->bit_size == 1)
+      return nir_ine_imm(b, nir_shuffle(b, nir_b2i32(b, v), lane), 0);
+   if (v->bit_size == 64)
+      return nir_pack_64_2x32(b, nir_shuffle(b, nir_unpack_64_2x32(b, v), lane));
+   return nir_shuffle(b, v, lane);
+}
+
+/* Wave-cooperative any-hit walk (args->cooperative), after RTPT's phase B.
+ * Each lane works on one context: its own ray, or a BLAS subtree of another
+ * lane's ray (owner) with bit copies of that instance-local ray and of the
+ * owner's tmin/tmax. In a BLAS, [stack_base, blo) are entries given away.
+ * Every iteration starts with a round in which all lanes that entered the
+ * walk take part (the loop ends only when the whole wave is idle):
+ *  - an accepted triangle of the last step decides its owner's ray
+ *    (wave-uniform mask) and every context of a decided ray stops;
+ *  - each idle lane is paired with a lane holding spare BLAS entries and
+ *    takes its bottom (oldest, typically largest) pending one.
+ * The answer is order independent: the pruning bound (tmax) never moves in an
+ * any-hit walk, so the union of all contexts visits exactly the boxes and
+ * triangles the serial walk would visit until the first acceptance.
+ * An AABB candidate whose intersection shader may run is not tested: the
+ * shader must run as its owner's invocation, so once the wave is idle the
+ * owners of such rays (if still undecided) walk again alone ("serial", never
+ * a donor) and call it themselves; each intersection runs once. */
+struct ivk_coop_walk {
+   nir_variable *blo, *owner, *serial, *occluded, *redo, *found_now, *redo_now, *tmin, *tmax;
+   /* the lane's own ray (args->tmin is reloaded per iteration) */
+   nir_def *own_tmin;
+   nir_deref_instr *own_tmax;
+   const struct ivk_ray_setup_vars *hoist;
+};
+
+static void
+ivk_coop_aabb(nir_builder *b, struct ivk_leaf_intersection *intersection,
+              const struct ivk_ray_traversal_args *args, const struct ivk_ray_flags *ray_flags)
+{
+   nir_push_if(b, nir_load_deref(b, args->coop_serial));
+   args->coop_aabb_cb(b, intersection, args, ray_flags);
+   /* an acceptance decides the ray at the next round */
+   nir_store_deref(b, args->found_now, nir_load_deref(b, args->found), 1);
+   nir_push_else(b, NULL);
+   nir_store_deref(b, args->redo_now, nir_imm_true(b), 1);
+   nir_pop_if(b, NULL);
+}
+
+static void
+ivk_coop_init(nir_builder *b, struct ivk_ray_traversal_args *args, struct ivk_coop_walk *cw)
+{
+   nir_function_impl *impl = b->impl;
+   cw->blo = nir_local_variable_create(impl, glsl_int_type(), "coop blo");
+   cw->owner = nir_local_variable_create(impl, glsl_uint_type(), "coop owner");
+   cw->serial = nir_local_variable_create(impl, glsl_bool_type(), "coop serial");
+   cw->occluded = nir_local_variable_create(impl, glsl_uint64_t_type(), "coop decided");
+   cw->redo = nir_local_variable_create(impl, glsl_uint64_t_type(), "coop redo");
+   cw->found_now = nir_local_variable_create(impl, glsl_bool_type(), "coop found");
+   cw->redo_now = nir_local_variable_create(impl, glsl_bool_type(), "coop deferred");
+   cw->tmin = nir_local_variable_create(impl, glsl_float_type(), "coop tmin");
+   cw->tmax = nir_local_variable_create(impl, glsl_float_type(), "coop tmax");
+   nir_store_var(b, cw->blo, nir_imm_int(b, 0), 1);
+   nir_store_var(b, cw->owner, nir_load_subgroup_invocation(b), 1);
+   nir_store_var(b, cw->serial, nir_imm_false(b), 1);
+   nir_store_var(b, cw->occluded, nir_imm_int64(b, 0), 1);
+   nir_store_var(b, cw->redo, nir_imm_int64(b, 0), 1);
+   nir_store_var(b, cw->found_now, nir_imm_false(b), 1);
+   nir_store_var(b, cw->redo_now, nir_imm_false(b), 1);
+   nir_store_var(b, cw->tmin, args->tmin, 1);
+   nir_store_var(b, cw->tmax, nir_load_deref(b, args->vars.tmax), 1);
+   cw->own_tmin = args->tmin;
+   cw->own_tmax = args->vars.tmax;
+   args->vars.tmax = nir_build_deref_var(b, cw->tmax);
+   args->found_now = nir_build_deref_var(b, cw->found_now);
+   args->redo_now = nir_build_deref_var(b, cw->redo_now);
+   args->coop_serial = nir_build_deref_var(b, cw->serial);
+   if (args->aabb_cb) {
+      args->coop_aabb_cb = args->aabb_cb;
+      args->aabb_cb = ivk_coop_aabb;
+   }
+}
+
+/* The lane holds work: a node, pending BLAS entries, or pending TLAS entries. */
+static nir_def *
+ivk_coop_busy(nir_builder *b, const struct ivk_ray_traversal_args *args, struct ivk_coop_walk *cw)
+{
+   const struct ivk_ray_traversal_vars *v = &args->vars;
+   nir_def *sp = nir_load_deref(b, v->stack_ptr);
+   nir_def *base = nir_load_deref(b, v->stack_base);
+   nir_def *in_blas = nir_ige_imm(b, base, 0);
+   nir_def *pending = nir_bcsel(b, in_blas,
+                                nir_ior(b, nir_ilt(b, nir_load_var(b, cw->blo), sp), nir_igt_imm(b, base, 0)),
+                                nir_igt_imm(b, sp, 0));
+   return nir_ior(b, nir_ine_imm(b, nir_load_deref(b, v->current_node), IVK_BVH_INVALID_NODE), pending);
+}
+
+/* Emits the round at the top of an iteration; breaks the loop when the wave
+ * is idle with no ray to walk again, and returns whether this lane has a node
+ * step to do. */
+static nir_def *
+ivk_coop_round(nir_builder *b, const struct ivk_ray_traversal_args *args, struct ivk_coop_walk *cw)
+{
+   const struct ivk_ray_traversal_vars *v = &args->vars;
+   nir_def *lane = nir_load_subgroup_invocation(b);
+
+   /* 1. Accepted triangles of the last step decide their owners' rays;
+    *    deferred AABB candidates send their owners to the serial walk. */
+   nir_variable *flag_vars[2] = {cw->found_now, cw->redo_now};
+   nir_variable *mask_vars[2] = {cw->occluded, cw->redo};
+   for (unsigned f = 0; f < (args->coop_aabb_cb ? 2 : 1); f++) {
+      nir_def *hm = ivk_ballot64(b, nir_load_var(b, flag_vars[f]));
+      nir_push_if(b, nir_ine_imm(b, hm, 0));
+      {
+         nir_variable *pend = nir_local_variable_create(b->impl, glsl_uint64_t_type(), "coop pending");
+         nir_store_var(b, pend, hm, 1);
+         nir_push_loop(b);
+         {
+            nir_def *m = nir_load_var(b, pend);
+            nir_break_if(b, nir_ieq_imm(b, m, 0));
+            nir_def *o = nir_read_invocation(b, nir_load_var(b, cw->owner), ivk_lsb64(b, m));
+            nir_store_var(b, mask_vars[f],
+                          nir_ior(b, nir_load_var(b, mask_vars[f]), nir_ishl(b, nir_imm_int64(b, 1), o)), 1);
+            nir_store_var(b, pend, nir_iand(b, m, nir_iadd_imm(b, m, -1)), 1);
+         }
+         nir_pop_loop(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+      nir_store_var(b, flag_vars[f], nir_imm_false(b), 1);
+   }
+
+   /* 2. Contexts of decided rays stop. */
+   nir_push_if(b, nir_ine_imm(b, nir_iand_imm(b, nir_ushr(b, nir_load_var(b, cw->occluded),
+                                                         nir_load_var(b, cw->owner)), 1), 0));
+   {
+      nir_store_deref(b, v->current_node, nir_imm_int(b, IVK_BVH_INVALID_NODE), 1);
+      nir_store_deref(b, v->stack_ptr, nir_imm_int(b, 0), 1);
+      nir_store_deref(b, v->stack_base, nir_imm_int(b, 0), 1);
+      nir_store_var(b, cw->blo, nir_imm_int(b, 0), 1);
+   }
+   nir_pop_if(b, NULL);
+
+   /* 3. Idle wave: undecided rays with deferred AABBs walk again alone. */
+   if (args->coop_aabb_cb) {
+      nir_push_if(b, nir_ieq_imm(b, ivk_ballot64(b, ivk_coop_busy(b, args, cw)), 0));
+      {
+         nir_def *rm = nir_iand(b, nir_load_var(b, cw->redo), nir_inot(b, nir_load_var(b, cw->occluded)));
+         nir_break_if(b, nir_ieq_imm(b, rm, 0));
+         nir_store_var(b, cw->redo, nir_imm_int64(b, 0), 1);
+         nir_push_if(b, nir_ine_imm(b, nir_iand_imm(b, nir_ushr(b, rm, lane), 1), 0));
+         {
+            nir_store_var(b, cw->serial, nir_imm_true(b), 1);
+            nir_store_var(b, cw->owner, lane, 1);
+            nir_store_var(b, cw->blo, nir_imm_int(b, 0), 1);
+            nir_store_var(b, cw->tmin, cw->own_tmin, 1);
+            nir_store_var(b, cw->tmax, nir_load_deref(b, cw->own_tmax), 1);
+            nir_store_deref(b, v->current_node, nir_imm_int(b, IVK_BVH_ROOT_NODE), 1);
+            nir_store_deref(b, v->stack_ptr, nir_imm_int(b, 0), 1);
+            nir_store_deref(b, v->stack_base, nir_imm_int(b, -1), 1);
+            nir_store_deref(b, v->bvh_base, args->root_bvh_base, 1);
+            nir_store_deref(b, v->origin, args->origin, 7);
+            nir_store_deref(b, v->dir, args->dir, 7);
+            nir_def *inv_dir = nir_fdiv(b, nir_imm_vec3(b, 1.0, 1.0, 1.0), args->dir);
+            nir_store_deref(b, v->inv_dir, inv_dir, 7);
+            ivk_store_ray_setup(b, cw->hoist, args->dir, inv_dir, false);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+   }
+
+   /* 4. Pair idle lanes with lanes holding spare BLAS entries. */
+   nir_def *busy = ivk_coop_busy(b, args, cw);
+   nir_break_if(b, nir_ieq_imm(b, ivk_ballot64(b, busy), 0));
+   nir_def *sp = nir_load_deref(b, v->stack_ptr);
+   nir_def *blo = nir_load_var(b, cw->blo);
+   nir_def *has_node = nir_ine_imm(b, nir_load_deref(b, v->current_node), IVK_BVH_INVALID_NODE);
+   /* A donor keeps work: one entry if it is on a node, two otherwise. */
+   nir_def *donor = nir_iand(b, nir_iand(b, nir_ige_imm(b, nir_load_deref(b, v->stack_base), 0),
+                                         nir_inot(b, nir_load_var(b, cw->serial))),
+                             nir_ige(b, nir_isub(b, sp, blo),
+                                     nir_bcsel(b, has_node, nir_imm_int(b, 1), nir_imm_int(b, 2))));
+   nir_def *im = ivk_ballot64(b, nir_inot(b, busy));
+   nir_def *dm = ivk_ballot64(b, donor);
+   nir_push_if(b, nir_iand(b, nir_ine_imm(b, im, 0), nir_ine_imm(b, dm, 0)));
+   nir_def *take;
+   {
+      nir_def *lt = nir_iadd_imm(b, nir_ishl(b, nir_imm_int64(b, 1), lane), -1);
+      nir_def *r = ivk_popcount64(b, nir_iand(b, im, lt));
+      nir_def *q = ivk_popcount64(b, nir_iand(b, dm, lt));
+      nir_def *give = nir_iand(b, donor, nir_ult(b, q, ivk_popcount64(b, im)));
+      take = nir_iand(b, nir_inot(b, busy), nir_ult(b, r, ivk_popcount64(b, dm)));
+      nir_def *src = ivk_nth_bit64(b, dm, r);
+
+      nir_push_if(b, give);
+      nir_def *entry = ivk_build_read_stack(b, args, sp, blo);
+      nir_store_var(b, cw->blo, nir_iadd_imm(b, blo, 1), 1);
+      nir_push_else(b, NULL);
+      nir_def *no_entry = nir_imm_int(b, IVK_BVH_INVALID_NODE);
+      nir_pop_if(b, NULL);
+      entry = nir_if_phi(b, entry, no_entry);
+
+      nir_def *g_entry = ivk_shfl(b, entry, src);
+      nir_def *g_owner = ivk_shfl(b, nir_load_var(b, cw->owner), src);
+      nir_def *g_origin = ivk_shfl(b, nir_load_deref(b, v->origin), src);
+      nir_def *g_dir = ivk_shfl(b, nir_load_deref(b, v->dir), src);
+      nir_def *g_bvh = ivk_shfl(b, nir_load_deref(b, v->bvh_base), src);
+      nir_def *g_sbt = ivk_shfl(b, nir_load_deref(b, v->sbt_offset_and_flags), src);
+      nir_def *g_tmin = ivk_shfl(b, nir_load_var(b, cw->tmin), src);
+      nir_def *g_tmax = ivk_shfl(b, nir_load_var(b, cw->tmax), src);
+
+      nir_push_if(b, take);
+      {
+         /* stack_base 0: the context ends with this BLAS subtree. */
+         nir_store_deref(b, v->current_node, g_entry, 1);
+         nir_store_deref(b, v->stack_ptr, nir_imm_int(b, 0), 1);
+         nir_store_deref(b, v->stack_base, nir_imm_int(b, 0), 1);
+         nir_store_var(b, cw->blo, nir_imm_int(b, 0), 1);
+         nir_store_var(b, cw->owner, g_owner, 1);
+         nir_store_var(b, cw->tmin, g_tmin, 1);
+         nir_store_var(b, cw->tmax, g_tmax, 1);
+         nir_store_deref(b, v->origin, g_origin, 7);
+         nir_store_deref(b, v->dir, g_dir, 7);
+         /* the instance entry computes it the same way */
+         nir_def *inv_dir = nir_fdiv(b, nir_imm_vec3(b, 1.0, 1.0, 1.0), g_dir);
+         nir_store_deref(b, v->inv_dir, inv_dir, 7);
+         ivk_store_ray_setup(b, cw->hoist, g_dir, inv_dir, true);
+         nir_store_deref(b, v->bvh_base, g_bvh, 1);
+         nir_store_deref(b, v->sbt_offset_and_flags, g_sbt, 1);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_push_else(b, NULL);
+   nir_def *no_take = nir_imm_false(b);
+   nir_pop_if(b, NULL);
+   take = nir_if_phi(b, take, no_take);
+   return nir_ior(b, busy, take);
+}
+
+nir_def *
+ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_args)
+{
+   /* The cooperative walk reloads tmin (its context's) each iteration. */
+   struct ivk_ray_traversal_args a = *in_args;
+   struct ivk_ray_traversal_args *args = &a;
+   const bool coop = a.found && a.cooperative;
+   const bool ordered = !(a.found && a.unordered);
+   assert(!coop || !a.suspend_below);
    nir_variable *incomplete = nir_local_variable_create(b->impl, glsl_bool_type(), "incomplete");
    nir_store_var(b, incomplete, nir_imm_true(b), 0x1);
-   const bool ordered = !(args->found && args->unordered);
 
    nir_def *vec3ones = nir_imm_vec3(b, 1.0, 1.0, 1.0);
 
@@ -711,11 +1009,20 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *arg
       ivk_store_ray_setup(b, &hoist, nir_load_deref(b, args->vars.dir), nir_load_deref(b, args->vars.inv_dir), true);
    }
 
+   struct ivk_coop_walk cw = {.hoist = &hoist};
+   if (coop)
+      ivk_coop_init(b, args, &cw);
+
    nir_loop *loop = nir_push_loop(b);
    {
       nir_loop_add_continue_construct(loop);
       if (args->loop)
          *args->loop = loop;
+
+      if (coop) {
+         nir_push_if(b, ivk_coop_round(b, args, &cw));
+         a.tmin = nir_load_var(b, cw.tmin);
+      }
 
       if (args->suspend_below) {
          nir_def *mask = nir_ballot(b, 2, 32, nir_imm_true(b));
@@ -728,12 +1035,26 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *arg
 
       nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.current_node), IVK_BVH_INVALID_NODE));
       {
-         nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.stack_ptr), 0));
-         {
-            nir_store_var(b, incomplete, nir_imm_false(b), 0x1);
-            nir_jump(b, nir_jump_break);
+         /* A cooperative lane is only active with pending work. Once its BLAS
+          * entries left are all given away, it drops them (popping keeps the
+          * LDS/scratch invariant) and returns to its TLAS entries. */
+         if (coop) {
+            nir_def *base = nir_load_deref(b, args->vars.stack_base);
+            nir_push_if(b, nir_iand(b, nir_ige_imm(b, base, 0),
+                                    nir_ieq(b, nir_load_deref(b, args->vars.stack_ptr), nir_load_var(b, cw.blo))));
+            nir_push_loop(b);
+            nir_break_if(b, nir_ige(b, base, nir_load_deref(b, args->vars.stack_ptr)));
+            ivk_build_pop_stack(b, args);
+            nir_pop_loop(b, NULL);
+            nir_pop_if(b, NULL);
+         } else {
+            nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.stack_ptr), 0));
+            {
+               nir_store_var(b, incomplete, nir_imm_false(b), 0x1);
+               nir_jump(b, nir_jump_break);
+            }
+            nir_pop_if(b, NULL);
          }
-         nir_pop_if(b, NULL);
 
          nir_push_if(b, nir_ige(b, nir_load_deref(b, args->vars.stack_base), nir_load_deref(b, args->vars.stack_ptr)));
          {
@@ -813,6 +1134,8 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *arg
                                nir_pack_64_2x32_split(b, node_data[0], node_data[1]), 1);
 
                nir_store_deref(b, args->vars.stack_base, nir_load_deref(b, args->vars.stack_ptr), 0x1);
+               if (coop)
+                  nir_store_var(b, cw.blo, nir_load_deref(b, args->vars.stack_ptr), 1);
 
                /* Push the instance root node onto the stack */
                nir_store_deref(b, args->vars.current_node, nir_imm_int(b, IVK_BVH_ROOT_NODE), 0x1);
@@ -861,8 +1184,20 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *arg
          ivk_build_triangle_case(b, args, &ray_flags, &result, node_addr, node_data);
       }
       nir_pop_if(b, NULL);
+
+      if (coop)
+         nir_pop_if(b, NULL);
    }
    nir_pop_loop(b, loop);
+
+   if (coop) {
+      /* Every lane's own ray is decided once the whole wave is idle (or it
+       * left the loop on an accepted intersection, which set *found). */
+      nir_def *lane = nir_load_subgroup_invocation(b);
+      nir_def *decided = nir_ine_imm(b, nir_iand_imm(b, nir_ushr(b, nir_load_var(b, cw.occluded), lane), 1), 0);
+      nir_store_deref(b, in_args->found, nir_ior(b, nir_load_deref(b, in_args->found), decided), 1);
+      nir_store_var(b, incomplete, nir_imm_false(b), 0x1);
+   }
 
    return nir_load_var(b, incomplete);
 }

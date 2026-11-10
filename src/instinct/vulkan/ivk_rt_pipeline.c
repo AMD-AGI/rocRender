@@ -903,6 +903,7 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
          args.aabb_cb = NULL;
       args.found = nir_build_deref_var(b, state->traversal.hit);
       args.unordered = !ir_debug(IR_DEBUG_RT_ORDERED);
+      args.cooperative = ir_debug(IR_DEBUG_RT_COOP);
    }
    if (trav_live) {
       /* Leave once fewer than this share of the lanes that entered are still
