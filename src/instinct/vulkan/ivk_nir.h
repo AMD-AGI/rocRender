@@ -130,6 +130,16 @@ struct ivk_ray_traversal_args {
    /* Optional output: the traversal loop. */
    nir_loop **loop;
 
+   /* Optional any-hit walk, for traces whose only observable result is
+    * hit/miss (no closest-hit or any-hit shader can run): the first accepted
+    * triangle sets *found and ends the walk; triangle_cb is not called
+    * (non-NULL only enables triangles). A non-NULL aabb_cb (an intersection
+    * shader may run) must set *found and end the walk on acceptance. vars.tmax is
+    * read, never written. Since the answer does not depend on the visit
+    * order, children may be visited unordered. */
+   nir_deref_instr *found;
+   bool unordered;
+
    void *data;
 };
 

@@ -129,7 +129,7 @@ ivk_box_inv_dir(nir_builder *b, nir_def *dir, nir_def *inv_dir)
 /* dir == NULL: inv_dir is already ivk_box_inv_dir(). */
 static nir_def *
 ivk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tmax,
-                            nir_def *origin, nir_def *dir, nir_def *inv_dir)
+                            nir_def *origin, nir_def *dir, nir_def *inv_dir, bool ordered)
 {
    const struct glsl_type *vec2_type = glsl_vector_type(GLSL_TYPE_FLOAT, 2);
    const struct glsl_type *uvec2_type = glsl_vector_type(GLSL_TYPE_UINT, 2);
@@ -215,6 +215,17 @@ ivk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tm
          nir_store_var(b, distances, nir_vec(b, new_distances, 2), 1u << i);
       }
       nir_pop_if(b, NULL);
+   }
+
+   if (!ordered) {
+      /* Any-hit walks: visit order cannot change the answer. Descend the
+       * first hit child, push the second. */
+      nir_def *ssa_indices = nir_load_var(b, child_indices);
+      nir_def *first = nir_channel(b, ssa_indices, 0);
+      nir_def *second = nir_channel(b, ssa_indices, 1);
+      nir_def *none = nir_ieq_imm(b, first, IVK_BVH_INVALID_NODE);
+      return nir_vec2(b, nir_bcsel(b, none, second, first),
+                      nir_bcsel(b, none, nir_imm_int(b, IVK_BVH_INVALID_NODE), second));
    }
 
    nir_def *ssa_distances = nir_load_var(b, distances);
@@ -511,7 +522,13 @@ ivk_build_triangle_case(nir_builder *b, const struct ivk_ray_traversal_args *arg
          not_cull = nir_bcsel(b, intersection.base.opaque, ray_flags->no_cull_opaque,
                               ray_flags->no_cull_no_opaque);
          nir_push_if(b, not_cull);
-         {
+         if (args->found) {
+            /* Only hit/miss is observable: the first accepted triangle decides.
+             * Leave through the loop's own exit (empty stack, no node). */
+            nir_store_deref(b, args->found, nir_imm_true(b), 1);
+            nir_store_deref(b, args->vars.stack_ptr, nir_imm_int(b, 0), 1);
+            nir_store_deref(b, args->vars.current_node, nir_imm_int(b, IVK_BVH_INVALID_NODE), 1);
+         } else {
             /* Both RT and ray-query callbacks consume finalized barycentrics. */
             b->fp_math_ctrl = nir_fp_exact;
             intersection.barycentrics = nir_vec2(b, nir_fdiv(b, result->v, result->det),
@@ -662,6 +679,7 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *arg
 {
    nir_variable *incomplete = nir_local_variable_create(b->impl, glsl_bool_type(), "incomplete");
    nir_store_var(b, incomplete, nir_imm_true(b), 0x1);
+   const bool ordered = !(args->found && args->unordered);
 
    nir_def *vec3ones = nir_imm_vec3(b, 1.0, 1.0, 1.0);
 
@@ -816,7 +834,7 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *arg
             nir_def *result = ivk_build_intersect_ray_box(
                b, node_data, tmax, nir_load_deref(b, args->vars.origin),
                hoist.inv_dir ? NULL : nir_load_deref(b, args->vars.dir),
-               hoist.inv_dir ? nir_load_var(b, hoist.inv_dir) : nir_load_deref(b, args->vars.inv_dir));
+               hoist.inv_dir ? nir_load_var(b, hoist.inv_dir) : nir_load_deref(b, args->vars.inv_dir), ordered);
 
             nir_store_deref(b, args->vars.current_node, nir_channel(b, result, 0), 0x1);
 

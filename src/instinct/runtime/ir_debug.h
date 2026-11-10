@@ -46,6 +46,8 @@ enum ir_debug_flags {
 
 /* Bits 31-63 are 64-bit flags (C enumerators are int-sized):
  * #define IR_DEBUG_X (UINT64_C(1) << n). */
+#define IR_DEBUG_NO_RT_LEAN  (UINT64_C(1) << 36) /* in-place traces keep the general traversal (no lean any-hit walk) */
+#define IR_DEBUG_RT_ORDERED  (UINT64_C(1) << 38) /* lean any-hit walk keeps near-first child order */
 
 uint64_t ir_debug_flags(void);
 

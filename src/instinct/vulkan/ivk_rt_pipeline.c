@@ -761,9 +761,48 @@ ivk_trace_ray(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compiler
    nir_store_var(b, compiler->next_pc, nir_imm_int(b, compiler->traversal_pc), 1);
 }
 
-/* Every trace continuation dispatches to one shared traversal body. */
+/* An in-place trace (closest-hit skipped) whose candidates can never reach an
+ * any-hit shader observes only hit/miss and its intersection-shader calls:
+ * which candidate is accepted first, and whether the walk goes on to find a
+ * closer one, cannot be seen (the miss shader runs iff nothing is accepted,
+ * and no hit attribute survives the trace). Without intersection shaders the
+ * first accepted triangle may therefore end it, TerminateOnFirstHit or not,
+ * and in any order. Returns whether the trace may use the any-hit walk. */
+static bool
+ivk_rt_trace_is_any_hit(struct ivk_ray_tracing_pipeline_compiler *compiler, uint32_t flags,
+                        bool *isec_possible_out)
+{
+   if (ir_debug(IR_DEBUG_NO_RT_LEAN))
+      return false;
+   bool has_ahit = false, has_isec = false;
+   for (uint32_t i = 0; i < compiler->pipeline->stage_count; i++) {
+      if (compiler->pipeline->stages[i].canonical != i || !compiler->pipeline->stages[i].nir)
+         continue;
+      mesa_shader_stage st = compiler->pipeline->stages[i].nir->info.stage;
+      has_ahit |= st == MESA_SHADER_ANY_HIT;
+      has_isec |= st == MESA_SHADER_INTERSECTION;
+   }
+   for (uint32_t i = 0; i < compiler->pipeline->group_count; i++)
+      has_isec |= compiler->pipeline->groups[i].isec_index != VK_SHADER_UNUSED_KHR;
+   /* Non-opaque triangles can call any-hit unless forced opaque or culled. */
+   bool ahit_possible = has_ahit &&
+      !(flags & (SpvRayFlagsOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask | SpvRayFlagsSkipTrianglesKHRMask)) &&
+      !(compiler->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR);
+   /* Intersection shaders run for every AABB candidate, opaque or not. */
+   bool isec_possible = has_isec && !(flags & SpvRayFlagsSkipAABBsKHRMask) &&
+      !(compiler->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR);
+   *isec_possible_out = isec_possible;
+   /* An intersection shader is observable (it may have side effects): without
+    * TerminateOnFirstHit every AABB closer than the closest hit must reach it,
+    * so the first accepted candidate may end only a TerminateOnFirstHit trace. */
+   return !ahit_possible && (!isec_possible || (flags & SpvRayFlagsTerminateOnFirstHitKHRMask));
+}
+
+/* Every trace continuation dispatches to one shared traversal body.
+ * inline_flags: the constant ray flags of an in-place trace, or -1. */
 static void
-ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compiler, bool inline_call)
+ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compiler, bool inline_call,
+                int64_t inline_flags)
 {
    struct ivk_ray_tracing_state *state = &compiler->state;
    nir_def *accel_struct = nir_load_var(b, state->bvh_base);
@@ -851,6 +890,20 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
       .hoist_ray_setup = !ir_debug(IR_DEBUG_NO_RT_LATENCY),
       .loop = inline_call ? NULL : &compiler->traversal_loop,
    };
+   bool isec_possible = true;
+   bool any_hit_walk = inline_call && inline_flags >= 0 &&
+                       ivk_rt_trace_is_any_hit(compiler, (uint32_t)inline_flags, &isec_possible);
+   if (inline_call && ir_debug(IR_DEBUG_RT))
+      fprintf(stderr, "IVK_RT_INLINE flags=%lld any_hit_walk=%d\n", (long long)inline_flags, any_hit_walk);
+   if (any_hit_walk) {
+      /* No AABB can be accepted without an intersection shader. With one,
+       * ivk_handle_aabb_intersection sets traversal.hit and, terminating on
+       * the first hit, ends the walk on acceptance. */
+      if (!isec_possible)
+         args.aabb_cb = NULL;
+      args.found = nir_build_deref_var(b, state->traversal.hit);
+      args.unordered = !ir_debug(IR_DEBUG_RT_ORDERED);
+   }
    if (trav_live) {
       /* Leave once fewer than this share of the lanes that entered are still
        * traversing: finished lanes shade and return with new rays, and the
@@ -985,7 +1038,8 @@ ivk_inline_trace(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compi
    nir_store_var(b, state->dir, instr->src[8].ssa, 0x7);
    nir_store_var(b, state->tmax, instr->src[9].ssa, 0x1);
 
-   ivk_rt_traverse(b, compiler, true);
+   ivk_rt_traverse(b, compiler, true,
+                   nir_src_is_const(instr->src[1]) ? (int64_t)nir_src_as_uint(instr->src[1]) : -1);
 
    for (unsigned i = 0; i < ARRAY_SIZE(saved_vars); i++)
       if (saved_vars[i])
@@ -2361,7 +2415,7 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    nir_store_var(&b, compiler.next_pc, nir_imm_int(&b, 0), 1);
    nir_push_if(&b, run_trav);
    ivk_rt_stage_entry(&b);
-   ivk_rt_traverse(&b, &compiler, false);
+   ivk_rt_traverse(&b, &compiler, false, -1);
    nir_pop_if(&b, NULL);
    unsigned dispatch_ifs = 0;
    for (uint32_t i = 0; i < pipeline->stage_count; i++) {
