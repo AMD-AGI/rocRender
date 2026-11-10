@@ -3388,7 +3388,7 @@ ir_nir_position_affine(nir_shader *nir)
    if (!store)
       return 0;
    bool linear = false, fits = true;
-   unsigned budget = 256;
+   unsigned budget = 1024;
    struct set *seen = _mesa_pointer_set_create(NULL);
    for (unsigned c = 0; c < 4 && fits; c++) {
       unsigned k = ir_nir_affine_class(nir_get_scalar(store->src[0].ssa, c), &input, 0);
