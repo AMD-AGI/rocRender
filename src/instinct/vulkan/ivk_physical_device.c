@@ -134,6 +134,8 @@ static const struct vk_device_extension_table ivk_device_extensions = {
    .KHR_acceleration_structure = true,
    .KHR_ray_query = true,
    .KHR_ray_tracing_pipeline = true,
+   /* vk_spirv_to_nir derives ShaderClockKHR from this extension. */
+   .KHR_shader_clock = true,
    .KHR_pipeline_library = true,
    .KHR_deferred_host_operations = true,
    .KHR_vulkan_memory_model = true,
@@ -300,6 +302,8 @@ ivk_get_features(struct ivk_physical_device *pdev, struct vk_features *f)
       .descriptorBindingAccelerationStructureUpdateAfterBind = true,
       .rayQuery = true,
       .rayTracingPipeline = true,
+      .shaderSubgroupClock = true,
+      .shaderDeviceClock = true,
       .rayTracingPipelineTraceRaysIndirect = true,
       .rayTraversalPrimitiveCulling = true,
       .vulkanMemoryModel = true,

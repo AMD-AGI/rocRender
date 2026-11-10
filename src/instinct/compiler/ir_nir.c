@@ -1044,6 +1044,25 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          }
       }
       return;
+   case nir_intrinsic_shader_clock: {
+      mesa_scope scope = nir_intrinsic_memory_scope(in);
+      if (scope != SCOPE_SUBGROUP && scope != SCOPE_DEVICE) {
+         ir_nir_fail(e, "unsupported shader clock scope %u", scope);
+         return;
+      }
+      /* NIR's clock is uvec2, low word first, not a scalar uint64_t.
+       * Read once so the two words cannot straddle a counter rollover.
+       * Device scope uses the constant-rate, device-wide realtime counter;
+       * the subgroup counter only needs to agree within the hardware wave.
+       * The generic interpreter declines this intrinsic and uses this same
+       * compiled path (including for lowered ray-tracing stages).
+       */
+      ir_nir_printf(e, "{ unsigned long long ticks = %s(); "
+                       "s%u[0] = (unsigned)ticks; "
+                       "s%u[1] = (unsigned)(ticks >> 32); }\n",
+                    scope == SCOPE_DEVICE ? "wall_clock64" : "clock64", id, id);
+      return;
+   }
    case nir_intrinsic_load_subgroup_size:
       ir_nir_printf(e, "s%u[0] = 64u;\n", id);
       return;
