@@ -12,6 +12,7 @@ static const struct debug_named_value ir_debug_options[] = {
    {"nortcap", IR_DEBUG_NO_RT_CAP, "Do not register-cap the RT megakernel to the target's lean budget"},
    {"nortdefer", IR_DEBUG_NO_RT_DEFER, "Capped RT megakernel: run any-hit/intersection shaders inside the traversal node loop"},
    {"nortoutline", IR_DEBUG_NO_RT_OUTLINE, "HIP emitter: keep RT megakernel regions (traversal node loops, capped-kernel stages) inline"},
+   {"regionvgprargs", IR_DEBUG_REGION_VGPR_ARGS, "Outlined RT regions keep uniform arguments in VGPRs (no readfirstlane at entry)"},
    {"predphis", IR_DEBUG_PRED_PHIS, "HIP emitter: resolve phis in the merge block by predecessor id instead of edge copies"},
    {"nortinline", IR_DEBUG_NO_RT_INLINE, "Keep closest-hit-skipping traces as continuations instead of inline traversal"},
    {"rtstats", IR_DEBUG_RT_STATS, "Count RT rays, traversal steps and SIMD lane use; print at device teardown"},

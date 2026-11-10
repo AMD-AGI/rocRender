@@ -894,6 +894,7 @@ ir_nir_plan_regions(struct ir_nir_emitter *e, nir_function_impl *impl)
    if (!count || count > 250 || e->nir->info.stage != MESA_SHADER_COMPUTE ||
        !e->rt_megakernel || ir_debug(IR_DEBUG_NO_RT_OUTLINE) || ir_debug(IR_DEBUG_PRED_PHIS))
       return;
+   nir_divergence_analysis(e->nir);
    void *ctx = ralloc_context(NULL);
    unsigned *start = rzalloc_array(ctx, unsigned, impl->num_blocks + 1);
    unsigned *end = rzalloc_array(ctx, unsigned, impl->num_blocks + 1);
@@ -1079,9 +1080,27 @@ ir_nir_region_boundary(struct ir_nir_emitter *e, nir_instr *marker)
    }
    util_dynarray_foreach(&region->consts, nir_instr *, it)
       ir_nir_emit_instruction(e, *it);
+   /* Arguments arrive in VGPRs. Values uniform in the caller (the shader's
+    * roots, the launch grid, NIR-uniform inputs) become SGPRs again here;
+    * otherwise every descriptor/UBO access re-reads a spilled VGPR copy and
+    * readfirstlanes it. */
+   if (!ir_debug(IR_DEBUG_REGION_VGPR_ARGS)) {
+      ir_nir_printf(e, "ubos = (const unsigned char *const *)ir_uniform_u64((unsigned long long)ubos);\n"
+                       "resources = (const struct ir_shader_resources *)ir_uniform_u64((unsigned long long)resources);\n"
+                       "inputs = (const float4 *)ir_uniform_u64((unsigned long long)inputs);\n"
+                       "outputs = (float4 *)ir_uniform_u64((unsigned long long)outputs);\n"
+                       "group_id = make_uint3(__builtin_amdgcn_readfirstlane(group_id.x), __builtin_amdgcn_readfirstlane(group_id.y), __builtin_amdgcn_readfirstlane(group_id.z));\n"
+                       "group_count = make_uint3(__builtin_amdgcn_readfirstlane(group_count.x), __builtin_amdgcn_readfirstlane(group_count.y), __builtin_amdgcn_readfirstlane(group_count.z));\n");
+   }
    util_dynarray_foreach(&region->in_defs, nir_def *, it)
-      for (unsigned c = 0; c < (*it)->num_components; c++)
-         ir_nir_printf(e, "s%u[%u] = i%u_%u;\n", (*it)->index, c, (*it)->index, c);
+      for (unsigned c = 0; c < (*it)->num_components; c++) {
+         if ((*it)->divergent || ir_debug(IR_DEBUG_REGION_VGPR_ARGS))
+            ir_nir_printf(e, "s%u[%u] = i%u_%u;\n", (*it)->index, c, (*it)->index, c);
+         else if ((*it)->bit_size == 64)
+            ir_nir_printf(e, "s%u[%u] = ir_uniform_u64(i%u_%u);\n", (*it)->index, c, (*it)->index, c);
+         else
+            ir_nir_printf(e, "s%u[%u] = __builtin_amdgcn_readfirstlane(i%u_%u);\n", (*it)->index, c, (*it)->index, c);
+      }
    util_dynarray_foreach(&region->in_phis, nir_phi_instr *, it)
       for (unsigned c = 0; c < (*it)->def.num_components; c++)
          ir_nir_printf(e, "p%u[%u] = q%u_%u;\n", (*it)->def.index, c, (*it)->def.index, c);
