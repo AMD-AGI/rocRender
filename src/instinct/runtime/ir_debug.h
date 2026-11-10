@@ -59,8 +59,9 @@ enum ir_debug_flags {
 #define IR_DEBUG_RASTER_UNIFORM (UINT64_C(1) << 47) /* every uniform-load raster switch */
 #define IR_RDEBUG_ALL_VERTEX_INPUTS (UINT64_C(1) << 0) /* pull every bound attribute, read or not */
 #define IR_RDEBUG_DEPTH_BINS (UINT64_C(1) << 1) /* build tile bins for atomic depth epochs too */
+#define IR_RDEBUG_DEPTH_ATOMIC_ITEMS (UINT64_C(1) << 2) /* atomic depth: one binary search per work item */
 #define IR_RDEBUG_VERTEX_GROUP (IR_RDEBUG_ALL_VERTEX_INPUTS)
-#define IR_RDEBUG_DEPTH_GROUP (IR_RDEBUG_DEPTH_BINS)
+#define IR_RDEBUG_DEPTH_GROUP (IR_RDEBUG_DEPTH_BINS | IR_RDEBUG_DEPTH_ATOMIC_ITEMS)
 #define IR_RDEBUG_BATCH_GROUP (UINT64_C(0))
 #define IR_RDEBUG_UNIFORM_GROUP (UINT64_C(0))
 

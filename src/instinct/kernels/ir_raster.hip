@@ -2298,6 +2298,70 @@ ir_raster_depth_atomic_kernel(const ir_compact_plane *planes)
       }
    }
 }
+
+/* Same work items and per-pixel updates as ir_raster_depth_atomic_kernel, but
+ * each wave owns one contiguous range of items: one binary search finds its
+ * first primitive, later items advance the (wave-uniform) ordinal linearly,
+ * and a primitive's bounds are derived once per wave, not once per item. */
+extern "C" __global__ __launch_bounds__(256) void
+ir_raster_depth_atomic_chunk_kernel(const ir_compact_plane *planes)
+{
+   const ir_compact_plane &p = planes[0];
+   const ir_frame_plane &r = p.plane;
+   if (!ir_state_valid(r.state)) {
+      atomicOr(r.error, IR_RASTER_ERROR_STATE);
+      return;
+   }
+   if (*r.error || !r.depth || r.layer >= r.state.depth_layers) return;
+   unsigned total = *p.compact_total;
+   unsigned long long end = p.depth_work_offsets[p.compact_capacity];
+   unsigned lane = threadIdx.x & 63;
+   unsigned long long waves = (unsigned long long)gridDim.x * 4;
+   unsigned long long wave = (unsigned long long)blockIdx.x * 4 + threadIdx.x / 64;
+   unsigned long long chunk = (end + waves - 1) / waves;
+   unsigned long long at = wave * chunk, stop = min(end, at + chunk);
+   if (at >= stop) return;
+   unsigned lo = 0, hi = total;
+   while (lo < hi) {
+      unsigned mid = lo + (hi - lo) / 2;
+      if (p.depth_work_offsets[mid] <= at) lo = mid + 1;
+      else hi = mid;
+   }
+   unsigned ordinal = lo - 1;
+   unsigned long long next = ordinal + 1 < total ? p.depth_work_offsets[ordinal + 1] : end;
+   uint4 b = ir_depth_work_bounds(p, ordinal);
+   for (; at < stop; at++) {
+      if (at >= next) {
+         do {
+            ordinal++;
+            next = ordinal + 1 < total ? p.depth_work_offsets[ordinal + 1] : end;
+         } while (at >= next);
+         b = ir_depth_work_bounds(p, ordinal);
+      }
+      unsigned long long local = at - p.depth_work_offsets[ordinal];
+      unsigned x = (b.x + local % (b.z - b.x)) * 16 + lane % 16;
+      unsigned y = (b.y + local / (b.z - b.x)) * 4 + lane / 16;
+      if (x >= r.state.width || y >= r.state.height) continue;
+      const ir_primitive &primitive = r.primitives[p.compact_ids[ordinal]];
+      const ir_epoch_command &cmd = r.commands[primitive.command];
+      const ir_raster_state &s = cmd.state;
+      const ir_viewport_state &v = ((const ir_viewport_state *)(r.arena + cmd.viewports))[primitive.viewport];
+      if (s.scissor_enable && (x < v.minx || y < v.miny || x >= v.maxx || y >= v.maxy)) continue;
+      unsigned *ptr = (unsigned *)(r.depth + (size_t)y * s.depth_stride + (size_t)x * 4);
+      for (unsigned k = 0; k < primitive.count; k++) {
+         const ir_setup_triangle &tri = primitive.triangles[k];
+         if (!ir_sample_covered(tri, IR_PRIMITIVE_TRIANGLE, x * 256 + 128, y * 256 + 128)) continue;
+         float3 bary = ir_pixel_barycentric(tri, s, IR_PRIMITIVE_TRIANGLE, x + .5f, y + .5f);
+         float z = ir_fragment_depth(ir_triangle_depth(tri, bary), s, v);
+         unsigned old = atomicAdd(ptr, 0u);
+         while (ir_depth_compare(z, __uint_as_float(old), s.depth_func)) {
+            unsigned seen = atomicCAS(ptr, old, __float_as_uint(z));
+            if (seen == old) break;
+            old = seen;
+         }
+      }
+   }
+}
 #endif
 
 #if IR_COMPACT_BIN_VARIANTS
