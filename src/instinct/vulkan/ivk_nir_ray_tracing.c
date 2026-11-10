@@ -475,6 +475,12 @@ ivk_build_hit_is_opaque(nir_builder *b, nir_def *sbt_offset_and_flags,
    return opaque;
 }
 
+/* Candidate left to the outer loop of a deferred-callback traversal. */
+struct ivk_deferred_hit {
+   nir_variable *kind; /* 0 none, 1 triangle, 2 AABB */
+   nir_variable *t, *frontface, *node_addr, *primitive_id, *geometry_id_and_flags, *barycentrics;
+};
+
 static void
 ivk_build_triangle_case(nir_builder *b, const struct ivk_ray_traversal_args *args,
                         const struct ivk_ray_flags *ray_flags,
@@ -537,7 +543,25 @@ ivk_build_triangle_case(nir_builder *b, const struct ivk_ray_traversal_args *arg
             intersection.barycentrics = nir_vec2(b, nir_fdiv(b, result->v, result->det),
                                                  nir_fdiv(b, result->w, result->det));
             b->fp_math_ctrl = saved_fp;
-            args->triangle_cb(b, &intersection, args, ray_flags);
+            const struct ivk_deferred_hit *deferred = args->deferred;
+            if (deferred) {
+               /* Opaque hits commit here without any-hit code; others leave. */
+               nir_push_if(b, intersection.base.opaque);
+               intersection.base.opaque = nir_imm_true(b);
+               args->triangle_cb(b, &intersection, args, ray_flags);
+               nir_push_else(b, NULL);
+               nir_store_var(b, deferred->kind, nir_imm_int(b, 1), 1);
+               nir_store_var(b, deferred->t, intersection.t, 1);
+               nir_store_var(b, deferred->frontface, intersection.frontface, 1);
+               nir_store_var(b, deferred->node_addr, node_addr, 1);
+               nir_store_var(b, deferred->primitive_id, intersection.base.primitive_id, 1);
+               nir_store_var(b, deferred->geometry_id_and_flags, intersection.base.geometry_id_and_flags, 1);
+               nir_store_var(b, deferred->barycentrics, intersection.barycentrics, 3);
+               nir_jump(b, nir_jump_break);
+               nir_pop_if(b, NULL);
+            } else {
+               args->triangle_cb(b, &intersection, args, ray_flags);
+            }
          }
          nir_pop_if(b, NULL);
       }
@@ -567,7 +591,13 @@ ivk_build_aabb_case(nir_builder *b, const struct ivk_ray_traversal_args *args,
       nir_bcsel(b, intersection.opaque, ray_flags->no_cull_opaque, ray_flags->no_cull_no_opaque);
    not_cull = nir_iand(b, not_cull, ray_flags->no_skip_aabbs);
    nir_push_if(b, not_cull);
-   {
+   if (args->deferred) {
+      nir_store_var(b, args->deferred->kind, nir_imm_int(b, 2), 1);
+      nir_store_var(b, args->deferred->node_addr, node_addr, 1);
+      nir_store_var(b, args->deferred->primitive_id, intersection.primitive_id, 1);
+      nir_store_var(b, args->deferred->geometry_id_and_flags, intersection.geometry_id_and_flags, 1);
+      nir_jump(b, nir_jump_break);
+   } else {
       args->aabb_cb(b, &intersection, args, ray_flags);
    }
    nir_pop_if(b, NULL);
@@ -1020,6 +1050,23 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
    if (coop)
       ivk_coop_init(b, args, &cw);
 
+   /* Deferred callbacks: an outer loop runs the any-hit/intersection
+    * shader of each candidate the node loop leaves with. */
+   struct ivk_deferred_hit d = {0};
+   nir_loop *outer = NULL;
+   if (args->defer_callbacks && !args->found && (args->triangle_cb || args->aabb_cb)) {
+      d.kind = nir_local_variable_create(b->impl, glsl_uint_type(), "deferred.kind");
+      d.t = nir_local_variable_create(b->impl, glsl_float_type(), "deferred.t");
+      d.frontface = nir_local_variable_create(b->impl, glsl_bool_type(), "deferred.frontface");
+      d.node_addr = nir_local_variable_create(b->impl, glsl_uint64_t_type(), "deferred.node_addr");
+      d.primitive_id = nir_local_variable_create(b->impl, glsl_uint_type(), "deferred.primitive_id");
+      d.geometry_id_and_flags = nir_local_variable_create(b->impl, glsl_uint_type(), "deferred.geometry_id_and_flags");
+      d.barycentrics = nir_local_variable_create(b->impl, glsl_vec_type(2), "deferred.barycentrics");
+      a.deferred = &d;
+      outer = nir_push_loop(b);
+      nir_store_var(b, d.kind, nir_imm_int(b, 0), 1);
+   }
+
    if (args->outline)
       ivk_rt_outline_marker(b, false);
    nir_loop *loop = nir_push_loop(b);
@@ -1200,6 +1247,43 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
    nir_pop_loop(b, loop);
    if (args->outline)
       ivk_rt_outline_marker(b, true);
+
+   if (outer) {
+      nir_def *kind = nir_load_var(b, d.kind);
+      /* Finished, terminated or suspended: no candidate is pending. */
+      nir_break_if(b, nir_ieq_imm(b, kind, 0));
+      nir_def *primitive_id = nir_load_var(b, d.primitive_id);
+      nir_def *geometry_id_and_flags = nir_load_var(b, d.geometry_id_and_flags);
+      nir_def *node_addr = nir_load_var(b, d.node_addr);
+      a.deferred = NULL;
+      nir_push_if(b, nir_ieq_imm(b, kind, 1));
+      if (args->triangle_cb) {
+         struct ivk_triangle_intersection intersection = {
+            .base = {
+               .node_addr = node_addr, .primitive_id = primitive_id,
+               .geometry_id_and_flags = geometry_id_and_flags, .opaque = nir_imm_false(b),
+            },
+            .t = nir_load_var(b, d.t),
+            .frontface = nir_load_var(b, d.frontface),
+            .barycentrics = nir_load_var(b, d.barycentrics),
+         };
+         args->triangle_cb(b, &intersection, args, &ray_flags);
+      }
+      nir_push_else(b, NULL);
+      if (args->aabb_cb) {
+         struct ivk_leaf_intersection intersection = {
+            .node_addr = node_addr, .primitive_id = primitive_id,
+            .geometry_id_and_flags = geometry_id_and_flags,
+            .opaque = ivk_build_hit_is_opaque(b, nir_load_deref(b, args->vars.sbt_offset_and_flags), &ray_flags,
+                                              geometry_id_and_flags),
+         };
+         args->aabb_cb(b, &intersection, args, &ray_flags);
+      }
+      nir_pop_if(b, NULL);
+      nir_pop_loop(b, outer);
+      if (args->loop)
+         *args->loop = outer;
+   }
 
    if (coop) {
       /* Every lane's own ray is decided once the whole wave is idle (or it

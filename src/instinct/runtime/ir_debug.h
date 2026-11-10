@@ -50,6 +50,7 @@ enum ir_debug_flags {
 #define IR_DEBUG_RT_COOP     (UINT64_C(1) << 37) /* EXPERIMENT: wave-cooperative lean any-hit walk (stack-entry stealing) */
 #define IR_DEBUG_RT_ORDERED  (UINT64_C(1) << 38) /* lean any-hit walk keeps near-first child order */
 #define IR_DEBUG_NO_RT_CAP   (UINT64_C(1) << 32) /* uncapped RT megakernel (no IR_KERNEL_RT_LEAN budget) */
+#define IR_DEBUG_NO_RT_DEFER (UINT64_C(1) << 33) /* capped RT kernel runs any-hit/intersection shaders inside the node loop */
 #define IR_DEBUG_NO_RT_OUTLINE (UINT64_C(1) << 34) /* HIP emitter: keep RT megakernel regions inline (no outlined functions) */
 #define IR_DEBUG_PRED_PHIS   (UINT64_C(1) << 35) /* HIP emitter: resolve phis in the merge block by predecessor id */
 #define IR_DEBUG_NO_BVH_CANONICAL (UINT64_C(1) << 48) /* encode BVH nodes in IR allocation order */

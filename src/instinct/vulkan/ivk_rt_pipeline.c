@@ -257,6 +257,8 @@ struct ivk_ray_tracing_pipeline_compiler {
    nir_def *hit_sbt_region;
    /* The pipeline (non-inline) traversal loop, for ivk_rt_hoist_root_loads. */
    nir_loop *traversal_loop;
+   /* Register-capped (IR_KERNEL_RT_LEAN) variant. */
+   bool lean;
 };
 
 static uint32_t
@@ -888,6 +890,8 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
       .triangle_cb = (compiler->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR) ?
                      NULL : ivk_handle_triangle_intersection,
       .outline = true,
+      /* Pays only at the occupancy of a register-capped kernel. */
+      .defer_callbacks = compiler->lean && !ir_debug(IR_DEBUG_NO_RT_DEFER),
       .data = compiler,
       .hoist_ray_setup = !ir_debug(IR_DEBUG_NO_RT_LATENCY),
       .loop = inline_call ? NULL : &compiler->traversal_loop,
@@ -2231,6 +2235,7 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.first_ubo_is_default_ubo = true;
    struct ivk_ray_tracing_pipeline_compiler compiler = {.pipeline = pipeline, .flags = pipeline->vk.flags, .ss_mode = mode};
+   compiler.lean = lean != 0;
    ivk_ray_tracing_state_init(b.shader, &compiler);
    if (mode == IVK_RT_VARIANT_SPLIT || mode == IVK_RT_VARIANT_REPAIR)
       for (unsigned field = 0; field < 32; field++)

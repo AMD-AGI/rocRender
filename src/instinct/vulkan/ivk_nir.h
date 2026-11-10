@@ -29,6 +29,7 @@ nir_def *ivk_load_instance_wto_column(nir_builder *b, nir_def *instance_addr, un
 nir_def *ivk_load_vertex_position(nir_builder *b, nir_def *primitive_addr, uint32_t index);
 
 struct ivk_ray_traversal_args;
+struct ivk_deferred_hit;
 
 struct ivk_ray_flags {
    nir_def *force_opaque;
@@ -152,6 +153,14 @@ struct ivk_ray_traversal_args {
 
    /* RT pipelines: bracket the node loop with ivk_rt_outline_marker. */
    bool outline;
+   /* RT pipelines: the node loop commits opaque triangle hits itself but
+    * leaves to run the callback of a non-opaque triangle or an AABB
+    * candidate (any-hit/intersection shaders) in an outer loop, then
+    * resumes. A wave then runs those shaders for all its lanes together,
+    * and they stay out of the (outlined) node loop. */
+   bool defer_callbacks;
+   /* internal state of a deferred-callback traversal */
+   const struct ivk_deferred_hit *deferred;
 
    void *data;
 };

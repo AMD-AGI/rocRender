@@ -10,6 +10,7 @@ static const struct debug_named_value ir_debug_options[] = {
    {"rt", IR_DEBUG_RT, "Report RT stack, LDS and sample-split decisions"},
    {"nortlds", IR_DEBUG_NO_RT_LDS, "Budget the uncapped RT kernel LDS stack for full thread occupancy"},
    {"nortcap", IR_DEBUG_NO_RT_CAP, "Do not register-cap the RT megakernel to the target's lean budget"},
+   {"nortdefer", IR_DEBUG_NO_RT_DEFER, "Capped RT megakernel: run any-hit/intersection shaders inside the traversal node loop"},
    {"nortoutline", IR_DEBUG_NO_RT_OUTLINE, "HIP emitter: keep RT megakernel regions (traversal node loops, capped-kernel stages) inline"},
    {"predphis", IR_DEBUG_PRED_PHIS, "HIP emitter: resolve phis in the merge block by predecessor id instead of edge copies"},
    {"nortinline", IR_DEBUG_NO_RT_INLINE, "Keep closest-hit-skipping traces as continuations instead of inline traversal"},
