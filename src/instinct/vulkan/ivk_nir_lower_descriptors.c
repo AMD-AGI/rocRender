@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "ivk_descriptor_set.h"
+#include "ir_debug.h"
 #include "nir.h"
 #include "nir_builder.h"
 #include "vk_nir_convert_ycbcr.h"
@@ -156,9 +157,36 @@ ivk_lower_descriptor(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/* The address a bounded base was unpacked from: a vector descriptor this
+ * invocation has already read with load_global_constant (descriptor set
+ * memory), so at least 8 bytes there are readable. NULL if not that shape. */
+static nir_def *
+ivk_bounded_descriptor_address(nir_def *base)
+{
+   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(base, 0));
+   if (!nir_scalar_is_alu(s))
+      return NULL;
+   nir_op op = nir_scalar_alu_op(s);
+   if (op != nir_op_pack_64_2x32_split && op != nir_op_pack_64_2x32)
+      return NULL;
+   nir_scalar lo = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   if (!nir_scalar_is_intrinsic(lo))
+      return NULL;
+   nir_intrinsic_instr *load = nir_def_as_intrinsic(lo.def);
+   if (load->intrinsic != nir_intrinsic_load_global_constant || load->def.num_components < 2 ||
+       load->def.bit_size != 32)
+      return NULL;
+   return load->src[0].ssa;
+}
+
 /* Bounded-global UBO loads always use a dedicated intrinsic in Mesa. Convert
  * to scalar checked loads before core emission; out-of-bounds components read
  * zero and no invalid pointer is dereferenced.
+ *
+ * With a known-readable fallback address (the descriptor itself), each
+ * component loads unconditionally from (valid ? element : fallback) and then
+ * selects zero: no control flow, so a shader's uniform loads issue together
+ * instead of one dependent branch and memory round trip per component.
  */
 static bool
 ivk_lower_bounded_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
@@ -167,6 +195,25 @@ ivk_lower_bounded_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
       return false;
    b->cursor = nir_before_instr(&in->instr);
    nir_def *components[NIR_MAX_VEC_COMPONENTS];
+   nir_def *fallback = ir_rdebug(IR_RDEBUG_BRANCHY_UBO) || in->def.bit_size > 64 ? NULL :
+      ivk_bounded_descriptor_address(in->src[0].ssa);
+   if (fallback) {
+      for (unsigned i = 0; i < in->def.num_components; i++) {
+         unsigned bytes = in->def.bit_size / 8;
+         nir_def *offset = nir_iadd_imm(b, in->src[1].ssa, i * bytes);
+         nir_def *valid = nir_iand(b, nir_uge(b, in->src[2].ssa, offset),
+                                   nir_uge(b, nir_isub(b, in->src[2].ssa, offset), nir_imm_int(b, bytes)));
+         valid = nir_iand(b, valid, nir_uge(b, offset, in->src[1].ssa));
+         nir_def *address = nir_bcsel(b, valid, nir_iadd(b, in->src[0].ssa, nir_u2u64(b, offset)), fallback);
+         nir_def *value = nir_load_global_constant(b, 1, in->def.bit_size, address,
+                                                   .align_mul = 1,
+                                                   .access = nir_intrinsic_access(in));
+         components[i] = nir_bcsel(b, valid, value, nir_imm_intN_t(b, 0, in->def.bit_size));
+      }
+      nir_def_rewrite_uses(&in->def, nir_vec(b, components, in->def.num_components));
+      nir_instr_remove(&in->instr);
+      return true;
+   }
    for (unsigned i = 0; i < in->def.num_components; i++) {
       unsigned bytes = in->def.bit_size / 8;
       nir_def *offset = nir_iadd_imm(b, in->src[1].ssa, i * bytes);

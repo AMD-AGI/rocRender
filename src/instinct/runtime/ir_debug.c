@@ -64,6 +64,7 @@ static const struct debug_named_value ir_raster_debug_options[] = {
    {"novbcompactlarge", IR_RDEBUG_NO_VB_COMPACT_LARGE, "Visibility epochs above the scratch budget keep capacity-sized (uncompacted) bins"},
    {"depthreturn", IR_RDEBUG_DEPTH_RETURN, "Atomic depth raster always uses returning atomics (no NaN pre-scan, no fire-and-forget min/max)"},
    {"nodepthinline", IR_RDEBUG_NO_DEPTH_INLINE, "Setup keeps small atomic-depth triangles for the work-item raster instead of updating depth itself"},
+   {"branchyubo", IR_RDEBUG_BRANCHY_UBO, "Lower bounded Vulkan UBO loads with one branch per component instead of branch-free selects"},
    DEBUG_NAMED_VALUE_END
 };
 

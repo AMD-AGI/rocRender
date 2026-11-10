@@ -2,6 +2,7 @@
 #include "ivk_shader.h"
 #include "ivk_nir.h"
 #include "ir_target.h"
+#include "ir_debug.h"
 #include "ivk_cmd_buffer.h"
 #include "ivk_descriptor_set.h"
 #include "ivk_rt_pipeline.h"
@@ -538,6 +539,7 @@ ivk_hash_state(struct vk_physical_device *device, const struct vk_graphics_pipel
 {
    memset(out, 0, BLAKE3_OUT_LEN);
    out[1] = features->nullDescriptor;
+   out[2] = ir_rdebug(IR_RDEBUG_BRANCHY_UBO); /* changes descriptor lowering */
    if (stages & VK_SHADER_STAGE_FRAGMENT_BIT)
       out[0] = state && state->ms && state->ms->sample_shading_enable &&
                state->ms->min_sample_shading > 0;
