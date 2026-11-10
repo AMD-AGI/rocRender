@@ -125,8 +125,8 @@ static const struct target_row targets[] = {
    {"gfx90a", 90010, 4, 512, IR_TARGET_DOT4,
     {{0,64},{0,64},{0,64},{0,64},{0,64},{0,64},{0,64}}},
    {"gfx942", 90402, 4, 512, IR_TARGET_DOT4,
-    /* RT_LEAN: 256 = two waves per SIMD, measured on MI325X (results/RT-LEAN.md). */
-    {{0,64},{0,64},{0,64},{0,64},{0,64},{0,64},{256,64}}},
+    /* RT_LEAN: 168 = three waves per SIMD, measured on MI325X (results/RT-LEAN2.md). */
+    {{0,64},{0,64},{0,64},{0,64},{0,64},{0,64},{168,64}}},
    {"gfx950", 90500, 4, 512, IR_TARGET_DOT4,
     /* Only IR_KERNEL_RASTER (ir_raster_kernel) and RT carry occupancy attributes. */
     {{256,64},{0,64},{0,64},{0,64},{256,64},{0,64},{0,64}}},
