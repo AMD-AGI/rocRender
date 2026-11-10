@@ -215,6 +215,33 @@ float surface_area(vk_aabb box)
    return 2.0 * (d.x * d.y + d.y * d.z + d.z * d.x);
 }
 
+/* World-to-object rows from object-to-world rows (both 3x4, row-major as
+ * mat3x4 columns). Every operation is precise and spelled out (no cross(),
+ * dot() or inverse()), so the rounding cannot depend on which multiply-adds
+ * the backend contracts: otherwise unrelated code-generation changes to the
+ * encoder (e.g. coherent versus cached global accesses) change the instance
+ * transforms in the last bits and thereby every ray against the TLAS. */
+mat3x4 affine_inverse(mat3x4 otw)
+{
+   /* Columns of the linear part and the translation. */
+   vec3 a0 = vec3(otw[0][0], otw[1][0], otw[2][0]);
+   vec3 a1 = vec3(otw[0][1], otw[1][1], otw[2][1]);
+   vec3 a2 = vec3(otw[0][2], otw[1][2], otw[2][2]);
+   vec3 t = vec3(otw[0][3], otw[1][3], otw[2][3]);
+   /* Rows of the inverse are the cross products of the columns over det. */
+   precise vec3 r0 = vec3(a1.y * a2.z - a1.z * a2.y, a1.z * a2.x - a1.x * a2.z, a1.x * a2.y - a1.y * a2.x);
+   precise vec3 r1 = vec3(a2.y * a0.z - a2.z * a0.y, a2.z * a0.x - a2.x * a0.z, a2.x * a0.y - a2.y * a0.x);
+   precise vec3 r2 = vec3(a0.y * a1.z - a0.z * a1.y, a0.z * a1.x - a0.x * a1.z, a0.x * a1.y - a0.y * a1.x);
+   precise float det = (a0.x * r0.x + a0.y * r0.y) + a0.z * r0.z;
+   precise vec3 i0 = r0 / det;
+   precise vec3 i1 = r1 / det;
+   precise vec3 i2 = r2 / det;
+   precise vec3 translation = -vec3((i0.x * t.x + i0.y * t.y) + i0.z * t.z,
+                                    (i1.x * t.x + i1.y * t.y) + i1.z * t.z,
+                                    (i2.x * t.x + i2.y * t.y) + i2.z * t.z);
+   return mat3x4(vec4(i0, translation.x), vec4(i1, translation.y), vec4(i2, translation.z));
+}
+
 uint64_t hash_words(uint64_t address, uint words, uint64_t seed)
 {
    uint64_t h = 0xcbf29ce484222325ul ^ (seed * 0x9e3779b97f4a7c15ul);
@@ -531,9 +558,7 @@ void main()
          if ((flags & 1) != 0) out_leaf.sbt_offset_and_flags |= IVK_INSTANCE_TRIANGLE_FACING_CULL_DISABLE;
          if ((flags & 2) != 0) out_leaf.sbt_offset_and_flags |= IVK_INSTANCE_TRIANGLE_FLIP_FACING;
          out_leaf.otw_matrix = leaf.otw_matrix;
-         mat4 transform = mat4(transpose(leaf.otw_matrix));
-         transform[3][3] = 1.0;
-         out_leaf.wto_matrix = transpose(mat4x3(inverse(transform)));
+         out_leaf.wto_matrix = affine_inverse(leaf.otw_matrix);
          out_leaf.padding = 0;
          out_leaf.instance_id = leaf.instance_id;
          DEREF(REF(ivk_bvh_instance_node)(dst)) = out_leaf;
