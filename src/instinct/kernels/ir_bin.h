@@ -70,6 +70,8 @@ struct ir_compact_plane {
    /* Optional bounded 16x4 depth work items, indexed by compact ordinal. */
    unsigned long long *depth_work_offsets;
    unsigned depth_atomic; /* 1 decreasing, 2 increasing; zero retains API order */
+   /* Nonzero after ir_depth_nan_scan if the target held a NaN; null: unscanned. */
+   unsigned *depth_nan;
 };
 
 #ifdef __HIP_DEVICE_COMPILE__

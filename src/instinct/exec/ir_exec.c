@@ -2377,7 +2377,7 @@ epoch_complete:
                   (size_t)epoch->bin_ranges * sizeof(struct ir_bins));
                if (epoch->depth_atomic)
                   epoch->depth_work_offsets = ir_scratch_alloc(&scratch,
-                     ((size_t)epoch->primitives + 1) * sizeof(uint64_t));
+                     ((size_t)epoch->primitives + 2) * sizeof(uint64_t));
             }
             if (epoch->compact)
                epoch->compact_planes = ir_frame_derived_alloc(frame, NULL,
@@ -3567,6 +3567,8 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
                .depth_atomic = epoch->depth_atomic,
                .depth_work_offsets = epoch->depth_atomic ?
                   (void *)((uint8_t *)frame->scratch + epoch->depth_work_offsets) : NULL,
+               .depth_nan = epoch->depth_atomic ? (void *)((uint8_t *)frame->scratch + epoch->depth_work_offsets +
+                  ((size_t)epoch->primitives + 1) * sizeof(uint64_t)) : NULL,
             };
          }
          first += bins.count;
@@ -3912,9 +3914,14 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                               256, 1, 1, 0, fs_args) ||
                             !ir_hip_launch(frame->module, "ir_depth_work_prefix_add", groups, 1, 1,
                               256, 1, 1, 0, fs_args) ||
+                            (!ir_rdebug(IR_RDEBUG_DEPTH_ATOMIC_ITEMS) && !ir_rdebug(IR_RDEBUG_DEPTH_CAS) &&
+                             !ir_rdebug(IR_RDEBUG_DEPTH_RETURN) &&
+                             !ir_hip_launch(frame->module, "ir_depth_nan_scan", MIN2(target->state.height, 4096u), 1, 1,
+                              256, 1, 1, 0, fs_args)) ||
                             !ir_hip_launch(frame->module, ir_rdebug(IR_RDEBUG_DEPTH_ATOMIC_ITEMS) ?
                               "ir_raster_depth_atomic_kernel" : ir_rdebug(IR_RDEBUG_DEPTH_CAS) ?
-                              "ir_raster_depth_atomic_chunk_cas_kernel" : "ir_raster_depth_atomic_chunk_kernel",
+                              "ir_raster_depth_atomic_chunk_cas_kernel" : ir_rdebug(IR_RDEBUG_DEPTH_RETURN) ?
+                              "ir_raster_depth_atomic_chunk_return_kernel" : "ir_raster_depth_atomic_chunk_kernel",
                               MAX2(ir_hip_compute_units(hip) * 8, 1), 1, 1, 256, 1, 1, 0, fs_args))
                            IR_SUBMIT_FAIL("atomic depth work submission");
                         if (verify) {
