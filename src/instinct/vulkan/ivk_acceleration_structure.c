@@ -411,6 +411,35 @@ ivk_device_init_accel_struct_state(struct ivk_device *device)
    return VK_SUCCESS;
 }
 
+/* INSTINCT_DEBUG=rtstats report (device teardown, and every 25th RT dispatch
+ * recording since processes may exit without teardown). */
+void
+ivk_rt_stats_print(struct ivk_device *device)
+{
+   if (!device->rt_stats)
+      return;
+   const uint64_t *s = device->rt_stats;
+   uint64_t occlusion = s[IVK_RT_STAT_RAYS_OCCLUSION];
+   uint64_t rays = occlusion + s[IVK_RT_STAT_RAYS_CLOSEST];
+   fprintf(stderr, "IVK_RT_STATS launches=%" PRIu64 " rays=%" PRIu64 " (occlusion %" PRIu64 ", closest %" PRIu64 ")"
+           " iters/ray=%.1f box/ray=%.1f leaf/ray=%.1f instance/ray=%.2f traversal_simd=%.1f%% loop_simd=%.1f%%\n",
+           s[IVK_RT_STAT_LAUNCHES], rays, occlusion, s[IVK_RT_STAT_RAYS_CLOSEST],
+           rays ? (double)s[IVK_RT_STAT_ITERS] / rays : 0, rays ? (double)s[IVK_RT_STAT_BOX] / rays : 0,
+           rays ? (double)s[IVK_RT_STAT_LEAF] / rays : 0, rays ? (double)s[IVK_RT_STAT_INSTANCE] / rays : 0,
+           s[IVK_RT_STAT_WAVE_ITERS] ? 100.0 * s[IVK_RT_STAT_ITERS] / (64.0 * s[IVK_RT_STAT_WAVE_ITERS]) : 0,
+           s[IVK_RT_STAT_LOOP_WAVE_ITERS] ? 100.0 * s[IVK_RT_STAT_LOOP_LANES] / (64.0 * s[IVK_RT_STAT_LOOP_WAVE_ITERS]) : 0);
+   if (s[IVK_RT_STAT_TRAV_CALLS])
+      fprintf(stderr, "IVK_RT_STATS traversal calls=%" PRIu64 " lanes/call=%.1f inline_lanes=%" PRIu64
+              " wave_iters/call=%.1f lane_iters/entering_lane=%.1f\n",
+              s[IVK_RT_STAT_TRAV_CALLS], (double)s[IVK_RT_STAT_TRAV_LANES] / s[IVK_RT_STAT_TRAV_CALLS],
+              s[IVK_RT_STAT_INLINE_LANES], (double)s[IVK_RT_STAT_WAVE_ITERS] / s[IVK_RT_STAT_TRAV_CALLS],
+              s[IVK_RT_STAT_TRAV_LANES] ? (double)s[IVK_RT_STAT_ITERS] / s[IVK_RT_STAT_TRAV_LANES] : 0);
+   if (s[IVK_RT_STAT_OCC_WAVE_ITERS])
+      fprintf(stderr, "IVK_RT_STATS occlusion walks: lane_iters=%" PRIu64 " wave_iters=%" PRIu64 " simd=%.1f%%\n",
+              s[IVK_RT_STAT_OCC_ITERS], s[IVK_RT_STAT_OCC_WAVE_ITERS],
+              100.0 * s[IVK_RT_STAT_OCC_ITERS] / (64.0 * s[IVK_RT_STAT_OCC_WAVE_ITERS]));
+}
+
 void
 ivk_device_finish_accel_struct_state(struct ivk_device *device)
 {
@@ -419,21 +448,7 @@ ivk_device_finish_accel_struct_state(struct ivk_device *device)
    if (device->rt_work_ring)
       ir_hip_free(device->hip, device->rt_work_ring);
    if (device->rt_stats) {
-      const uint64_t *s = device->rt_stats;
-      uint64_t rays = s[IVK_RT_STAT_RAYS_OCCLUSION] + s[IVK_RT_STAT_RAYS_CLOSEST];
-      fprintf(stderr, "IVK_RT_STATS launches=%" PRIu64 " rays=%" PRIu64 " (occlusion %" PRIu64 ", closest %" PRIu64 ")"
-              " iters/ray=%.1f box/ray=%.1f leaf/ray=%.1f instance/ray=%.2f traversal_simd=%.1f%% loop_simd=%.1f%%\n",
-              s[IVK_RT_STAT_LAUNCHES], rays, s[IVK_RT_STAT_RAYS_OCCLUSION], s[IVK_RT_STAT_RAYS_CLOSEST],
-              rays ? (double)s[IVK_RT_STAT_ITERS] / rays : 0, rays ? (double)s[IVK_RT_STAT_BOX] / rays : 0,
-              rays ? (double)s[IVK_RT_STAT_LEAF] / rays : 0, rays ? (double)s[IVK_RT_STAT_INSTANCE] / rays : 0,
-              s[IVK_RT_STAT_WAVE_ITERS] ? 100.0 * s[IVK_RT_STAT_ITERS] / (64.0 * s[IVK_RT_STAT_WAVE_ITERS]) : 0,
-              s[IVK_RT_STAT_LOOP_WAVE_ITERS] ? 100.0 * s[IVK_RT_STAT_LOOP_LANES] / (64.0 * s[IVK_RT_STAT_LOOP_WAVE_ITERS]) : 0);
-      if (s[IVK_RT_STAT_TRAV_CALLS])
-         fprintf(stderr, "IVK_RT_STATS traversal calls=%" PRIu64 " lanes/call=%.1f inline_lanes=%" PRIu64
-                 " wave_iters/call=%.1f lane_iters/entering_lane=%.1f\n",
-                 s[IVK_RT_STAT_TRAV_CALLS], (double)s[IVK_RT_STAT_TRAV_LANES] / s[IVK_RT_STAT_TRAV_CALLS],
-                 s[IVK_RT_STAT_INLINE_LANES], (double)s[IVK_RT_STAT_WAVE_ITERS] / s[IVK_RT_STAT_TRAV_CALLS],
-                 s[IVK_RT_STAT_TRAV_LANES] ? (double)s[IVK_RT_STAT_ITERS] / s[IVK_RT_STAT_TRAV_LANES] : 0);
+      ivk_rt_stats_print(device);
       ir_hip_free_pinned(device->hip, device->rt_stats);
    }
    if (device->bvh_stats) {

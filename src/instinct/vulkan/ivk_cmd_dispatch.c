@@ -4,6 +4,7 @@
 #include "ivk_memory.h"
 #include "ivk_shader.h"
 #include "ivk_rt_pipeline.h"
+#include "ivk_acceleration_structure.h"
 #include "ir_target.h"
 #include "ir_debug.h"
 #include <string.h>
@@ -332,6 +333,9 @@ ivk_record_rt_legacy(struct ivk_cmd_buffer *cmd, struct ivk_device *device, stru
       }
       simple_mtx_unlock(&device->as_mutex);
       args.stats = device->rt_stats_device;
+      static unsigned records;
+      if (++records % 25 == 0)
+         ivk_rt_stats_print(device);
    }
    /* Persistent lanes fill the waves per SIMD the kernel can keep resident. */
    uint64_t lane_cap = (uint64_t)MAX2(waves, 2) * simd_count * IR_TARGET_WAVE_SIZE;

@@ -101,6 +101,8 @@ struct ivk_ray_traversal_vars {
    /* Optional INSTINCT_DEBUG=rtstats counters (lane-local uint): loop iterations,
     * box nodes, leaf (triangle/AABB) nodes, instance entries, wave iterations (elected lane). */
    nir_deref_instr *stat_iters, *stat_box, *stat_leaf, *stat_inst, *stat_wave_iters;
+   /* optional second iteration / wave-iteration pair (occlusion walks) */
+   nir_deref_instr *stat_occ_iters, *stat_occ_wave_iters;
 };
 
 struct ivk_ray_traversal_args {

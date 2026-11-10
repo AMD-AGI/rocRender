@@ -870,6 +870,10 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
       vars.stat_leaf = nir_build_deref_var(b, s[IVK_RT_STAT_LEAF]);
       vars.stat_inst = nir_build_deref_var(b, s[IVK_RT_STAT_INSTANCE]);
       vars.stat_wave_iters = nir_build_deref_var(b, s[IVK_RT_STAT_WAVE_ITERS]);
+      if (inline_call) {
+         vars.stat_occ_iters = nir_build_deref_var(b, s[IVK_RT_STAT_OCC_ITERS]);
+         vars.stat_occ_wave_iters = nir_build_deref_var(b, s[IVK_RT_STAT_OCC_WAVE_ITERS]);
+      }
       /* per wave-level traversal entry: one elected count, every entering lane */
       ivk_rt_stat_add(b, nir_build_deref_var(b, s[IVK_RT_STAT_TRAV_CALLS]), nir_b2i32(b, nir_elect(b, 1)));
       ivk_rt_stat_add(b, nir_build_deref_var(b, s[IVK_RT_STAT_TRAV_LANES]), nir_imm_int(b, 1));

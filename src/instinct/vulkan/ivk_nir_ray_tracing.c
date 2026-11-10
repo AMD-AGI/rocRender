@@ -1371,6 +1371,9 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
       ivk_rt_stat_add(b, args->vars.stat_iters, nir_imm_int(b, 1));
       if (args->vars.stat_wave_iters)
          ivk_rt_stat_add(b, args->vars.stat_wave_iters, nir_b2i32(b, nir_elect(b, 1)));
+      ivk_rt_stat_add(b, args->vars.stat_occ_iters, nir_imm_int(b, 1));
+      if (args->vars.stat_occ_wave_iters)
+         ivk_rt_stat_add(b, args->vars.stat_occ_wave_iters, nir_b2i32(b, nir_elect(b, 1)));
       if (args->vars.stat_box) {
          nir_def *type = nir_iand_imm(b, bvh_node, 3);
          ivk_rt_stat_add(b, args->vars.stat_box, nir_b2i32(b, nir_ieq_imm(b, type, ivk_bvh_node_internal)));

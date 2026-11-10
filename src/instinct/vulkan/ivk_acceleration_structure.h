@@ -183,5 +183,6 @@ ivk_bvh_stack_entries(void)
 struct ivk_device;
 VkResult ivk_device_init_accel_struct_state(struct ivk_device *device);
 void ivk_device_finish_accel_struct_state(struct ivk_device *device);
+void ivk_rt_stats_print(struct ivk_device *device);
 #endif
 #endif
