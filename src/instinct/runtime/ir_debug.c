@@ -60,6 +60,7 @@ static const struct debug_named_value ir_raster_debug_options[] = {
    {"depthatomicitems", IR_RDEBUG_DEPTH_ATOMIC_ITEMS, "Atomic depth raster searches every work item's primitive (no per-wave ranges)"},
    {"depthcas", IR_RDEBUG_DEPTH_CAS, "Atomic depth raster always reads and CASes (no single signed min/max update)"},
    {"nocullreuse", IR_RDEBUG_NO_CULL_REUSE, "Recompute draw-cull bounds in every epoch instead of reusing invariant ones within a frame"},
+   {"cullrecords", IR_RDEBUG_CULL_RECORDS, "Write empty primitive records for culled triangles even when no reader needs them"},
    DEBUG_NAMED_VALUE_END
 };
 

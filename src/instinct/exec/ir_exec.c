@@ -4185,7 +4185,13 @@ ir_cull_emit(struct ir_exec_context *ctx, struct ir_frame *const *frames,
          batch.owners[i] = (uintptr_t)frame->device + table;
       batch.vertex_work[i] = (uintptr_t)frame->device + e->vertex_work;
       batch.setup_work[i] = (uintptr_t)frame->device + e->setup_work;
-      batch.primitives[i] = (uintptr_t)frame->scratch + e->primitive_offset;
+      /* Atomic depth epochs read primitive records only through the setup
+       * survivor bitmap (compaction, work items, raster): rejected slots are
+       * never read, so their empty records need not be written. */
+      bool keep_records = !(count == 1 && !upload_device && e->compact && e->depth_atomic &&
+                       !ir_debug(IR_DEBUG_NO_BIN_LIVE) && !ir_debug(IR_DEBUG_DEPTH_STATS) &&
+                       !ir_rdebug(IR_RDEBUG_CULL_RECORDS) && !ir_debug(IR_DEBUG_PREPASS_VERIFY));
+      batch.primitives[i] = keep_records ? (uintptr_t)frame->scratch + e->primitive_offset : 0;
       batch.count[i] = e->cull_count;
       /* Classify the setup groups of large draws (ir_cull_classify_kernel). */
       for (unsigned d = 0; d < e->cull_count && !ir_debug(IR_DEBUG_NO_PREPASS); d++) {

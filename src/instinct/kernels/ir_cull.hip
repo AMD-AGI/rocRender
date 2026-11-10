@@ -245,7 +245,8 @@ ir_cull_apply_kernel(struct ir_cull_batch batch)
       vertex_work[draw.vertex_first + i].command = ~0u;
    for (unsigned i = blockIdx.x * 256u + threadIdx.x; i < draw.setup_count; i += stride)
       setup_work[draw.setup_first + i].command = ~0u;
-   for (unsigned i = blockIdx.x * 256u + threadIdx.x; i < cmd.count; i += stride) {
+   /* Null primitives: the epoch's readers only visit setup survivors. */
+   for (unsigned i = blockIdx.x * 256u + threadIdx.x; batch.primitives[camera] && i < cmd.count; i += stride) {
       ir_primitive &primitive = ((ir_primitive *)batch.primitives[camera])[cmd.first + i];
       primitive.command = draw.command;
       primitive.count = 0;
@@ -538,7 +539,7 @@ ir_cull_classify_kernel(struct ir_cull_batch batch)
    }
    if (!threadIdx.x)
       setup_work[draw.setup_first + blockIdx.x].command = ~0u;
-   if (t < cmd.count) {
+   if (t < cmd.count && batch.primitives[camera]) {
       ir_primitive &primitive = ((ir_primitive *)batch.primitives[camera])[cmd.first + t];
       primitive.command = draw.command;
       primitive.count = 0;
