@@ -138,13 +138,23 @@ static struct ivk_sbt_entry
 ivk_load_sbt_entry(nir_builder *b, nir_def *index,
                    uint32_t command_offset, uint32_t index_offset)
 {
-   nir_def *addr = ivk_load_trace_ray_command_field(b, command_offset, 1, 64);
-
-   if (index) {
+   nir_def *addr;
+   if (index && !ir_debug(IR_DEBUG_NO_RT_LATENCY)) {
+      /* Address, size and stride in one load: every command field load is
+       * a chain of dependent descriptor-root loads, and hit SBT lookups sit
+       * on the traversal's any-hit and intersection path. */
+      nir_def *region = ivk_load_trace_ray_command_field(b, command_offset, 5, 32);
+      addr = nir_pack_64_2x32_split(b, nir_channel(b, region, 0), nir_channel(b, region, 1));
       /* The 32 high bits of stride can be ignored. */
-      nir_def *stride = ivk_load_trace_ray_command_field(
-         b, command_offset + sizeof(VkDeviceSize) * 2, 1, 32);
-      addr = nir_iadd(b, addr, nir_u2u64(b, nir_imul(b, index, stride)));
+      addr = nir_iadd(b, addr, nir_u2u64(b, nir_imul(b, index, nir_channel(b, region, 4))));
+   } else {
+      addr = ivk_load_trace_ray_command_field(b, command_offset, 1, 64);
+      if (index) {
+         /* The 32 high bits of stride can be ignored. */
+         nir_def *stride = ivk_load_trace_ray_command_field(
+            b, command_offset + sizeof(VkDeviceSize) * 2, 1, 32);
+         addr = nir_iadd(b, addr, nir_u2u64(b, nir_imul(b, index, stride)));
+      }
    }
 
    return (struct ivk_sbt_entry) {

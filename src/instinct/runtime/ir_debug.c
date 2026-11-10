@@ -13,7 +13,7 @@ static const struct debug_named_value ir_debug_options[] = {
    {"rtstats", IR_DEBUG_RT_STATS, "Count RT rays, traversal steps and SIMD lane use; print at device teardown"},
    {"nocoherentsync", IR_DEBUG_NO_COHERENT_SYNC, "Keep cached global accesses in compute shaders with device-scope barriers"},
    {"nortpersist", IR_DEBUG_NO_RT_PERSIST, "Launch one RT lane per launch index instead of persistent lanes"},
-   {"nortlatency", IR_DEBUG_NO_RT_LATENCY, "Recompute per-ray box/triangle setup at every RT traversal node"},
+   {"nortlatency", IR_DEBUG_NO_RT_LATENCY, "RT traversal recomputes per-ray setup at every node and loads SBT fields separately"},
    {"nir", IR_DEBUG_NIR, "Print the RT megakernel NIR"},
    {"novb", IR_DEBUG_NO_VB, "Disable visibility-buffer rasterization"},
    {"novbdepthless", IR_DEBUG_NO_VB_DEPTHLESS, "Disable depth-less visibility-buffer draws"},
