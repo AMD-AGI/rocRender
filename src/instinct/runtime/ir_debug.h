@@ -50,6 +50,26 @@ enum ir_debug_flags {
 #define IR_DEBUG_RT_COOP     (UINT64_C(1) << 37) /* EXPERIMENT: wave-cooperative lean any-hit walk (stack-entry stealing) */
 #define IR_DEBUG_RT_ORDERED  (UINT64_C(1) << 38) /* lean any-hit walk keeps near-first child order */
 
+/* Raster kill switches: one per mechanism in INSTINCT_RASTER_DEBUG (their own
+ * bit space, IR_RDEBUG_*); each INSTINCT_DEBUG raster group bit below sets
+ * every switch of its group. */
+#define IR_DEBUG_RASTER_VERTEX  (UINT64_C(1) << 44) /* every vertex/setup raster switch */
+#define IR_DEBUG_RASTER_DEPTH   (UINT64_C(1) << 45) /* every atomic-depth raster switch */
+#define IR_DEBUG_RASTER_BATCH   (UINT64_C(1) << 46) /* every cull/compaction/scratch raster switch */
+#define IR_DEBUG_RASTER_UNIFORM (UINT64_C(1) << 47) /* every uniform-load raster switch */
+#define IR_RDEBUG_VERTEX_GROUP (UINT64_C(0))
+#define IR_RDEBUG_DEPTH_GROUP (UINT64_C(0))
+#define IR_RDEBUG_BATCH_GROUP (UINT64_C(0))
+#define IR_RDEBUG_UNIFORM_GROUP (UINT64_C(0))
+
+uint64_t ir_raster_debug_flags(void);
+
+static inline bool
+ir_rdebug(uint64_t f)
+{
+   return ir_raster_debug_flags() & f;
+}
+
 uint64_t ir_debug_flags(void);
 
 static inline bool

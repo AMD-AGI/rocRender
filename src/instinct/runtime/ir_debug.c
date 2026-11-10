@@ -39,6 +39,10 @@ static const struct debug_named_value ir_debug_options[] = {
    {"nopostvb", IR_DEBUG_NO_POST_VB, "Disable device-proven full-target primitive shortcut"},
    {"vbreplaystats", IR_DEBUG_VB_REPLAY_STATS, "Print per-epoch VB fallback reasons and replay block census"},
    {"nocompactreplay", IR_DEBUG_NO_COMPACT_REPLAY, "Retain the full VB replay tile grid"},
+   {"rastervertex", IR_DEBUG_RASTER_VERTEX, "Set every vertex/setup raster kill switch of INSTINCT_RASTER_DEBUG"},
+   {"rasterdepth", IR_DEBUG_RASTER_DEPTH, "Set every atomic-depth raster kill switch of INSTINCT_RASTER_DEBUG"},
+   {"rasterbatch", IR_DEBUG_RASTER_BATCH, "Set every cull/compaction/scratch raster kill switch of INSTINCT_RASTER_DEBUG"},
+   {"rasteruniform", IR_DEBUG_RASTER_UNIFORM, "Set every uniform-load raster kill switch of INSTINCT_RASTER_DEBUG"},
    DEBUG_NAMED_VALUE_END
 };
 
@@ -48,4 +52,21 @@ uint64_t
 ir_debug_flags(void)
 {
    return debug_get_option_ir_debug();
+}
+
+static const struct debug_named_value ir_raster_debug_options[] = {
+   DEBUG_NAMED_VALUE_END
+};
+
+DEBUG_GET_ONCE_FLAGS_OPTION(ir_raster_debug, "INSTINCT_RASTER_DEBUG", ir_raster_debug_options, 0)
+
+uint64_t
+ir_raster_debug_flags(void)
+{
+   uint64_t groups = ir_debug_flags(), flags = debug_get_option_ir_raster_debug();
+   if (groups & IR_DEBUG_RASTER_VERTEX) flags |= IR_RDEBUG_VERTEX_GROUP;
+   if (groups & IR_DEBUG_RASTER_DEPTH) flags |= IR_RDEBUG_DEPTH_GROUP;
+   if (groups & IR_DEBUG_RASTER_BATCH) flags |= IR_RDEBUG_BATCH_GROUP;
+   if (groups & IR_DEBUG_RASTER_UNIFORM) flags |= IR_RDEBUG_UNIFORM_GROUP;
+   return flags;
 }
