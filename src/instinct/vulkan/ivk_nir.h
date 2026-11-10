@@ -150,6 +150,9 @@ struct ivk_ray_traversal_args {
    nir_deref_instr *found_now, *redo_now, *coop_serial;
    ivk_aabb_intersection_cb coop_aabb_cb;
 
+   /* RT pipelines: bracket the node loop with ivk_rt_outline_marker. */
+   bool outline;
+
    void *data;
 };
 
@@ -158,6 +161,10 @@ struct ivk_ray_traversal_args {
  * callbacks breaks out of the traversal loop.
  */
 nir_def *ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *args);
+/* Brackets an RT megakernel region (a barrier without execution or memory
+ * scope): the HIP emitter outlines the bracketed code into a separate
+ * function (ir_nir_plan_regions), or ignores the markers. */
+void ivk_rt_outline_marker(nir_builder *b, bool end);
 void ivk_rt_stat_add(nir_builder *b, nir_deref_instr *counter, nir_def *value);
 
 bool ivk_nir_lower_ray_queries(nir_shader *shader);

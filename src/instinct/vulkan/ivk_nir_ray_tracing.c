@@ -967,6 +967,13 @@ ivk_coop_round(nir_builder *b, const struct ivk_ray_traversal_args *args, struct
    return nir_ior(b, busy, take);
 }
 
+void
+ivk_rt_outline_marker(nir_builder *b, bool end)
+{
+   nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_NONE, .memory_semantics = 0,
+               .memory_modes = end ? nir_var_mem_task_payload : nir_var_mem_push_const);
+}
+
 nir_def *
 ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_args)
 {
@@ -1013,6 +1020,8 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
    if (coop)
       ivk_coop_init(b, args, &cw);
 
+   if (args->outline)
+      ivk_rt_outline_marker(b, false);
    nir_loop *loop = nir_push_loop(b);
    {
       nir_loop_add_continue_construct(loop);
@@ -1189,6 +1198,8 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
          nir_pop_if(b, NULL);
    }
    nir_pop_loop(b, loop);
+   if (args->outline)
+      ivk_rt_outline_marker(b, true);
 
    if (coop) {
       /* Every lane's own ray is decided once the whole wave is idle (or it

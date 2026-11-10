@@ -557,9 +557,18 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
          /* The compute-only direct wrapper should not pay a device call/stack
           * for an evaluator that is compiled in the same module.
           */
-         if (!strncmp(body, "__device__ bool ", 16)) {
+         /* Outlined RT node loops (ir_nir_plan_regions) precede the shader. */
+         const char *main_fn = !strncmp(body, "__device__ bool ", 16) ? body : strstr(body, "\n__device__ bool ");
+         if (main_fn && main_fn != body)
+            main_fn++;
+         if (main_fn) {
+            char *head = strndup(body, main_fn - body);
+            if (!head)
+               ir_reject("compute source prefix");
+            ir_source_append(&source, head);
+            free(head);
             ir_source_append(&source, "__device__ __attribute__((always_inline)) bool ");
-            ir_source_append(&source, body + 16);
+            ir_source_append(&source, main_fn + 16);
          } else {
             ir_source_append(&source, body);
          }

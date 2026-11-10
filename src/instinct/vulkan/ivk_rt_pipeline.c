@@ -886,6 +886,7 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
                  NULL : ivk_handle_aabb_intersection,
       .triangle_cb = (compiler->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR) ?
                      NULL : ivk_handle_triangle_intersection,
+      .outline = true,
       .data = compiler,
       .hoist_ray_setup = !ir_debug(IR_DEBUG_NO_RT_LATENCY),
       .loop = inline_call ? NULL : &compiler->traversal_loop,

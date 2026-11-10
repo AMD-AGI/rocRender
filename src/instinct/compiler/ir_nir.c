@@ -54,6 +54,21 @@ struct ir_nir_emitter {
    struct hash_table *uniform_descriptors;
    struct hash_table *descriptor_ranges;
    const char *constants_name;
+   /* RT traversal node loops outlined into noinline functions
+    * (ir_nir_plan_regions); region ids are 1-based, 0 = main function. */
+   struct ir_nir_region *regions;
+   unsigned region_count, region_next, region_depth;
+   unsigned *region_parent, *region_stack;
+   unsigned *block_start_region, *block_end_region;
+   const char *function_name;
+   char *region_functions;
+};
+
+struct ir_nir_region {
+   /* SSA values / phi temporaries the region reads from, and writes for,
+    * the main function. */
+   struct util_dynarray in_defs, out_defs, in_phis, out_phis, consts;
+   size_t text_begin;
 };
 
 static void
@@ -799,6 +814,320 @@ ir_nir_address_is_global(nir_def *addr)
 
 static unsigned ir_nir_cull_interval(struct ir_nir_emitter *e, nir_scalar s, unsigned *serial, struct hash_table *done);
 
+/* RT megakernel outlining. ivk_rt_outline_marker brackets each traversal
+ * node loop (and, in a register-capped kernel, each stage) with barriers
+ * that have neither execution nor memory scope. The bracketed code becomes
+ * a separate noinline function: its parameters are the SSA values (and phi
+ * temporaries) it reads from the enclosing code, its pointer parameters
+ * receive the values it defines for the code after it. LLVM then allocates
+ * each region's registers on its own: the node loop keeps its state in
+ * registers instead of the spill slots the shading code around it needs.
+ * Regions may nest. If any jump enters or leaves a region other than by
+ * falling through its markers, nothing is outlined. */
+static int
+ir_nir_region_marker(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return 0;
+   nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+   if (in->intrinsic != nir_intrinsic_barrier ||
+       nir_intrinsic_execution_scope(in) != SCOPE_NONE ||
+       nir_intrinsic_memory_scope(in) != SCOPE_NONE ||
+       nir_intrinsic_memory_semantics(in))
+      return 0;
+   return nir_intrinsic_memory_modes(in) == nir_var_mem_push_const ? 1 :
+          nir_intrinsic_memory_modes(in) == nir_var_mem_task_payload ? 2 : 0;
+}
+
+static void
+ir_nir_region_add(struct util_dynarray *set, void *item)
+{
+   util_dynarray_foreach(set, void *, it)
+      if (*it == item)
+         return;
+   util_dynarray_append(set, item);
+}
+
+/* Regions nest: pass_flags holds an instruction's innermost region. */
+static bool
+ir_nir_within(const unsigned *parent, unsigned inner, unsigned r)
+{
+   while (inner && inner != r)
+      inner = parent[inner];
+   return inner == r;
+}
+
+struct ir_nir_region_scan {
+   struct ir_nir_region *region;
+   const unsigned *parent;
+   unsigned r;
+};
+
+/* A source read by an instruction inside region r. */
+static bool
+ir_nir_region_src(nir_src *src, void *data)
+{
+   struct ir_nir_region_scan *scan = data;
+   nir_instr *def_instr = nir_def_instr(src->ssa);
+   if (ir_nir_within(scan->parent, def_instr->pass_flags, scan->r))
+      return true;
+   if (def_instr->type == nir_instr_type_load_const || def_instr->type == nir_instr_type_undef)
+      ir_nir_region_add(&scan->region->consts, def_instr);
+   else
+      ir_nir_region_add(&scan->region->in_defs, src->ssa);
+   return true;
+}
+
+static const char *
+ir_nir_def_ctype(const nir_def *def)
+{
+   return def->bit_size == 64 ? "unsigned long long" : "unsigned";
+}
+
+static void
+ir_nir_plan_regions(struct ir_nir_emitter *e, nir_function_impl *impl)
+{
+   unsigned count = 0;
+   nir_foreach_block(block, impl)
+      nir_foreach_instr(instr, block)
+         count += ir_nir_region_marker(instr) == 1;
+   if (!count || count > 250 || e->nir->info.stage != MESA_SHADER_COMPUTE ||
+       !e->rt_megakernel || ir_debug(IR_DEBUG_NO_RT_OUTLINE) || ir_debug(IR_DEBUG_PRED_PHIS))
+      return;
+   void *ctx = ralloc_context(NULL);
+   unsigned *start = rzalloc_array(ctx, unsigned, impl->num_blocks + 1);
+   unsigned *end = rzalloc_array(ctx, unsigned, impl->num_blocks + 1);
+   unsigned *parent = rzalloc_array(ctx, unsigned, count + 1);
+   unsigned *stack = rzalloc_array(ctx, unsigned, count + 1);
+   struct ir_nir_region *regions = rzalloc_array(ctx, struct ir_nir_region, count + 1);
+   bool ok = true;
+   unsigned depth = 0, next = 0;
+   nir_foreach_block(block, impl) {
+      start[block->index] = depth ? stack[depth - 1] : 0;
+      nir_foreach_instr(instr, block) {
+         int m = ir_nir_region_marker(instr);
+         if (m == 1) {
+            next++;
+            parent[next] = depth ? stack[depth - 1] : 0;
+            stack[depth++] = next;
+         } else if (m == 2) {
+            ok &= depth != 0;
+            if (depth)
+               depth--;
+         }
+         instr->pass_flags = m || !depth ? 0 : stack[depth - 1];
+      }
+      end[block->index] = depth ? stack[depth - 1] : 0;
+   }
+   ok &= !depth;
+   /* Control enters and leaves a region only through its markers. */
+   nir_foreach_block(block, impl) {
+      for (unsigned i = 0; i < 2; i++) {
+         nir_block *succ = block->successors[i];
+         if (succ && end[block->index] != (succ == impl->end_block ? 0 : start[succ->index]))
+            ok = false;
+      }
+   }
+   for (unsigned r = 1; ok && r <= count; r++) {
+      struct ir_nir_region *region = &regions[r];
+      util_dynarray_init(&region->in_defs, ctx);
+      util_dynarray_init(&region->out_defs, ctx);
+      util_dynarray_init(&region->in_phis, ctx);
+      util_dynarray_init(&region->out_phis, ctx);
+      util_dynarray_init(&region->consts, ctx);
+      struct ir_nir_region_scan scan = {region, parent, r};
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_phi || !ir_nir_within(parent, instr->pass_flags, r))
+               continue;
+            nir_foreach_src(instr, ir_nir_region_src, &scan);
+         }
+         if (ir_nir_within(parent, end[block->index], r)) {
+            if (block->successors[1]) {
+               nir_cf_node *next_node = nir_cf_node_next(&block->cf_node);
+               if (next_node && next_node->type == nir_cf_node_if)
+                  ir_nir_region_src(&nir_cf_node_as_if(next_node)->condition, &scan);
+            }
+            for (unsigned i = 0; i < 2; i++) {
+               nir_block *succ = block->successors[i];
+               if (!succ)
+                  continue;
+               nir_foreach_phi(phi, succ) {
+                  nir_foreach_phi_src(src, phi) {
+                     if (src->pred != block)
+                        continue;
+                     ir_nir_region_src(&src->src, &scan);
+                     if (!ir_nir_within(parent, start[succ->index], r))
+                        ir_nir_region_add(&region->out_phis, phi);
+                  }
+               }
+            }
+         }
+         if (ir_nir_within(parent, start[block->index], r)) {
+            nir_foreach_phi(phi, block) {
+               nir_foreach_phi_src(src, phi)
+                  if (!ir_nir_within(parent, end[src->pred->index], r))
+                     ir_nir_region_add(&region->in_phis, phi);
+            }
+         }
+         nir_foreach_instr(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (!def || !ir_nir_within(parent, instr->pass_flags, r))
+               continue;
+            bool outside = false;
+            nir_foreach_use_including_if(src, def) {
+               if (nir_src_is_if(src)) {
+                  nir_block *before = nir_cf_node_as_block(nir_cf_node_prev(&nir_src_use_if(src)->cf_node));
+                  outside |= !ir_nir_within(parent, end[before->index], r);
+               } else if (nir_src_use_instr(src)->type == nir_instr_type_phi) {
+                  nir_phi_src *ps = exec_node_data(nir_phi_src, src, src);
+                  outside |= !ir_nir_within(parent, end[ps->pred->index], r);
+               } else {
+                  outside |= !ir_nir_within(parent, nir_src_use_instr(src)->pass_flags, r);
+               }
+            }
+            if (outside)
+               ir_nir_region_add(&region->out_defs, def);
+         }
+      }
+   }
+   if (!ok) {
+      ralloc_free(ctx);
+      return;
+   }
+   e->regions = regions;
+   e->region_count = count;
+   e->region_parent = parent;
+   e->region_stack = stack;
+   e->block_start_region = start;
+   e->block_end_region = end;
+   /* Owned by the emitter's NIR clone, freed with it. */
+   ralloc_steal(e->nir, ctx);
+}
+
+static void ir_nir_emit_instruction(struct ir_nir_emitter *e, nir_instr *instr);
+
+static char *
+ir_nir_take_text(struct ir_nir_emitter *e, size_t from)
+{
+   char *t = strndup(e->text + from, e->len - from);
+   e->len = from;
+   if (e->text)
+      e->text[from] = 0;
+   if (!t)
+      ir_nir_fail(e, "source allocation failed");
+   return t;
+}
+
+static void
+ir_nir_region_boundary(struct ir_nir_emitter *e, nir_instr *marker)
+{
+   if (!e->regions || e->failed)
+      return;
+   if (ir_nir_region_marker(marker) == 1) {
+      unsigned id = ++e->region_next;
+      e->region_stack[e->region_depth++] = id;
+      e->regions[id].text_begin = e->len;
+      return;
+   }
+   unsigned r = e->region_stack[--e->region_depth];
+   struct ir_nir_region *region = &e->regions[r];
+   char *body = ir_nir_take_text(e, region->text_begin);
+   if (!body)
+      return;
+   /* Function head: parameters, declarations, constants and inputs. */
+   size_t head_begin = e->len;
+   ir_nir_printf(e, "static __device__ __attribute__((noinline)) void %s_region%u(const float4 *inputs, float4 *outputs, "
+                    "const unsigned char *const *ubos, const struct ir_shader_resources *resources, "
+                    "struct ir_draw_id draw_id, bool helper, uint3 group_id, uint3 group_count, "
+                    "unsigned __attribute__((address_space(5))) *scratch",
+                 e->function_name, r);
+   util_dynarray_foreach(&region->in_defs, nir_def *, it)
+      for (unsigned c = 0; c < (*it)->num_components; c++)
+         ir_nir_printf(e, ", %s i%u_%u", ir_nir_def_ctype(*it), (*it)->index, c);
+   util_dynarray_foreach(&region->in_phis, nir_phi_instr *, it)
+      for (unsigned c = 0; c < (*it)->def.num_components; c++)
+         ir_nir_printf(e, ", %s q%u_%u", ir_nir_def_ctype(&(*it)->def), (*it)->def.index, c);
+   util_dynarray_foreach(&region->out_defs, nir_def *, it)
+      ir_nir_printf(e, ", %s __attribute__((address_space(5))) *o%u", ir_nir_def_ctype(*it), (*it)->index);
+   util_dynarray_foreach(&region->out_phis, nir_phi_instr *, it)
+      ir_nir_printf(e, ", %s __attribute__((address_space(5))) *po%u", ir_nir_def_ctype(&(*it)->def), (*it)->def.index);
+   ir_nir_printf(e, ") {\nunsigned pred=~0u;\nbool demoted = false;\n(void)pred; (void)demoted;\n"
+                    "extern __shared__ __attribute__((aligned(16))) unsigned char ir_shared[];\n"
+                    "ir_shader_buffer shared = {0, %u, 0};\n"
+                    "shared.address = (unsigned long long)ir_shared;\n", e->resources.shared_size);
+   /* Every SSA value and phi temporary the region names, once. */
+   nir_foreach_block(block, nir_shader_get_entrypoint(e->nir)) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (!def)
+            continue;
+         bool named = ir_nir_within(e->region_parent, instr->pass_flags, r);
+         util_dynarray_foreach(&region->in_defs, nir_def *, it) named |= *it == def;
+         util_dynarray_foreach(&region->consts, nir_instr *, it) named |= *it == instr;
+         bool phi_temp = false;
+         if (instr->type == nir_instr_type_phi) {
+            phi_temp = named;
+            util_dynarray_foreach(&region->in_phis, nir_phi_instr *, it) phi_temp |= &(*it)->def == def;
+            util_dynarray_foreach(&region->out_phis, nir_phi_instr *, it) phi_temp |= &(*it)->def == def;
+         }
+         if (named)
+            ir_nir_printf(e, "%s s%u[%u];\n", ir_nir_def_ctype(def), def->index, def->num_components);
+         if (phi_temp)
+            ir_nir_printf(e, "%s p%u[%u];\n", ir_nir_def_ctype(def), def->index, def->num_components);
+      }
+   }
+   util_dynarray_foreach(&region->consts, nir_instr *, it)
+      ir_nir_emit_instruction(e, *it);
+   util_dynarray_foreach(&region->in_defs, nir_def *, it)
+      for (unsigned c = 0; c < (*it)->num_components; c++)
+         ir_nir_printf(e, "s%u[%u] = i%u_%u;\n", (*it)->index, c, (*it)->index, c);
+   util_dynarray_foreach(&region->in_phis, nir_phi_instr *, it)
+      for (unsigned c = 0; c < (*it)->def.num_components; c++)
+         ir_nir_printf(e, "p%u[%u] = q%u_%u;\n", (*it)->def.index, c, (*it)->def.index, c);
+   char *head = ir_nir_take_text(e, head_begin);
+   /* Outputs, after the region falls through its end marker. */
+   ir_nir_printf(e, "\n");
+   util_dynarray_foreach(&region->out_defs, nir_def *, it)
+      for (unsigned c = 0; c < (*it)->num_components; c++)
+         ir_nir_printf(e, "o%u[%u] = s%u[%u];\n", (*it)->index, c, (*it)->index, c);
+   util_dynarray_foreach(&region->out_phis, nir_phi_instr *, it)
+      for (unsigned c = 0; c < (*it)->def.num_components; c++)
+         ir_nir_printf(e, "po%u[%u] = p%u[%u];\n", (*it)->def.index, c, (*it)->def.index, c);
+   ir_nir_printf(e, "}\n");
+   char *tail = ir_nir_take_text(e, head_begin);
+   if (head && tail) {
+      size_t old = e->region_functions ? strlen(e->region_functions) : 0;
+      size_t n = old + strlen(head) + strlen(body) + strlen(tail) + 1;
+      char *f = realloc(e->region_functions, n);
+      if (f) {
+         f[old] = 0;
+         strcat(strcat(strcat(f, head), body), tail);
+         e->region_functions = f;
+      } else {
+         ir_nir_fail(e, "source allocation failed");
+      }
+   }
+   free(head);
+   free(body);
+   free(tail);
+   /* The call replaces the region in the main function. */
+   ir_nir_printf(e, "%s_region%u(inputs, outputs, ubos, resources, draw_id, helper, group_id, group_count, %s",
+                 e->function_name, r,
+                 e->nir->scratch_size ? "(unsigned __attribute__((address_space(5))) *)scratch" : "nullptr");
+   util_dynarray_foreach(&region->in_defs, nir_def *, it)
+      for (unsigned c = 0; c < (*it)->num_components; c++)
+         ir_nir_printf(e, ", s%u[%u]", (*it)->index, c);
+   util_dynarray_foreach(&region->in_phis, nir_phi_instr *, it)
+      for (unsigned c = 0; c < (*it)->def.num_components; c++)
+         ir_nir_printf(e, ", p%u[%u]", (*it)->def.index, c);
+   util_dynarray_foreach(&region->out_defs, nir_def *, it)
+      ir_nir_printf(e, ", (%s __attribute__((address_space(5))) *)s%u", ir_nir_def_ctype(*it), (*it)->index);
+   util_dynarray_foreach(&region->out_phis, nir_phi_instr *, it)
+      ir_nir_printf(e, ", (%s __attribute__((address_space(5))) *)p%u", ir_nir_def_ctype(&(*it)->def), (*it)->def.index);
+   ir_nir_printf(e, ");\n");
+}
+
 static void
 ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
 {
@@ -1206,6 +1535,10 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       ir_nir_printf(e, "s%u[0] = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);\n", id);
       return;
    case nir_intrinsic_barrier:
+      if (ir_nir_region_marker(&in->instr)) {
+         ir_nir_region_boundary(e, &in->instr);
+         return;
+      }
       if (e->nir->info.stage == MESA_SHADER_COMPUTE && e->rt_megakernel &&
           nir_intrinsic_execution_scope(in) == SCOPE_NONE &&
           nir_intrinsic_memory_scope(in) == SCOPE_NONE &&
@@ -3892,6 +4225,9 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
       ir_nir_printf(&e, "};\n");
       e.constants_name = name;
    }
+   e.function_name = name;
+   ir_nir_plan_regions(&e, impl);
+   size_t main_begin = e.len;
    ir_nir_printf(
        &e,
        "__device__ %sbool %s(const float4 *inputs, float4 *outputs, "
@@ -3999,9 +4335,20 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
          ir_nir_printf(&e, "return !demoted;\n");
    }
    ir_nir_printf(&e, "b%u:; return !demoted;\n}\n", impl->end_block->index);
+   if (e.region_functions && !e.failed) {
+      /* Outlined node loops precede the function that calls them. */
+      char *main_text = ir_nir_take_text(&e, main_begin);
+      if (main_text) {
+         ir_nir_printf(&e, "%s%s", e.region_functions, main_text);
+         free(main_text);
+      }
+   }
+   free(e.region_functions);
+   e.region_functions = NULL;
    if (e.nir->info.stage == MESA_SHADER_COMPUTE)
       ir_nir_emit_compute_kernel(&e, name, name);
 done:
+   free(e.region_functions);
    if (!e.failed && e.generic_output)
       *e.generic_output = ir_generic_serialize(&e);
    if (e.nir)
