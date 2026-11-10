@@ -20,7 +20,7 @@ static const struct debug_named_value ir_debug_options[] = {
    {"nir", IR_DEBUG_NIR, "Print the RT megakernel NIR"},
    {"novb", IR_DEBUG_NO_VB, "Disable visibility-buffer rasterization"},
    {"novbdepthless", IR_DEBUG_NO_VB_DEPTHLESS, "Disable depth-less visibility-buffer draws"},
-   {"nobinlive", IR_DEBUG_NO_BIN_LIVE, "Retain wide primitive record scans in batched bin compaction"},
+   {"nobinlive", IR_DEBUG_NO_BIN_LIVE, "Retain wide primitive record scans in bin compaction"},
    {"nocompactbins", IR_DEBUG_NO_COMPACT_BINS, "Disable stable post-setup bin compaction"},
    {"hazards", IR_DEBUG_HAZARDS, "Log whether each Vulkan submit is memory-disjoint from the previous one"},
    {"batchlanes", IR_DEBUG_BATCH_LANES, "Compatibility: multi-lane Vulkan batching is enabled by default"},

@@ -3527,6 +3527,10 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
                .state = epoch->target->state, .error = frame->device, .layer = layer,
                .setup_work = (void *)((uint8_t *)frame->device + epoch->setup_work),
                .setup_groups = epoch->setup_groups,
+               /* Setup marks survivors; compaction scans the dense bitmap
+                * instead of every wide primitive record. */
+               .bin_live = epoch->compact && !ir_debug(IR_DEBUG_NO_BIN_LIVE) ?
+                  (void *)((uint8_t *)frame->scratch + epoch->bin_live) : NULL,
                .vb_keys = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_offset) : NULL,
                .vb_fallback = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_fallback_offset) : NULL,
                .vb_replay_count = epoch->vb && !ir_debug(IR_DEBUG_NO_COMPACT_REPLAY) ?
@@ -3783,6 +3787,10 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                                          1, 1, 1, 0, so_args))
                      IR_SUBMIT_FAIL("stream output reservation");
                }
+               if (!plane && epoch->compact && !ir_debug(IR_DEBUG_NO_BIN_LIVE) &&
+                   !ir_hip_fill_buffer(hip, (uintptr_t)frame->scratch + epoch->bin_live, 0,
+                                       DIV_ROUND_UP(epoch->primitives, 64) * sizeof(uint64_t)))
+                  IR_SUBMIT_FAIL("survivor bitmap clear");
                if (!plane &&
                    !ir_hip_launch(frame->module,
                                       "ir_setup_kernel", epoch->setup_groups,
