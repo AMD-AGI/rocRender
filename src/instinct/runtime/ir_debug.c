@@ -61,6 +61,7 @@ static const struct debug_named_value ir_raster_debug_options[] = {
    {"depthcas", IR_RDEBUG_DEPTH_CAS, "Atomic depth raster always reads and CASes (no single signed min/max update)"},
    {"nocullreuse", IR_RDEBUG_NO_CULL_REUSE, "Recompute draw-cull bounds in every epoch instead of reusing invariant ones within a frame"},
    {"cullrecords", IR_RDEBUG_CULL_RECORDS, "Write empty primitive records for culled triangles even when no reader needs them"},
+   {"novbcompactlarge", IR_RDEBUG_NO_VB_COMPACT_LARGE, "Visibility epochs above the scratch budget keep capacity-sized (uncompacted) bins"},
    DEBUG_NAMED_VALUE_END
 };
 

@@ -2359,11 +2359,12 @@ epoch_complete:
                !ir_debug(IR_DEBUG_NO_COMPACT_BINS) &&
                ((scratch <= IR_EPOCH_SCRATCH_BUDGET &&
                  extra <= IR_EPOCH_SCRATCH_BUDGET - scratch) ||
-                /* Static depth epochs already retain capacity-sized bin
-                 * storage above the soft draw-boundary budget. A small
-                 * sidecar avoids penalizing precisely those large draws. */
-                (epoch->depth_only && extra <= IR_EPOCH_SCRATCH_BUDGET / 64 &&
-                 scratch <= SIZE_MAX - extra));
+                /* Static depth and visibility epochs already retain
+                 * capacity-sized storage above the soft draw-boundary budget.
+                 * A small sidecar avoids penalizing precisely those large
+                 * draws (otherwise every tile walks every 4096-slot range). */
+                ((epoch->depth_only || (epoch->vb && !ir_rdebug(IR_RDEBUG_NO_VB_COMPACT_LARGE))) &&
+                 extra <= IR_EPOCH_SCRATCH_BUDGET / 64 && scratch <= SIZE_MAX - extra));
             if (epoch->compact) {
                epoch->compact_ids = ir_scratch_alloc(&scratch,
                   (size_t)epoch->primitives * sizeof(uint32_t));
