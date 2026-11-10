@@ -415,7 +415,7 @@ struct ir_epoch {
    size_t compact_ids, compact_counts, compact_offsets, compact_total, compact_bins, bin_live;
    bool compact;
    unsigned depth_atomic;
-   bool vertex_triangles;
+   bool vertex_triangles, all_vertex_triangles;
    /* Scratch offset of the setup survivor list (count, pad, pairs); 0: none. */
    size_t setup_list;
    size_t depth_work_offsets;
@@ -2296,11 +2296,14 @@ epoch_complete:
          if (!ir_rdebug(IR_RDEBUG_NO_VERTEX_TRIANGLES) && !epoch->tess_groups && !epoch->geometry_groups &&
              !epoch->indirect && !epoch->device_draw_count && !epoch->restart) {
             struct ir_epoch_command *cmds = ir_frame_data(frame, epoch->commands);
+            unsigned flagged = 0;
             for (unsigned i = 0; i < epoch->command_count; i++)
                if (ir_vertex_triangles_command(frame, &cmds[i])) {
                   cmds[i].vertex_triangles = 1;
                   epoch->vertex_triangles = true;
+                  flagged++;
                }
+            epoch->all_vertex_triangles = flagged && flagged == epoch->command_count;
             if (epoch->vertex_triangles && !ir_rdebug(IR_RDEBUG_NO_SETUP_LIST))
                epoch->setup_list = ir_scratch_alloc(&scratch,
                   ((size_t)epoch->primitives * 2 + 2) * sizeof(uint32_t));
@@ -2412,7 +2415,7 @@ epoch_complete:
                epoch->compact_offsets = ir_scratch_alloc(&scratch, groups * sizeof(uint32_t));
                epoch->compact_total = ir_scratch_alloc(&scratch, sizeof(uint32_t));
                epoch->bin_live = ir_scratch_alloc(&scratch,
-                  (DIV_ROUND_UP(epoch->primitives, 64) + 1) * sizeof(uint64_t));
+                  (DIV_ROUND_UP(epoch->primitives, 64) + 2) * sizeof(uint64_t));
                epoch->compact_bins = ir_scratch_alloc(&scratch,
                   (size_t)epoch->bin_ranges * sizeof(struct ir_bins));
                if (epoch->depth_atomic)
@@ -3631,8 +3634,11 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
                .depth_inline = ir_epoch_depth_inline(epoch) ? epoch->depth_atomic : 0,
                .setup_list = epoch->setup_list && !plane ?
                   (void *)((uint8_t *)frame->scratch + epoch->setup_list + 2 * sizeof(uint32_t)) : NULL,
-               .setup_list_count = epoch->setup_list && !plane ?
-                  (void *)((uint8_t *)frame->scratch + epoch->setup_list) : NULL,
+               .setup_list_count = !(epoch->setup_list && !plane) ? NULL :
+                  epoch->compact && !ir_debug(IR_DEBUG_NO_BIN_LIVE) ?
+                  (void *)((uint8_t *)frame->scratch + epoch->bin_live +
+                           (DIV_ROUND_UP(epoch->primitives, 64) + 1) * sizeof(uint64_t)) :
+                  (void *)((uint8_t *)frame->scratch + epoch->setup_list),
                .depth_nan = ir_epoch_depth_scan(epoch) ? (void *)((uint8_t *)frame->scratch + epoch->bin_live +
                   DIV_ROUND_UP(epoch->primitives, 64) * sizeof(uint64_t)) : NULL,
                .vb_keys = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_offset) : NULL,
@@ -3820,16 +3826,19 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
             IR_SUBMIT_FAIL("draw cull submission");
          /* Setup's survivor bitmap (and NaN flag) start clear; setup of
           * vertex_triangles epochs may begin in the triangle kernel's list. */
-         if (!plane && epoch->compact && !ir_debug(IR_DEBUG_NO_BIN_LIVE) &&
+         /* The bitmap clear also zeroes the NaN flag and the setup list count
+          * stored in the two words after it. */
+         bool bitmap = !plane && epoch->compact && !ir_debug(IR_DEBUG_NO_BIN_LIVE);
+         if (bitmap &&
              !ir_hip_fill_buffer(hip, (uintptr_t)frame->scratch + epoch->bin_live, 0,
-                                 (DIV_ROUND_UP(epoch->primitives, 64) + 1) * sizeof(uint64_t)))
+                                 (DIV_ROUND_UP(epoch->primitives, 64) + 2) * sizeof(uint64_t)))
             IR_SUBMIT_FAIL("survivor bitmap clear");
          if (!plane && ir_epoch_depth_scan(epoch) &&
              !ir_hip_launch(frame->module, "ir_depth_nan_scan",
                             MIN2(epoch->target->state.height, 4096u), 1, 1, 256, 1, 1, 0, setup_args))
             IR_SUBMIT_FAIL("depth NaN scan");
          bool setup_list = epoch->setup_list && !plane;
-         if (setup_list &&
+         if (setup_list && !bitmap &&
              !ir_hip_fill_buffer(hip, (uintptr_t)frame->scratch + epoch->setup_list, 0, 2 * sizeof(uint32_t)))
             IR_SUBMIT_FAIL("setup list clear");
          if (epoch->vertex_triangles) {
@@ -3839,14 +3848,16 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                !ir_debug(IR_DEBUG_DEPTH_STATS) && !ir_rdebug(IR_RDEBUG_CULL_RECORDS) ? NULL : primitives;
             void *setup_work = (uint8_t *)frame->device + epoch->setup_work;
             void *list = setup_list ? (uint8_t *)frame->scratch + epoch->setup_list + 2 * sizeof(uint32_t) : NULL;
-            void *list_count = setup_list ? (uint8_t *)frame->scratch + epoch->setup_list : NULL;
+            void *list_count = !setup_list ? NULL : bitmap ? (uint8_t *)frame->scratch + epoch->bin_live +
+               (DIV_ROUND_UP(epoch->primitives, 64) + 1) * sizeof(uint64_t) :
+               (uint8_t *)frame->scratch + epoch->setup_list;
             void *tri_args[] = {&frame->device, &frame->scratch, &commands, &setup_work, &records, &error,
                                 &list, &list_count};
             if (!ir_hip_launch(frame->module, "ir_vertex_triangles_kernel", epoch->setup_groups, 1, 1,
                                3 * IR_EXEC_BLOCK_THREADS, 1, 1, 0, tri_args))
                IR_SUBMIT_FAIL("triangle vertex submission");
          }
-         if (epoch->vertex_groups && !ir_hip_launch(frame->module, "ir_vertex_kernel",
+         if (epoch->vertex_groups && !epoch->all_vertex_triangles && !ir_hip_launch(frame->module, "ir_vertex_kernel",
                epoch->vertex_groups, 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, vs_args))
             IR_SUBMIT_FAIL("epoch vertex submission");
          if (!epoch->tess_patch_group &&
@@ -3920,7 +3931,7 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                                          1, 1, 1, 0, so_args))
                      IR_SUBMIT_FAIL("stream output reservation");
                }
-               if (!plane &&
+               if (!plane && !(setup_list && epoch->all_vertex_triangles) &&
                    !ir_hip_launch(frame->module,
                                       "ir_setup_kernel", epoch->setup_groups,
                                       1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, setup_args))
