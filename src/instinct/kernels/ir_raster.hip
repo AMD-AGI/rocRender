@@ -1945,14 +1945,115 @@ ir_raster_active_kernel(const ir_frame_plane *planes)
 }
 #endif
 
+/* Opt-in, separate launches: census never changes the timed raster kernel.
+ * Counts setup survivors, tile references, and exact single-sample fragments. */
+extern "C" __global__ void
+ir_depth_setup_census_kernel(const ir_frame_plane *planes, unsigned capacity,
+                            unsigned long long *stats)
+{
+   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+   unsigned live = 0, triangles = 0;
+   if (i < capacity) {
+      triangles = planes[0].primitives[i].count;
+      live = triangles != 0;
+   }
+   for (unsigned shift = 32; shift; shift /= 2) {
+      live += __shfl_down(live, shift);
+      triangles += __shfl_down(triangles, shift);
+   }
+   if (!(threadIdx.x & 63)) {
+      atomicAdd(stats, (unsigned long long)live);
+      atomicAdd(stats + 1, (unsigned long long)triangles);
+   }
+}
+
+template<bool Compact>
+static __device__ void
+ir_depth_bin_census(const typename ir_bin_policy<Compact>::Plane *planes,
+                    unsigned long long *stats)
+{
+   using Policy = ir_bin_policy<Compact>;
+   const ir_frame_plane &p = Policy::parent(planes[0]);
+   unsigned tx = blockIdx.x, ty = blockIdx.y;
+   unsigned ranges;
+   if constexpr (Compact) ranges = ir_compact_ranges(planes[0]);
+   else ranges = max(p.raster_ranges, 1u);
+   unsigned long long fragments = 0, strips = 0, refs = 0;
+   for (unsigned range = 0; range < ranges; range++) {
+      const ir_frame_plane &r = Policy::parent(planes[range]);
+      const ir_bins &b = Policy::bins(planes[range]);
+      unsigned tile = ty * b.tiles_x + tx, regions = b.regions_x * b.regions_y;
+      unsigned long long first = b.tiles[tile], fine = b.tiles[tile + 1] - first;
+      unsigned long long large = b.offsets[regions * b.chunks];
+      unsigned long long count = fine + b.offsets[(regions + 1) * b.chunks] - large;
+      refs += count;
+      if (!threadIdx.x) {
+         atomicAdd(stats + 2, fine);
+         atomicAdd(stats + 3, count - fine);
+      }
+      for (unsigned long long i = threadIdx.x; i < count; i += blockDim.x) {
+         unsigned ordinal = i < fine ? b.fine[first + i] : b.coarse[large + i - fine];
+         for (unsigned row = 0; row < b.tile_height; row += 4)
+            strips += ir_raster_candidate<Compact>(b, r.primitives, r.commands, ordinal,
+               p.layer, tx * 16, ty * b.tile_height + row, min(4u, b.tile_height - row),
+               tx, ty, Policy::ids(planes[range]));
+         unsigned id = ir_bin_original_id<Compact>(Policy::ids(planes[range]), ordinal);
+         const ir_primitive &primitive = r.primitives[id];
+         const ir_epoch_command &cmd = r.commands[primitive.command];
+         if (!cmd.state.depth_write || cmd.state.depth_func == IR_FUNC_NEVER ||
+             !(cmd.state.sample_mask & 1u) || primitive.layer != p.layer) continue;
+         const ir_viewport_state &v = ((const ir_viewport_state *)(r.arena + cmd.viewports))[primitive.viewport];
+         for (unsigned k = 0; k < primitive.count; k++) {
+            const ir_setup_triangle &tri = primitive.triangles[k];
+            for (unsigned y = ty * b.tile_height; y < min((ty + 1) * b.tile_height, p.state.height); y++)
+               for (unsigned x = tx * 16; x < min(tx * 16 + 16, p.state.width); x++) {
+                  if (cmd.state.scissor_enable && (x < v.minx || y < v.miny || x >= v.maxx || y >= v.maxy)) continue;
+                  fragments += ir_sample_covered(tri, IR_PRIMITIVE_TRIANGLE, x * 256 + 128, y * 256 + 128);
+               }
+         }
+      }
+   }
+   for (unsigned shift = 32; shift; shift /= 2) {
+      fragments += __shfl_down(fragments, shift);
+      strips += __shfl_down(strips, shift);
+   }
+   if (!(threadIdx.x & 63)) {
+      atomicAdd(stats + 4, strips);
+      atomicAdd(stats + 5, fragments);
+   }
+   if (!threadIdx.x) {
+      atomicAdd(stats + 6, (unsigned long long)(refs != 0));
+      atomicMax(stats + 7, refs);
+      unsigned bucket = refs == 0 ? 0 : refs <= 4 ? 1 : refs <= 16 ? 2 :
+                        refs <= 64 ? 3 : refs <= 256 ? 4 : refs <= 1024 ? 5 : 6;
+      atomicAdd(stats + 8 + bucket, 1ull);
+   }
+}
+
+extern "C" __global__ void
+ir_depth_bin_census_kernel(const ir_frame_plane *planes, unsigned long long *stats)
+{
+   ir_depth_bin_census<false>(planes, stats);
+}
+#if IR_COMPACT_BIN_VARIANTS
+extern "C" __global__ void
+ir_depth_bin_census_kernel_compact(const ir_compact_plane *planes, unsigned long long *stats)
+{
+   ir_depth_bin_census<true>(planes, stats);
+}
+#endif
+
 /* Single-sample depth-only raster keeps each pixel resident in a register.
  * Each wave owns a 16x4 strip and independently merges the stable fine and
  * large lists. No shader dispatch, color storage or fragment redistribution.
  */
+template<bool Compact = false>
 static __device__ __forceinline__ void
-ir_raster_depth_execute(const ir_frame_plane *planes, unsigned tile_x, unsigned tile_y)
+ir_raster_depth_execute(const typename ir_bin_policy<Compact>::Plane *planes,
+                        unsigned tile_x, unsigned tile_y)
 {
-   const ir_frame_plane &p = *planes;
+   using Policy = ir_bin_policy<Compact>;
+   const ir_frame_plane &p = Policy::parent(*planes);
    const ir_raster_state &target = p.state;
    if (tile_x >= p.bins.tiles_x || tile_y >= p.bins.tiles_y)
       return;
@@ -1973,9 +2074,14 @@ ir_raster_depth_execute(const ir_frame_plane *planes, unsigned tile_x, unsigned 
    const unsigned long long wave_lanes = __ballot(true);
    unsigned row = (threadIdx.x & ~63u) / 16;
    unsigned rows = min(4u, p.bins.tile_height - min(row, p.bins.tile_height));
-   for (unsigned range = 0; range < max(p.raster_ranges, 1u); range++) {
-      const ir_frame_plane &r = planes[range];
-      const ir_bins &bins = r.bins;
+   unsigned ranges;
+   if constexpr (Compact)
+      ranges = ir_compact_ranges(planes[0]);
+   else
+      ranges = max(p.raster_ranges, 1u);
+   for (unsigned range = 0; range < ranges; range++) {
+      const ir_frame_plane &r = Policy::parent(planes[range]);
+      const ir_bins &bins = Policy::bins(planes[range]);
       unsigned tile = tile_y * bins.tiles_x + tile_x;
       unsigned regions = bins.regions_x * bins.regions_y;
       bool region_live = !bins.sparse || r.active_region_marks[
@@ -1999,12 +2105,14 @@ ir_raster_depth_execute(const ir_frame_plane *planes, unsigned tile_x, unsigned 
             large++;
          }
          unsigned long long pending = __ballot(take &&
-            ir_raster_candidate(bins, r.primitives, r.commands, candidate, p.layer,
-               tile_x * 16, tile_y * bins.tile_height + row, rows, tile_x, tile_y)) & wave_lanes;
+            ir_raster_candidate<Compact>(bins, r.primitives, r.commands, candidate, p.layer,
+               tile_x * 16, tile_y * bins.tile_height + row, rows, tile_x, tile_y,
+               Policy::ids(planes[range]))) & wave_lanes;
          while (pending) {
             unsigned source = __ffsll(pending) - 1;
             pending &= pending - 1;
-            unsigned id = __shfl(candidate, source);
+            unsigned id = ir_bin_original_id<Compact>(Policy::ids(planes[range]),
+                                                       __shfl(candidate, source));
             const ir_primitive &primitive = r.primitives[id];
             const ir_epoch_command &cmd = r.commands[primitive.command];
             const ir_raster_state &state = cmd.state;
@@ -2039,8 +2147,16 @@ ir_raster_depth_execute(const ir_frame_plane *planes, unsigned tile_x, unsigned 
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
 ir_raster_depth_kernel(const ir_frame_plane *planes)
 {
-   ir_raster_depth_execute(planes + blockIdx.z, blockIdx.x, blockIdx.y);
+   ir_raster_depth_execute<false>(planes + blockIdx.z, blockIdx.x, blockIdx.y);
 }
+
+#if IR_COMPACT_BIN_VARIANTS
+extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
+ir_raster_depth_kernel_compact(const ir_compact_plane *planes)
+{
+   ir_raster_depth_execute<true>(planes + blockIdx.z, blockIdx.x, blockIdx.y);
+}
+#endif
 
 #if IR_DEVICE_INDIRECT_RASTER
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
@@ -2050,7 +2166,7 @@ ir_raster_depth_active_kernel(const ir_frame_plane *planes)
    unsigned count = *p.active_tile_count;
    for (unsigned i = blockIdx.x; i < count; i += gridDim.x) {
       unsigned tile = p.active_tiles[i];
-      ir_raster_depth_execute(planes + blockIdx.z, tile % p.bins.tiles_x, tile / p.bins.tiles_x);
+      ir_raster_depth_execute<false>(planes + blockIdx.z, tile % p.bins.tiles_x, tile / p.bins.tiles_x);
       __syncthreads();
    }
 }

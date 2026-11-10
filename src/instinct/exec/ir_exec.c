@@ -2307,10 +2307,15 @@ epoch_complete:
             epoch->vb_depth_offset = ir_scratch_alloc(&scratch, pixels * sizeof(float));
             epoch->vb_work_offset = ir_scratch_alloc(&scratch,
                ((size_t)epoch->bins.tiles_x * epoch->bins.tiles_y + 1) * sizeof(uint64_t));
-            /* Only resident static single-layer VB epochs: no sparse/device
-             * windows, clears, or deferred geometry can rewrite slot counts.
-             * Tiny epochs already use one fused small-bin launch. Admission
-             * includes extra capacity storage in the existing scratch budget. */
+         }
+         /* Stable compaction also bounds depth-only tile loops by surviving
+          * setup slots, not submitted capacity. No sparse/device windows or
+          * deferred geometry may rewrite counts after this scan. */
+         if (epoch->vb || (epoch->depth_only && target->state.layers == 1 &&
+                          !epoch->indirect && !epoch->tess_groups &&
+                          !epoch->geometry_groups && !epoch->device_draw_count &&
+                          !epoch->bins.sparse &&
+                          epoch->bin_ranges >= DIV_ROUND_UP(epoch->primitives, IR_BIN_BATCH))) {
             size_t groups = DIV_ROUND_UP(epoch->primitives, IR_BIN_CHUNK);
             size_t extra = (size_t)epoch->primitives * sizeof(uint32_t) +
                groups * 2 * sizeof(uint32_t) + sizeof(uint32_t) +
@@ -2517,6 +2522,47 @@ ir_bins_build(struct ir_frame *frame, void *device_planes,
                     ir_bins_build_general(frame, device_planes, planes, count, true, compact);
    if (ok && !compact && ir_debug(IR_DEBUG_COMPILE))
       ok = ir_bins_crosscheck(frame, device_planes, planes, count);
+   return ok;
+}
+
+/* Slow, one-shot debug census after bins are published. Never enabled in a
+ * normal submit; stream copies fence the temporary counter allocation. */
+static bool
+ir_depth_census(struct ir_frame *frame, const struct ir_epoch *epoch,
+                void *original_planes, void *bin_planes)
+{
+   static bool claimed;
+   if (!ir_debug(IR_DEBUG_DEPTH_STATS) || !epoch->depth_only ||
+       epoch->primitives < 100000 || epoch->target->state.layers != 1 ||
+       epoch->bin_ranges < DIV_ROUND_UP(epoch->primitives, IR_BIN_BATCH) ||
+       __atomic_exchange_n(&claimed, true, __ATOMIC_RELAXED))
+      return true;
+   struct ir_hip *hip = ir_hip_module_owner(frame->module);
+   uint64_t host[15] = {0};
+   void *stats = ir_hip_alloc(hip, sizeof(host));
+   if (!stats) return false;
+   unsigned capacity = epoch->primitives;
+   void *setup_args[] = {&original_planes, &capacity, &stats};
+   void *bin_args[] = {&bin_planes, &stats};
+   bool ok = ir_hip_fill_buffer(hip, (uintptr_t)stats, 0, sizeof(host)) &&
+      ir_hip_launch(frame->module, "ir_depth_setup_census_kernel",
+         DIV_ROUND_UP(capacity, 256), 1, 1, 256, 1, 1, 0, setup_args) &&
+      ir_hip_launch(frame->module, epoch->compact ? "ir_depth_bin_census_kernel_compact" :
+         "ir_depth_bin_census_kernel", epoch->bins.tiles_x, epoch->bins.tiles_y, 1,
+         256, 1, 1, 0, bin_args) && ir_hip_copy_d2h(hip, host, stats, sizeof(host));
+   ir_hip_free(hip, stats);
+   if (ok) {
+      mesa_logi("DEPTH_CENSUS submitted=%u setup_live=%" PRIu64 " setup_fan=%" PRIu64
+         " culled=%" PRIu64 " ranges=%u compact=%u fine_refs=%" PRIu64
+         " large_tile_refs=%" PRIu64 " strip_candidates=%" PRIu64
+         " covered_fragments=%" PRIu64 " nonempty_tiles=%" PRIu64 " max_tile_refs=%" PRIu64 "\n",
+         capacity, host[0], host[1], capacity - host[0],
+         DIV_ROUND_UP(capacity, IR_BIN_BATCH), epoch->compact,
+         host[2], host[3], host[4], host[5], host[6], host[7]);
+      mesa_logi("DEPTH_CENSUS tile_refs_hist[0,1-4,5-16,17-64,65-256,257-1024,1025+]=%" PRIu64
+         ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+         host[8], host[9], host[10], host[11], host[12], host[13], host[14]);
+   }
    return ok;
 }
 
@@ -3782,6 +3828,8 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                         first += bins.count;
                         continue;
                      }
+                     if (!ir_depth_census(frame, epoch, original_planes, device_planes))
+                        IR_SUBMIT_FAIL("depth census");
                      if (epoch->vb) {
                         uintptr_t keys = (uintptr_t)frame->scratch + epoch->vb_offset;
                         if (!ir_hip_fill_buffer(hip, keys, ~0u,
@@ -3801,7 +3849,8 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                         bins.tiles_x * DIV_ROUND_UP(target->state.height, 4) * target->state.layers, 4) : 1;
                      void *shade_args[] = {&original_planes};
                      if (!ir_hip_launch(frame->module, vb_shade ? "ir_vb_shade_kernel" :
-                             epoch->depth_only ? "ir_raster_depth_kernel" : "ir_raster_kernel",
+                             epoch->depth_only ? (epoch->compact ? "ir_raster_depth_kernel_compact" :
+                                "ir_raster_depth_kernel") : "ir_raster_kernel",
                              bins.tiles_x, vb_shade ? DIV_ROUND_UP(target->state.height, 4) : bins.tiles_y,
                              target->state.layers * shade_split, vb_shade ? 64 : 16 * bins.tile_height, 1,
                              1,
