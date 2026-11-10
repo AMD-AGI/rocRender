@@ -77,6 +77,12 @@ void rebuild(uint root, uint internal_count)
       uint parent = DEREF(INDEX(node_info, args.scratch, index)).parent;
       uint child = 2;
       if (previous == parent) {
+         /* Mark exactly this subtree while gathering it. Scanning every
+          * later node for each rebuild makes many small deep subtrees
+          * quadratic in the size of the entire BLAS. Keep the root live
+          * so its remaining ancestors can update their bounds below. */
+         if (index != root)
+            DEREF(INDEX(node_info, args.scratch, index)).depth = IVK_BVH_INVALID_NODE;
          DEREF(INDEX(node_info, args.scratch, slot_count)).slot = current;
          slot_count++;
          child = 0;
@@ -235,16 +241,9 @@ void guard_depth(uint internal_count)
          node_info child_info = DEREF(INDEX(node_info, args.scratch, node_index(child)));
          flatten = flatten || info.depth + 1 + balanced_levels(child_info.leaves) > limit;
       }
-      /* Mark descendants before overwriting their topology. */
-      if (flatten) {
-         for (uint j = i + 1; j < internal_count; j++) {
-            node_info descendant = DEREF(INDEX(node_info, args.scratch, j));
-            uint parent_index = node_index(descendant.parent);
-            if (parent_index == i || DEREF(INDEX(node_info, args.scratch, parent_index)).depth == IVK_BVH_INVALID_NODE)
-               DEREF(INDEX(node_info, args.scratch, j)).depth = IVK_BVH_INVALID_NODE;
-         }
+      /* Gathering marks descendants before overwriting their topology. */
+      if (flatten)
          rebuild(i, internal_count);
-      }
    }
    /* Rebuilt nodes already have exact child unions. Update their remaining
     * ancestors bottom-up, skipping the reordered slots in rebuilt subtrees. */
