@@ -205,8 +205,12 @@ ivk_lower_bounded_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
                                    nir_uge(b, nir_isub(b, in->src[2].ssa, offset), nir_imm_int(b, bytes)));
          valid = nir_iand(b, valid, nir_uge(b, offset, in->src[1].ssa));
          nir_def *address = nir_bcsel(b, valid, nir_iadd(b, in->src[0].ssa, nir_u2u64(b, offset)), fallback);
+         /* The element's proven alignment, at most the descriptor's 16. */
+         unsigned align_mul = nir_intrinsic_align_mul(in);
+         unsigned align = (nir_intrinsic_align_offset(in) + i * bytes) % align_mul;
+         align = MIN2(align ? align & -align : align_mul, 16u);
          nir_def *value = nir_load_global_constant(b, 1, in->def.bit_size, address,
-                                                   .align_mul = 1,
+                                                   .align_mul = ir_rdebug(IR_RDEBUG_BYTE_ALIGNED_UNIFORM) ? 1 : align,
                                                    .access = nir_intrinsic_access(in));
          components[i] = nir_bcsel(b, valid, value, nir_imm_intN_t(b, 0, in->def.bit_size));
       }

@@ -75,10 +75,10 @@ ir_vertex_shade(const unsigned char *arena, const unsigned char *scratch,
                 const ir_epoch_command &cmd, unsigned v, float4 *output,
                 unsigned *error, unsigned &output_vertex)
 {
-   unsigned long long pull = ir_uniform_load<unsigned long long>((unsigned long long)&cmd.device_vertex_state);
+   unsigned long long pull = ir_uniform_load_aligned<unsigned long long>((unsigned long long)&cmd.device_vertex_state);
    const ir_vertex_state *state = (const ir_vertex_state *)(pull ? pull :
-      (unsigned long long)arena + ir_uniform_load<unsigned>((unsigned long long)&cmd.vertex_state));
-#define IR_PULL(field) ir_uniform_load<decltype(state->field)>((unsigned long long)&state->field)
+      (unsigned long long)arena + ir_uniform_load_aligned<unsigned>((unsigned long long)&cmd.vertex_state));
+#define IR_PULL(field) ir_uniform_load_aligned<decltype(state->field)>((unsigned long long)&state->field)
    const unsigned char *const *ubos = cmd.device_ubos ?
       (const unsigned char *const *)cmd.device_ubos : (const unsigned char *const *)(arena + cmd.ubos[0]);
    const ir_shader_resources *resources = cmd.resources[0] ?
@@ -130,7 +130,7 @@ ir_vertex_shade(const unsigned char *arena, const unsigned char *scratch,
    for (unsigned i = 0; i < IR_VERTEX_INPUT_SLOTS; i++) input[i] = make_float4(0.f, 0.f, 0.f, 0.f);
    for (unsigned a = 0; a < IR_PULL(num_elements); a++) {
       const ir_vertex_element elem =
-         ir_uniform_load<ir_vertex_element>((unsigned long long)&state->elements[a]);
+         ir_uniform_load_aligned<ir_vertex_element>((unsigned long long)&state->elements[a]);
       unsigned long long index = elem.zero_divisor ? IR_PULL(base_instance) : elem.divisor ?
          (unsigned long long)IR_PULL(base_instance) + instance / elem.divisor : vertex;
       bool valid = !invalid_index && elem.address &&
@@ -195,11 +195,11 @@ ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
    /* A work group covers one command, so the job, command and pull state
     * are wave-uniform: read them through the scalar cache (ir_uniform_load)
     * instead of one vector load per lane. Values are unchanged. */
-   const ir_epoch_work job = ir_uniform_load<ir_epoch_work>((unsigned long long)&work[blockIdx.x]);
+   const ir_epoch_work job = ir_uniform_load_aligned<ir_epoch_work>((unsigned long long)&work[blockIdx.x]);
    if (job.command == ~0u)
       return;
    const ir_epoch_command &cmd = *(const ir_epoch_command *)ir_uniform_u64((unsigned long long)&commands[job.command]);
-   if (Triangles && ir_uniform_load<unsigned>((unsigned long long)&cmd.vertex_triangles))
+   if (Triangles && ir_uniform_load_aligned<unsigned>((unsigned long long)&cmd.vertex_triangles))
       return;
    float4 *outputs = (float4 *)(scratch + ((cmd.gs_vertices || cmd.tess_patches)
                                                ? cmd.vs_output

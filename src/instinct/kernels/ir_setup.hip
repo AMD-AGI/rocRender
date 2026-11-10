@@ -786,11 +786,11 @@ ir_vertex_triangles_kernel(const unsigned char *arena, unsigned char *scratch,
                            ir_primitive *primitives, unsigned *error,
                            unsigned *list, unsigned *list_count)
 {
-   const ir_epoch_work job = ir_uniform_load<ir_epoch_work>((unsigned long long)&setup_work[blockIdx.x]);
+   const ir_epoch_work job = ir_uniform_load_aligned<ir_epoch_work>((unsigned long long)&setup_work[blockIdx.x]);
    if (job.command == ~0u)
       return;
    const ir_epoch_command &cmd = *(const ir_epoch_command *)ir_uniform_u64((unsigned long long)&commands[job.command]);
-   if (!ir_uniform_load<unsigned>((unsigned long long)&cmd.vertex_triangles))
+   if (!ir_uniform_load_aligned<unsigned>((unsigned long long)&cmd.vertex_triangles))
       return;
    __shared__ float4 positions[IR_VERTEX_TRIANGLE_THREADS];
    __shared__ unsigned unshaded;

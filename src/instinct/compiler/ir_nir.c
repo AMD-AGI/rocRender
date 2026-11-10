@@ -1019,7 +1019,10 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
             ir_nir_printf(e, "{ %s value = %s; __builtin_memcpy((unsigned char %s*)%s + %s, &value, %u); }\n",
                           bits == 64 ? "unsigned long long" : "unsigned", y, space, x, e->generic ? "ins.imm[1]" : ir_generic_number(c * (bits / 8)), bits / 8);
          } else if (uniform_readonly) {
-            ir_nir_printf(e, "s%u[%u] = ir_uniform_load<%s>(%s + %uull);\n", id, c,
+            /* NIR-proven alignment covering the component: scalar-unit load. */
+            bool aligned = bits >= 32 && nir_intrinsic_align(in) >= bits / 8;
+            ir_nir_printf(e, "s%u[%u] = ir_uniform_load%s<%s>(%s + %uull);\n", id, c,
+                          aligned ? "_aligned" : "",
                           bits == 64 ? "unsigned long long" : bits == 32 ? "unsigned" :
                           bits == 16 ? "unsigned short" : "unsigned char", x, c * (bits / 8));
          } else {
@@ -1547,16 +1550,17 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
                           "unsigned long long table = ir_uniform_u64((unsigned long long)ubos);\n"
                           "unsigned long long base = 0; unsigned size = 0;\n"
                           "if (table && binding < IR_MAX_CONST_BUFFERS) {\n"
-                          "base = ir_uniform_load<unsigned long long>(table + "
+                          "base = ir_uniform_load_aligned<unsigned long long>(table + "
                           "binding * sizeof(void*));\n"
-                          "if (base) size = ir_uniform_load<unsigned>(table + "
+                          "if (base) size = ir_uniform_load_aligned<unsigned>(table + "
                           "__builtin_offsetof(ir_ubo_table, sizes) + binding * sizeof(unsigned));\n"
                           "}\n");
          for (unsigned c = 0; c < n; c++) {
             ir_nir_printf(e, "s%u[%u] = 0;\n", id, c);
             ir_nir_printf(e, "if (base && offset <= size && %uull <= size - offset) "
-                             "s%u[%u] = ir_uniform_load<%s>(base + offset + %u);\n",
+                             "s%u[%u] = ir_uniform_load%s<%s>(base + offset + %u);\n",
                           (c + 1) * bytes, id, c,
+                          bytes >= 4 && nir_intrinsic_align(in) >= bytes ? "_aligned" : "",
                           bytes == 8 ? "unsigned long long" : bytes == 4 ? "unsigned" :
                           bytes == 2 ? "unsigned short" : "unsigned char", c * bytes);
          }

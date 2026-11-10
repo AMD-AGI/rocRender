@@ -54,6 +54,22 @@ ir_uniform_load(unsigned long long address)
    return value;
 }
 
+/* Uniform load of a T at an address proven aligned to alignof(T) (struct
+ * fields of the 16-byte aligned arenas, or NIR-proven alignment): the backend
+ * may issue it on the scalar unit (cached, counted apart from vector loads).
+ * INSTINCT_DEBUG=bytealigneduniform builds use the byte-aligned load. */
+template <typename T>
+static __device__ __attribute__((always_inline)) T
+ir_uniform_load_aligned(unsigned long long address)
+{
+#if IR_BYTE_ALIGNED_UNIFORM
+   return ir_uniform_load<T>(address);
+#else
+   address = ir_uniform_u64(address);
+   return *(const __attribute__((address_space(4))) T *)address;
+#endif
+}
+
 /* Bounded shader-buffer accesses, also used for compute shared memory. */
 template <bool Global = false>
 static __device__ unsigned

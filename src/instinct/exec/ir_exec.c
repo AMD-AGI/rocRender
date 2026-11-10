@@ -609,6 +609,8 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
    ir_source_append(&source, ir_texture_header);
    ir_source_append(&source, ir_generic_header);
    ir_source_append(&source, ir_vertex_header);
+   ir_source_append(&source, ir_rdebug(IR_RDEBUG_BYTE_ALIGNED_UNIFORM) ?
+      "#define IR_BYTE_ALIGNED_UNIFORM 1\n" : "#define IR_BYTE_ALIGNED_UNIFORM 0\n");
    ir_source_append(&source, ir_format_source);
    if (sampling) {
       if (screen->enable_bc) {
