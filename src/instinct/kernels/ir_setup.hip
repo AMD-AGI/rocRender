@@ -764,6 +764,12 @@ struct ir_setup_bin_live {
    }
 };
 
+#ifndef IR_DEPTH_INLINE_PIXELS
+#define IR_DEPTH_INLINE_PIXELS 64
+#endif
+__device__ bool ir_depth_inline(const ir_frame_plane &plane, const ir_epoch_command &cmd,
+                                const ir_primitive &primitive, const ir_setup_triangle &tri);
+
 template<bool Statistics>
 static __device__ __forceinline__ void
 ir_setup_execute(const ir_frame_plane *planes)
@@ -1253,6 +1259,8 @@ ir_setup_execute(const ir_frame_plane *planes)
          if (inside == 1 && !ir_sample_covered(tri, IR_PRIMITIVE_TRIANGLE, sx, sy))
             continue;
       }
+      if (plane.depth_inline && plane.depth && ir_depth_inline(plane, cmd, primitive, tri))
+         continue;
       if (primitive.count >= cmd.triangle_capacity) {
          atomicOr(error, IR_RASTER_ERROR_CLIP);
          return;

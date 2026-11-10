@@ -2239,7 +2239,6 @@ ir_depth_work_prefix(const ir_compact_plane *planes)
       prefix += p.compact_counts[i];
    }
    if (!threadIdx.x) p.depth_work_offsets[p.compact_capacity] = sums[255];
-   if (!threadIdx.x && p.depth_nan) *p.depth_nan = 0;
 }
 
 extern "C" __global__ void
@@ -2453,12 +2452,12 @@ ir_raster_depth_atomic_chunk_cas_kernel(const ir_compact_plane *planes)
 }
 
 /* Flags a NaN anywhere in the single-layer D32 target (grid strides rows).
- * Runs after ir_depth_work_prefix cleared the flag, before the raster. */
+ * Runs after the survivor bitmap clear zeroed the flag, before setup. */
 extern "C" __global__ __launch_bounds__(256) void
-ir_depth_nan_scan(const ir_compact_plane *planes)
+ir_depth_nan_scan(const ir_frame_plane *planes)
 {
-   const ir_compact_plane &p = planes[0];
-   const ir_frame_plane &r = p.plane;
+   const ir_frame_plane &r = planes[0];
+   const ir_frame_plane &p = r;
    if (!r.depth || !p.depth_nan) return;
    bool nan = false;
    for (unsigned y = blockIdx.x; y < r.state.height; y += gridDim.x) {
@@ -2467,6 +2466,55 @@ ir_depth_nan_scan(const ir_compact_plane *planes)
          nan |= (row[x] & 0x7fffffffu) > 0x7f800000u;
    }
    if (__ballot(nan) && !(threadIdx.x & 63)) atomicOr(p.depth_nan, 1u);
+}
+
+/* Setup-time depth update of one triangle of an atomic depth epoch: exactly
+ * the fragments and monotonic updates ir_raster_depth_atomic_kernel would
+ * make for it (same bounds allowance, coverage, depth and scissor). Returns
+ * false, leaving it to the work-item raster, when its candidate pixel area
+ * exceeds IR_DEPTH_INLINE_PIXELS. Updates commute, so issuing them during
+ * setup rather than after compaction leaves the final target unchanged. */
+__device__ bool
+ir_depth_inline(const ir_frame_plane &plane, const ir_epoch_command &cmd,
+                const ir_primitive &primitive, const ir_setup_triangle &tri)
+{
+   const ir_raster_state &s = cmd.state;
+   if (primitive.layer != plane.layer || !s.depth_write || s.depth_func == IR_FUNC_NEVER ||
+       !(s.sample_mask & 1))
+      return true;
+   const ir_viewport_state &v = ((const ir_viewport_state *)(plane.arena + cmd.viewports))[primitive.viewport];
+   float x0 = fminf(fminf(tri.sx[0], tri.sx[1]), tri.sx[2]);
+   float y0 = fminf(fminf(tri.sy[0], tri.sy[1]), tri.sy[2]);
+   float x1 = fmaxf(fmaxf(tri.sx[0], tri.sx[1]), tri.sx[2]);
+   float y1 = fmaxf(fmaxf(tri.sy[0], tri.sy[1]), tri.sy[2]);
+   int ix0 = max(0, (int)ceilf(x0 - .5f - 1.f/64.f));
+   int iy0 = max(0, (int)ceilf(y0 - .5f - 1.f/64.f));
+   int ix1 = min((int)min(s.width, plane.state.width), (int)floorf(x1 - .5f + 1.f/64.f) + 1);
+   int iy1 = min((int)min(s.height, plane.state.height), (int)floorf(y1 - .5f + 1.f/64.f) + 1);
+   if (s.scissor_enable) {
+      ix0 = max(ix0, (int)v.minx); iy0 = max(iy0, (int)v.miny);
+      ix1 = min(ix1, (int)v.maxx); iy1 = min(iy1, (int)v.maxy);
+   }
+   if (ix0 >= ix1 || iy0 >= iy1) return true;
+   if ((ix1 - ix0) * (iy1 - iy0) > IR_DEPTH_INLINE_PIXELS) return false;
+   bool clean = plane.depth_nan && !*plane.depth_nan;
+   for (int y = iy0; y < iy1; y++)
+      for (int x = ix0; x < ix1; x++) {
+         if (!ir_sample_covered(tri, IR_PRIMITIVE_TRIANGLE, x * 256 + 128, y * 256 + 128)) continue;
+         float3 bary = ir_pixel_barycentric(tri, s, IR_PRIMITIVE_TRIANGLE, x + .5f, y + .5f);
+         float z = ir_fragment_depth(ir_triangle_depth(tri, bary), s, v);
+         unsigned *ptr = (unsigned *)(plane.depth + (size_t)y * s.depth_stride + (size_t)x * 4);
+         ir_depth_atomic_update<true>(ptr, z, s.depth_func, plane.depth_inline, clean);
+      }
+   return true;
+}
+#else
+/* Without compact variants no epoch enables depth_inline. */
+__device__ bool
+ir_depth_inline(const ir_frame_plane &, const ir_epoch_command &,
+                const ir_primitive &, const ir_setup_triangle &)
+{
+   return false;
 }
 #endif
 

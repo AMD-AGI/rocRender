@@ -65,8 +65,9 @@ enum ir_debug_flags {
 #define IR_RDEBUG_CULL_RECORDS (UINT64_C(1) << 5) /* culled triangles always get empty primitive records */
 #define IR_RDEBUG_NO_VB_COMPACT_LARGE (UINT64_C(1) << 6) /* VB epochs over the scratch budget keep uncompacted bins */
 #define IR_RDEBUG_DEPTH_RETURN (UINT64_C(1) << 7) /* atomic depth always waits for returned values (no NaN scan) */
+#define IR_RDEBUG_NO_DEPTH_INLINE (UINT64_C(1) << 8) /* setup never rasterizes small atomic-depth triangles itself */
 #define IR_RDEBUG_VERTEX_GROUP (IR_RDEBUG_ALL_VERTEX_INPUTS)
-#define IR_RDEBUG_DEPTH_GROUP (IR_RDEBUG_DEPTH_BINS | IR_RDEBUG_DEPTH_ATOMIC_ITEMS | IR_RDEBUG_DEPTH_CAS | IR_RDEBUG_CULL_RECORDS | IR_RDEBUG_DEPTH_RETURN)
+#define IR_RDEBUG_DEPTH_GROUP (IR_RDEBUG_DEPTH_BINS | IR_RDEBUG_DEPTH_ATOMIC_ITEMS | IR_RDEBUG_DEPTH_CAS | IR_RDEBUG_CULL_RECORDS | IR_RDEBUG_DEPTH_RETURN | IR_RDEBUG_NO_DEPTH_INLINE)
 #define IR_RDEBUG_BATCH_GROUP (IR_RDEBUG_NO_CULL_REUSE | IR_RDEBUG_NO_VB_COMPACT_LARGE)
 #define IR_RDEBUG_UNIFORM_GROUP (UINT64_C(0))
 

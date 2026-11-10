@@ -2372,7 +2372,7 @@ epoch_complete:
                epoch->compact_offsets = ir_scratch_alloc(&scratch, groups * sizeof(uint32_t));
                epoch->compact_total = ir_scratch_alloc(&scratch, sizeof(uint32_t));
                epoch->bin_live = ir_scratch_alloc(&scratch,
-                  DIV_ROUND_UP(epoch->primitives, 64) * sizeof(uint64_t));
+                  (DIV_ROUND_UP(epoch->primitives, 64) + 1) * sizeof(uint64_t));
                epoch->compact_bins = ir_scratch_alloc(&scratch,
                   (size_t)epoch->bin_ranges * sizeof(struct ir_bins));
                if (epoch->depth_atomic)
@@ -3338,6 +3338,26 @@ ir_submit_query(struct ir_hip *hip, const struct ir_query_command *query)
    ir_reject(message); \
 } while (0)
 
+/* Atomic depth epochs scan their target for NaN (bitmap clear zeroes the
+ * flag), so updates of positive depths need no returned value. */
+static bool
+ir_epoch_depth_scan(const struct ir_epoch *epoch)
+{
+   return epoch->compact && epoch->depth_atomic && !ir_debug(IR_DEBUG_NO_BIN_LIVE) &&
+          !ir_rdebug(IR_RDEBUG_DEPTH_RETURN) && !ir_rdebug(IR_RDEBUG_DEPTH_CAS) &&
+          !ir_rdebug(IR_RDEBUG_DEPTH_ATOMIC_ITEMS);
+}
+
+/* Setup rasterizes small triangles of atomic depth epochs itself; the debug
+ * census and the ordered-raster verification need every survivor kept. */
+static bool
+ir_epoch_depth_inline(const struct ir_epoch *epoch)
+{
+   return epoch->compact && epoch->depth_atomic && !ir_debug(IR_DEBUG_NO_BIN_LIVE) &&
+          !ir_rdebug(IR_RDEBUG_NO_DEPTH_INLINE) && !ir_debug(IR_DEBUG_DEPTH_VERIFY) &&
+          !ir_debug(IR_DEBUG_DEPTH_STATS);
+}
+
 /* Candidate slices merge with atomicMin; more slices only help when tiles
  * alone underfill. A batch launches one camera's slices per z group. */
 static unsigned
@@ -3537,6 +3557,9 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
                 * instead of every wide primitive record. */
                .bin_live = epoch->compact && !ir_debug(IR_DEBUG_NO_BIN_LIVE) ?
                   (void *)((uint8_t *)frame->scratch + epoch->bin_live) : NULL,
+               .depth_inline = ir_epoch_depth_inline(epoch) ? epoch->depth_atomic : 0,
+               .depth_nan = ir_epoch_depth_scan(epoch) ? (void *)((uint8_t *)frame->scratch + epoch->bin_live +
+                  DIV_ROUND_UP(epoch->primitives, 64) * sizeof(uint64_t)) : NULL,
                .vb_keys = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_offset) : NULL,
                .vb_fallback = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_fallback_offset) : NULL,
                .vb_replay_count = epoch->vb && !ir_debug(IR_DEBUG_NO_COMPACT_REPLAY) ?
@@ -3567,8 +3590,7 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
                .depth_atomic = epoch->depth_atomic,
                .depth_work_offsets = epoch->depth_atomic ?
                   (void *)((uint8_t *)frame->scratch + epoch->depth_work_offsets) : NULL,
-               .depth_nan = epoch->depth_atomic ? (void *)((uint8_t *)frame->scratch + epoch->depth_work_offsets +
-                  ((size_t)epoch->primitives + 1) * sizeof(uint64_t)) : NULL,
+               .depth_nan = p->depth_nan,
             };
          }
          first += bins.count;
@@ -3797,8 +3819,12 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                }
                if (!plane && epoch->compact && !ir_debug(IR_DEBUG_NO_BIN_LIVE) &&
                    !ir_hip_fill_buffer(hip, (uintptr_t)frame->scratch + epoch->bin_live, 0,
-                                       DIV_ROUND_UP(epoch->primitives, 64) * sizeof(uint64_t)))
+                                       (DIV_ROUND_UP(epoch->primitives, 64) + 1) * sizeof(uint64_t)))
                   IR_SUBMIT_FAIL("survivor bitmap clear");
+               if (!plane && ir_epoch_depth_scan(epoch) &&
+                   !ir_hip_launch(frame->module, "ir_depth_nan_scan",
+                                  MIN2(epoch->target->state.height, 4096u), 1, 1, 256, 1, 1, 0, setup_args))
+                  IR_SUBMIT_FAIL("depth NaN scan");
                if (!plane &&
                    !ir_hip_launch(frame->module,
                                       "ir_setup_kernel", epoch->setup_groups,
@@ -3914,10 +3940,7 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                               256, 1, 1, 0, fs_args) ||
                             !ir_hip_launch(frame->module, "ir_depth_work_prefix_add", groups, 1, 1,
                               256, 1, 1, 0, fs_args) ||
-                            (!ir_rdebug(IR_RDEBUG_DEPTH_ATOMIC_ITEMS) && !ir_rdebug(IR_RDEBUG_DEPTH_CAS) &&
-                             !ir_rdebug(IR_RDEBUG_DEPTH_RETURN) &&
-                             !ir_hip_launch(frame->module, "ir_depth_nan_scan", MIN2(target->state.height, 4096u), 1, 1,
-                              256, 1, 1, 0, fs_args)) ||
+
                             !ir_hip_launch(frame->module, ir_rdebug(IR_RDEBUG_DEPTH_ATOMIC_ITEMS) ?
                               "ir_raster_depth_atomic_kernel" : ir_rdebug(IR_RDEBUG_DEPTH_CAS) ?
                               "ir_raster_depth_atomic_chunk_cas_kernel" : ir_rdebug(IR_RDEBUG_DEPTH_RETURN) ?

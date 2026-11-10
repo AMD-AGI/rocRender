@@ -58,6 +58,11 @@ struct ir_frame_plane {
    unsigned long long *vb_work_offsets;
    /* Batched setup publishes stable original-slot membership; null is legacy. */
    unsigned long long *bin_live;
+   /* Atomic depth epochs: setup updates depth for small triangles itself
+    * (1 decreasing, 2 increasing; 0 off). depth_nan: nonzero if the target
+    * held a NaN before setup (ir_depth_nan_scan); null when unscanned. */
+   unsigned depth_inline;
+   unsigned *depth_nan;
 };
 
 /* Compact metadata is separate: legacy descriptors and primitive slots retain
