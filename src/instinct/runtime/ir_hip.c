@@ -1763,6 +1763,27 @@ ir_hip_code_vgpr_spills(const void *code, size_t bytes, const char *kernel)
    return result;
 }
 
+/* INSTINCT_MODULE_DUMP=<dir>: also write each loaded code object to
+ * <dir>/<blake3 of the module source>.co, next to the .hip of the same name,
+ * so profiler PC offsets resolve against the exact ISA. */
+static void
+ir_hip_dump_code(const char *source, const void *code, size_t bytes)
+{
+   const char *dir = getenv("INSTINCT_MODULE_DUMP");
+   if (!dir || !dir[0] || !code || !bytes)
+      return;
+   unsigned char digest[BLAKE3_OUT_LEN];
+   char hex[BLAKE3_HEX_LEN], path[PATH_MAX];
+   _mesa_blake3_compute(source, strlen(source), digest);
+   _mesa_blake3_format(hex, digest);
+   FILE *f = snprintf(path, sizeof(path), "%s/%s.co", dir, hex) < (int)sizeof(path) ?
+             fopen(path, "wx") : NULL;
+   if (f) {
+      fwrite(code, 1, bytes, f);
+      fclose(f);
+   }
+}
+
 /* Retry spills well beyond what costs occupancy: Genesis has zero, while the
  * big SAPIEN raster has 750 under the two-wave cap. */
 static struct ir_hip_module *
@@ -1781,6 +1802,7 @@ ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error, 
    if (!source || (cancel && atomic_load(cancel)) || !ir_hip_select_device(hip))
       return NULL;
 
+   const char *module_source = source;
    char *target_source = NULL;
    if (asprintf(&target_source, "#define IR_TARGET_RASTER_WAVES %u\n%s",
                 ir_target_waves_per_eu(&hip->target, IR_KERNEL_RASTER),
@@ -1854,6 +1876,7 @@ ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error, 
     */
    if (hip->cache) disk_cache_put(hip->cache, key, code, bytes, NULL);
 loaded:
+   ir_hip_dump_code(module_source, code, bytes);
    /* The uncapping prefix adds no kernels: the original __global__ list still
     * matches the loaded object, including a warm-cache uncapped object. */
    if (!ir_hip_module_scratch(hip, module->module, source)) {
