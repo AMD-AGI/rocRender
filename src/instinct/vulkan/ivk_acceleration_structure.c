@@ -236,6 +236,12 @@ ivk_device_finish_accel_struct_state(struct ivk_device *device)
               rays ? (double)s[IVK_RT_STAT_LEAF] / rays : 0, rays ? (double)s[IVK_RT_STAT_INSTANCE] / rays : 0,
               s[IVK_RT_STAT_WAVE_ITERS] ? 100.0 * s[IVK_RT_STAT_ITERS] / (64.0 * s[IVK_RT_STAT_WAVE_ITERS]) : 0,
               s[IVK_RT_STAT_LOOP_WAVE_ITERS] ? 100.0 * s[IVK_RT_STAT_LOOP_LANES] / (64.0 * s[IVK_RT_STAT_LOOP_WAVE_ITERS]) : 0);
+      if (s[IVK_RT_STAT_TRAV_CALLS])
+         fprintf(stderr, "IVK_RT_STATS traversal calls=%" PRIu64 " lanes/call=%.1f inline_lanes=%" PRIu64
+                 " wave_iters/call=%.1f lane_iters/entering_lane=%.1f\n",
+                 s[IVK_RT_STAT_TRAV_CALLS], (double)s[IVK_RT_STAT_TRAV_LANES] / s[IVK_RT_STAT_TRAV_CALLS],
+                 s[IVK_RT_STAT_INLINE_LANES], (double)s[IVK_RT_STAT_WAVE_ITERS] / s[IVK_RT_STAT_TRAV_CALLS],
+                 s[IVK_RT_STAT_TRAV_LANES] ? (double)s[IVK_RT_STAT_ITERS] / s[IVK_RT_STAT_TRAV_LANES] : 0);
       ir_hip_free_pinned(device->hip, device->rt_stats);
    }
    simple_mtx_destroy(&device->as_mutex);
