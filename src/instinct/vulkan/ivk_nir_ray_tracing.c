@@ -1285,7 +1285,13 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
     * shader of each candidate the node loop leaves with. */
    struct ivk_deferred_hit d = {0};
    nir_loop *outer = NULL;
+   /* Outline the whole deferred traversal (candidates and their any-hit
+    * shaders included), not just the node loop: one call per trace. */
+   bool outline_all = false;
    if (args->defer_callbacks && !args->found && (args->triangle_cb || args->aabb_cb)) {
+      outline_all = args->outline;
+      if (outline_all)
+         ivk_rt_outline_marker(b, false);
       d.kind = nir_local_variable_create(b->impl, glsl_uint_type(), "deferred.kind");
       d.t = nir_local_variable_create(b->impl, glsl_float_type(), "deferred.t");
       d.frontface = nir_local_variable_create(b->impl, glsl_bool_type(), "deferred.frontface");
@@ -1298,7 +1304,7 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
       nir_store_var(b, d.kind, nir_imm_int(b, 0), 1);
    }
 
-   if (args->outline)
+   if (args->outline && !outline_all)
       ivk_rt_outline_marker(b, false);
    nir_loop *loop = nir_push_loop(b);
    {
@@ -1502,7 +1508,7 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
          nir_pop_if(b, NULL);
    }
    nir_pop_loop(b, loop);
-   if (args->outline)
+   if (args->outline && !outline_all)
       ivk_rt_outline_marker(b, true);
 
    if (outer) {
@@ -1538,6 +1544,8 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
       }
       nir_pop_if(b, NULL);
       nir_pop_loop(b, outer);
+      if (outline_all)
+         ivk_rt_outline_marker(b, true);
       if (args->loop)
          *args->loop = outer;
    }
