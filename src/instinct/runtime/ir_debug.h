@@ -29,6 +29,7 @@ enum ir_debug_flags {
    IR_DEBUG_LANES_2 = 1u << 15, /* use two Vulkan HIP lanes */
    IR_DEBUG_LANES_3 = 1u << 16, /* use three Vulkan HIP lanes */
    IR_DEBUG_LANES_4 = 1u << 18, /* fixed four-lane comparison override */
+   IR_DEBUG_NO_DEPTH_ATOMIC = 1u << 24, /* retain ordered compact depth raster */
    IR_DEBUG_DEPTH_STATS = 1u << 23, /* census the first large depth-only epoch */
    IR_DEBUG_NO_BIN_LIVE = 1u << 22, /* retain wide-record compaction scans */
    IR_DEBUG_NO_COMPACT_REPLAY = 1u << 21, /* retain full tile replay grid */

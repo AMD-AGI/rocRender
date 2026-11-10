@@ -67,6 +67,9 @@ struct ir_compact_plane {
    unsigned compact_capacity;
    unsigned *compact_ids, *compact_counts, *compact_offsets, *compact_total;
    struct ir_bins *compact_bins;
+   /* Optional bounded 16x4 depth work items, indexed by compact ordinal. */
+   unsigned long long *depth_work_offsets;
+   unsigned depth_atomic; /* 1 atomicMin, 2 atomicMax; zero retains API order */
 };
 
 #ifdef __HIP_DEVICE_COMPILE__

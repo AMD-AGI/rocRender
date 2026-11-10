@@ -2151,6 +2151,143 @@ ir_raster_depth_kernel(const ir_frame_plane *planes)
 }
 
 #if IR_COMPACT_BIN_VARIANTS
+/* A work item is one wave64 over a 16x4 strip of a primitive's conservative
+ * projected bounds. No per-tile primitive loop: hot tiles are distributed
+ * across independent work items, with exact monotonic D32 updates. */
+static __device__ uint4
+ir_depth_work_bounds(const ir_compact_plane &p, unsigned ordinal)
+{
+   const ir_frame_plane &r = p.plane;
+   const ir_primitive &primitive = r.primitives[p.compact_ids[ordinal]];
+   const ir_epoch_command &cmd = r.commands[primitive.command];
+   const ir_raster_state &s = cmd.state;
+   if (!primitive.count || !s.depth_write || s.depth_func == IR_FUNC_NEVER || !(s.sample_mask & 1))
+      return uint4{0,0,0,0};
+   float x0 = __builtin_inff(), y0 = x0, x1 = -x0, y1 = x1;
+   for (unsigned k = 0; k < primitive.count; k++)
+      for (unsigned j = 0; j < 3; j++) {
+         x0 = fminf(x0, primitive.triangles[k].sx[j]);
+         y0 = fminf(y0, primitive.triangles[k].sy[j]);
+         x1 = fmaxf(x1, primitive.triangles[k].sx[j]);
+         y1 = fmaxf(y1, primitive.triangles[k].sy[j]);
+      }
+   const ir_viewport_state &v = ((const ir_viewport_state *)(r.arena + cmd.viewports))[primitive.viewport];
+   /* Match ir_raster_candidate's allowance for fixed-point snapping. */
+   int ix0 = max(0, (int)ceilf(x0 - .5f - 1.f/64.f));
+   int iy0 = max(0, (int)ceilf(y0 - .5f - 1.f/64.f));
+   int ix1 = min((int)s.width, (int)floorf(x1 - .5f + 1.f/64.f) + 1);
+   int iy1 = min((int)s.height, (int)floorf(y1 - .5f + 1.f/64.f) + 1);
+   if (s.scissor_enable) {
+      ix0 = max(ix0, (int)v.minx); iy0 = max(iy0, (int)v.miny);
+      ix1 = min(ix1, (int)v.maxx); iy1 = min(iy1, (int)v.maxy);
+   }
+   if (ix0 >= ix1 || iy0 >= iy1) return uint4{0,0,0,0};
+   return uint4{(unsigned)ix0 / 16, (unsigned)iy0 / 4,
+                ((unsigned)ix1 + 15) / 16, ((unsigned)iy1 + 3) / 4};
+}
+
+extern "C" __global__ void
+ir_depth_work_count(const ir_compact_plane *planes)
+{
+   const ir_compact_plane &p = planes[0];
+   unsigned i = blockIdx.x * 256 + threadIdx.x;
+   unsigned total = *p.compact_total;
+   unsigned long long n = 0;
+   if (i < total) {
+      uint4 b = ir_depth_work_bounds(p, i);
+      n = (unsigned long long)(b.z - b.x) * (b.w - b.y);
+   }
+   __shared__ unsigned long long sums[256];
+   sums[threadIdx.x] = n;
+   __syncthreads();
+   for (unsigned stride = 1; stride < 256; stride *= 2) {
+      unsigned long long other = threadIdx.x >= stride ? sums[threadIdx.x - stride] : 0;
+      __syncthreads();
+      sums[threadIdx.x] += other;
+      __syncthreads();
+   }
+   if (i < p.compact_capacity)
+      p.depth_work_offsets[i] = threadIdx.x ? sums[threadIdx.x - 1] : 0;
+   if (!threadIdx.x) p.compact_counts[blockIdx.x] = (unsigned)sums[255];
+}
+
+extern "C" __global__ void
+ir_depth_work_prefix(const ir_compact_plane *planes)
+{
+   const ir_compact_plane &p = planes[0];
+   if (threadIdx.x) return;
+   unsigned groups = (p.compact_capacity + 255) / 256;
+   unsigned long long sum = 0;
+   for (unsigned i = 0; i < groups; i++) {
+      /* Admission caps dimensions to 16384: at most 2^30 items per group;
+       * group counts fit uint32, global offsets remain uint64. */
+      /* Preserve 64-bit group prefix in its first ordinal offset. */
+      unsigned long long local = p.depth_work_offsets[i * 256];
+      p.depth_work_offsets[i * 256] = sum + local;
+      sum += p.compact_counts[i];
+   }
+   p.depth_work_offsets[p.compact_capacity] = sum;
+}
+
+extern "C" __global__ void
+ir_depth_work_prefix_add(const ir_compact_plane *planes)
+{
+   const ir_compact_plane &p = planes[0];
+   unsigned i = blockIdx.x * 256 + threadIdx.x;
+   unsigned long long prefix = p.depth_work_offsets[blockIdx.x * 256];
+   if (threadIdx.x && i < p.compact_capacity)
+      p.depth_work_offsets[i] += prefix;
+}
+
+extern "C" __global__ __launch_bounds__(256) void
+ir_raster_depth_atomic_kernel(const ir_compact_plane *planes)
+{
+   const ir_compact_plane &p = planes[0];
+   const ir_frame_plane &r = p.plane;
+   if (*r.error || !r.depth) return;
+   unsigned total = *p.compact_total;
+   unsigned long long end = p.depth_work_offsets[p.compact_capacity];
+   unsigned lane = threadIdx.x & 63;
+   unsigned long long first = (unsigned long long)blockIdx.x * 4 + threadIdx.x / 64;
+   for (unsigned long long at = first; at < end; at += (unsigned long long)gridDim.x * 4) {
+      unsigned lo = 0, hi = total;
+      while (lo < hi) {
+         unsigned mid = lo + (hi - lo) / 2;
+         if (p.depth_work_offsets[mid] <= at) lo = mid + 1;
+         else hi = mid;
+      }
+      unsigned ordinal = lo - 1;
+      uint4 b = ir_depth_work_bounds(p, ordinal);
+      unsigned long long local = at - p.depth_work_offsets[ordinal];
+      unsigned x = (b.x + local % (b.z - b.x)) * 16 + lane % 16;
+      unsigned y = (b.y + local / (b.z - b.x)) * 4 + lane / 16;
+      if (x >= r.state.width || y >= r.state.height) continue;
+      const ir_primitive &primitive = r.primitives[p.compact_ids[ordinal]];
+      const ir_epoch_command &cmd = r.commands[primitive.command];
+      const ir_raster_state &s = cmd.state;
+      const ir_viewport_state &v = ((const ir_viewport_state *)(r.arena + cmd.viewports))[primitive.viewport];
+      if (s.scissor_enable && (x < v.minx || y < v.miny || x >= v.maxx || y >= v.maxy)) continue;
+      unsigned *ptr = (unsigned *)(r.depth + (size_t)y * s.depth_stride + (size_t)x * 4);
+      for (unsigned k = 0; k < primitive.count; k++) {
+         const ir_setup_triangle &tri = primitive.triangles[k];
+         if (!ir_sample_covered(tri, IR_PRIMITIVE_TRIANGLE, x * 256 + 128, y * 256 + 128)) continue;
+         float3 bary = ir_pixel_barycentric(tri, s, IR_PRIMITIVE_TRIANGLE, x + .5f, y + .5f);
+         float z = ir_fragment_depth(ir_triangle_depth(tri, bary), s, v);
+         /* Conversion, bias, and viewport clamp are verbatim ordered helpers.
+          * CAS comparison handles NaN clears and +/-zero exactly as float
+          * depth compare, unlike unsigned atomicMin on arbitrary clear bits. */
+         unsigned old = atomicAdd(ptr, 0u);
+         while (ir_depth_compare(z, __uint_as_float(old), s.depth_func)) {
+            unsigned seen = atomicCAS(ptr, old, __float_as_uint(z));
+            if (seen == old) break;
+            old = seen;
+         }
+      }
+   }
+}
+#endif
+
+#if IR_COMPACT_BIN_VARIANTS
 extern "C" __global__ __launch_bounds__(IR_RASTER_MAX_THREADS) void
 ir_raster_depth_kernel_compact(const ir_compact_plane *planes)
 {

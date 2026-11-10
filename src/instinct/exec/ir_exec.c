@@ -412,6 +412,8 @@ struct ir_epoch {
    unsigned bin_ranges;
    size_t compact_ids, compact_counts, compact_offsets, compact_total, compact_bins, bin_live;
    bool compact;
+   unsigned depth_atomic;
+   size_t depth_work_offsets;
    unsigned compact_planes;
    struct ir_bins bins;
    /* Upload-tail offset of this epoch's cross-camera batch tables. */
@@ -2316,11 +2318,33 @@ epoch_complete:
                           !epoch->geometry_groups && !epoch->device_draw_count &&
                           !epoch->bins.sparse &&
                           epoch->bin_ranges >= DIV_ROUND_UP(epoch->primitives, IR_BIN_BATCH))) {
+            /* Exact scalar depth conversion remains in the kernel. All
+             * effective writers must agree on monotonic direction; fragment
+             * side effects, discard, queries, and stencil were ruled out by
+             * the frontend depth-only proof. D32 is a naturally atomic word. */
+            if (epoch->depth_only && !ir_debug(IR_DEBUG_NO_DEPTH_ATOMIC) &&
+                target->state.depth_format == 2 && target->state.width <= 16384 &&
+                target->state.height <= 16384 && !(target->depth & 3) && !(target->state.depth_stride & 3)) {
+               unsigned direction = 0;
+               bool safe = true;
+               for (unsigned i = 0; i < epoch->command_count; i++) {
+                  const struct ir_raster_state *s = &vb_commands[i].state;
+                  if (!s->depth_write || s->depth_func == IR_FUNC_NEVER || !(s->sample_mask & 1))
+                     continue;
+                  unsigned next = s->depth_func == IR_FUNC_LESS || s->depth_func == IR_FUNC_LEQUAL ? 1 :
+                     s->depth_func == IR_FUNC_GREATER || s->depth_func == IR_FUNC_GEQUAL ? 2 : 0;
+                  safe &= next != 0 && (!direction || direction == next) &&
+                     s->primitive_kind == IR_PRIMITIVE_TRIANGLE;
+                  direction = next;
+               }
+               if (safe) epoch->depth_atomic = direction;
+            }
             size_t groups = DIV_ROUND_UP(epoch->primitives, IR_BIN_CHUNK);
             size_t extra = (size_t)epoch->primitives * sizeof(uint32_t) +
                groups * 2 * sizeof(uint32_t) + sizeof(uint32_t) +
                (size_t)epoch->bin_ranges * sizeof(struct ir_bins) + 6 * IR_EXEC_SCRATCH_ALIGN +
-               DIV_ROUND_UP(epoch->primitives, 64) * sizeof(uint64_t);
+               DIV_ROUND_UP(epoch->primitives, 64) * sizeof(uint64_t) +
+               (epoch->depth_atomic ? ((size_t)epoch->primitives + 1) * sizeof(uint64_t) : 0);
             epoch->compact = epoch->primitives > IR_BIN_BATCH &&
                epoch->primitives <= UINT_MAX - IR_BIN_BATCH &&
                !ir_debug(IR_DEBUG_NO_COMPACT_BINS) &&
@@ -2341,6 +2365,9 @@ epoch_complete:
                   DIV_ROUND_UP(epoch->primitives, 64) * sizeof(uint64_t));
                epoch->compact_bins = ir_scratch_alloc(&scratch,
                   (size_t)epoch->bin_ranges * sizeof(struct ir_bins));
+               if (epoch->depth_atomic)
+                  epoch->depth_work_offsets = ir_scratch_alloc(&scratch,
+                     ((size_t)epoch->primitives + 1) * sizeof(uint64_t));
             }
             if (epoch->compact)
                epoch->compact_planes = ir_frame_derived_alloc(frame, NULL,
@@ -3520,6 +3547,9 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
                .compact_offsets = (void *)((uint8_t *)frame->scratch + epoch->compact_offsets),
                .compact_total = (void *)((uint8_t *)frame->scratch + epoch->compact_total),
                .compact_bins = (void *)((uint8_t *)frame->scratch + epoch->compact_bins + slot * sizeof(struct ir_bins)),
+               .depth_atomic = epoch->depth_atomic,
+               .depth_work_offsets = epoch->depth_atomic ?
+                  (void *)((uint8_t *)frame->scratch + epoch->depth_work_offsets) : NULL,
             };
          }
          first += bins.count;
@@ -3835,6 +3865,20 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                      }
                      if (!ir_depth_census(frame, epoch, original_planes, device_planes))
                         IR_SUBMIT_FAIL("depth census");
+                     if (epoch->compact && epoch->depth_atomic) {
+                        unsigned groups = DIV_ROUND_UP(epoch->primitives, 256);
+                        if (!ir_hip_launch(frame->module, "ir_depth_work_count", groups, 1, 1,
+                              256, 1, 1, 0, fs_args) ||
+                            !ir_hip_launch(frame->module, "ir_depth_work_prefix", 1, 1, 1,
+                              256, 1, 1, 0, fs_args) ||
+                            !ir_hip_launch(frame->module, "ir_depth_work_prefix_add", groups, 1, 1,
+                              256, 1, 1, 0, fs_args) ||
+                            !ir_hip_launch(frame->module, "ir_raster_depth_atomic_kernel",
+                              MAX2(ir_hip_compute_units(hip) * 8, 1), 1, 1, 256, 1, 1, 0, fs_args))
+                           IR_SUBMIT_FAIL("atomic depth work submission");
+                        first += bins.count;
+                        continue;
+                     }
                      if (epoch->vb) {
                         uintptr_t keys = (uintptr_t)frame->scratch + epoch->vb_offset;
                         if (!ir_hip_fill_buffer(hip, keys, ~0u,
