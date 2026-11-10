@@ -61,7 +61,7 @@ struct ir_frame_plane {
 };
 
 /* Compact metadata is separate: legacy descriptors and primitive slots retain
- * their ABI. Only admitted resident single-layer VB epochs use this sidecar. */
+ * their ABI. Admitted resident single-layer VB/depth epochs use this sidecar. */
 struct ir_compact_plane {
    struct ir_frame_plane plane;
    unsigned compact_capacity;
@@ -69,7 +69,7 @@ struct ir_compact_plane {
    struct ir_bins *compact_bins;
    /* Optional bounded 16x4 depth work items, indexed by compact ordinal. */
    unsigned long long *depth_work_offsets;
-   unsigned depth_atomic; /* 1 atomicMin, 2 atomicMax; zero retains API order */
+   unsigned depth_atomic; /* 1 decreasing, 2 increasing; zero retains API order */
 };
 
 #ifdef __HIP_DEVICE_COMPILE__

@@ -2161,7 +2161,8 @@ ir_depth_work_bounds(const ir_compact_plane &p, unsigned ordinal)
    const ir_primitive &primitive = r.primitives[p.compact_ids[ordinal]];
    const ir_epoch_command &cmd = r.commands[primitive.command];
    const ir_raster_state &s = cmd.state;
-   if (!primitive.count || !s.depth_write || s.depth_func == IR_FUNC_NEVER || !(s.sample_mask & 1))
+   if (!primitive.count || primitive.layer != r.layer || !s.depth_write ||
+       s.depth_func == IR_FUNC_NEVER || !(s.sample_mask & 1))
       return uint4{0,0,0,0};
    float x0 = __builtin_inff(), y0 = x0, x1 = -x0, y1 = x1;
    for (unsigned k = 0; k < primitive.count; k++)
@@ -2252,7 +2253,11 @@ ir_raster_depth_atomic_kernel(const ir_compact_plane *planes)
 {
    const ir_compact_plane &p = planes[0];
    const ir_frame_plane &r = p.plane;
-   if (*r.error || !r.depth) return;
+   if (!ir_state_valid(r.state)) {
+      atomicOr(r.error, IR_RASTER_ERROR_STATE);
+      return;
+   }
+   if (*r.error || !r.depth || r.layer >= r.state.depth_layers) return;
    unsigned total = *p.compact_total;
    unsigned long long end = p.depth_work_offsets[p.compact_capacity];
    unsigned lane = threadIdx.x & 63;
