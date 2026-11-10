@@ -2215,18 +2215,26 @@ extern "C" __global__ void
 ir_depth_work_prefix(const ir_compact_plane *planes)
 {
    const ir_compact_plane &p = planes[0];
-   if (threadIdx.x) return;
    unsigned groups = (p.compact_capacity + 255) / 256;
+   unsigned span = (groups + 255) / 256;
+   unsigned first = threadIdx.x * span, end = min(first + span, groups);
    unsigned long long sum = 0;
-   for (unsigned i = 0; i < groups; i++) {
-      /* Admission caps dimensions to 16384: at most 2^30 items per group;
-       * group counts fit uint32, global offsets remain uint64. */
-      /* Preserve 64-bit group prefix in its first ordinal offset. */
-      unsigned long long local = p.depth_work_offsets[i * 256];
-      p.depth_work_offsets[i * 256] = sum + local;
-      sum += p.compact_counts[i];
+   for (unsigned i = first; i < end; i++) sum += p.compact_counts[i];
+   __shared__ unsigned long long sums[256];
+   sums[threadIdx.x] = sum;
+   __syncthreads();
+   for (unsigned stride = 1; stride < 256; stride *= 2) {
+      unsigned long long other = threadIdx.x >= stride ? sums[threadIdx.x - stride] : 0;
+      __syncthreads();
+      sums[threadIdx.x] += other;
+      __syncthreads();
    }
-   p.depth_work_offsets[p.compact_capacity] = sum;
+   unsigned long long prefix = threadIdx.x ? sums[threadIdx.x - 1] : 0;
+   for (unsigned i = first; i < end; i++) {
+      p.depth_work_offsets[i * 256] = prefix;
+      prefix += p.compact_counts[i];
+   }
+   if (!threadIdx.x) p.depth_work_offsets[p.compact_capacity] = sums[255];
 }
 
 extern "C" __global__ void
