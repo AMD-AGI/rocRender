@@ -488,6 +488,36 @@ struct ivk_deferred_hit {
    nir_variable *t, *frontface, *node_addr, *primitive_id, *geometry_id_and_flags, *barycentrics;
 };
 
+/* Report a triangle candidate: the callback, or, deferring callbacks,
+ * the callback for an opaque hit and otherwise leave the node loop with
+ * the candidate. */
+static void
+ivk_report_triangle(nir_builder *b, const struct ivk_ray_traversal_args *args,
+                    const struct ivk_ray_flags *ray_flags, struct ivk_triangle_intersection *intersection)
+{
+   const struct ivk_deferred_hit *deferred = args->deferred;
+   if (!deferred) {
+      args->triangle_cb(b, intersection, args, ray_flags);
+      return;
+   }
+   /* Opaque hits commit here without any-hit code; others leave. */
+   nir_def *opaque = intersection->base.opaque;
+   nir_push_if(b, opaque);
+   intersection->base.opaque = nir_imm_true(b);
+   args->triangle_cb(b, intersection, args, ray_flags);
+   intersection->base.opaque = opaque;
+   nir_push_else(b, NULL);
+   nir_store_var(b, deferred->kind, nir_imm_int(b, 1), 1);
+   nir_store_var(b, deferred->t, intersection->t, 1);
+   nir_store_var(b, deferred->frontface, intersection->frontface, 1);
+   nir_store_var(b, deferred->node_addr, intersection->base.node_addr, 1);
+   nir_store_var(b, deferred->primitive_id, intersection->base.primitive_id, 1);
+   nir_store_var(b, deferred->geometry_id_and_flags, intersection->base.geometry_id_and_flags, 1);
+   nir_store_var(b, deferred->barycentrics, intersection->barycentrics, 3);
+   nir_jump(b, nir_jump_break);
+   nir_pop_if(b, NULL);
+}
+
 static void
 ivk_build_triangle_case(nir_builder *b, const struct ivk_ray_traversal_args *args,
                         const struct ivk_ray_flags *ray_flags,
@@ -550,25 +580,7 @@ ivk_build_triangle_case(nir_builder *b, const struct ivk_ray_traversal_args *arg
             intersection.barycentrics = nir_vec2(b, nir_fdiv(b, result->v, result->det),
                                                  nir_fdiv(b, result->w, result->det));
             b->fp_math_ctrl = saved_fp;
-            const struct ivk_deferred_hit *deferred = args->deferred;
-            if (deferred) {
-               /* Opaque hits commit here without any-hit code; others leave. */
-               nir_push_if(b, intersection.base.opaque);
-               intersection.base.opaque = nir_imm_true(b);
-               args->triangle_cb(b, &intersection, args, ray_flags);
-               nir_push_else(b, NULL);
-               nir_store_var(b, deferred->kind, nir_imm_int(b, 1), 1);
-               nir_store_var(b, deferred->t, intersection.t, 1);
-               nir_store_var(b, deferred->frontface, intersection.frontface, 1);
-               nir_store_var(b, deferred->node_addr, node_addr, 1);
-               nir_store_var(b, deferred->primitive_id, intersection.base.primitive_id, 1);
-               nir_store_var(b, deferred->geometry_id_and_flags, intersection.base.geometry_id_and_flags, 1);
-               nir_store_var(b, deferred->barycentrics, intersection.barycentrics, 3);
-               nir_jump(b, nir_jump_break);
-               nir_pop_if(b, NULL);
-            } else {
-               args->triangle_cb(b, &intersection, args, ray_flags);
-            }
+            ivk_report_triangle(b, args, ray_flags, &intersection);
          }
          nir_pop_if(b, NULL);
       }
@@ -1215,7 +1227,9 @@ ivk_build_triangle_leaf4(nir_builder *b, const struct ivk_ray_traversal_args *ar
       b->fp_math_ctrl = nir_fp_exact;
       intersection.barycentrics = nir_vec2(b, nir_fdiv(b, v, det), nir_fdiv(b, w, det));
       b->fp_math_ctrl = saved_fp;
-      args->triangle_cb(b, &intersection, args, ray_flags);
+      /* the continuation is stored: leaving the loop here resumes after
+       * this candidate */
+      ivk_report_triangle(b, args, ray_flags, &intersection);
    }
    nir_pop_if(b, NULL);
 }
