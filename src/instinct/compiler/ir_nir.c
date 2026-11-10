@@ -1036,13 +1036,32 @@ ir_nir_region_boundary(struct ir_nir_emitter *e, nir_instr *marker)
    char *body = ir_nir_take_text(e, region->text_begin);
    if (!body)
       return;
-   /* Function head: parameters, declarations, constants and inputs. */
+   /* Function head: parameters, declarations, constants and inputs. By
+    * default the region's inputs and outputs travel in one private struct
+    * (one pointer argument): dozens of scalar arguments otherwise go
+    * through the stack one dependent scratch round trip at a time. */
+   const bool io = !ir_debug(IR_DEBUG_REGION_SCALAR_ARGS);
    size_t head_begin = e->len;
+   if (io) {
+      ir_nir_printf(e, "struct %s_io%u {\n", e->function_name, r);
+      util_dynarray_foreach(&region->in_defs, nir_def *, it)
+         ir_nir_printf(e, "%s i%u[%u];\n", ir_nir_def_ctype(*it), (*it)->index, (*it)->num_components);
+      util_dynarray_foreach(&region->in_phis, nir_phi_instr *, it)
+         ir_nir_printf(e, "%s q%u[%u];\n", ir_nir_def_ctype(&(*it)->def), (*it)->def.index, (*it)->def.num_components);
+      util_dynarray_foreach(&region->out_defs, nir_def *, it)
+         ir_nir_printf(e, "%s o%u[%u];\n", ir_nir_def_ctype(*it), (*it)->index, (*it)->num_components);
+      util_dynarray_foreach(&region->out_phis, nir_phi_instr *, it)
+         ir_nir_printf(e, "%s po%u[%u];\n", ir_nir_def_ctype(&(*it)->def), (*it)->def.index, (*it)->def.num_components);
+      ir_nir_printf(e, "unsigned pad;\n};\n");
+   }
    ir_nir_printf(e, "static __device__ __attribute__((noinline)) void %s_region%u(const float4 *inputs, float4 *outputs, "
                     "const unsigned char *const *ubos, const struct ir_shader_resources *resources, "
                     "struct ir_draw_id draw_id, bool helper, uint3 group_id, uint3 group_count, "
                     "unsigned __attribute__((address_space(5))) *scratch",
                  e->function_name, r);
+   if (io)
+      ir_nir_printf(e, ", struct %s_io%u __attribute__((address_space(5))) *io", e->function_name, r);
+   if (!io) {
    util_dynarray_foreach(&region->in_defs, nir_def *, it)
       for (unsigned c = 0; c < (*it)->num_components; c++)
          ir_nir_printf(e, ", %s i%u_%u", ir_nir_def_ctype(*it), (*it)->index, c);
@@ -1053,6 +1072,7 @@ ir_nir_region_boundary(struct ir_nir_emitter *e, nir_instr *marker)
       ir_nir_printf(e, ", %s __attribute__((address_space(5))) *o%u", ir_nir_def_ctype(*it), (*it)->index);
    util_dynarray_foreach(&region->out_phis, nir_phi_instr *, it)
       ir_nir_printf(e, ", %s __attribute__((address_space(5))) *po%u", ir_nir_def_ctype(&(*it)->def), (*it)->def.index);
+   }
    ir_nir_printf(e, ") {\nunsigned pred=~0u;\nbool demoted = false;\n(void)pred; (void)demoted;\n"
                     "extern __shared__ __attribute__((aligned(16))) unsigned char ir_shared[];\n"
                     "ir_shader_buffer shared = {0, %u, 0};\n"
@@ -1092,6 +1112,14 @@ ir_nir_region_boundary(struct ir_nir_emitter *e, nir_instr *marker)
                        "group_id = make_uint3(__builtin_amdgcn_readfirstlane(group_id.x), __builtin_amdgcn_readfirstlane(group_id.y), __builtin_amdgcn_readfirstlane(group_id.z));\n"
                        "group_count = make_uint3(__builtin_amdgcn_readfirstlane(group_count.x), __builtin_amdgcn_readfirstlane(group_count.y), __builtin_amdgcn_readfirstlane(group_count.z));\n");
    }
+   if (io) {
+      util_dynarray_foreach(&region->in_defs, nir_def *, it)
+         for (unsigned c = 0; c < (*it)->num_components; c++)
+            ir_nir_printf(e, "%s i%u_%u = io->i%u[%u];\n", ir_nir_def_ctype(*it), (*it)->index, c, (*it)->index, c);
+      util_dynarray_foreach(&region->in_phis, nir_phi_instr *, it)
+         for (unsigned c = 0; c < (*it)->def.num_components; c++)
+            ir_nir_printf(e, "%s q%u_%u = io->q%u[%u];\n", ir_nir_def_ctype(&(*it)->def), (*it)->def.index, c, (*it)->def.index, c);
+   }
    util_dynarray_foreach(&region->in_defs, nir_def *, it)
       for (unsigned c = 0; c < (*it)->num_components; c++) {
          if ((*it)->divergent || ir_debug(IR_DEBUG_REGION_VGPR_ARGS))
@@ -1109,10 +1137,10 @@ ir_nir_region_boundary(struct ir_nir_emitter *e, nir_instr *marker)
    ir_nir_printf(e, "\n");
    util_dynarray_foreach(&region->out_defs, nir_def *, it)
       for (unsigned c = 0; c < (*it)->num_components; c++)
-         ir_nir_printf(e, "o%u[%u] = s%u[%u];\n", (*it)->index, c, (*it)->index, c);
+         ir_nir_printf(e, "%so%u[%u] = s%u[%u];\n", io ? "io->" : "", (*it)->index, c, (*it)->index, c);
    util_dynarray_foreach(&region->out_phis, nir_phi_instr *, it)
       for (unsigned c = 0; c < (*it)->def.num_components; c++)
-         ir_nir_printf(e, "po%u[%u] = p%u[%u];\n", (*it)->def.index, c, (*it)->def.index, c);
+         ir_nir_printf(e, "%spo%u[%u] = p%u[%u];\n", io ? "io->" : "", (*it)->def.index, c, (*it)->def.index, c);
    ir_nir_printf(e, "}\n");
    char *tail = ir_nir_take_text(e, head_begin);
    if (head && tail) {
@@ -1131,6 +1159,28 @@ ir_nir_region_boundary(struct ir_nir_emitter *e, nir_instr *marker)
    free(body);
    free(tail);
    /* The call replaces the region in the main function. */
+   if (io) {
+      ir_nir_printf(e, "{ struct %s_io%u io_;\n", e->function_name, r);
+      util_dynarray_foreach(&region->in_defs, nir_def *, it)
+         for (unsigned c = 0; c < (*it)->num_components; c++)
+            ir_nir_printf(e, "io_.i%u[%u] = s%u[%u];\n", (*it)->index, c, (*it)->index, c);
+      util_dynarray_foreach(&region->in_phis, nir_phi_instr *, it)
+         for (unsigned c = 0; c < (*it)->def.num_components; c++)
+            ir_nir_printf(e, "io_.q%u[%u] = p%u[%u];\n", (*it)->def.index, c, (*it)->def.index, c);
+      ir_nir_printf(e, "%s_region%u(inputs, outputs, ubos, resources, draw_id, helper, group_id, group_count, %s, "
+                       "(struct %s_io%u __attribute__((address_space(5))) *)&io_);\n",
+                    e->function_name, r,
+                    e->nir->scratch_size ? "(unsigned __attribute__((address_space(5))) *)scratch" : "nullptr",
+                    e->function_name, r);
+      util_dynarray_foreach(&region->out_defs, nir_def *, it)
+         for (unsigned c = 0; c < (*it)->num_components; c++)
+            ir_nir_printf(e, "s%u[%u] = io_.o%u[%u];\n", (*it)->index, c, (*it)->index, c);
+      util_dynarray_foreach(&region->out_phis, nir_phi_instr *, it)
+         for (unsigned c = 0; c < (*it)->def.num_components; c++)
+            ir_nir_printf(e, "p%u[%u] = io_.po%u[%u];\n", (*it)->def.index, c, (*it)->def.index, c);
+      ir_nir_printf(e, "}\n");
+      return;
+   }
    ir_nir_printf(e, "%s_region%u(inputs, outputs, ubos, resources, draw_id, helper, group_id, group_count, %s",
                  e->function_name, r,
                  e->nir->scratch_size ? "(unsigned __attribute__((address_space(5))) *)scratch" : "nullptr");
