@@ -2547,11 +2547,29 @@ ir_nir_emit_instruction(struct ir_nir_emitter *e, nir_instr *instr)
    }
 }
 
+/* Phi sources are copied on their edge, so a merge block selects nothing:
+ * LLVM sees ordinary SSA phis instead of a predecessor-id compare chain,
+ * which kept every incoming value live into the merge (in the RT megakernel
+ * this doubled the loop-carried registers). NIR has no critical edges: a
+ * block with two successors never feeds a phi. INSTINCT_DEBUG=predphis
+ * restores the predecessor-id form. */
 static void
 ir_nir_emit_branch(struct ir_nir_emitter *e, nir_block *block,
                    nir_block *dest)
 {
-   ir_nir_printf(e, "pred = %u; goto b%u;\n", block->index, dest->index);
+   if (ir_debug(IR_DEBUG_PRED_PHIS)) {
+      ir_nir_printf(e, "pred = %u; goto b%u;\n", block->index, dest->index);
+      return;
+   }
+   nir_foreach_phi(phi, dest) {
+      nir_foreach_phi_src(src, phi) {
+         if (src->pred != block)
+            continue;
+         for (unsigned c = 0; c < phi->def.num_components; c++)
+            ir_nir_printf(e, "p%u[%u]=s%u[%u];\n", phi->def.index, c, src->src.ssa->index, c);
+      }
+   }
+   ir_nir_printf(e, "goto b%u;\n", dest->index);
 }
 
 static bool ir_tess_primitive_base(nir_builder *b, nir_intrinsic_instr *intr,
@@ -3938,6 +3956,8 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
          if (instr->type != nir_instr_type_phi)
             break;
          nir_phi_instr *phi = nir_instr_as_phi(instr);
+         if (!ir_debug(IR_DEBUG_PRED_PHIS))
+            break;
          nir_foreach_phi_src(src, phi)
          {
             ir_nir_printf(&e, "if (pred == %u) {\n", src->pred->index);
@@ -3959,7 +3979,9 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
       nir_foreach_instr(instr, block) ir_nir_emit_instruction(&e, instr);
       if (block->successors[1]) {
          nir_cf_node *next = nir_cf_node_next(&block->cf_node);
-         if (!next || next->type != nir_cf_node_if) {
+         if (!next || next->type != nir_cf_node_if ||
+             nir_first_phi_in_block(block->successors[0]) ||
+             nir_first_phi_in_block(block->successors[1])) {
             ir_nir_fail(&e, "unsupported conditional CFG");
             break;
          }
