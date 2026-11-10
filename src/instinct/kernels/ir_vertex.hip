@@ -65,32 +65,25 @@ ir_vertex_channel_value(const unsigned char *p, const ir_vertex_channel &c)
    return __float_as_uint(f);
 }
 
-template<bool Statistics>
-static __device__ __forceinline__ void
-ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
-                 const ir_epoch_command *commands, const ir_epoch_work *work,
-                 unsigned *error)
+/* All per-vertex work of ir_vertex_kernel for output vertex v of cmd, except
+ * the stores: fetch, shade into output[] (zeroed by the caller). False if v
+ * yields no output (past the command's count, or a restart index). Shared by
+ * the vertex kernel and the direct depth kernel, so both compute the same
+ * values from the same code. */
+static __device__ __forceinline__ bool
+ir_vertex_shade(const unsigned char *arena, const unsigned char *scratch,
+                const ir_epoch_command &cmd, unsigned v, float4 *output,
+                unsigned *error, unsigned &output_vertex)
 {
-   /* A work group covers one command, so the job, command and pull state
-    * are wave-uniform: read them through the scalar cache (ir_uniform_load)
-    * instead of one vector load per lane. Values are unchanged. */
-   const ir_epoch_work job = ir_uniform_load<ir_epoch_work>((unsigned long long)&work[blockIdx.x]);
-   if (job.command == ~0u)
-      return;
-   const ir_epoch_command &cmd = *(const ir_epoch_command *)ir_uniform_u64((unsigned long long)&commands[job.command]);
    unsigned long long pull = ir_uniform_load<unsigned long long>((unsigned long long)&cmd.device_vertex_state);
    const ir_vertex_state *state = (const ir_vertex_state *)(pull ? pull :
       (unsigned long long)arena + ir_uniform_load<unsigned>((unsigned long long)&cmd.vertex_state));
 #define IR_PULL(field) ir_uniform_load<decltype(state->field)>((unsigned long long)&state->field)
-   float4 *outputs = (float4 *)(scratch + ((cmd.gs_vertices || cmd.tess_patches)
-                                               ? cmd.vs_output
-                                               : cmd.output));
    const unsigned char *const *ubos = cmd.device_ubos ?
       (const unsigned char *const *)cmd.device_ubos : (const unsigned char *const *)(arena + cmd.ubos[0]);
    const ir_shader_resources *resources = cmd.resources[0] ?
       (const ir_shader_resources *)(arena + cmd.resources[0]) : nullptr;
    unsigned instance = cmd.instance;
-   unsigned v = job.first + threadIdx.x;
    if (v >=
        (cmd.indirect
             ? (cmd.tess_patches
@@ -99,9 +92,9 @@ ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
                : cmd.gs_vertices ? cmd.gs_primitives * cmd.gs_inputs
                                  : cmd.state.vertex_count)
             : cmd.device_draw ? cmd.input_vertex_count : IR_PULL(count)))
-      return;
+      return false;
 
-   unsigned output_vertex = v;
+   output_vertex = v;
    if (cmd.device_draw) {
       instance = v / cmd.instance_vertices;
       v %= cmd.instance_vertices;
@@ -125,14 +118,14 @@ ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
                               IR_PULL(index_size));
       }
       if (IR_PULL(restart) && raw == IR_PULL(restart_index))
-         return;
+         return false;
       zero_base = raw;
    }
    unsigned vertex = raw + (IR_PULL(index_size) ? IR_PULL(base_vertex) : 0);
    ir_draw_id ids = {vertex, zero_base, instance,
                      IR_PULL(index_size) ? (unsigned)IR_PULL(base_vertex) : 0,
                      IR_PULL(base_instance), IR_PULL(view_index)};
-   float4 input[IR_VERTEX_INPUT_SLOTS], output[IR_RASTER_SLOTS] = {};
+   float4 input[IR_VERTEX_INPUT_SLOTS];
 #pragma unroll
    for (unsigned i = 0; i < IR_VERTEX_INPUT_SLOTS; i++) input[i] = make_float4(0.f, 0.f, 0.f, 0.f);
    for (unsigned a = 0; a < IR_PULL(num_elements); a++) {
@@ -173,6 +166,29 @@ ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
    }
    if (!ir_run_vs(cmd.vs, input, output, ubos, resources, ids, false))
       atomicOr(error, IR_RASTER_ERROR_STATE);
+   return true;
+}
+
+template<bool Statistics>
+static __device__ __forceinline__ void
+ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
+                 const ir_epoch_command *commands, const ir_epoch_work *work,
+                 unsigned *error)
+{
+   /* A work group covers one command, so the job, command and pull state
+    * are wave-uniform: read them through the scalar cache (ir_uniform_load)
+    * instead of one vector load per lane. Values are unchanged. */
+   const ir_epoch_work job = ir_uniform_load<ir_epoch_work>((unsigned long long)&work[blockIdx.x]);
+   if (job.command == ~0u)
+      return;
+   const ir_epoch_command &cmd = *(const ir_epoch_command *)ir_uniform_u64((unsigned long long)&commands[job.command]);
+   float4 *outputs = (float4 *)(scratch + ((cmd.gs_vertices || cmd.tess_patches)
+                                               ? cmd.vs_output
+                                               : cmd.output));
+   float4 output[IR_RASTER_SLOTS] = {};
+   unsigned output_vertex;
+   if (!ir_vertex_shade(arena, scratch, cmd, job.first + threadIdx.x, output, error, output_vertex))
+      return;
    if (Statistics) {
       ir_statistics_add(cmd.statistics, 2);
       /* Direct pulls execute once per submitted non-restart index. The
