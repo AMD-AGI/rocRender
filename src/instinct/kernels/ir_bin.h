@@ -63,6 +63,10 @@ struct ir_frame_plane {
     * held a NaN before setup (ir_depth_nan_scan); null when unscanned. */
    unsigned depth_inline;
    unsigned *depth_nan;
+   /* Non-null: setup of vertex_triangles commands runs only for the
+    * (command, triangle) pairs ir_vertex_triangles_kernel appended here
+    * (setup_list_count of them); ir_setup_kernel skips those commands. */
+   unsigned *setup_list, *setup_list_count;
 };
 
 /* Compact metadata is separate: legacy descriptors and primitive slots retain

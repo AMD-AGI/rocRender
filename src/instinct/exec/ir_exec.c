@@ -416,6 +416,8 @@ struct ir_epoch {
    bool compact;
    unsigned depth_atomic;
    bool vertex_triangles;
+   /* Scratch offset of the setup survivor list (count, pad, pairs); 0: none. */
+   size_t setup_list;
    size_t depth_work_offsets;
    unsigned compact_planes;
    struct ir_bins bins;
@@ -2299,6 +2301,9 @@ epoch_complete:
                   cmds[i].vertex_triangles = 1;
                   epoch->vertex_triangles = true;
                }
+            if (epoch->vertex_triangles && !ir_rdebug(IR_RDEBUG_NO_SETUP_LIST))
+               epoch->setup_list = ir_scratch_alloc(&scratch,
+                  ((size_t)epoch->primitives * 2 + 2) * sizeof(uint32_t));
          }
          epoch->vb &= epoch->command_count && epoch->primitives &&
             !epoch->depth_only && !epoch->indirect &&
@@ -3566,6 +3571,7 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
             epoch->bin_ranges = 1;
             epoch->vb = false;
             epoch->compact = false;
+            epoch->setup_list = 0;
             for (unsigned i = 0; i < ARRAY_SIZE(epoch->bin_offsets); i++)
                epoch->bin_offsets[i] = ir_scratch_alloc(&scratch, epoch->bin_strides[i]);
             scratch_bytes = MAX2(scratch_bytes, scratch);
@@ -3623,6 +3629,10 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
                .bin_live = epoch->compact && !ir_debug(IR_DEBUG_NO_BIN_LIVE) ?
                   (void *)((uint8_t *)frame->scratch + epoch->bin_live) : NULL,
                .depth_inline = ir_epoch_depth_inline(epoch) ? epoch->depth_atomic : 0,
+               .setup_list = epoch->setup_list && !plane ?
+                  (void *)((uint8_t *)frame->scratch + epoch->setup_list + 2 * sizeof(uint32_t)) : NULL,
+               .setup_list_count = epoch->setup_list && !plane ?
+                  (void *)((uint8_t *)frame->scratch + epoch->setup_list) : NULL,
                .depth_nan = ir_epoch_depth_scan(epoch) ? (void *)((uint8_t *)frame->scratch + epoch->bin_live +
                   DIV_ROUND_UP(epoch->primitives, 64) * sizeof(uint64_t)) : NULL,
                .vb_keys = epoch->vb ? (void *)((uint8_t *)frame->scratch + epoch->vb_offset) : NULL,
@@ -3808,13 +3818,30 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
          void *setup_args[] = {&setup_planes};
          if (epoch->cull_count && !ir_cull_emit(ctx, &frame, &epoch, 1, NULL, NULL, 0))
             IR_SUBMIT_FAIL("draw cull submission");
+         /* Setup's survivor bitmap (and NaN flag) start clear; setup of
+          * vertex_triangles epochs may begin in the triangle kernel's list. */
+         if (!plane && epoch->compact && !ir_debug(IR_DEBUG_NO_BIN_LIVE) &&
+             !ir_hip_fill_buffer(hip, (uintptr_t)frame->scratch + epoch->bin_live, 0,
+                                 (DIV_ROUND_UP(epoch->primitives, 64) + 1) * sizeof(uint64_t)))
+            IR_SUBMIT_FAIL("survivor bitmap clear");
+         if (!plane && ir_epoch_depth_scan(epoch) &&
+             !ir_hip_launch(frame->module, "ir_depth_nan_scan",
+                            MIN2(epoch->target->state.height, 4096u), 1, 1, 256, 1, 1, 0, setup_args))
+            IR_SUBMIT_FAIL("depth NaN scan");
+         bool setup_list = epoch->setup_list && !plane;
+         if (setup_list &&
+             !ir_hip_fill_buffer(hip, (uintptr_t)frame->scratch + epoch->setup_list, 0, 2 * sizeof(uint32_t)))
+            IR_SUBMIT_FAIL("setup list clear");
          if (epoch->vertex_triangles) {
             /* Empty records only where some reader scans slots: atomic depth
              * epochs read survivors only through the setup bitmap. */
             void *records = epoch->compact && epoch->depth_atomic && !ir_debug(IR_DEBUG_NO_BIN_LIVE) &&
                !ir_debug(IR_DEBUG_DEPTH_STATS) && !ir_rdebug(IR_RDEBUG_CULL_RECORDS) ? NULL : primitives;
             void *setup_work = (uint8_t *)frame->device + epoch->setup_work;
-            void *tri_args[] = {&frame->device, &frame->scratch, &commands, &setup_work, &records, &error};
+            void *list = setup_list ? (uint8_t *)frame->scratch + epoch->setup_list + 2 * sizeof(uint32_t) : NULL;
+            void *list_count = setup_list ? (uint8_t *)frame->scratch + epoch->setup_list : NULL;
+            void *tri_args[] = {&frame->device, &frame->scratch, &commands, &setup_work, &records, &error,
+                                &list, &list_count};
             if (!ir_hip_launch(frame->module, "ir_vertex_triangles_kernel", epoch->setup_groups, 1, 1,
                                3 * IR_EXEC_BLOCK_THREADS, 1, 1, 0, tri_args))
                IR_SUBMIT_FAIL("triangle vertex submission");
@@ -3893,19 +3920,16 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                                          1, 1, 1, 0, so_args))
                      IR_SUBMIT_FAIL("stream output reservation");
                }
-               if (!plane && epoch->compact && !ir_debug(IR_DEBUG_NO_BIN_LIVE) &&
-                   !ir_hip_fill_buffer(hip, (uintptr_t)frame->scratch + epoch->bin_live, 0,
-                                       (DIV_ROUND_UP(epoch->primitives, 64) + 1) * sizeof(uint64_t)))
-                  IR_SUBMIT_FAIL("survivor bitmap clear");
-               if (!plane && ir_epoch_depth_scan(epoch) &&
-                   !ir_hip_launch(frame->module, "ir_depth_nan_scan",
-                                  MIN2(epoch->target->state.height, 4096u), 1, 1, 256, 1, 1, 0, setup_args))
-                  IR_SUBMIT_FAIL("depth NaN scan");
                if (!plane &&
                    !ir_hip_launch(frame->module,
                                       "ir_setup_kernel", epoch->setup_groups,
                                       1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0, setup_args))
                   IR_SUBMIT_FAIL("epoch setup submission");
+               if (setup_list &&
+                   !ir_hip_launch(frame->module, "ir_setup_list_kernel",
+                                  MAX2(ir_hip_compute_units(hip) * 4, 1), 1, 1, IR_EXEC_BLOCK_THREADS, 1, 1, 0,
+                                  setup_args))
+                  IR_SUBMIT_FAIL("listed setup submission");
                if (!plane && !ir_cull_verify_finish())
                   IR_SUBMIT_FAIL("draw cull verification");
                if (!plane && epoch->line_stipple &&
@@ -4419,6 +4443,8 @@ ir_emit_batch(struct ir_exec_context *ctx, struct ir_batch_member *m, unsigned c
       unsigned ranges = DIV_ROUND_UP(e->primitives, IR_BIN_BATCH);
       const struct ir_frame_plane *p = ir_frame_data(frame, e->planes);
       setup[i] = shade[i] = *p;
+      /* Batched setup visits every work entry: no survivor lists. */
+      setup[i].setup_list = setup[i].setup_list_count = NULL;
       /* Feedback reads of attachments must finish across the entire epoch
        * before any shade block publishes stores (legacy commit had this join). */
       bool feedback = ir_epoch_dependency(frame, e->target, e->target);

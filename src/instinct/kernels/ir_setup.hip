@@ -783,7 +783,8 @@ __device__ bool ir_depth_inline(const ir_frame_plane &plane, const ir_epoch_comm
 extern "C" __global__ __launch_bounds__(IR_VERTEX_TRIANGLE_THREADS) __attribute__((amdgpu_waves_per_eu(6))) void
 ir_vertex_triangles_kernel(const unsigned char *arena, unsigned char *scratch,
                            const ir_epoch_command *commands, ir_epoch_work *setup_work,
-                           ir_primitive *primitives, unsigned *error)
+                           ir_primitive *primitives, unsigned *error,
+                           unsigned *list, unsigned *list_count)
 {
    const ir_epoch_work job = ir_uniform_load<ir_epoch_work>((unsigned long long)&setup_work[blockIdx.x]);
    if (job.command == ~0u)
@@ -826,6 +827,26 @@ ir_vertex_triangles_kernel(const unsigned char *arena, unsigned char *scratch,
       reject = !unshaded && ir_cull_rejects(p, rs, viewport ? viewport->scale : rs.viewport_scale,
                                             viewport ? viewport->translate : rs.viewport_translate);
    }
+   if (list) {
+      /* Survivors go to setup's list (one append per wave); setup never
+       * visits rejected triangles, so they get their empty records here. */
+      bool keep = !reject;
+      unsigned long long wave = __ballot(keep);
+      unsigned lane = threadIdx.x & 63u, base = 0;
+      if (wave && lane == __ffsll(wave) - 1)
+         base = atomicAdd(list_count, (unsigned)__popcll(wave));
+      base = __shfl(base, __ffsll(wave ? wave : 1) - 1, 64);
+      if (keep) {
+         unsigned at = base + __popcll(wave & ((1ull << lane) - 1));
+         list[2 * at] = job.command;
+         list[2 * at + 1] = t;
+      } else if (primitives && threadIdx.x < IR_VERTEX_TRIANGLE_GROUP && t < cmd.count) {
+         ir_primitive &primitive = primitives[cmd.first + t];
+         primitive.command = job.command;
+         primitive.count = 0;
+      }
+      return;
+   }
    if (!__syncthreads_and(reject))
       return;
    if (!threadIdx.x)
@@ -837,22 +858,34 @@ ir_vertex_triangles_kernel(const unsigned char *arena, unsigned char *scratch,
    }
 }
 
-template<bool Statistics>
+/* List: one listed (command, triangle) of plane 0 (item), from
+ * ir_setup_list_kernel; otherwise the block's setup work entry. */
+template<bool Statistics, bool List = false>
 static __device__ __forceinline__ void
-ir_setup_execute(const ir_frame_plane *planes)
+ir_setup_execute(const ir_frame_plane *planes, unsigned item = 0)
 {
-   const ir_frame_plane &plane = planes[blockIdx.z];
-   if (blockIdx.x >= plane.setup_groups)
+   const ir_frame_plane &plane = planes[List ? 0 : blockIdx.z];
+   if (!List && blockIdx.x >= plane.setup_groups)
       return;
    const unsigned char *arena = plane.arena, *scratch = plane.scratch;
    const ir_epoch_command *commands = plane.commands;
    ir_primitive *primitives = const_cast<ir_primitive *>(plane.primitives);
    unsigned *error = plane.error;
-   const ir_epoch_work &job = plane.setup_work[blockIdx.x];
-   if (job.command == ~0u)
-      return;
+   ir_epoch_work job;
+   unsigned t;
+   if (List) {
+      job.command = plane.setup_list[2 * item];
+      t = plane.setup_list[2 * item + 1];
+      job.first = t;
+   } else {
+      job = plane.setup_work[blockIdx.x];
+      if (job.command == ~0u)
+         return;
+      t = job.first + threadIdx.x;
+   }
    const ir_epoch_command &cmd = commands[job.command];
-   unsigned t = job.first + threadIdx.x;
+   if (!List && plane.setup_list && cmd.vertex_triangles)
+      return;
    if (plane.window_count && t >= cmd.count)
       return;
    unsigned g = cmd.first + t;
@@ -1054,7 +1087,7 @@ ir_setup_execute(const ir_frame_plane *planes)
       unsigned ordinal = (cmd.gs_vertices || cmd.tess_patches)
                              ? ((const unsigned *)(scratch + cmd.generated))[t]
                              : job.first + threadIdx.x;
-      ir_stream_output_store(arena, scratch, cmd, primitive, ordinal);
+      ir_stream_output_store(arena, scratch, cmd, primitive, List ? t : ordinal);
    }
    if (state.rasterizer_discard || primitive.stream != 0)
       return;
@@ -1396,6 +1429,15 @@ ir_setup_kernel(const ir_frame_plane *planes)
       }
    }
    if (full) *plane.vb_post = 1;
+}
+
+/* Setup of the listed survivors of ir_vertex_triangles_kernel (grid-stride). */
+extern "C" __global__ __launch_bounds__(256) void
+ir_setup_list_kernel(const ir_frame_plane *planes)
+{
+   unsigned n = *planes[0].setup_list_count;
+   for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+      ir_setup_execute<false, true>(planes, i);
 }
 
 /* One block per command carries a segmented phase through bounded chunks.

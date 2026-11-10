@@ -67,6 +67,7 @@ static const struct debug_named_value ir_raster_debug_options[] = {
    {"branchyubo", IR_RDEBUG_BRANCHY_UBO, "Lower bounded Vulkan UBO loads with one branch per component instead of branch-free selects"},
    {"novertextriangles", IR_RDEBUG_NO_VERTEX_TRIANGLES, "Shade triangle lists per index (no per-setup-group vertex shading and rejection)"},
    {"nosharedscratch", IR_RDEBUG_NO_SHARED_SCRATCH, "Give every frame its own epoch scratch instead of one stream-ordered buffer per context"},
+   {"nosetuplist", IR_RDEBUG_NO_SETUP_LIST, "Setup of triangle lists visits whole kept groups instead of the listed surviving triangles"},
    DEBUG_NAMED_VALUE_END
 };
 
