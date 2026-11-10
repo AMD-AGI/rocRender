@@ -196,7 +196,10 @@ ivk_lower_bounded_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
       return false;
    b->cursor = nir_before_instr(&in->instr);
    nir_def *components[NIR_MAX_VEC_COMPONENTS];
-   nir_def *fallback = ir_rdebug(IR_RDEBUG_BRANCHY_UBO) || in->def.bit_size > 64 ? NULL :
+   /* Ray-tracing stages keep the branchy form: the path tracer amplifies the
+    * different FP contraction of the branch-free code into visible noise. */
+   nir_def *fallback = ir_rdebug(IR_RDEBUG_BRANCHY_UBO) || in->def.bit_size > 64 ||
+      mesa_shader_stage_is_rt(b->shader->info.stage) ? NULL :
       ivk_bounded_descriptor_address(in->src[0].ssa);
    if (fallback) {
       for (unsigned i = 0; i < in->def.num_components; i++) {
