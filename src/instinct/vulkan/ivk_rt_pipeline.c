@@ -1839,10 +1839,12 @@ ivk_rt_specialize_lds(nir_shader *nir, const struct ir_hip_device_info *info, bo
       unsigned waves = info->max_threads_per_cu / info->subgroup_size;
       if (wave2)
          waves = MIN2(waves, 2 * (info->simd_count / info->compute_units));
+      if (getenv("INSTINCT_EXP_RT_LDS_WAVES")) /* EXPERIMENT: assumed resident waves per CU */
+         waves = MIN2(waves, (unsigned)atoi(getenv("INSTINCT_EXP_RT_LDS_WAVES")));
       unsigned waves_per_wg = DIV_ROUND_UP(lanes, info->subgroup_size);
       /* Round up to avoid understating residency for a fractional WG target. */
       resident = DIV_ROUND_UP(waves, waves_per_wg);
-      for (unsigned candidate = 32; resident && candidate >= 8; candidate >>= 1) {
+      for (unsigned candidate = getenv("INSTINCT_EXP_RT_LDS_WAVES") ? 64 : 32; resident && candidate >= 8; candidate >>= 1) {
          uint64_t bytes = (uint64_t)candidate * 4 * lanes + existing;
          if (bytes <= info->shared_size && bytes * resident <= info->shared_size_per_cu) {
             n = candidate;
