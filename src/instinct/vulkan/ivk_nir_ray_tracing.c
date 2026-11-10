@@ -603,6 +603,13 @@ ivk_build_pop_stack(nir_builder *b, const struct ivk_ray_traversal_args *args)
    return nir_if_phi(b, node, scratch);
 }
 
+void
+ivk_rt_stat_add(nir_builder *b, nir_deref_instr *counter, nir_def *value)
+{
+   if (counter)
+      nir_store_deref(b, counter, nir_iadd(b, nir_load_deref(b, counter), value), 1);
+}
+
 nir_def *
 ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *args)
 {
@@ -659,6 +666,16 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *arg
 
       nir_def *bvh_node = nir_load_deref(b, args->vars.current_node);
       nir_store_deref(b, args->vars.current_node, nir_imm_int(b, IVK_BVH_INVALID_NODE), 0x1);
+      ivk_rt_stat_add(b, args->vars.stat_iters, nir_imm_int(b, 1));
+      if (args->vars.stat_wave_iters)
+         ivk_rt_stat_add(b, args->vars.stat_wave_iters, nir_b2i32(b, nir_elect(b, 1)));
+      if (args->vars.stat_box) {
+         nir_def *type = nir_iand_imm(b, bvh_node, 3);
+         ivk_rt_stat_add(b, args->vars.stat_box, nir_b2i32(b, nir_ieq_imm(b, type, ivk_bvh_node_internal)));
+         ivk_rt_stat_add(b, args->vars.stat_inst, nir_b2i32(b, nir_ieq_imm(b, type, ivk_bvh_node_instance)));
+         ivk_rt_stat_add(b, args->vars.stat_leaf, nir_b2i32(b, nir_ior(b, nir_ieq_imm(b, type, ivk_bvh_node_triangle),
+                                                                       nir_ieq_imm(b, type, ivk_bvh_node_aabb))));
+      }
 
       nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, nir_iand_imm(b, bvh_node, ~3u)));
 

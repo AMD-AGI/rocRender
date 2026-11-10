@@ -244,6 +244,7 @@ ivk_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegin
 {
    VK_FROM_HANDLE(ivk_cmd_buffer, cmd, commandBuffer);
    vk_command_buffer_begin(&cmd->vk, pInfo);
+   cmd->simultaneous_use = pInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
    memset(cmd->inherited_formats, 0, sizeof(cmd->inherited_formats));
    cmd->inherited_statistics = cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
       pInfo->pInheritanceInfo ? pInfo->pInheritanceInfo->pipelineStatistics : 0;

@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #include "ivk_acceleration_structure.h"
 #include "ivk_private.h"
+#include "ivk_rt_pipeline.h"
+#include <inttypes.h>
+#include <stdio.h>
 #include "ir_target.h"
 #include "ivk_cmd_buffer.h"
 #include "ivk_shader.h"
@@ -221,6 +224,20 @@ ivk_device_finish_accel_struct_state(struct ivk_device *device)
 {
    if (device->radix_sort)
       radix_sort_vk_destroy(device->radix_sort, ivk_device_to_handle(device), &device->vk.alloc);
+   if (device->rt_work_ring)
+      ir_hip_free(device->hip, device->rt_work_ring);
+   if (device->rt_stats) {
+      const uint64_t *s = device->rt_stats;
+      uint64_t rays = s[IVK_RT_STAT_RAYS_OCCLUSION] + s[IVK_RT_STAT_RAYS_CLOSEST];
+      fprintf(stderr, "IVK_RT_STATS launches=%" PRIu64 " rays=%" PRIu64 " (occlusion %" PRIu64 ", closest %" PRIu64 ")"
+              " iters/ray=%.1f box/ray=%.1f leaf/ray=%.1f instance/ray=%.2f traversal_simd=%.1f%% loop_simd=%.1f%%\n",
+              s[IVK_RT_STAT_LAUNCHES], rays, s[IVK_RT_STAT_RAYS_OCCLUSION], s[IVK_RT_STAT_RAYS_CLOSEST],
+              rays ? (double)s[IVK_RT_STAT_ITERS] / rays : 0, rays ? (double)s[IVK_RT_STAT_BOX] / rays : 0,
+              rays ? (double)s[IVK_RT_STAT_LEAF] / rays : 0, rays ? (double)s[IVK_RT_STAT_INSTANCE] / rays : 0,
+              s[IVK_RT_STAT_WAVE_ITERS] ? 100.0 * s[IVK_RT_STAT_ITERS] / (64.0 * s[IVK_RT_STAT_WAVE_ITERS]) : 0,
+              s[IVK_RT_STAT_LOOP_WAVE_ITERS] ? 100.0 * s[IVK_RT_STAT_LOOP_LANES] / (64.0 * s[IVK_RT_STAT_LOOP_WAVE_ITERS]) : 0);
+      ir_hip_free_pinned(device->hip, device->rt_stats);
+   }
    simple_mtx_destroy(&device->as_mutex);
    vk_meta_device_finish(&device->vk, &device->as_meta);
 }

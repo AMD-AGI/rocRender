@@ -96,6 +96,10 @@ struct ivk_ray_traversal_vars {
    /* Information about the current instance used for culling. */
    nir_deref_instr *instance_addr;
    nir_deref_instr *sbt_offset_and_flags;
+
+   /* Optional INSTINCT_DEBUG=rtstats counters (lane-local uint): loop iterations,
+    * box nodes, leaf (triangle/AABB) nodes, instance entries, wave iterations (elected lane). */
+   nir_deref_instr *stat_iters, *stat_box, *stat_leaf, *stat_inst, *stat_wave_iters;
 };
 
 struct ivk_ray_traversal_args {
@@ -119,6 +123,7 @@ struct ivk_ray_traversal_args {
  * callbacks breaks out of the traversal loop.
  */
 nir_def *ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *args);
+void ivk_rt_stat_add(nir_builder *b, nir_deref_instr *counter, nir_def *value);
 
 bool ivk_nir_lower_ray_queries(nir_shader *shader);
 #endif

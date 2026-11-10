@@ -221,7 +221,10 @@ struct ivk_ray_tracing_pipeline_compiler {
    uint32_t traversal_pc;
    nir_variable *ss_fresh[32];
    enum ivk_rt_variant_mode ss_mode;
-
+   /* Legacy variant: the logical launch id (persistent lanes take several). */
+   nir_variable *launch_id;
+   /* INSTINCT_DEBUG=rtstats lane counters (IVK_RT_STAT_*), NULL otherwise. */
+   nir_variable *stats[IVK_RT_STAT_COUNT];
 };
 
 static uint32_t
@@ -741,6 +744,17 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
       .instance_addr = nir_build_deref_var(b, state->traversal.instance_addr),
       .sbt_offset_and_flags = nir_build_deref_var(b, state->traversal.sbt_offset_and_flags),
    };
+   if (compiler->stats[0]) {
+      nir_variable **s = compiler->stats;
+      nir_def *occlusion = nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask);
+      ivk_rt_stat_add(b, nir_build_deref_var(b, s[IVK_RT_STAT_RAYS_OCCLUSION]), nir_b2i32(b, occlusion));
+      ivk_rt_stat_add(b, nir_build_deref_var(b, s[IVK_RT_STAT_RAYS_CLOSEST]), nir_b2i32(b, nir_inot(b, occlusion)));
+      vars.stat_iters = nir_build_deref_var(b, s[IVK_RT_STAT_ITERS]);
+      vars.stat_box = nir_build_deref_var(b, s[IVK_RT_STAT_BOX]);
+      vars.stat_leaf = nir_build_deref_var(b, s[IVK_RT_STAT_LEAF]);
+      vars.stat_inst = nir_build_deref_var(b, s[IVK_RT_STAT_INSTANCE]);
+      vars.stat_wave_iters = nir_build_deref_var(b, s[IVK_RT_STAT_WAVE_ITERS]);
+   }
 
    struct ivk_ray_traversal_args args = {
       .root_bvh_base = accel_struct,
@@ -888,7 +902,7 @@ ivk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
       break;
    }
    case nir_intrinsic_load_ray_launch_id:
-      def = ivk_ss_launch_id(b, compiler->ss_mode);
+      def = compiler->launch_id ? nir_load_var(b, compiler->launch_id) : ivk_ss_launch_id(b, compiler->ss_mode);
       break;
    case nir_intrinsic_load_ray_launch_size:
       def = ivk_load_trace_ray_command_field(
@@ -1848,6 +1862,13 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    compiler.return_pc = nir_variable_create(b.shader, nir_var_shader_temp, array, "return stage");
    compiler.return_sp = nir_variable_create(b.shader, nir_var_shader_temp, array, "return stack");
    compiler.return_payload = nir_variable_create(b.shader, nir_var_shader_temp, array, "return payload");
+   const bool legacy = mode == IVK_RT_VARIANT_LEGACY;
+   if (legacy) {
+      compiler.launch_id = nir_variable_create(b.shader, nir_var_shader_temp, glsl_uvec_type(3), "launch id");
+      if (ir_debug(IR_DEBUG_RT_STATS))
+         for (unsigned i = 0; i < IVK_RT_STAT_COUNT; i++)
+            compiler.stats[i] = nir_variable_create(b.shader, nir_var_shader_temp, glsl_uint_type(), "rt stat");
+   }
    nir_def *id = nir_load_global_invocation_id(&b, 32);
    nir_def *size = ivk_load_trace_ray_command_field(&b, offsetof(VkTraceRaysIndirectCommand2KHR, width), 3, 32);
    nir_def *outside;
@@ -1871,9 +1892,24 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    } else {
       outside = nir_bany(&b, nir_uge(&b, id, size));
    }
+   /* Persistent legacy launches size the grid to resident lanes and take
+    * launch indices from work_counter (see ivk_record_rt_legacy). */
+   nir_def *persistent = NULL;
+   nir_variable *need = NULL;
+   if (legacy) {
+      persistent = nir_ine_imm(&b, ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, work_counter), 64), 0);
+      outside = nir_iand(&b, outside, nir_inot(&b, persistent));
+   }
    nir_push_if(&b, outside);
    nir_jump(&b, nir_jump_return);
    nir_pop_if(&b, NULL);
+   if (legacy) {
+      need = nir_local_variable_create(nir_shader_get_entrypoint(b.shader), glsl_bool_type(), "rt fetch launch");
+      nir_store_var(&b, need, persistent, 1);
+      nir_store_var(&b, compiler.launch_id, id, 0x7);
+      for (unsigned i = 0; compiler.stats[0] && i < IVK_RT_STAT_COUNT; i++)
+         nir_store_var(&b, compiler.stats[i], i == IVK_RT_STAT_LAUNCHES ? nir_b2i32(&b, nir_inot(&b, persistent)) : nir_imm_int(&b, 0), 1);
+   }
    nir_store_var(&b, compiler.state.stack_ptr, nir_load_ray_tracing_stack_base_lvp(&b), 1);
    nir_store_var(&b, compiler.call_depth, nir_imm_int(&b, 0), 1);
    nir_store_var(&b, compiler.state.shader_call_data_offset, nir_imm_int(&b, 0), 1);
@@ -1916,10 +1952,58 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
       nir_store_var(&b, compiler.next_pc, nir_imm_int(&b, pipeline->stages[group->recursive_index].pc), 1);
       nir_pop_if(&b, NULL);
    }
+   nir_def *raygen_pc = nir_imm_int(&b, 0);
+   for (uint32_t i = 0; i < pipeline->group_count; i++) {
+      struct ivk_ray_tracing_group *group = pipeline->groups + i;
+      if (group->recursive_index == VK_SHADER_UNUSED_KHR || pipeline->stages[group->recursive_index].nir->info.stage != MESA_SHADER_RAYGEN)
+         continue;
+      raygen_pc = nir_bcsel(&b, nir_ieq_imm(&b, raygen.value, group->handle.index),
+                            nir_imm_int(&b, pipeline->stages[group->recursive_index].pc), raygen_pc);
+   }
    nir_variable *park_wait = nir_local_variable_create(nir_shader_get_entrypoint(b.shader),
                                                        glsl_uint_type(), "traversal park wait");
    nir_store_var(&b, park_wait, nir_imm_int(&b, 0), 1);
    nir_push_loop(&b);
+   if (legacy) {
+      /* Lanes without a launch index take the next ones, one atomic per wave. */
+      nir_def *n = nir_load_var(&b, need);
+      nir_push_if(&b, nir_vote_any(&b, 1, n));
+      nir_def *mask = nir_ballot(&b, 2, 32, n);
+      nir_def *lo = nir_channel(&b, mask, 0), *hi = nir_channel(&b, mask, 1);
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *upper = nir_uge_imm(&b, lane, 32);
+      nir_def *below = nir_iadd_imm(&b, nir_ishl(&b, nir_imm_int(&b, 1), nir_iand_imm(&b, lane, 31)), -1);
+      nir_def *prefix = nir_iadd(&b, nir_bit_count(&b, nir_iand(&b, lo, nir_bcsel(&b, upper, nir_imm_int(&b, ~0), below))),
+                                     nir_bit_count(&b, nir_iand(&b, hi, nir_bcsel(&b, upper, below, nir_imm_int(&b, 0)))));
+      nir_def *count = nir_iadd(&b, nir_bit_count(&b, lo), nir_bit_count(&b, hi));
+      nir_push_if(&b, nir_elect(&b, 1));
+      nir_def *taken = nir_global_atomic(&b, 32, ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, work_counter), 64),
+                                         count, .atomic_op = nir_atomic_op_iadd);
+      nir_pop_if(&b, NULL);
+      nir_def *base = nir_read_first_invocation(&b, nir_if_phi(&b, taken, nir_undef(&b, 1, 32)));
+      nir_push_if(&b, n);
+      nir_def *index = nir_iadd(&b, base, prefix);
+      nir_def *w = nir_channel(&b, size, 0), *h = nir_channel(&b, size, 1);
+      nir_def *plane = nir_imul(&b, w, h);
+      nir_break_if(&b, nir_uge(&b, index, nir_imul(&b, plane, nir_channel(&b, size, 2))));
+      nir_store_var(&b, compiler.launch_id,
+                    nir_vec3(&b, nir_umod(&b, index, w), nir_udiv(&b, nir_umod(&b, index, plane), w), nir_udiv(&b, index, plane)), 0x7);
+      nir_store_var(&b, compiler.state.stack_ptr, nir_load_ray_tracing_stack_base_lvp(&b), 1);
+      nir_store_var(&b, compiler.call_depth, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, compiler.state.shader_call_data_offset, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, compiler.state.shader_record_ptr, raygen.shader_record_ptr, 1);
+      nir_store_var(&b, compiler.next_pc, raygen_pc, 1);
+      nir_store_var(&b, park_wait, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, need, nir_imm_false(&b), 1);
+      if (compiler.stats[0])
+         ivk_rt_stat_add(&b, nir_build_deref_var(&b, compiler.stats[IVK_RT_STAT_LAUNCHES]), nir_imm_int(&b, 1));
+      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, NULL);
+      if (compiler.stats[0]) {
+         ivk_rt_stat_add(&b, nir_build_deref_var(&b, compiler.stats[IVK_RT_STAT_LOOP_LANES]), nir_imm_int(&b, 1));
+         ivk_rt_stat_add(&b, nir_build_deref_var(&b, compiler.stats[IVK_RT_STAT_LOOP_WAVE_ITERS]), nir_b2i32(&b, nir_elect(&b, 1)));
+      }
+   }
    nir_def *current_pc = nir_load_var(&b, compiler.next_pc);
    /* Park traversal lanes until all live lanes are ready, or the bounded
     * wait expires. Other lanes keep running their own stages meanwhile.
@@ -1970,7 +2054,18 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
       nir_pop_if(&b, NULL);
    nir_push_if(&b, nir_ieq_imm(&b, nir_load_var(&b, compiler.next_pc), 0));
    nir_def *depth = nir_load_var(&b, compiler.call_depth);
-   nir_break_if(&b, nir_ieq_imm(&b, depth, 0));
+   nir_push_if(&b, nir_ieq_imm(&b, depth, 0));
+   if (legacy) {
+      /* A finished persistent lane asks for another launch index. */
+      nir_push_if(&b, persistent);
+      nir_store_var(&b, need, nir_imm_true(&b), 1);
+      nir_push_else(&b, NULL);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+   } else {
+      nir_jump(&b, nir_jump_break);
+   }
+   nir_push_else(&b, NULL);
    depth = nir_iadd_imm(&b, depth, -1);
    nir_store_var(&b, compiler.call_depth, depth, 1);
    nir_store_var(&b, compiler.next_pc, nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, compiler.return_pc), depth)), 1);
@@ -1978,7 +2073,16 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
    nir_store_var(&b, compiler.state.shader_call_data_offset, nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, compiler.return_payload), depth)), 1);
    nir_pop_if(&b, NULL);
    nir_pop_if(&b, NULL);
+   nir_pop_if(&b, NULL);
    nir_pop_loop(&b, NULL);
+   if (compiler.stats[0]) {
+      nir_def *stats = ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, stats), 64);
+      nir_push_if(&b, nir_ine_imm(&b, stats, 0));
+      for (unsigned i = 0; i < IVK_RT_STAT_COUNT; i++)
+         nir_global_atomic(&b, 64, nir_iadd_imm(&b, stats, 8 * i),
+                           nir_u2u64(&b, nir_load_var(&b, compiler.stats[i])), .atomic_op = nir_atomic_op_iadd);
+      nir_pop_if(&b, NULL);
+   }
    nir_lower_continue_constructs(b.shader);
    nir_lower_returns(b.shader);
    nir_inline_functions(b.shader);

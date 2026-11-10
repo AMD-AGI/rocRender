@@ -76,6 +76,11 @@ struct ivk_device {
    struct vk_acceleration_structure_build_args as_args;
    radix_sort_vk_t *radix_sort;
    simple_mtx_t as_mutex;
+   /* Per-trace work counters for persistent RT lanes: one slot per recorded trace, round robin. */
+   void *rt_work_ring;
+   atomic_uint rt_work_next;
+   /* INSTINCT_DEBUG=rtstats: host-visible uint64 counters (ivk_rt_stat), printed at teardown. */
+   uint64_t *rt_stats, rt_stats_device;
 };
 
 VK_DEFINE_HANDLE_CASTS(ivk_instance, vk.base, VkInstance,

@@ -5,6 +5,8 @@
 #include "ivk_shader.h"
 #include "ivk_rt_pipeline.h"
 #include "ir_target.h"
+#include "ir_debug.h"
+#include <string.h>
 #include "vk_pipeline_layout.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_util.h"
@@ -277,8 +279,9 @@ ivk_record_rt_launch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
                  "sample split dispatch ABI");
    if (ss)
       data.ss = *ss;
-   /* Preserve the legacy UBO byte-for-byte when split is disabled. */
-   uint32_t data_size = ss ? sizeof(data) : offsetof(struct ivk_rt_dispatch_data, ss);
+   /* Every variant may read the arguments: legacy launches read work_counter
+    * (zero = one launch index per lane). */
+   uint32_t data_size = sizeof(data);
    ir_offset ubo_offset;
    ir_offset root = ivk_upload_root(cmd, 2, &data, data_size, NULL, &ubo_offset);
    struct ir_compute_resources resources = {
@@ -300,6 +303,62 @@ ivk_record_rt_launch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
    memcpy(dispatch.cs.arguments.block, dispatch.cs.block, sizeof(dispatch.cs.block));
    memcpy(dispatch.cs.arguments.grid, dispatch.cs.grid, sizeof(dispatch.cs.grid));
    ivk_cmd_record(cmd, &dispatch);
+}
+
+#define IVK_RT_WORK_SLOTS 4096
+#define IVK_RT_WORK_STRIDE 128 /* one counter per cache line */
+/* Persistent lanes: launch only the lanes the device can keep resident; each lane
+ * takes launch indices from a per-trace counter until all P are taken. Pixels are
+ * independent and Vulkan does not order invocations, so results are unchanged,
+ * but a lane whose pixel finishes early starts another instead of idling, and
+ * no SIMD waits for the slowest wave of a fixed grid. The counter slot is
+ * reset by a recorded copy each time the command buffer executes; command
+ * buffers that may execute simultaneously keep one index per lane. */
+static void
+ivk_record_rt_legacy(struct ivk_cmd_buffer *cmd, struct ivk_device *device, struct ivk_shader *shader,
+                     const VkTraceRaysIndirectCommand2KHR *trace, uint64_t indirect, uint64_t P,
+                     uint32_t simd_count)
+{
+   struct ivk_rt_ss_args args = {0};
+   if (ir_debug(IR_DEBUG_RT_STATS)) {
+      simple_mtx_lock(&device->as_mutex);
+      if (!device->rt_stats) {
+         void *dev = NULL;
+         device->rt_stats = ir_hip_alloc_coherent(device->hip, IVK_RT_STAT_COUNT * sizeof(uint64_t), &dev);
+         if (device->rt_stats) {
+            memset(device->rt_stats, 0, IVK_RT_STAT_COUNT * sizeof(uint64_t));
+            device->rt_stats_device = (uintptr_t)dev;
+         }
+      }
+      simple_mtx_unlock(&device->as_mutex);
+      args.stats = device->rt_stats_device;
+   }
+   const uint64_t lane_cap = (uint64_t)2 * simd_count * IR_TARGET_WAVE_SIZE;
+   if (indirect || !P || !simd_count || P <= lane_cap / 2 || ir_debug(IR_DEBUG_NO_RT_PERSIST) ||
+       cmd->simultaneous_use ||
+       shader->block[0] != IR_TARGET_WAVE_SIZE) {
+      ivk_record_rt_launch(cmd, shader, trace, indirect, &args, indirect, 1, 0);
+      return;
+   }
+   if (!device->rt_work_ring) {
+      simple_mtx_lock(&device->as_mutex);
+      if (!device->rt_work_ring)
+         device->rt_work_ring = ir_hip_alloc(device->hip, (uint64_t)IVK_RT_WORK_SLOTS * IVK_RT_WORK_STRIDE);
+      simple_mtx_unlock(&device->as_mutex);
+      if (!device->rt_work_ring) {
+         ivk_record_rt_launch(cmd, shader, trace, indirect, &args, indirect, 1, 0);
+         return;
+      }
+   }
+   unsigned slot = atomic_fetch_add(&device->rt_work_next, 1) % IVK_RT_WORK_SLOTS;
+   ir_address counter = (uintptr_t)device->rt_work_ring + (uint64_t)slot * IVK_RT_WORK_STRIDE;
+   const uint32_t zero = 0;
+   ir_offset offset = ir_command_stream_alloc(cmd->stream, &zero, sizeof(zero));
+   struct ir_cmd copy = {.type = IR_CMD_COPY, .copy = {.src_offset = offset, .dst = counter, .size = sizeof(zero)}};
+   if (!ivk_cmd_record(cmd, &copy))
+      return;
+   args.work_counter = counter;
+   ivk_record_rt_launch(cmd, shader, trace, 0, &args, 0, 1, (uint32_t)MIN2(P, lane_cap));
 }
 
 void
@@ -346,7 +405,7 @@ ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipel
          legacy = variant;
    }
    if (!split) {
-      ivk_record_rt_launch(cmd, legacy, trace, indirect, NULL, indirect, 1, 0);
+      ivk_record_rt_legacy(cmd, device, legacy, trace, indirect, P, simd_count);
       return;
    }
    struct ivk_rt_ss_cache *entry = ivk_rt_ss_cache_get(cmd, pipeline, P, S);

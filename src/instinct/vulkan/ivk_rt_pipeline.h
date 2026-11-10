@@ -25,6 +25,15 @@ struct ivk_rt_ss_args {
    uint32_t S, pad;
    uint32_t capacity, pad2;
    uint64_t input_list, input_count;
+   /* Legacy launches: nonzero = persistent lanes fetch launch indices from this counter. */
+   uint64_t work_counter;
+   /* INSTINCT_DEBUG=rtstats: IVK_RT_STAT_COUNT uint32 counters, zero = off. */
+   uint64_t stats;
+};
+enum ivk_rt_stat {
+   IVK_RT_STAT_RAYS_OCCLUSION, IVK_RT_STAT_RAYS_CLOSEST, IVK_RT_STAT_ITERS, IVK_RT_STAT_BOX,
+   IVK_RT_STAT_LEAF, IVK_RT_STAT_INSTANCE, IVK_RT_STAT_WAVE_ITERS, IVK_RT_STAT_LAUNCHES,
+   IVK_RT_STAT_LOOP_LANES, IVK_RT_STAT_LOOP_WAVE_ITERS, IVK_RT_STAT_COUNT
 };
 enum ivk_rt_variant_mode {
    IVK_RT_VARIANT_LEGACY,      /* whole launch grid, no sample splitting */

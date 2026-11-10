@@ -8,6 +8,8 @@ static const struct debug_named_value ir_debug_options[] = {
    {"nodepthatomic", IR_DEBUG_NO_DEPTH_ATOMIC, "Retain ordered compact depth raster"},
    {"depthstats", IR_DEBUG_DEPTH_STATS, "Census the first large depth-only epoch (synchronous)"},
    {"rt", IR_DEBUG_RT, "Report RT stack, LDS and sample-split decisions"},
+   {"rtstats", IR_DEBUG_RT_STATS, "Count RT rays, traversal steps and SIMD lane use; print at device teardown"},
+   {"nortpersist", IR_DEBUG_NO_RT_PERSIST, "Launch one RT lane per launch index instead of persistent lanes"},
    {"nir", IR_DEBUG_NIR, "Print the RT megakernel NIR"},
    {"novb", IR_DEBUG_NO_VB, "Disable visibility-buffer rasterization"},
    {"novbdepthless", IR_DEBUG_NO_VB_DEPTHLESS, "Disable depth-less visibility-buffer draws"},

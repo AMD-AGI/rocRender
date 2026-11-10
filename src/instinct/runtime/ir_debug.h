@@ -36,6 +36,8 @@ enum ir_debug_flags {
    IR_DEBUG_NO_COMPACT_REPLAY = 1u << 21, /* retain full tile replay grid */
    IR_DEBUG_VB_REPLAY_STATS = 1u << 20, /* device per-epoch fallback census */
    IR_DEBUG_NO_LANE_RING_CAP = 1u << 17, /* A/B legacy multi-lane ring growth */
+   IR_DEBUG_RT_STATS = 1u << 27, /* per-device RT ray/traversal counters, printed at device teardown */
+   IR_DEBUG_NO_RT_PERSIST = 1u << 26, /* one RT launch index per lane (no persistent lanes) */
 };
 
 uint32_t ir_debug_flags(void);
