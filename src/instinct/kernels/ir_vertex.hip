@@ -148,15 +148,23 @@ ir_vertex_execute(const unsigned char *arena, unsigned char *scratch,
        * channels and supply zero for all channels backed by inaccessible bytes.
        */
       const unsigned char *p = valid ? (const unsigned char *)elem.address + offset : nullptr;
-      unsigned channels[6] = {0, 0, 0, 0, 0,
-         elem.pure_integer ? 1u : __float_as_uint(1.f)};
+      unsigned channels[4] = {0, 0, 0, 0};
+#pragma unroll
       for (unsigned c = 0; c < 4; c++)
          channels[c] = valid ? ir_vertex_channel_value(p, elem.channel[c]) : 0;
+      /* Swizzle by selects, not a dynamically indexed array: the latter is
+       * promoted to LDS sized for 1024-thread groups, which caps occupancy. */
+      unsigned one = elem.pure_integer ? 1u : __float_as_uint(1.f);
+      unsigned swizzled[4];
+#pragma unroll
+      for (unsigned c = 0; c < 4; c++) {
+         unsigned w = elem.swizzle[c];
+         swizzled[c] = w == 0 ? channels[0] : w == 1 ? channels[1] : w == 2 ? channels[2] :
+                       w == 3 ? channels[3] : w == 4 ? 0u : one;
+      }
       float4 value = make_float4(
-         __uint_as_float(channels[elem.swizzle[0]]),
-         __uint_as_float(channels[elem.swizzle[1]]),
-         __uint_as_float(channels[elem.swizzle[2]]),
-         __uint_as_float(channels[elem.swizzle[3]]));
+         __uint_as_float(swizzled[0]), __uint_as_float(swizzled[1]),
+         __uint_as_float(swizzled[2]), __uint_as_float(swizzled[3]));
       /* Constant indices keep the shader inputs in registers. */
 #pragma unroll
       for (unsigned slot = 0; slot < IR_VERTEX_INPUT_SLOTS; slot++)
