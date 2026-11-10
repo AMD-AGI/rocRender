@@ -316,9 +316,27 @@ uint64_t temp_node(uint n)
    return args.temp + n * SIZEOF(ivk_bvh4_node);
 }
 
+bool triangle_geometry()
+{
+   return args.split_primitives != 0 || args.geometry_type == 0;
+}
+
+/* Non-root nodes follow the leaf records. AABB and instance records keep
+ * their IR leaf index; triangle records are written densely, so (once the
+ * root's subtree counts are known, before any final node is written) the
+ * nodes follow the last one and compaction keeps no unused records (SBVH
+ * builds reserve two per primitive). */
 uint node4_offset(uint n)
 {
-   return n == 0 ? IVK_BVH4_ROOT_NODE_OFFSET : args.nodes_offset + (n - 1) * SIZEOF(ivk_bvh4_node);
+   if (n == 0)
+      return IVK_BVH4_ROOT_NODE_OFFSET;
+   uint first = args.nodes_offset;
+   if (triangle_geometry()) {
+      uint triangles = DEREF(REF(ivk_bvh4_node)(args.temp)).padding[2];
+      first = (IVK_BVH4_LEAF_OFFSET + triangles * SIZEOF(ivk_bvh_triangle_node) + SIZEOF(ivk_bvh4_node) - 1) &
+              ~(SIZEOF(ivk_bvh4_node) - 1);
+   }
+   return first + (n - 1) * SIZEOF(ivk_bvh4_node);
 }
 
 /* Level counts are incremented with atomics, possibly by the same
@@ -340,11 +358,6 @@ float half_area(vk_aabb b)
 {
    vec3 d = b.max - b.min;
    return d.x * d.y + d.y * d.z + d.z * d.x;
-}
-
-bool triangle_geometry()
-{
-   return args.split_primitives != 0 || args.geometry_type == 0;
 }
 
 uint bin_leaf_size()
@@ -572,7 +585,7 @@ void bvh4_finish()
 {
    uint nodes = bvh4_count(MAP_COUNTS);
    /* every 128-byte node load stays inside: pad one node past the end */
-   uint size = args.nodes_offset + (nodes - 1) * SIZEOF(ivk_bvh4_node) + SIZEOF(ivk_bvh4_node);
+   uint size = node4_offset(nodes) + SIZEOF(ivk_bvh4_node);
    DEREF(REF(ivk_bvh_header)(args.dst)).compacted_size = size;
    DEREF(REF(ivk_bvh_header)(args.dst)).serialization_size =
       56 + 8 * DEREF(REF(ivk_bvh_header)(args.dst)).instance_count + size;
