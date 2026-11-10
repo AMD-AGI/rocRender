@@ -134,12 +134,16 @@ struct ivk_sbt_entry {
    nir_def *shader_record_ptr;
 };
 
+/* region: the command's SBT region fields, already loaded (or NULL). */
 static struct ivk_sbt_entry
-ivk_load_sbt_entry(nir_builder *b, nir_def *index,
-                   uint32_t command_offset, uint32_t index_offset)
+ivk_load_sbt_entry_region(nir_builder *b, nir_def *index, uint32_t command_offset,
+                          uint32_t index_offset, nir_def *region)
 {
    nir_def *addr;
-   if (index && !ir_debug(IR_DEBUG_NO_RT_LATENCY)) {
+   if (index && region) {
+      addr = nir_pack_64_2x32_split(b, nir_channel(b, region, 0), nir_channel(b, region, 1));
+      addr = nir_iadd(b, addr, nir_u2u64(b, nir_imul(b, index, nir_channel(b, region, 4))));
+   } else if (index && !ir_debug(IR_DEBUG_NO_RT_LATENCY)) {
       /* Address, size and stride in one load: every command field load is
        * a chain of dependent descriptor-root loads, and hit SBT lookups sit
        * on the traversal's any-hit and intersection path. */
@@ -161,6 +165,13 @@ ivk_load_sbt_entry(nir_builder *b, nir_def *index,
       .value = nir_load_global(b, 1, 32, nir_iadd_imm(b, addr, index_offset)),
       .shader_record_ptr = nir_iadd_imm(b, addr, IVK_RAY_TRACING_GROUP_HANDLE_SIZE),
    };
+}
+
+static struct ivk_sbt_entry
+ivk_load_sbt_entry(nir_builder *b, nir_def *index,
+                   uint32_t command_offset, uint32_t index_offset)
+{
+   return ivk_load_sbt_entry_region(b, index, command_offset, index_offset, NULL);
 }
 
 struct ivk_ray_traversal_state {
@@ -240,6 +251,9 @@ struct ivk_ray_tracing_pipeline_compiler {
    /* Suspendable traversal: lane has an unfinished traversal / left it this time. */
    nir_variable *trav_live, *trav_suspended;
    unsigned suspend_percent;
+   /* Hit SBT region (address lo/hi, size lo/hi, stride) loaded before a
+    * pipeline traversal loop, for its any-hit/intersection lookups. */
+   nir_def *hit_sbt_region;
 };
 
 static uint32_t
@@ -550,11 +564,12 @@ ivk_handle_aabb_intersection(nir_builder *b, struct ivk_leaf_intersection *inter
                         nir_iand_imm(b, nir_load_var(b, state->traversal.sbt_offset_and_flags), IVK_INSTANCE_SBT_OFFSET_MASK)),
                nir_imul(b, nir_load_var(b, state->sbt_stride), geometry_id));
 
-   struct ivk_sbt_entry isec_entry = ivk_load_sbt_entry(
+   struct ivk_sbt_entry isec_entry = ivk_load_sbt_entry_region(
       b,
       sbt_index,
       offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress),
-      offsetof(struct ivk_ray_tracing_group_handle, index));
+      offsetof(struct ivk_ray_tracing_group_handle, index),
+      compiler->hit_sbt_region);
    nir_store_var(b, compiler->state.shader_record_ptr, isec_entry.shader_record_ptr, 0x1);
 
    for (uint32_t i = 0; i < compiler->pipeline->group_count; i++) {
@@ -641,11 +656,12 @@ ivk_handle_triangle_intersection(nir_builder *b,
 
    nir_push_if(b, nir_inot(b, intersection->base.opaque));
    {
-      struct ivk_sbt_entry ahit_entry = ivk_load_sbt_entry(
+      struct ivk_sbt_entry ahit_entry = ivk_load_sbt_entry_region(
          b,
          sbt_index,
          offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress),
-         offsetof(struct ivk_ray_tracing_group_handle, ahit));
+         offsetof(struct ivk_ray_tracing_group_handle, ahit),
+         compiler->hit_sbt_region);
       nir_store_var(b, compiler->state.shader_record_ptr, ahit_entry.shader_record_ptr, 0x1);
 
       for (uint32_t i = 0; i < compiler->pipeline->stage_count; i++) {
@@ -824,7 +840,24 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
    }
 
    nir_push_if(b, nir_ine_imm(b, accel_struct, 0));
+   /* Each any-hit/intersection candidate indexes the hit SBT, whose region
+    * is a per-dispatch constant: load it once, not per candidate. Pipeline
+    * traversals only. In in-place traversals these calls are rare, and the
+    * same hoist changed the battery_try rt image although a per-candidate
+    * reload compared equal on every candidate, and not with rtstats code:
+    * a code generation problem, see results/RT-LATENCY.md. */
+   if (!inline_call && !ir_debug(IR_DEBUG_NO_RT_LATENCY)) {
+      bool calls = false;
+      for (uint32_t i = 0; i < compiler->pipeline->stage_count; i++) {
+         mesa_shader_stage stage = compiler->pipeline->stages[i].nir->info.stage;
+         calls |= stage == MESA_SHADER_ANY_HIT || stage == MESA_SHADER_INTERSECTION;
+      }
+      if (calls)
+         compiler->hit_sbt_region = ivk_load_trace_ray_command_field(
+            b, offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress), 5, 32);
+   }
    ivk_build_ray_traversal(b, &args);
+   compiler->hit_sbt_region = NULL;
    nir_pop_if(b, NULL);
 
    if (trav_live) {
