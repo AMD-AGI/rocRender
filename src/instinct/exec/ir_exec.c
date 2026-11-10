@@ -3853,7 +3853,15 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                      const struct ir_frame_plane *host_plane =
                          ir_frame_data(frame, descriptor_offset);
                      unsigned range = first / IR_BIN_BATCH;
-                     if (!(range % epoch->bin_ranges)) {
+                     /* Atomic depth work is enumerated from compacted
+                      * survivors and their bounds; tile bins are only read by
+                      * the ordered raster (verify) and the census. */
+                     bool skip_bins = epoch->compact && epoch->depth_atomic &&
+                        !ir_rdebug(IR_RDEBUG_DEPTH_BINS) && !ir_debug(IR_DEBUG_DEPTH_VERIFY) &&
+                        !ir_debug(IR_DEBUG_DEPTH_STATS);
+                     if (!(range % epoch->bin_ranges) && skip_bins) {
+                        /* Nothing to build. */
+                     } else if (!(range % epoch->bin_ranges)) {
                         unsigned ranges = MIN2(epoch->bin_ranges,
                            DIV_ROUND_UP(epoch->primitives - first, IR_BIN_BATCH));
                         struct ir_frame_plane *bin_planes = malloc(ranges * sizeof(*bin_planes));
