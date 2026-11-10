@@ -225,6 +225,12 @@ ss_tree(struct ss_analysis *a, struct ss_phi *p, nir_def *def, unsigned depth)
 static bool
 ss_effect(nir_intrinsic_instr *intr)
 {
+   /* Eliminable is not reorderable: sample splitting moves clock reads to
+    * independent invocations, potentially changing their subgroup domain.
+    * Keep clock-using pipelines on the unsplit compiled execution path.
+    */
+   if (intr->intrinsic == nir_intrinsic_shader_clock)
+      return true;
    if (intr->intrinsic == nir_intrinsic_store_deref) {
       nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
       return !nir_deref_mode_is_one_of(d, nir_var_function_temp |
