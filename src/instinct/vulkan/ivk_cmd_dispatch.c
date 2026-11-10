@@ -333,7 +333,10 @@ ivk_record_rt_legacy(struct ivk_cmd_buffer *cmd, struct ivk_device *device, stru
       simple_mtx_unlock(&device->as_mutex);
       args.stats = device->rt_stats_device;
    }
-   const uint64_t lane_cap = (uint64_t)2 * simd_count * IR_TARGET_WAVE_SIZE;
+   uint64_t lane_cap = (uint64_t)2 * simd_count * IR_TARGET_WAVE_SIZE;
+   unsigned exp_k = getenv("INSTINCT_EXP_RT_PIXELS_PER_LANE") ? atoi(getenv("INSTINCT_EXP_RT_PIXELS_PER_LANE")) : 0; /* EXPERIMENT */
+   if (exp_k)
+      lane_cap = MAX2(IR_TARGET_WAVE_SIZE, ALIGN_POT(DIV_ROUND_UP(P, exp_k), IR_TARGET_WAVE_SIZE)) * 2;
    if (indirect || !P || !simd_count || P <= lane_cap / 2 || ir_debug(IR_DEBUG_NO_RT_PERSIST) ||
        cmd->simultaneous_use ||
        shader->block[0] != IR_TARGET_WAVE_SIZE) {
@@ -365,7 +368,7 @@ ivk_record_rt_legacy(struct ivk_cmd_buffer *cmd, struct ivk_device *device, stru
    if (!ivk_cmd_record(cmd, &copy))
       return;
    args.work_counter = counter;
-   ivk_record_rt_launch(cmd, shader, trace, 0, &args, 0, 1, (uint32_t)MIN2(P, lane_cap));
+   ivk_record_rt_launch(cmd, shader, trace, 0, &args, 0, 1, (uint32_t)MIN2(P, exp_k ? lane_cap / 2 : lane_cap));
 }
 
 void
