@@ -705,7 +705,7 @@ ir_nir_address_is_offset(nir_def *def, unsigned depth)
 }
 
 static bool
-ir_nir_address_is_global_recurse(nir_def *addr, nir_def **path, unsigned depth, bool *root)
+ir_nir_address_is_global_recurse(nir_def *addr, nir_def **path, unsigned depth, bool *root, bool rt)
 {
    /* Loop-carried pointer phis commonly feed themselves in RT traversal.
     * Check every incoming edge, but do not mistake a backedge for an unknown
@@ -727,6 +727,22 @@ ir_nir_address_is_global_recurse(nir_def *addr, nir_def **path, unsigned depth, 
       return true;
    case nir_instr_type_intrinsic:
       switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+      /* RT megakernel: every 64-bit address it dereferences is a Vulkan
+       * device address (buffer references, acceleration structures, SBT,
+       * driver buffers); it has no stack-local generic pointers. A value
+       * read from its RT stack (e.g. a recorded query's acceleration
+       * structure) follows the device-address ABI like one read from global
+       * memory, and a subgroup move keeps its value's provenance. */
+      case nir_intrinsic_load_scratch:
+         if (!rt)
+            return false;
+         *root = true;
+         return true;
+      case nir_intrinsic_shuffle:
+      case nir_intrinsic_read_invocation:
+      case nir_intrinsic_read_first_invocation:
+         return rt && ir_nir_address_is_global_recurse(nir_instr_as_intrinsic(instr)->src[0].ssa, path, depth + 1,
+                                                       root, rt);
       case nir_intrinsic_load_global:
       case nir_intrinsic_load_global_constant:
       case nir_intrinsic_load_ubo:
@@ -753,7 +769,7 @@ ir_nir_address_is_global_recurse(nir_def *addr, nir_def **path, unsigned depth, 
    case nir_instr_type_phi: {
       nir_phi_instr *phi = nir_instr_as_phi(instr);
       nir_foreach_phi_src(src, phi) {
-         if (!ir_nir_address_is_global_recurse(src->src.ssa, path, depth + 1, root))
+         if (!ir_nir_address_is_global_recurse(src->src.ssa, path, depth + 1, root, rt))
             return false;
       }
       return !exec_list_is_empty(&phi->srcs);
@@ -767,7 +783,7 @@ ir_nir_address_is_global_recurse(nir_def *addr, nir_def **path, unsigned depth, 
       case nir_op_vec3:
       case nir_op_vec4:
          for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
-            if (!ir_nir_address_is_global_recurse(alu->src[i].src.ssa, path, depth + 1, root))
+            if (!ir_nir_address_is_global_recurse(alu->src[i].src.ssa, path, depth + 1, root, rt))
                return false;
          }
          return true;
@@ -775,27 +791,27 @@ ir_nir_address_is_global_recurse(nir_def *addr, nir_def **path, unsigned depth, 
       case nir_op_unpack_64_2x32:
       case nir_op_unpack_64_2x32_split_x:
       case nir_op_unpack_64_2x32_split_y:
-         return ir_nir_address_is_global_recurse(a, path, depth + 1, root);
+         return ir_nir_address_is_global_recurse(a, path, depth + 1, root, rt);
       case nir_op_pack_64_2x32_split:
-         return ir_nir_address_is_global_recurse(a, path, depth + 1, root) &&
-                ir_nir_address_is_global_recurse(alu->src[1].src.ssa, path, depth + 1, root);
+         return ir_nir_address_is_global_recurse(a, path, depth + 1, root, rt) &&
+                ir_nir_address_is_global_recurse(alu->src[1].src.ssa, path, depth + 1, root, rt);
       case nir_op_bcsel:
-         return ir_nir_address_is_global_recurse(alu->src[1].src.ssa, path, depth + 1, root) &&
-                ir_nir_address_is_global_recurse(alu->src[2].src.ssa, path, depth + 1, root);
+         return ir_nir_address_is_global_recurse(alu->src[1].src.ssa, path, depth + 1, root, rt) &&
+                ir_nir_address_is_global_recurse(alu->src[2].src.ssa, path, depth + 1, root, rt);
       case nir_op_iadd: {
          nir_def *b = alu->src[1].src.ssa;
          bool a_offset = ir_nir_address_is_offset(a, depth + 1);
          bool b_offset = ir_nir_address_is_offset(b, depth + 1);
          if (a_offset != b_offset)
-            return ir_nir_address_is_global_recurse(a_offset ? b : a, path, depth + 1, root);
-         return ir_nir_address_is_global_recurse(a, path, depth + 1, root) &&
-                ir_nir_address_is_global_recurse(b, path, depth + 1, root);
+            return ir_nir_address_is_global_recurse(a_offset ? b : a, path, depth + 1, root, rt);
+         return ir_nir_address_is_global_recurse(a, path, depth + 1, root, rt) &&
+                ir_nir_address_is_global_recurse(b, path, depth + 1, root, rt);
       }
       /* Widening an offset alone does not turn it into a pointer. */
       case nir_op_u2u64:
       case nir_op_i2i64:
          return a->bit_size == 64 &&
-                ir_nir_address_is_global_recurse(a, path, depth + 1, root);
+                ir_nir_address_is_global_recurse(a, path, depth + 1, root, rt);
       default:
          return false;
       }
@@ -806,12 +822,12 @@ ir_nir_address_is_global_recurse(nir_def *addr, nir_def **path, unsigned depth, 
 }
 
 static bool
-ir_nir_address_is_global(nir_def *addr)
+ir_nir_address_is_global(nir_def *addr, bool rt)
 {
    nir_def *path[IR_NIR_ADDRESS_DEPTH];
    bool root = false;
    return addr->bit_size == 64 &&
-          ir_nir_address_is_global_recurse(addr, path, 0, &root) && root;
+          ir_nir_address_is_global_recurse(addr, path, 0, &root, rt) && root;
 }
 
 static unsigned ir_nir_cull_interval(struct ir_nir_emitter *e, nir_scalar s, unsigned *serial, struct hash_table *done);
@@ -1371,7 +1387,7 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       }
       ir_nir_source(x, sizeof(x), in->src[address], 0, 'u');
       /* The table evaluator has no original address SSA: keep it flat. */
-      bool global_address = !e->generic && ir_nir_address_is_global(in->src[address].ssa);
+      bool global_address = !e->generic && ir_nir_address_is_global(in->src[address].ssa, e->rt_megakernel);
       const char *space = global_address ? "__attribute__((address_space(1))) " : "";
       bool uniform_vector = global_load && global_address && !e->generic &&
          e->nir->info.stage != MESA_SHADER_TESS_CTRL &&
