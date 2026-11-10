@@ -29,6 +29,8 @@ struct ivk_rt_ss_args {
    uint64_t work_counter;
    /* INSTINCT_DEBUG=rtstats: IVK_RT_STAT_COUNT uint32 counters, zero = off. */
    uint64_t stats;
+   /* Legacy launches: nonzero = 1D grid of 64-lane 8x8 pixel tiles (launch depth 1). */
+   uint32_t tiled, pad3;
 };
 enum ivk_rt_stat {
    IVK_RT_STAT_RAYS_OCCLUSION, IVK_RT_STAT_RAYS_CLOSEST, IVK_RT_STAT_ITERS, IVK_RT_STAT_BOX,

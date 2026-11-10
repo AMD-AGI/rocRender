@@ -337,6 +337,13 @@ ivk_record_rt_legacy(struct ivk_cmd_buffer *cmd, struct ivk_device *device, stru
    if (indirect || !P || !simd_count || P <= lane_cap / 2 || ir_debug(IR_DEBUG_NO_RT_PERSIST) ||
        cmd->simultaneous_use ||
        shader->block[0] != IR_TARGET_WAVE_SIZE) {
+      uint64_t tiles = (uint64_t)DIV_ROUND_UP(trace->width, 8) * DIV_ROUND_UP(trace->height, 8);
+      if (!indirect && trace->depth == 1 && shader->block[0] == IR_TARGET_WAVE_SIZE && tiles * 64 <= UINT32_MAX &&
+          getenv("INSTINCT_EXP_RT_TILE")) { /* EXPERIMENT */
+         args.tiled = 1;
+         ivk_record_rt_launch(cmd, shader, trace, 0, &args, 0, 1, (uint32_t)(tiles * 64));
+         return;
+      }
       ivk_record_rt_launch(cmd, shader, trace, indirect, &args, indirect, 1, 0);
       return;
    }

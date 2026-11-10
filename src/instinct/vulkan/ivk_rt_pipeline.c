@@ -2033,6 +2033,16 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
          nir_ior(&b, nir_uge(&b, nir_channel(&b, id, 1), nir_channel(&b, size, 1)),
                       nir_uge(&b, nir_channel(&b, id, 2), nir_channel(&b, size, 2))));
    } else {
+      if (legacy) {
+         /* 8x8 tiles: compact pixel groups share rays' coherence and cost. */
+         nir_def *tiled = nir_ine_imm(&b, ivk_ss_arg(&b, offsetof(struct ivk_rt_ss_args, tiled), 32), 0);
+         nir_def *lane = nir_channel(&b, id, 0);
+         nir_def *tile = nir_ushr_imm(&b, lane, 6), *sub = nir_iand_imm(&b, lane, 63);
+         nir_def *tiles_x = nir_ushr_imm(&b, nir_iadd_imm(&b, nir_channel(&b, size, 0), 7), 3);
+         nir_def *tx = nir_iadd(&b, nir_imul_imm(&b, nir_umod(&b, tile, tiles_x), 8), nir_iand_imm(&b, sub, 7));
+         nir_def *ty = nir_iadd(&b, nir_imul_imm(&b, nir_udiv(&b, tile, tiles_x), 8), nir_ushr_imm(&b, sub, 3));
+         id = nir_bcsel(&b, tiled, nir_vec3(&b, tx, ty, nir_imm_int(&b, 0)), id);
+      }
       outside = nir_bany(&b, nir_uge(&b, id, size));
    }
    /* Persistent legacy launches size the grid to resident lanes and take
