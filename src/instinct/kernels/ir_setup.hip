@@ -780,7 +780,7 @@ __device__ bool ir_depth_inline(const ir_frame_plane &plane, const ir_epoch_comm
 /* Setup groups hold 256 triangles (the host's IR_EXEC_BLOCK_THREADS). */
 #define IR_VERTEX_TRIANGLE_GROUP 256
 #define IR_VERTEX_TRIANGLE_THREADS (3 * IR_VERTEX_TRIANGLE_GROUP)
-extern "C" __global__ __launch_bounds__(IR_VERTEX_TRIANGLE_THREADS) void
+extern "C" __global__ __launch_bounds__(IR_VERTEX_TRIANGLE_THREADS) __attribute__((amdgpu_waves_per_eu(6))) void
 ir_vertex_triangles_kernel(const unsigned char *arena, unsigned char *scratch,
                            const ir_epoch_command *commands, ir_epoch_work *setup_work,
                            ir_primitive *primitives, unsigned *error)
