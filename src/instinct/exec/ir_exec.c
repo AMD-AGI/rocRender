@@ -559,13 +559,20 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
          char wrapper[1024];
          unsigned threads = (*shader)->nir->info.workgroup_size[0] * (*shader)->nir->info.workgroup_size[1] *
                             (*shader)->nir->info.workgroup_size[2];
+         /* The direct entry is what non-indirect dispatches launch: it needs the
+          * same occupancy attribute as the kernel_ entry emitted with the shader. */
+         char occupancy[96] = "";
+         unsigned waves = (*shader)->rt_occupancy ?
+            ir_target_waves_per_eu(ir_hip_target(screen->hip), IR_KERNEL_RT) : 0;
+         if (waves)
+            snprintf(occupancy, sizeof(occupancy), "__attribute__((amdgpu_waves_per_eu(%u))) ", waves);
          snprintf(wrapper, sizeof(wrapper),
-            "extern \"C\" __global__ __launch_bounds__(%u) void direct_%s(const unsigned char *arena, unsigned ubos, unsigned resources_offset) {"
+            "extern \"C\" __global__ __launch_bounds__(%u) %svoid direct_%s(const unsigned char *arena, unsigned ubos, unsigned resources_offset) {"
             " const ir_shader_resources *resources=(const ir_shader_resources *)(arena+resources_offset);"
             " const unsigned char *const *constants=(const unsigned char *const *)(arena+ubos);"
             " %s(nullptr,nullptr,constants,resources,ir_draw_id{},false,"
             "make_uint3(blockIdx.x,blockIdx.y,blockIdx.z),make_uint3(gridDim.x,gridDim.y,gridDim.z)); }\n",
-            MAX2(threads, 1), (*shader)->name, (*shader)->name);
+            MAX2(threads, 1), occupancy, (*shader)->name, (*shader)->name);
          ir_source_append(&source, wrapper);
       }
       char *zero = util_dynarray_grow(&source, char, 1);
