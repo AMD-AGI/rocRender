@@ -2299,12 +2299,80 @@ ir_raster_depth_atomic_kernel(const ir_compact_plane *planes)
    }
 }
 
+/* Monotonic D32 update of one covered fragment, exactly as the CAS loop of
+ * ir_raster_depth_atomic_kernel. Quantized depth is never NaN. For z > +0 a
+ * signed integer min (direction 1) or max (direction 2) orders like the float
+ * compare against every non-NaN stored value, and agrees for ties. A stored
+ * NaN never passes the float compare: the one thread whose atomic replaced it
+ * observes it and puts the same bits back, after any later writer's update. */
+template<bool Single>
+static __device__ __forceinline__ void
+ir_depth_atomic_update(unsigned *ptr, float z, unsigned func, unsigned direction)
+{
+   unsigned bits = __float_as_uint(z);
+   if (Single && bits - 1u < 0x7f800000u) {
+      int old = direction == 1 ? atomicMin((int *)ptr, (int)bits) : atomicMax((int *)ptr, (int)bits);
+      unsigned u = (unsigned)old;
+      if ((u & 0x7fffffffu) > 0x7f800000u && u != bits)
+         atomicExch(ptr, u);
+      return;
+   }
+   unsigned old = atomicAdd(ptr, 0u);
+   while (ir_depth_compare(z, __uint_as_float(old), func)) {
+      unsigned seen = atomicCAS(ptr, old, bits);
+      if (seen == old) break;
+      old = seen;
+   }
+}
+
+/* Wave-uniform state of one compacted primitive, loaded once per primitive
+ * a wave visits rather than once per work item. */
+struct ir_depth_item {
+   uint4 b;
+   const ir_primitive *primitive;
+   const ir_raster_state *s;
+   const ir_viewport_state *v;
+   ir_setup_triangle tri;
+   unsigned count, width, height, stride, func;
+   bool scissor;
+};
+
+static __device__ __forceinline__ void
+ir_depth_item_load(const ir_compact_plane &p, unsigned ordinal, ir_depth_item &it)
+{
+   const ir_frame_plane &r = p.plane;
+   it.b = ir_depth_work_bounds(p, ordinal);
+   it.primitive = &r.primitives[p.compact_ids[ordinal]];
+   const ir_epoch_command &cmd = r.commands[it.primitive->command];
+   it.s = &cmd.state;
+   it.v = &((const ir_viewport_state *)(r.arena + cmd.viewports))[it.primitive->viewport];
+   it.count = it.primitive->count;
+   it.tri = it.primitive->triangles[0];
+   it.width = it.s->width;
+   it.height = it.s->height;
+   it.stride = it.s->depth_stride;
+   it.func = it.s->depth_func;
+   it.scissor = it.s->scissor_enable;
+}
+
+template<bool Single>
+static __device__ __forceinline__ void
+ir_depth_atomic_fragment(const ir_setup_triangle &tri, const ir_depth_item &it, unsigned *ptr,
+                         unsigned x, unsigned y, unsigned direction)
+{
+   if (!ir_sample_covered(tri, IR_PRIMITIVE_TRIANGLE, x * 256 + 128, y * 256 + 128)) return;
+   float3 bary = ir_pixel_barycentric(tri, *it.s, IR_PRIMITIVE_TRIANGLE, x + .5f, y + .5f);
+   float z = ir_fragment_depth(ir_triangle_depth(tri, bary), *it.s, *it.v);
+   ir_depth_atomic_update<Single>(ptr, z, it.func, direction);
+}
+
 /* Same work items and per-pixel updates as ir_raster_depth_atomic_kernel, but
  * each wave owns one contiguous range of items: one binary search finds its
  * first primitive, later items advance the (wave-uniform) ordinal linearly,
- * and a primitive's bounds are derived once per wave, not once per item. */
-extern "C" __global__ __launch_bounds__(256) void
-ir_raster_depth_atomic_chunk_kernel(const ir_compact_plane *planes)
+ * and a primitive's state is loaded once per wave, not once per item. */
+template<bool Single>
+static __device__ __forceinline__ void
+ir_raster_depth_atomic_chunk(const ir_compact_plane *planes)
 {
    const ir_compact_plane &p = planes[0];
    const ir_frame_plane &r = p.plane;
@@ -2328,39 +2396,41 @@ ir_raster_depth_atomic_chunk_kernel(const ir_compact_plane *planes)
       else hi = mid;
    }
    unsigned ordinal = lo - 1;
+   unsigned long long first = p.depth_work_offsets[ordinal];
    unsigned long long next = ordinal + 1 < total ? p.depth_work_offsets[ordinal + 1] : end;
-   uint4 b = ir_depth_work_bounds(p, ordinal);
+   ir_depth_item it;
+   ir_depth_item_load(p, ordinal, it);
    for (; at < stop; at++) {
       if (at >= next) {
          do {
             ordinal++;
+            first = next;
             next = ordinal + 1 < total ? p.depth_work_offsets[ordinal + 1] : end;
          } while (at >= next);
-         b = ir_depth_work_bounds(p, ordinal);
+         ir_depth_item_load(p, ordinal, it);
       }
-      unsigned long long local = at - p.depth_work_offsets[ordinal];
-      unsigned x = (b.x + local % (b.z - b.x)) * 16 + lane % 16;
-      unsigned y = (b.y + local / (b.z - b.x)) * 4 + lane / 16;
-      if (x >= r.state.width || y >= r.state.height) continue;
-      const ir_primitive &primitive = r.primitives[p.compact_ids[ordinal]];
-      const ir_epoch_command &cmd = r.commands[primitive.command];
-      const ir_raster_state &s = cmd.state;
-      const ir_viewport_state &v = ((const ir_viewport_state *)(r.arena + cmd.viewports))[primitive.viewport];
-      if (s.scissor_enable && (x < v.minx || y < v.miny || x >= v.maxx || y >= v.maxy)) continue;
-      unsigned *ptr = (unsigned *)(r.depth + (size_t)y * s.depth_stride + (size_t)x * 4);
-      for (unsigned k = 0; k < primitive.count; k++) {
-         const ir_setup_triangle &tri = primitive.triangles[k];
-         if (!ir_sample_covered(tri, IR_PRIMITIVE_TRIANGLE, x * 256 + 128, y * 256 + 128)) continue;
-         float3 bary = ir_pixel_barycentric(tri, s, IR_PRIMITIVE_TRIANGLE, x + .5f, y + .5f);
-         float z = ir_fragment_depth(ir_triangle_depth(tri, bary), s, v);
-         unsigned old = atomicAdd(ptr, 0u);
-         while (ir_depth_compare(z, __uint_as_float(old), s.depth_func)) {
-            unsigned seen = atomicCAS(ptr, old, __float_as_uint(z));
-            if (seen == old) break;
-            old = seen;
-         }
-      }
+      unsigned long long local = at - first;
+      unsigned x = (it.b.x + local % (it.b.z - it.b.x)) * 16 + lane % 16;
+      unsigned y = (it.b.y + local / (it.b.z - it.b.x)) * 4 + lane / 16;
+      if (x >= it.width || y >= it.height) continue;
+      if (it.scissor && (x < it.v->minx || y < it.v->miny || x >= it.v->maxx || y >= it.v->maxy)) continue;
+      unsigned *ptr = (unsigned *)(r.depth + (size_t)y * it.stride + (size_t)x * 4);
+      ir_depth_atomic_fragment<Single>(it.tri, it, ptr, x, y, p.depth_atomic);
+      for (unsigned k = 1; k < it.count; k++)
+         ir_depth_atomic_fragment<Single>(it.primitive->triangles[k], it, ptr, x, y, p.depth_atomic);
    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void
+ir_raster_depth_atomic_chunk_kernel(const ir_compact_plane *planes)
+{
+   ir_raster_depth_atomic_chunk<true>(planes);
+}
+
+extern "C" __global__ __launch_bounds__(256) void
+ir_raster_depth_atomic_chunk_cas_kernel(const ir_compact_plane *planes)
+{
+   ir_raster_depth_atomic_chunk<false>(planes);
 }
 #endif
 

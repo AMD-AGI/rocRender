@@ -3907,7 +3907,8 @@ ir_submit_emit(struct ir_exec_context *ctx, struct ir_frame *frame,
                             !ir_hip_launch(frame->module, "ir_depth_work_prefix_add", groups, 1, 1,
                               256, 1, 1, 0, fs_args) ||
                             !ir_hip_launch(frame->module, ir_rdebug(IR_RDEBUG_DEPTH_ATOMIC_ITEMS) ?
-                              "ir_raster_depth_atomic_kernel" : "ir_raster_depth_atomic_chunk_kernel",
+                              "ir_raster_depth_atomic_kernel" : ir_rdebug(IR_RDEBUG_DEPTH_CAS) ?
+                              "ir_raster_depth_atomic_chunk_cas_kernel" : "ir_raster_depth_atomic_chunk_kernel",
                               MAX2(ir_hip_compute_units(hip) * 8, 1), 1, 1, 256, 1, 1, 0, fs_args))
                            IR_SUBMIT_FAIL("atomic depth work submission");
                         if (verify) {

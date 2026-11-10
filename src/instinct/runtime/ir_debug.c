@@ -58,6 +58,7 @@ static const struct debug_named_value ir_raster_debug_options[] = {
    {"allvertexinputs", IR_RDEBUG_ALL_VERTEX_INPUTS, "Pull every bound vertex attribute, including ones the vertex shader never reads"},
    {"depthbins", IR_RDEBUG_DEPTH_BINS, "Build tile bins for atomic depth-only epochs (unused by the atomic raster)"},
    {"depthatomicitems", IR_RDEBUG_DEPTH_ATOMIC_ITEMS, "Atomic depth raster searches every work item's primitive (no per-wave ranges)"},
+   {"depthcas", IR_RDEBUG_DEPTH_CAS, "Atomic depth raster always reads and CASes (no single signed min/max update)"},
    DEBUG_NAMED_VALUE_END
 };
 
