@@ -176,7 +176,8 @@ ir_cull_test_kernel(struct ir_cull_batch batch)
       ir_cull_keep_all[camera][blockIdx.x] = 0;
    ir_cull_draw &draw = ((ir_cull_draw *)batch.draws[camera])[blockIdx.x];
    ir_cull_ref owner = ((const ir_cull_ref *)batch.owners[camera])[blockIdx.x];
-   const ir_cull_draw &bounds = ((const ir_cull_draw *)batch.draws[owner.camera])[owner.draw];
+   const ir_cull_draw &bounds = owner.camera == ~0u ? *(const ir_cull_draw *)owner.bounds :
+      ((const ir_cull_draw *)batch.draws[owner.camera])[owner.draw];
    const unsigned char *arena = (const unsigned char *)batch.arena[camera];
    const ir_epoch_command &cmd = ((const ir_epoch_command *)batch.commands[camera])[draw.command];
    const ir_vertex_state &state = *(const ir_vertex_state *)(arena + cmd.vertex_state);

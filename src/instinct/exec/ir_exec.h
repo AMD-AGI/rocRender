@@ -387,6 +387,12 @@ uint32_t ir_command_stream_count(struct ir_command_stream *stream);
 void ir_command_stream_inherit_statistics(struct ir_command_stream *stream, uint32_t first,
                                           ir_address counter, uint32_t view_mask);
 bool ir_command_stream_seal(struct ir_command_stream *stream);
+/** Record the frontend's proof of a sealed stream's device writes: `count`
+ * half-open byte ranges [ranges[2i], ranges[2i+1]). Any device byte outside
+ * them is not written while the stream executes. Reset/re-record forgets it.
+ */
+void ir_command_stream_set_writes(struct ir_command_stream *stream,
+                                  const uint64_t *ranges, unsigned count);
 /** Copy a sealed recording into an unsealed destination, adjusting arena
  * offsets/relocations and retaining shader references. Source remains immutable
  * and independently reusable; external descriptor/resource addresses are not

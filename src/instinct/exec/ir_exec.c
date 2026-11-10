@@ -3,6 +3,8 @@
 #include "ir_target.h"
 #include "ir_debug.h"
 #include "util/log.h"
+#include "util/hash_table.h"
+#include "util/ralloc.h"
 #undef MESA_LOG_TAG
 #define MESA_LOG_TAG "instinct"
 #include "ir_nir.h"
@@ -3405,6 +3407,9 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
       ir_submission_fail(ctx->screen, "frame module preparation");
       return false;
    }
+   ralloc_free(frame->cull_cache_mem);
+   frame->cull_cache_mem = NULL;
+   frame->cull_cache = NULL;
    if (!ir_prepare_epochs(frame, &frame->epochs, &frame->variants, !plane && frame->module != ir_generic_ready(ctx->screen), !plane && ctx->screen->enable_vb, ctx->screen->enable_vb_depthless)) {
       ctx->out_of_memory = true;
       ir_submission_fail(ctx->screen, "epoch preparation allocation");
@@ -4047,6 +4052,40 @@ ir_cull_key(struct ir_frame *frame, const struct ir_epoch_command *c, unsigned i
    return false;
 }
 
+static uint32_t
+ir_cull_key_hash(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct ir_cull_key));
+}
+
+static bool
+ir_cull_key_equal(const void *a, const void *b)
+{
+   return !memcmp(a, b, sizeof(struct ir_cull_key));
+}
+
+/* True if no command of the frame can write any byte the key's bounds read:
+ * its index stream and its position element's extent. */
+static bool
+ir_cull_key_invariant(const struct ir_frame *frame, const struct ir_cull_key *key)
+{
+   const struct ir_command_stream *s = frame->recorded ? frame->recorded : &frame->stream;
+   if (!s->writes_known)
+      return false;
+   uint64_t reads[2][2] = {
+      {key->indices, key->indices + (key->index_size ? key->index_bytes : 0)},
+      {key->element.address, key->element.address + key->element.size},
+   };
+   for (unsigned r = 0; r < 2; r++) {
+      if (reads[r][1] < reads[r][0])
+         return false;
+      for (unsigned i = 0; i < s->write_count; i++)
+         if (reads[r][0] < s->writes[2 * i + 1] && s->writes[2 * i] < reads[r][1])
+            return false;
+   }
+   return true;
+}
+
 /* Bounds, test and apply for the draw-cull records of `count` cameras of one
  * stage, launched before their vertex work. Launch failure leaves every work
  * entry intact, i.e. nothing is culled. The cull module is separate from the
@@ -4083,13 +4122,21 @@ ir_cull_emit(struct ir_exec_context *ctx, struct ir_frame *const *frames,
       const struct ir_epoch_command *commands = ir_frame_data(frame, e->commands);
       struct ir_cull_ref *owners = (void *)((uint8_t *)frame->host + e->cull_draws +
                                             e->cull_count * sizeof(struct ir_cull_draw));
+      /* Bounds of an invariant key computed by an earlier epoch of the same
+       * frame are complete before this launch (stream order) and still exact. */
+      bool reuse = count == 1 && !upload_device && !ir_rdebug(IR_RDEBUG_NO_CULL_REUSE);
+      if (reuse && !frame->cull_cache) {
+         frame->cull_cache_mem = ralloc_context(NULL);
+         frame->cull_cache = frame->cull_cache_mem ?
+            _mesa_hash_table_create(frame->cull_cache_mem, ir_cull_key_hash, ir_cull_key_equal) : NULL;
+      }
+      reuse &= frame->cull_cache != NULL;
       for (unsigned d = 0; d < e->cull_count; d++) {
-         struct ir_cull_ref self = {i, d};
+         struct ir_cull_ref self = {i, d, 0};
          struct ir_cull_key key;
          owners[d] = self;
          if (!ir_cull_key(frame, &commands[records[d].command], records[d].input, &key))
             continue;
-         vertices = MAX2(vertices, key.count);
          unsigned k = 0;
          while (k < key_count && memcmp(&keys[k], &key, sizeof(key)))
             k++;
@@ -4097,9 +4144,26 @@ ir_cull_emit(struct ir_exec_context *ctx, struct ir_frame *const *frames,
             owners[d] = key_owner[k];
             continue;
          }
+         bool invariant = reuse && ir_cull_key_invariant(frame, &key);
+         if (invariant) {
+            struct hash_entry *hit = _mesa_hash_table_search(frame->cull_cache, &key);
+            if (hit) {
+               owners[d] = (struct ir_cull_ref){~0u, ~0u, (uintptr_t)hit->data};
+               continue;
+            }
+         }
+         vertices = MAX2(vertices, key.count);
          if (key_count < ARRAY_SIZE(keys)) {
             keys[key_count] = key;
             key_owner[key_count++] = self;
+         }
+         if (invariant) {
+            struct ir_cull_key *stored = ralloc(frame->cull_cache_mem, struct ir_cull_key);
+            if (stored) {
+               *stored = key;
+               _mesa_hash_table_insert(frame->cull_cache, stored, (void *)((uintptr_t)frame->device +
+                  e->cull_draws + d * sizeof(struct ir_cull_draw)));
+            }
          }
       }
       size_t table = e->cull_draws + e->cull_count * sizeof(struct ir_cull_draw);
@@ -5047,6 +5111,7 @@ ir_exec_context_finish(struct ir_exec_context *ctx)
       ir_hip_free_pinned(ctx->screen->hip, frame->host);
       util_dynarray_fini(&frame->epochs);
       util_dynarray_fini(&frame->variants);
+      ralloc_free(frame->cull_cache_mem);
       if (frame < ctx->ring || frame >= ctx->ring + ARRAY_SIZE(ctx->ring))
          free(frame);
    }
@@ -5097,6 +5162,10 @@ ir_command_stream_reset(struct ir_command_stream *stream)
    util_dynarray_clear(&stream->relocations);
    stream->sealed = false;
    stream->statistics = false;
+   free(stream->writes);
+   stream->writes = NULL;
+   stream->write_count = 0;
+   stream->writes_known = false;
 }
 void
 ir_command_stream_destroy(struct ir_command_stream *stream)
@@ -5115,6 +5184,17 @@ ir_command_stream_destroy(struct ir_command_stream *stream)
    util_dynarray_fini(&stream->upload);
    util_dynarray_fini(&stream->relocations);
    free(stream);
+}
+void
+ir_command_stream_set_writes(struct ir_command_stream *stream,
+                             const uint64_t *ranges, unsigned count)
+{
+   free(stream->writes);
+   stream->writes = count ? malloc((size_t)count * 2 * sizeof(uint64_t)) : NULL;
+   stream->writes_known = !count || stream->writes;
+   stream->write_count = stream->writes ? count : 0;
+   if (stream->writes)
+      memcpy(stream->writes, ranges, (size_t)count * 2 * sizeof(uint64_t));
 }
 bool
 ir_command_stream_begin(struct ir_command_stream *stream)

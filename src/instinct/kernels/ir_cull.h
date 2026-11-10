@@ -22,6 +22,9 @@ struct ir_cull_draw {
 /* A draw of one camera of a cull launch. */
 struct ir_cull_ref {
    unsigned camera, draw;
+   /* camera == ~0u: bounds already accumulated in this ir_cull_draw (device
+    * address) by an earlier launch of the same frame. */
+   unsigned long long bounds;
 };
 
 /* Per-camera inputs of one cull launch (by value). owners[i] names the draw

@@ -284,6 +284,10 @@ ivk_EndCommandBuffer(VkCommandBuffer commandBuffer)
       ivk_hazard_scan_set(&cmd->hazard, *set);
    if (!vk_command_buffer_has_error(&cmd->vk))
       cmd->summary = ivk_hazard_builder_seal(&cmd->hazard);
+   if (cmd->summary) {
+      STATIC_ASSERT(sizeof(struct ivk_range) == 2 * sizeof(uint64_t));
+      ir_command_stream_set_writes(cmd->stream, (const uint64_t *)cmd->summary->w, cmd->summary->n_w);
+   }
    return vk_command_buffer_end(&cmd->vk);
 }
 

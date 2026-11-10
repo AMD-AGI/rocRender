@@ -90,6 +90,11 @@ struct ir_command_stream {
    void *resident_host, *resident_device;
    size_t resident_capacity;
    bool resident_valid;
+   /* Frontend proof: every device byte range [lo, hi) the sealed recording
+    * may write (writes[2 * i], writes[2 * i + 1]). Unset means unknown. */
+   bool writes_known;
+   unsigned write_count;
+   uint64_t *writes;
 };
 struct ir_indirect_allocation {
    void *pointer;
@@ -115,6 +120,10 @@ struct ir_frame {
    /* Prepared and uploaded, not yet emitted; batch_slots reserves batch tables. */
    bool deferred;
    unsigned batch_slots;
+   /* Draw-cull bounds already accumulated by an earlier epoch of this frame,
+    * by bounds key (struct ir_cull_key -> device record address). */
+   void *cull_cache_mem;
+   struct hash_table *cull_cache;
 };
 struct ir_relocation {
    unsigned offset, target;

@@ -59,6 +59,7 @@ static const struct debug_named_value ir_raster_debug_options[] = {
    {"depthbins", IR_RDEBUG_DEPTH_BINS, "Build tile bins for atomic depth-only epochs (unused by the atomic raster)"},
    {"depthatomicitems", IR_RDEBUG_DEPTH_ATOMIC_ITEMS, "Atomic depth raster searches every work item's primitive (no per-wave ranges)"},
    {"depthcas", IR_RDEBUG_DEPTH_CAS, "Atomic depth raster always reads and CASes (no single signed min/max update)"},
+   {"nocullreuse", IR_RDEBUG_NO_CULL_REUSE, "Recompute draw-cull bounds in every epoch instead of reusing invariant ones within a frame"},
    DEBUG_NAMED_VALUE_END
 };
 
