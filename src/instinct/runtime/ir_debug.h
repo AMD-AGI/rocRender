@@ -44,10 +44,13 @@ enum ir_debug_flags {
    IR_DEBUG_NO_RT_LATENCY = 1u << 31, /* RT traversal: per-node ray setup, per-candidate SBT/descriptor loads */
 };
 
-uint32_t ir_debug_flags(void);
+/* Bits 31-63 are 64-bit flags (C enumerators are int-sized):
+ * #define IR_DEBUG_X (UINT64_C(1) << n). */
+
+uint64_t ir_debug_flags(void);
 
 static inline bool
-ir_debug(enum ir_debug_flags f)
+ir_debug(uint64_t f)
 {
    return ir_debug_flags() & f;
 }

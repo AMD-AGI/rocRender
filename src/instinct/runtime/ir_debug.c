@@ -41,7 +41,7 @@ static const struct debug_named_value ir_debug_options[] = {
 
 DEBUG_GET_ONCE_FLAGS_OPTION(ir_debug, "INSTINCT_DEBUG", ir_debug_options, 0)
 
-uint32_t
+uint64_t
 ir_debug_flags(void)
 {
    return debug_get_option_ir_debug();
