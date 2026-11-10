@@ -602,7 +602,17 @@ ivk_handle_aabb_intersection(nir_builder *b, struct ivk_leaf_intersection *inter
       nir_store_var(b, state->sbt_index, sbt_index, 0x1);
       nir_store_var(b, state->traversal.hit, nir_imm_true(b), 0x1);
 
-      nir_break_if(b, nir_load_var(b, state->terminate));
+      if (!ir_debug(IR_DEBUG_NO_RT_LATENCY)) {
+         /* Leave through the loop's own exit: an empty stack and no current
+          * node end the traversal at the next iteration's top. One exit edge
+          * fewer means fewer exec-mask merges in every iteration. */
+         nir_push_if(b, nir_load_var(b, state->terminate));
+         nir_store_var(b, state->traversal.stack_ptr, nir_imm_int(b, 0), 0x1);
+         nir_store_var(b, state->traversal.current_node, nir_imm_int(b, IVK_BVH_INVALID_NODE), 0x1);
+         nir_pop_if(b, NULL);
+      } else {
+         nir_break_if(b, nir_load_var(b, state->terminate));
+      }
    }
    nir_push_else(b, NULL);
    {
@@ -683,7 +693,17 @@ ivk_handle_triangle_intersection(nir_builder *b,
       nir_store_var(b, state->sbt_index, sbt_index, 0x1);
       nir_store_var(b, state->traversal.hit, nir_imm_true(b), 0x1);
 
-      nir_break_if(b, nir_load_var(b, state->terminate));
+      if (!ir_debug(IR_DEBUG_NO_RT_LATENCY)) {
+         /* Leave through the loop's own exit: an empty stack and no current
+          * node end the traversal at the next iteration's top. One exit edge
+          * fewer means fewer exec-mask merges in every iteration. */
+         nir_push_if(b, nir_load_var(b, state->terminate));
+         nir_store_var(b, state->traversal.stack_ptr, nir_imm_int(b, 0), 0x1);
+         nir_store_var(b, state->traversal.current_node, nir_imm_int(b, IVK_BVH_INVALID_NODE), 0x1);
+         nir_pop_if(b, NULL);
+      } else {
+         nir_break_if(b, nir_load_var(b, state->terminate));
+      }
    }
    nir_push_else(b, NULL);
    {
