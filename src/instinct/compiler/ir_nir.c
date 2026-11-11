@@ -1311,7 +1311,26 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
           * Atomics and other widths also retain their existing helpers.
           */
          unsigned components = store ? in->num_components : n;
-         for (unsigned c = 0; c < components; c++) {
+         /* Accesses NIR marks in bounds and dword aligned (the RT traversal
+          * stack ring) are plain AS3 accesses: no bounds, alignment or helper
+          * checks. */
+         bool direct = (nir_intrinsic_access(in) & ACCESS_IN_BOUNDS) && nir_intrinsic_align_mul(in) >= 4 &&
+                       !(nir_intrinsic_align_offset(in) & 3) && e->nir->info.stage == MESA_SHADER_COMPUTE;
+         for (unsigned c = 0; c < components && direct; c++) {
+            if (store && !(nir_intrinsic_write_mask(in) & (1u << c)))
+               continue;
+            if (load) {
+               ir_nir_printf(e, "s%u[%u] = *(const unsigned __attribute__((address_space(3))) *)"
+                                "((unsigned char __attribute__((address_space(3))) *)ir_shared + (unsigned)offset + %uu);\n",
+                             id, c, c * 4);
+            } else {
+               ir_nir_source(y, sizeof(y), in->src[0], c, 'u');
+               ir_nir_printf(e, "*(unsigned __attribute__((address_space(3))) *)"
+                                "((unsigned char __attribute__((address_space(3))) *)ir_shared + (unsigned)offset + %uu) = %s;\n",
+                             c * 4, y);
+            }
+         }
+         for (unsigned c = 0; c < components && !direct; c++) {
             if (store && !(nir_intrinsic_write_mask(in) & (1u << c)))
                continue;
             ir_nir_printf(e, "{ unsigned long long o = offset <= ~0ull - %u ? offset + %u : ~0ull; "

@@ -60,6 +60,7 @@ enum ir_debug_flags {
 #define IR_DEBUG_RT_SORTED_ANYHIT (UINT64_C(1) << 57) /* 4-wide any-hit walks sort children by entry distance */
 #define IR_DEBUG_RT_TRI_SIGN (UINT64_C(1) << 58) /* triangle test also rejects a negative t/det by its sign product */
 #define IR_DEBUG_RT_TLAS_RECIP (UINT64_C(1) << 59) /* RT traversal recomputes reciprocals: 1/dir of the world ray at every return to the TLAS, 1/dir[kz] in the triangle setup */
+#define IR_DEBUG_RT_LDS_CHECKED (UINT64_C(1) << 55) /* RT traversal pop reads its LDS ring slot with the generic shared-memory checks */
 #define IR_DEBUG_PRED_PHIS   (UINT64_C(1) << 35) /* HIP emitter: resolve phis in the merge block by predecessor id */
 #define IR_DEBUG_NO_BVH_CANONICAL (UINT64_C(1) << 48) /* encode BVH nodes in IR allocation order */
 #define IR_DEBUG_BVH_STATS (UINT64_C(1) << 49) /* per-build BVH quality/content records, printed at device teardown */

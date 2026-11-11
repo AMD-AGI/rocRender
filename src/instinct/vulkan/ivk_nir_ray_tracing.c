@@ -699,7 +699,9 @@ ivk_build_pop_stack(nir_builder *b, const struct ivk_ray_traversal_args *args)
    nir_def *n = ivk_rt_lds_entries(b, args->vars.lds_stack);
    nir_push_if(b, nir_ine(b, n, nir_imm_int(b, 0)));
    nir_deref_instr *slot = ivk_rt_lds_slot(b, args->vars.lds_stack, sp, n);
-   nir_def *node = nir_load_deref(b, slot);
+   /* The slot is in bounds and dword aligned (sp mod n < n): a plain LDS
+    * read, without the generic shared-memory checks and their exec branches. */
+   nir_def *node = nir_load_deref_with_access(b, slot, ir_debug(IR_DEBUG_RT_LDS_CHECKED) ? 0 : ACCESS_IN_BOUNDS);
    nir_push_if(b, nir_uge(b, sp, n));
    nir_def *old = nir_isub(b, sp, n);
    nir_store_deref(b, slot,
