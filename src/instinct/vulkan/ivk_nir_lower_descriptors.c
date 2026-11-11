@@ -199,7 +199,7 @@ ivk_lower_bounded_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
    /* Ray-tracing stages keep the branchy form: the path tracer amplifies the
     * different FP contraction of the branch-free code into visible noise. */
    nir_def *fallback = ir_rdebug(IR_RDEBUG_BRANCHY_UBO) || in->def.bit_size > 64 ||
-      mesa_shader_stage_is_rt(b->shader->info.stage) ? NULL :
+      (mesa_shader_stage_is_rt(b->shader->info.stage) && ir_debug(IR_DEBUG_RT_BRANCHY_LOADS)) ? NULL :
       ivk_bounded_descriptor_address(in->src[0].ssa);
    if (fallback) {
       for (unsigned i = 0; i < in->def.num_components; i++) {
@@ -243,6 +243,86 @@ ivk_lower_bounded_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/* A readable fallback for a bounds-checked global address base + offset:
+ * the descriptor the base was loaded from. */
+static nir_def *
+ivk_global_descriptor_fallback(nir_def *addr)
+{
+   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(addr, 0));
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iadd)
+      return NULL;
+   for (unsigned i = 0; i < 2; i++) {
+      nir_scalar src = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, i));
+      nir_def *fallback = ivk_bounded_descriptor_address(src.def);
+      if (fallback && src.def->num_components == 1)
+         return fallback;
+   }
+   return NULL;
+}
+
+/* Mesa lowers a bounds-checked SSBO load to `if (in bounds) load; phi(load,
+ * 0)`: one branch and one dependent memory round trip per component, so a
+ * closest-hit shader's vertex/material fetches cannot issue together. Load
+ * unconditionally from (in bounds ? address : descriptor) and select zero
+ * instead, as the bounded UBO path does. RT stages only. */
+static bool
+ivk_flatten_bounded_global_loads(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block_safe(block, impl) {
+         nir_cf_node *next = nir_cf_node_next(&block->cf_node);
+         if (!next || next->type != nir_cf_node_if)
+            continue;
+         nir_if *nif = nir_cf_node_as_if(next);
+         nir_block *then_block = nir_if_first_then_block(nif), *else_block = nir_if_first_else_block(nif);
+         if (then_block != nir_if_last_then_block(nif) || else_block != nir_if_last_else_block(nif) ||
+             !exec_list_is_empty(&else_block->instr_list) ||
+             exec_list_length(&then_block->instr_list) != 1)
+            continue;
+         nir_instr *instr = nir_block_first_instr(then_block);
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+         if (load->intrinsic != nir_intrinsic_load_global && load->intrinsic != nir_intrinsic_load_global_constant)
+            continue;
+         nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+         nir_phi_instr *phi = NULL;
+         bool simple = true;
+         nir_foreach_use(src, &load->def) {
+            nir_instr *use = nir_src_use_instr(src);
+            if (use->type != nir_instr_type_phi || use->block != after || phi)
+               simple = false;
+            else
+               phi = nir_instr_as_phi(use);
+         }
+         if (!simple || !phi || !list_is_singular(&load->def.uses))
+            continue;
+         nir_phi_src *else_src = nir_phi_get_src_from_block(phi, else_block);
+         if (!else_src || !nir_src_is_const(else_src->src))
+            continue;
+         nir_def *fallback = ivk_global_descriptor_fallback(load->src[0].ssa);
+         if (!fallback)
+            continue;
+         nir_builder b = nir_builder_at(nir_before_cf_node(&nif->cf_node));
+         nir_def *cond = nif->condition.ssa;
+         nir_def *address = nir_bcsel(&b, cond, load->src[0].ssa, fallback);
+         nir_instr_remove(&load->instr);
+         nir_builder_instr_insert(&b, &load->instr);
+         nir_src_rewrite(&load->src[0], address);
+         nir_def *value = nir_bcsel(&b, cond, &load->def, else_src->src.ssa);
+         b.cursor = nir_after_phis(after);
+         nir_def_replace(&phi->def, value);
+         progress = true;
+      }
+   }
+   if (progress) {
+      nir_progress(true, nir_shader_get_entrypoint(nir), nir_metadata_none);
+      nir_opt_dead_cf(nir);
+   }
+   return progress;
+}
+
 static const struct vk_ycbcr_conversion_state *
 ivk_ycbcr_lookup(const void *data, uint32_t set, uint32_t binding, uint32_t element)
 {
@@ -279,5 +359,7 @@ ivk_nir_lower_descriptors(nir_shader *nir, const struct vk_shader_compile_info *
     */
    nir->info.first_ubo_is_default_ubo = true;
    nir_shader_intrinsics_pass(nir, ivk_lower_bounded_load, nir_metadata_none, NULL);
+   if (mesa_shader_stage_is_rt(nir->info.stage) && !ir_debug(IR_DEBUG_RT_BRANCHY_LOADS))
+      ivk_flatten_bounded_global_loads(nir);
    return progress;
 }

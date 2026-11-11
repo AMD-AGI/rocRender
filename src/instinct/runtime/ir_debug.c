@@ -15,6 +15,7 @@ static const struct debug_named_value ir_debug_options[] = {
    {"regionvgprargs", IR_DEBUG_REGION_VGPR_ARGS, "Outlined RT regions keep uniform arguments in VGPRs (no readfirstlane at entry)"},
    {"regionscalarargs", IR_DEBUG_REGION_SCALAR_ARGS, "Outlined RT regions take scalar arguments and output pointers instead of one struct"},
    {"regioneagerinputs", IR_DEBUG_REGION_EAGER_INPUTS, "Outlined RT regions copy every input out of their io struct at entry"},
+   {"rtbranchyloads", IR_DEBUG_RT_BRANCHY_LOADS, "RT stages keep one branch and memory round trip per bounded load component"},
    {"predphis", IR_DEBUG_PRED_PHIS, "HIP emitter: resolve phis in the merge block by predecessor id instead of edge copies"},
    {"nortinline", IR_DEBUG_NO_RT_INLINE, "Keep closest-hit-skipping traces as continuations instead of inline traversal"},
    {"rtstats", IR_DEBUG_RT_STATS, "Count RT rays, traversal steps and SIMD lane use; print at device teardown"},
