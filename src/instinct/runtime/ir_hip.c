@@ -3181,18 +3181,24 @@ ir_hip_memory_export_dma_buf(struct ir_hip_memory *memory)
    return fd;
 }
 
-/* Exportable storage without HIP VMM. ROCclr runs every hipMemMap on its null
- * stream, whose lazy creation costs the process one more hardware queue for
- * its lifetime; the hardware scheduler maps a fixed number of user queues per
- * GPU (24 on gfx942) and time-slices beyond it. A plain hipMalloc allocation
- * exported as a dma-buf fd imports through the same VMM fd contract
- * (ir_hip_memory_import) and through hipImportExternalMemory. Taken only when
- * the exported fd covers exactly this allocation; otherwise VMM is used. */
+/* Opt-in (INSTINCT_DEBUG=dmabufexport): exportable storage without HIP VMM.
+ * ROCclr runs every hipMemMap on its null stream, whose lazy creation costs
+ * the process one more hardware queue for its lifetime. The hardware
+ * scheduler maps 24 user compute queues per gfx942 GPU and time-slices beyond
+ * that, so with 3 queues per process more than 8 processes per GPU lose ~40 %
+ * throughput; with 2 queues 12 fit (with HSA_ENABLE_SDMA=0, see
+ * results/MP-SCALING.md). Not the default: with an even queue count per
+ * process, dispatch-bound (raster) throughput drops up to ~23 % at 3-8
+ * processes (rt ~1.5 %), consistent with the busy driver queues of all
+ * processes landing on half of the compute pipes. A plain hipMalloc allocation exported as a dma-buf fd imports
+ * through the same VMM fd contract (ir_hip_memory_import) and through
+ * hipImportExternalMemory. Taken only when the exported fd covers exactly
+ * this allocation; otherwise VMM is used. */
 static bool
 ir_hip_memory_create_plain(struct ir_hip_memory *memory)
 {
    struct ir_hip *hip = memory->hip;
-   if (ir_debug(IR_DEBUG_VMM_EXPORT) || !hip->range_handle || !hip->mem_alloc || !hip->mem_free)
+   if (!ir_debug(IR_DEBUG_DMABUF_EXPORT) || !hip->range_handle || !hip->mem_alloc || !hip->mem_free)
       return false;
    void *address = NULL;
    if (!ir_hip_ok(hip, hip->mem_alloc(&address, memory->size), "hipMalloc(exportable)"))

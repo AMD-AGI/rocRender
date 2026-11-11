@@ -30,7 +30,7 @@ static const struct debug_named_value ir_debug_options[] = {
    {"nobvhcanonical", IR_DEBUG_NO_BVH_CANONICAL, "Number encoded BVH nodes in the builder's (scheduling-dependent) allocation order"},
    {"nortspread", IR_DEBUG_NO_RT_SPREAD, "Capped RT launches of at most one wave per SIMD keep one-wave workgroups (no multi-wave spread workgroups)"},
    {"rtwavelog", IR_DEBUG_RT_WAVELOG, "Diagnostic: RT megakernel waves printf XCC/SE/CU/SIMD, start/end realtime and shader clocks"},
-   {"vmmexport", IR_DEBUG_VMM_EXPORT, "Exportable memory uses HIP VMM (hipMemCreate/hipMemMap; costs one more HW queue per process) instead of hipMalloc + dma-buf export"},
+   {"dmabufexport", IR_DEBUG_DMABUF_EXPORT, "Opt-in: exportable memory is hipMalloc storage exported as a dma-buf instead of HIP VMM (avoids HIP's null-stream HW queue: 2 instead of 3 per process)"},
    {"nobvh4", IR_DEBUG_NO_BVH4, "Build binary acceleration structures (56-byte box nodes) instead of 4-wide 128-byte nodes"},
    {"nir", IR_DEBUG_NIR, "Print the RT megakernel NIR"},
    {"novb", IR_DEBUG_NO_VB, "Disable visibility-buffer rasterization"},
