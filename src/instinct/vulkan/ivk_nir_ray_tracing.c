@@ -280,8 +280,9 @@ struct ivk_tri_setup {
 };
 
 /* The per-ray part of the watertight test, in its exact arithmetic. */
+/* inv_dir (optional): 1/dir, exact; its kz component is the scale sz. */
 static struct ivk_tri_setup
-ivk_build_tri_setup(nir_builder *b, nir_def *dir)
+ivk_build_tri_setup(nir_builder *b, nir_def *dir, nir_def *inv_dir)
 {
    nir_fp_math_control saved_fp = b->fp_math_ctrl;
    b->fp_math_ctrl = nir_fp_exact;
@@ -313,7 +314,7 @@ ivk_build_tri_setup(nir_builder *b, nir_def *dir)
    kz = nir_channel(b, k, 2);
 
    /* Calculate shear constants */
-   nir_def *sz = nir_frcp(b, nir_vector_extract(b, dir, kz));
+   nir_def *sz = inv_dir ? nir_vector_extract(b, inv_dir, kz) : nir_frcp(b, nir_vector_extract(b, dir, kz));
    nir_def *sx = nir_fmul(b, nir_vector_extract(b, dir, kx), sz);
    nir_def *sy = nir_fmul(b, nir_vector_extract(b, dir, ky), sz);
 
@@ -358,7 +359,7 @@ ivk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data,
    /* Based on watertight Ray/Triangle intersection from
     * http://jcgt.org/published/0002/01/05/paper.pdf */
 
-   struct ivk_tri_setup setup = pre ? *pre : ivk_build_tri_setup(b, dir);
+   struct ivk_tri_setup setup = pre ? *pre : ivk_build_tri_setup(b, dir, NULL);
    nir_def *kx = setup.kx, *ky = setup.ky, *kz = setup.kz;
    nir_def *sx = setup.sx, *sy = setup.sy, *sz = setup.sz;
 
@@ -725,7 +726,7 @@ ivk_store_ray_setup(nir_builder *b, const struct ivk_ray_setup_vars *h, nir_def 
    nir_store_var(b, h->inv_dir, ivk_box_inv_dir(b, dir, inv_dir), 0x7);
    if (!triangles)
       return;
-   struct ivk_tri_setup t = ivk_build_tri_setup(b, dir);
+   struct ivk_tri_setup t = ivk_build_tri_setup(b, dir, ir_debug(IR_DEBUG_RT_TLAS_RECIP) ? NULL : inv_dir);
    nir_store_var(b, h->k, nir_vec3(b, t.kx, t.ky, t.kz), 0x7);
    nir_store_var(b, h->s, nir_vec3(b, t.sx, t.sy, t.sz), 0x7);
 }
