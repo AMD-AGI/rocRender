@@ -63,6 +63,7 @@ enum ir_debug_flags {
 #define IR_DEBUG_NO_BVH4     (UINT64_C(1) << 52) /* binary (2-wide) acceleration structures instead of 4-wide nodes */
 #define IR_DEBUG_NO_RT_SPREAD (UINT64_C(1) << 54) /* capped RT launches of <= 1 wave/SIMD keep one-wave workgroups */
 #define IR_DEBUG_RT_WAVELOG  (UINT64_C(1) << 53) /* RT megakernel: record every wave's placement and timing (diagnostic) */
+#define IR_DEBUG_VMM_EXPORT  (UINT64_C(1) << 50) /* exportable memory uses HIP VMM (hipMemMap creates HIP's null-stream HW queue) */
 
 /* Raster kill switches: one per mechanism in INSTINCT_RASTER_DEBUG (their own
  * bit space, IR_RDEBUG_*); each INSTINCT_DEBUG raster group bit below sets

@@ -171,6 +171,7 @@ struct ir_hip {
    int (*vm_unmap)(void *, size_t);
    int (*vm_access)(void *, size_t, const struct ir_hip_access *, size_t);
    int (*vm_release)(void *);
+   int (*range_handle)(void *, void *, size_t, int, unsigned long long);
    int (*stream_wait_event)(void *, void *, unsigned);
    int (*stream_device)(void *, int *);
    void *runtime_id;
@@ -213,6 +214,7 @@ struct ir_hip_memory {
    void *handle, *address;
    size_t size;
    bool mapped;
+   bool plain; /* hipMalloc storage exported as a dma-buf; no VMM handle or mapping */
 };
 
 struct ir_hip_event {
@@ -1281,6 +1283,7 @@ ir_hip_create_internal(int ordinal, float priority)
    hip->vm_unmap = dlsym(hip->runtime, "hipMemUnmap");
    hip->vm_access = dlsym(hip->runtime, "hipMemSetAccess");
    hip->vm_release = dlsym(hip->runtime, "hipMemRelease");
+   hip->range_handle = dlsym(hip->runtime, "hipMemGetHandleForAddressRange");
    IR_HIP_LOAD(hip->runtime, get_device, "hipGetDevice");
    IR_HIP_LOAD(hip->runtime, primary_retain, "hipDevicePrimaryCtxRetain");
    IR_HIP_LOAD(hip->runtime, hip->primary_release, "hipDevicePrimaryCtxRelease");
@@ -3165,6 +3168,50 @@ ir_hip_event_destroy(struct ir_hip_event *event)
 static bool ir_hip_memory_release_storage(struct ir_hip_memory *memory);
 static void ir_hip_retire_memory(struct ir_hip_memory *memory);
 
+#define IR_HIP_RANGE_HANDLE_DMA_BUF 1 /* hipMemRangeHandleTypeDmaBufFd */
+
+static int
+ir_hip_memory_export_dma_buf(struct ir_hip_memory *memory)
+{
+   int fd = -1;
+   if (!ir_hip_ok(memory->hip, memory->hip->range_handle(&fd, memory->address, memory->size,
+                                                         IR_HIP_RANGE_HANDLE_DMA_BUF, 0),
+                  "hipMemGetHandleForAddressRange"))
+      return -1;
+   return fd;
+}
+
+/* Exportable storage without HIP VMM. ROCclr runs every hipMemMap on its null
+ * stream, whose lazy creation costs the process one more hardware queue for
+ * its lifetime; the hardware scheduler maps a fixed number of user queues per
+ * GPU (24 on gfx942) and time-slices beyond it. A plain hipMalloc allocation
+ * exported as a dma-buf fd imports through the same VMM fd contract
+ * (ir_hip_memory_import) and through hipImportExternalMemory. Taken only when
+ * the exported fd covers exactly this allocation; otherwise VMM is used. */
+static bool
+ir_hip_memory_create_plain(struct ir_hip_memory *memory)
+{
+   struct ir_hip *hip = memory->hip;
+   if (ir_debug(IR_DEBUG_VMM_EXPORT) || !hip->range_handle || !hip->mem_alloc || !hip->mem_free)
+      return false;
+   void *address = NULL;
+   if (!ir_hip_ok(hip, hip->mem_alloc(&address, memory->size), "hipMalloc(exportable)"))
+      return false;
+   memory->address = address;
+   struct stat st;
+   int fd = ir_hip_memory_export_dma_buf(memory);
+   bool exact = fd >= 0 && !fstat(fd, &st) && (uint64_t)st.st_size == memory->size;
+   if (fd >= 0)
+      close(fd);
+   if (exact) {
+      memory->plain = true;
+      return true;
+   }
+   ir_hip_ok(hip, hip->mem_free(address), "hipFree(exportable)");
+   memory->address = NULL;
+   return false;
+}
+
 struct ir_hip_memory *
 ir_hip_memory_create(struct ir_hip *hip, size_t size)
 {
@@ -3176,6 +3223,10 @@ ir_hip_memory_create(struct ir_hip *hip, size_t size)
       return NULL;
    memory->hip = hip;
    memory->size = align64(size, hip->vm_grain);
+   if (ir_hip_memory_create_plain(memory)) {
+      ir_hip_reference(hip);
+      return memory;
+   }
    struct ir_hip_properties properties = {
       .type = 1, .handles = 1, .location = {1, hip->device},
    };
@@ -3267,6 +3318,12 @@ ir_hip_memory_release_storage(struct ir_hip_memory *memory)
    struct ir_hip *hip = memory->hip;
    if (!ir_hip_select_device(hip))
       return false;
+   if (memory->plain) {
+      if (memory->address && !ir_hip_ok(hip, hip->mem_free(memory->address), "hipFree(exportable)"))
+         return false;
+      memory->address = NULL;
+      return true;
+   }
    if (memory->mapped) {
       if (!ir_hip_ok(hip, hip->vm_unmap(memory->address, memory->size), "hipMemUnmap"))
          return false;
@@ -3339,8 +3396,11 @@ int
 ir_hip_memory_export(struct ir_hip_memory *memory)
 {
    int fd = -1;
-   if (!ir_hip_select_device(memory->hip) ||
-       !ir_hip_ok(memory->hip, memory->hip->vm_export(&fd, memory->handle, 1, 0), "hipMemExportToShareableHandle"))
+   if (!ir_hip_select_device(memory->hip))
+      return -1;
+   if (memory->plain)
+      return ir_hip_memory_export_dma_buf(memory);
+   if (!ir_hip_ok(memory->hip, memory->hip->vm_export(&fd, memory->handle, 1, 0), "hipMemExportToShareableHandle"))
       return -1;
    return fd;
 }
