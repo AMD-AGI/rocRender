@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #include "ir_debug.h"
 #include "util/u_debug.h"
+#include "util/os_misc.h"
+#include <ctype.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
 
 static const struct debug_named_value ir_debug_options[] = {
    {"compile", IR_DEBUG_COMPILE, "Log compiler and module activity"},
@@ -63,9 +68,35 @@ static const struct debug_named_value ir_debug_options[] = {
 
 DEBUG_GET_ONCE_FLAGS_OPTION(ir_debug, "INSTINCT_DEBUG", ir_debug_options, 0)
 
+/* Mesa ignores unknown names, so a removed or misspelled switch would silently
+ * run the default: warn once per word (words as str_has_option splits them). */
+static void
+ir_debug_warn_unknown(const char *variable, const struct debug_named_value *options)
+{
+   const char *str = os_get_option(variable);
+   while (str && *str) {
+      while (*str && !(isalnum((unsigned char)*str) || *str == '_'))
+         str++;
+      const char *start = str;
+      while (isalnum((unsigned char)*str) || *str == '_')
+         str++;
+      size_t n = str - start;
+      if (!n || (n == 3 && !strncmp(start, "all", 3)) || (n == 4 && !strncmp(start, "help", 4)))
+         continue;
+      const struct debug_named_value *o = options;
+      while (o->name && (strlen(o->name) != n || strncmp(o->name, start, n)))
+         o++;
+      if (!o->name)
+         fprintf(stderr, "instinct: warning: unknown %s option '%.*s' ignored\n", variable, (int)n, start);
+   }
+}
+
 uint64_t
 ir_debug_flags(void)
 {
+   static atomic_bool warned;
+   if (!atomic_load_explicit(&warned, memory_order_relaxed) && !atomic_exchange(&warned, true))
+      ir_debug_warn_unknown("INSTINCT_DEBUG", ir_debug_options);
    return debug_get_option_ir_debug();
 }
 
@@ -92,6 +123,9 @@ DEBUG_GET_ONCE_FLAGS_OPTION(ir_raster_debug, "INSTINCT_RASTER_DEBUG", ir_raster_
 uint64_t
 ir_raster_debug_flags(void)
 {
+   static atomic_bool warned;
+   if (!atomic_load_explicit(&warned, memory_order_relaxed) && !atomic_exchange(&warned, true))
+      ir_debug_warn_unknown("INSTINCT_RASTER_DEBUG", ir_raster_debug_options);
    uint64_t groups = ir_debug_flags(), flags = debug_get_option_ir_raster_debug();
    if (groups & IR_DEBUG_RASTER_VERTEX) flags |= IR_RDEBUG_VERTEX_GROUP;
    if (groups & IR_DEBUG_RASTER_DEPTH) flags |= IR_RDEBUG_DEPTH_GROUP;
