@@ -642,7 +642,12 @@ static nir_deref_instr *
 ivk_rt_lds_slot(nir_builder *b, nir_deref_instr *stack, nir_def *sp, nir_def *n)
 {
    nir_def *slot = nir_umod(b, sp, n);
-   nir_def *index = nir_iadd(b, nir_imul_imm(b, slot, IVK_RT_WORKGROUP_LANES),
+   /* Slots are strided by the workgroup's invocations, as ivk_rt_specialize_lds defines them (lane + i * lanes).
+    * Traversals are also built in stage shaders that are later inlined into the megakernel, so the stride is the
+    * workgroup-size system value, which becomes the megakernel's constant size when lowered. */
+   nir_def *size = nir_load_workgroup_size(b);
+   nir_def *lanes = nir_imul(b, nir_imul(b, nir_channel(b, size, 0), nir_channel(b, size, 1)), nir_channel(b, size, 2));
+   nir_def *index = nir_iadd(b, nir_imul(b, slot, lanes),
                             nir_load_local_invocation_index(b));
    return nir_build_deref_array(b, stack, index);
 }
