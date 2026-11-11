@@ -61,6 +61,7 @@ enum ir_debug_flags {
 #define IR_DEBUG_NO_BVH_CANONICAL (UINT64_C(1) << 48) /* encode BVH nodes in IR allocation order */
 #define IR_DEBUG_BVH_STATS (UINT64_C(1) << 49) /* per-build BVH quality/content records, printed at device teardown */
 #define IR_DEBUG_NO_BVH4     (UINT64_C(1) << 52) /* binary (2-wide) acceleration structures instead of 4-wide nodes */
+#define IR_DEBUG_RT_WAVELOG  (UINT64_C(1) << 53) /* RT megakernel: record every wave's placement and timing (diagnostic) */
 
 /* Raster kill switches: one per mechanism in INSTINCT_RASTER_DEBUG (their own
  * bit space, IR_RDEBUG_*); each INSTINCT_DEBUG raster group bit below sets

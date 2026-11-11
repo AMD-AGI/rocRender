@@ -573,7 +573,7 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
          } else {
             ir_source_append(&source, body);
          }
-         char wrapper[1024];
+         char wrapper[2048];
          unsigned threads = (*shader)->nir->info.workgroup_size[0] * (*shader)->nir->info.workgroup_size[1] *
                             (*shader)->nir->info.workgroup_size[2];
          /* The direct entry is what non-indirect dispatches launch: it needs the
@@ -584,13 +584,34 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
                                    (*shader)->rt_lean ? IR_KERNEL_RT_LEAN : IR_KERNEL_RT) : 0;
          if (waves)
             snprintf(occupancy, sizeof(occupancy), "__attribute__((amdgpu_waves_per_eu(%u))) ", waves);
+         /* INSTINCT_DEBUG=rtwavelog (diagnostic): lane 0 of every RT megakernel wave appends {block, HW_ID, XCC_ID,
+          * s_memrealtime at entry and exit (100 MHz), s_memtime delta (shader clocks)} to a device buffer, dumped
+          * when the device is released (ir_hip_wavelog_address). Every module embeds the buffer address. */
+         uint64_t wavelog = (*shader)->rt_megakernel && ir_debug(IR_DEBUG_RT_WAVELOG) ?
+            ir_hip_wavelog_address(screen->hip) : 0;
+         char log_head[160] = "", log_tail[768] = "";
+         if (wavelog) {
+            snprintf(log_head, sizeof(log_head),
+                     " unsigned long long ir_r0=__builtin_amdgcn_s_memrealtime(), ir_c0=__builtin_amdgcn_s_memtime();");
+            snprintf(log_tail, sizeof(log_tail),
+                     " unsigned long long ir_r1=__builtin_amdgcn_s_memrealtime(), ir_c1=__builtin_amdgcn_s_memtime();"
+                     " if (!threadIdx.x) { unsigned long long *ir_wl=(unsigned long long *)0x%" PRIx64 "ull;"
+                     " unsigned long long ir_i=__atomic_fetch_add(ir_wl, 1ull, __ATOMIC_RELAXED);"
+                     " if (ir_i < %uull) { unsigned long long *ir_rec=ir_wl+8+4*ir_i;"
+                     " ir_rec[0]=(unsigned long long)blockIdx.x|((unsigned long long)blockIdx.y<<16)|"
+                     "((unsigned long long)__builtin_amdgcn_s_getreg((31<<11)|4)<<32);"
+                     " ir_rec[1]=ir_r0; ir_rec[2]=ir_r1;"
+                     " ir_rec[3]=(ir_c1-ir_c0)|((unsigned long long)__builtin_amdgcn_s_getreg((31<<11)|20)<<48); } }",
+                     wavelog, 1u << 21);
+         }
          snprintf(wrapper, sizeof(wrapper),
             "extern \"C\" __global__ __launch_bounds__(%u) %svoid direct_%s(const unsigned char *arena, unsigned ubos, unsigned resources_offset) {"
             " const ir_shader_resources *resources=(const ir_shader_resources *)(arena+resources_offset);"
             " const unsigned char *const *constants=(const unsigned char *const *)(arena+ubos);"
+            "%s"
             " %s(nullptr,nullptr,constants,resources,ir_draw_id{},false,"
-            "make_uint3(blockIdx.x,blockIdx.y,blockIdx.z),make_uint3(gridDim.x,gridDim.y,gridDim.z)); }\n",
-            MAX2(threads, 1), occupancy, (*shader)->name, (*shader)->name);
+            "make_uint3(blockIdx.x,blockIdx.y,blockIdx.z),make_uint3(gridDim.x,gridDim.y,gridDim.z));%s }\n",
+            MAX2(threads, 1), occupancy, (*shader)->name, log_head, (*shader)->name, log_tail);
          ir_source_append(&source, wrapper);
       }
       char *zero = util_dynarray_grow(&source, char, 1);

@@ -321,6 +321,8 @@ ir_hip_module_destroy_complete(struct ir_hip_module *module);
 
 bool
 ir_hip_synchronize(struct ir_hip *hip);
+uint64_t
+ir_hip_wavelog_address(struct ir_hip *hip);
 
 struct ir_hip_event *
 ir_hip_event_record(struct ir_hip *hip);

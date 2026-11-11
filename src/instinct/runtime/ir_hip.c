@@ -129,6 +129,7 @@ struct ir_hip {
    atomic_uint_fast64_t timestamp_last;
    atomic_uint_fast64_t raster_bytes;
    uint64_t max_kernel_scratch, scratch_lanes;
+   void *wavelog; /* INSTINCT_DEBUG=rtwavelog record buffer (device) */
    unsigned compute_units;
    struct ir_target target;
    char architecture_option[96];
@@ -438,6 +439,52 @@ ir_hip_cache_finish(struct ir_hip *hip)
    return true;
 }
 
+/* INSTINCT_DEBUG=rtwavelog: device buffer of per-wave records written by the RT megakernel's direct
+ * entry: qword 0 = record count, records of 4 qwords from qword 8. Dumped at release to
+ * $INSTINCT_RT_WAVELOG_FILE (default stderr) as "IRW <block x> <block y> <realtime start> <realtime end>
+ * <shader clocks> <HW_ID hex> <XCC_ID>" in record order. */
+#define IR_HIP_WAVELOG_RECORDS (1u << 21)
+uint64_t
+ir_hip_wavelog_address(struct ir_hip *hip)
+{
+   if (!hip->wavelog) {
+      size_t bytes = (8 + 4 * (size_t)IR_HIP_WAVELOG_RECORDS) * sizeof(uint64_t);
+      void *buffer = ir_hip_alloc(hip, bytes);
+      uint64_t zero[8] = {0};
+      if (!buffer || !ir_hip_copy_h2d(hip, buffer, zero, sizeof(zero)) || !ir_hip_synchronize(hip))
+         return 0;
+      hip->wavelog = buffer;
+   }
+   return (uintptr_t)hip->wavelog;
+}
+
+static void
+ir_hip_wavelog_dump(struct ir_hip *hip)
+{
+   uint64_t count = 0;
+   if (!ir_hip_synchronize(hip) || !ir_hip_copy_d2h(hip, &count, hip->wavelog, sizeof(count)))
+      return;
+   count = MIN2(count, IR_HIP_WAVELOG_RECORDS);
+   uint64_t *records = malloc(MAX2(count, 1) * 4 * sizeof(uint64_t));
+   if (!records || (count && !ir_hip_copy_d2h(hip, records, (uint64_t *)hip->wavelog + 8, count * 4 * sizeof(uint64_t)))) {
+      free(records);
+      return;
+   }
+   const char *path = getenv("INSTINCT_RT_WAVELOG_FILE");
+   FILE *f = path ? fopen(path, "w") : stderr;
+   if (f) {
+      for (uint64_t i = 0; i < count; i++) {
+         const uint64_t *r = records + 4 * i;
+         fprintf(f, "IRW %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %x %u\n", (unsigned)(r[0] & 0xffff),
+                 (unsigned)((r[0] >> 16) & 0xffff), r[1], r[2], r[3] & ((UINT64_C(1) << 48) - 1),
+                 (unsigned)(r[0] >> 32), (unsigned)(r[3] >> 48));
+      }
+      if (f != stderr)
+         fclose(f);
+   }
+   free(records);
+}
+
 /* Drop one reference; last-reference teardown remains under the registry lock
  * until all runtime operations have succeeded. A newly discovered fatal fault
  * therefore cannot remove the identity and allow a poisoned owner to revive. */
@@ -456,6 +503,9 @@ ir_hip_release(struct ir_hip *hip)
        !ir_hip_ok(hip, hip->set_device(hip->device), "hipSetDevice(release)"))
       goto quarantine;
 
+   if (hip->wavelog) {
+      ir_hip_wavelog_dump(hip);
+   }
    /* Failed nonfatal releases are retried only after the queue has drained.
     * Keep each allocation record until the corresponding release succeeds. */
    if (hip->retired && hip->sync &&
