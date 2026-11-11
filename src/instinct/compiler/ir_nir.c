@@ -2969,6 +2969,25 @@ ir_nir_emit_instruction(struct ir_nir_emitter *e, nir_instr *instr)
  * this doubled the loop-carried registers). NIR has no critical edges: a
  * block with two successors never feeds a phi. INSTINCT_DEBUG=predphis
  * restores the predecessor-id form. */
+/* Loop back edges of the RT megakernel go through one latch block per loop
+ * that holds an empty non-convergent asm statement. Otherwise LLVM's
+ * CodeGenPrepare deletes the phi-only latch that LoopSimplify formed, the
+ * header gets one back edge per continue site, and StructurizeCFG turns the
+ * nest into loops that share a header. UniformityInfo then misses the
+ * temporal divergence at the inner exit and SIAnnotateControlFlow lowers a
+ * divergent branch as uniform (llvm-project PR 238291): lanes leave the
+ * deferred traversal with stale values (CTS pipeline_no_null_shaders_flag
+ * ...stride_3.offset_7.use_libs.any_or_miss). The asm emits no instruction.
+ * INSTINCT_DEBUG=nolooplatch jumps straight to the header. */
+static bool
+ir_nir_loop_latch(const struct ir_nir_emitter *e, nir_block *dest)
+{
+   if (!e->rt_megakernel || ir_debug(IR_DEBUG_NO_LOOP_LATCH) ||
+       dest->cf_node.parent->type != nir_cf_node_loop)
+      return false;
+   return nir_loop_first_block(nir_cf_node_as_loop(dest->cf_node.parent)) == dest;
+}
+
 static void
 ir_nir_emit_branch(struct ir_nir_emitter *e, nir_block *block,
                    nir_block *dest)
@@ -2985,7 +3004,9 @@ ir_nir_emit_branch(struct ir_nir_emitter *e, nir_block *block,
             ir_nir_printf(e, "p%u[%u]=s%u[%u];\n", phi->def.index, c, src->src.ssa->index, c);
       }
    }
-   ir_nir_printf(e, "goto b%u;\n", dest->index);
+   /* Blocks are emitted in order, so a jump to an earlier-or-same block is a back edge. */
+   bool latch = dest->index <= block->index && ir_nir_loop_latch(e, dest);
+   ir_nir_printf(e, "goto b%u%s;\n", dest->index, latch ? "_latch" : "");
 }
 
 static bool ir_tess_primitive_base(nir_builder *b, nir_intrinsic_instr *intr,
@@ -4370,6 +4391,10 @@ ir_nir_emit(const struct nir_shader *shader, const char *name,
    ir_nir_printf(&e, "goto b%u;\n", nir_start_block(impl)->index);
    nir_foreach_block(block, impl)
    {
+      /* The previous block always ends in a jump: nothing falls into the latch. */
+      if (ir_nir_loop_latch(&e, block))
+         ir_nir_printf(&e, "b%u_latch:; [[clang::noconvergent]] asm volatile(\"\"); goto b%u;\n",
+                       block->index, block->index);
       ir_nir_printf(&e, "b%u:;\n", block->index);
       nir_foreach_instr(instr, block)
       {
