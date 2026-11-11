@@ -54,6 +54,7 @@ enum ivk_rt_variant_mode {
 struct ivk_rt_stage {
    nir_shader *nir, *ss_front;
    nir_shader **resumes;
+   bool ahit_memo_eligible, ahit_buffer_safe;
    uint32_t resume_count, pc, resume_base, stack_size, canonical;
    unsigned char hash[BLAKE3_OUT_LEN], lowered_hash[BLAKE3_OUT_LEN];
 };
@@ -73,6 +74,7 @@ struct ivk_rt_pipeline {
    struct ivk_device *device;
    struct ivk_shader *shader, *ss_shader, *ss_fix_shader, *ss_reduce_shader, *ss_repair_shader, *ss_reduce_list_shader;
    bool ss_enabled;
+   bool ahit_memo;
    /* Closest-hit-skipping traces may run in place (no library, call-free miss shaders). */
    bool inline_traces;
    /* Waves per SIMD the register-capped megakernel targets, 0 = uncapped. */

@@ -218,6 +218,9 @@ struct ivk_ray_tracing_state {
    nir_variable *terminate;
    nir_variable *opaque;
 
+   nir_variable *ahit_valid, *ahit_instance, *ahit_record, *ahit_geometry, *ahit_kind;
+   nir_variable *ahit_accept, *ahit_terminate;
+
    struct ivk_ray_traversal_state traversal;
 };
 
@@ -303,6 +306,16 @@ ivk_ray_tracing_state_init(nir_shader *nir, struct ivk_ray_tracing_pipeline_comp
    state->accept = nir_variable_create(nir, nir_var_shader_temp, glsl_bool_type(), "accept");
    state->terminate = nir_variable_create(nir, nir_var_shader_temp, glsl_bool_type(), "terminate");
    state->opaque = nir_variable_create(nir, nir_var_shader_temp, glsl_bool_type(), "opaque");
+
+   if (compiler->pipeline->ahit_memo) {
+      state->ahit_valid = nir_variable_create(nir, nir_var_shader_temp, glsl_bool_type(), "ahit_valid");
+      state->ahit_instance = nir_variable_create(nir, nir_var_shader_temp, glsl_uint64_t_type(), "ahit_instance");
+      state->ahit_record = nir_variable_create(nir, nir_var_shader_temp, glsl_uint64_t_type(), "ahit_record");
+      state->ahit_geometry = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "ahit_geometry");
+      state->ahit_kind = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "ahit_kind");
+      state->ahit_accept = nir_variable_create(nir, nir_var_shader_temp, glsl_bool_type(), "ahit_accept");
+      state->ahit_terminate = nir_variable_create(nir, nir_var_shader_temp, glsl_bool_type(), "ahit_terminate");
+   }
 
    struct ivk_device *device = container_of(compiler->pipeline->vk.base.device, struct ivk_device, vk);
    if (device->vk.enabled_features.rayTracingPositionFetch)
@@ -685,7 +698,30 @@ ivk_handle_triangle_intersection(nir_builder *b,
             continue;
 
          nir_push_if(b, nir_ieq_imm(b, ahit_entry.value, i + 1));
-         ivk_call_ray_tracing_stage(b, compiler, stage->nir);
+         if (state->ahit_valid && stage->ahit_memo_eligible) {
+            nir_def *instance = nir_load_var(b, state->traversal.instance_addr);
+            nir_def *kind = nir_load_var(b, state->hit_kind);
+            nir_def *match = nir_iand(b, nir_load_var(b, state->ahit_valid),
+               nir_iand(b, nir_ieq(b, instance, nir_load_var(b, state->ahit_instance)),
+               nir_iand(b, nir_ieq(b, geometry_id, nir_load_var(b, state->ahit_geometry)),
+               nir_iand(b, nir_ieq(b, kind, nir_load_var(b, state->ahit_kind)),
+                           nir_ieq(b, ahit_entry.shader_record_ptr, nir_load_var(b, state->ahit_record))))));
+            nir_push_if(b, match);
+            nir_store_var(b, state->accept, nir_load_var(b, state->ahit_accept), 1);
+            nir_store_var(b, state->terminate, nir_load_var(b, state->ahit_terminate), 1);
+            nir_push_else(b, NULL);
+            ivk_call_ray_tracing_stage(b, compiler, stage->nir);
+            nir_store_var(b, state->ahit_instance, instance, 1);
+            nir_store_var(b, state->ahit_geometry, geometry_id, 1);
+            nir_store_var(b, state->ahit_kind, kind, 1);
+            nir_store_var(b, state->ahit_record, ahit_entry.shader_record_ptr, 1);
+            nir_store_var(b, state->ahit_accept, nir_load_var(b, state->accept), 1);
+            nir_store_var(b, state->ahit_terminate, nir_load_var(b, state->terminate), 1);
+            nir_store_var(b, state->ahit_valid, nir_imm_true(b), 1);
+            nir_pop_if(b, NULL);
+         } else {
+            ivk_call_ray_tracing_stage(b, compiler, stage->nir);
+         }
          nir_pop_if(b, NULL);
       }
    }
@@ -827,6 +863,15 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
    for (unsigned i = 0; !inline_call && i < ivk_bvh_stack_entries(); i++)
       nir_store_deref(b, nir_build_deref_array_imm(b, nir_build_deref_var(b, state->traversal.stack), i),
                       nir_imm_int(b, IVK_BVH_INVALID_NODE), 1);
+   if (!inline_call && state->ahit_valid) {
+      nir_store_var(b, state->ahit_valid, nir_imm_false(b), 1);
+      nir_store_var(b, state->ahit_instance, nir_imm_int64(b, 0), 1);
+      nir_store_var(b, state->ahit_record, nir_imm_int64(b, 0), 1);
+      nir_store_var(b, state->ahit_geometry, nir_imm_int(b, 0), 1);
+      nir_store_var(b, state->ahit_kind, nir_imm_int(b, 0), 1);
+      nir_store_var(b, state->ahit_accept, nir_imm_false(b), 1);
+      nir_store_var(b, state->ahit_terminate, nir_imm_false(b), 1);
+   }
    b->cursor = traversal_cursor;
    nir_variable *trav_live = inline_call ? NULL : compiler->trav_live;
    /* A lane resuming a suspended traversal keeps all traversal state. */
@@ -841,6 +886,8 @@ ivk_rt_traverse(nir_builder *b, struct ivk_ray_tracing_pipeline_compiler *compil
    nir_store_var(b, state->traversal.stack_ptr, nir_imm_int(b, 0), 0x1);
 
    nir_store_var(b, state->traversal.hit, nir_imm_false(b), 0x1);
+   if (state->ahit_valid)
+      nir_store_var(b, state->ahit_valid, nir_imm_false(b), 1);
    if (trav_live) {
       nir_store_var(b, trav_live, nir_imm_true(b), 1);
       nir_pop_if(b, NULL);
@@ -1503,6 +1550,122 @@ ivk_rt_select_frame_vars(nir_shader *nir, unsigned *frame_vars,
    nir_fixup_deref_modes(nir);
 }
 
+/* Analyze optimized NIR before descriptor/payload lowering loses provenance.
+ * Buffer/global writes and all synchronization in ANY linked stage disable
+ * reuse, including imported libraries. Eligible callbacks cannot access images,
+ * physical-storage pointers, payload or hit attributes. Non-buffer image outputs
+ * are allowed only under this no-synchronization gate: overlapping alias writes
+ * and buffer reads require a memory dependency for a defined Vulkan execution;
+ * shader-call order alone is not that dependency. No tiling assumption is made.
+ * Unknown callback operations fail shut. Cache lifetime is one trace traversal.
+ */
+static void
+ivk_rt_analyze_ahit(struct ivk_rt_stage *stage)
+{
+   nir_shader *nir = nir_shader_clone(NULL, stage->nir);
+   nir_lower_system_values(nir);
+   nir_lower_var_copies(nir);
+   nir_lower_global_vars_to_local(nir);
+   ivk_rt_optimize(nir);
+   bool eligible = nir->info.stage == MESA_SHADER_ANY_HIT;
+   bool safe = true;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_deref) {
+               nir_deref_instr *d = nir_instr_as_deref(instr);
+               bool cast_ok = d->deref_type != nir_deref_type_cast;
+               if (!cast_ok) {
+                  nir_instr *parent = nir_def_instr(d->parent.ssa);
+                  if (parent->type == nir_instr_type_intrinsic) {
+                     nir_intrinsic_instr *root = nir_instr_as_intrinsic(parent);
+                     cast_ok = (root->intrinsic == nir_intrinsic_load_vulkan_descriptor &&
+                        nir_deref_mode_is_one_of(d, nir_var_mem_ubo | nir_var_mem_ssbo)) ||
+                        (root->intrinsic == nir_intrinsic_load_shader_record_ptr &&
+                         nir_deref_mode_is(d, nir_var_mem_constant));
+                  }
+               }
+               eligible &= cast_ok && nir_deref_mode_is_one_of(d,
+                  nir_var_function_temp | nir_var_mem_ubo | nir_var_mem_ssbo |
+                  nir_var_mem_push_const | nir_var_mem_constant);
+               continue;
+            }
+            if (instr->type == nir_instr_type_call) {
+               eligible = safe = false;
+               continue;
+            }
+            if (instr->type == nir_instr_type_jump) {
+               eligible &= nir_instr_as_jump(instr)->type != nir_jump_abort;
+               continue;
+            }
+            if (instr->type == nir_instr_type_tex) {
+               eligible = false;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            unsigned flags = nir_intrinsic_infos[in->intrinsic].flags;
+            if (nir_intrinsic_has_access(in) &&
+                (nir_intrinsic_access(in) & (ACCESS_VOLATILE | ACCESS_COHERENT))) {
+               eligible = safe = false;
+            }
+            bool allowed = false, effect_ok = flags & NIR_INTRINSIC_CAN_ELIMINATE;
+            switch (in->intrinsic) {
+            case nir_intrinsic_load_deref: {
+               nir_deref_instr *d = nir_src_as_deref(in->src[0]);
+               allowed = nir_deref_mode_is_one_of(d, nir_var_function_temp |
+                  nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_push_const |
+                  nir_var_mem_constant);
+               break;
+            }
+            case nir_intrinsic_store_deref: {
+               nir_deref_instr *d = nir_src_as_deref(in->src[0]);
+               allowed = nir_deref_mode_is(d, nir_var_function_temp);
+               effect_ok = nir_deref_mode_is_one_of(d, nir_var_function_temp |
+                  nir_var_shader_temp | nir_var_shader_call_data | nir_var_ray_hit_attrib);
+               break;
+            }
+            case nir_intrinsic_load_instance_id:
+            case nir_intrinsic_load_ray_instance_custom_index:
+            case nir_intrinsic_load_ray_geometry_index:
+            case nir_intrinsic_load_ray_hit_kind:
+            case nir_intrinsic_load_shader_record_ptr:
+            case nir_intrinsic_load_ray_world_to_object:
+            case nir_intrinsic_load_ray_object_to_world:
+            case nir_intrinsic_load_push_constant:
+            case nir_intrinsic_load_ubo:
+            case nir_intrinsic_load_ssbo:
+            case nir_intrinsic_vulkan_resource_index:
+            case nir_intrinsic_vulkan_resource_reindex:
+            case nir_intrinsic_load_vulkan_descriptor:
+               allowed = true;
+               break;
+            case nir_intrinsic_ignore_ray_intersection:
+            case nir_intrinsic_terminate_ray:
+               allowed = effect_ok = true;
+               break;
+            case nir_intrinsic_trace_ray:
+            case nir_intrinsic_execute_callable:
+            case nir_intrinsic_report_ray_intersection:
+               effect_ok = true;
+               break;
+            case nir_intrinsic_image_deref_store:
+               effect_ok = nir_intrinsic_image_dim(in) != GLSL_SAMPLER_DIM_BUF;
+               break;
+            default:
+               break;
+            }
+            eligible &= allowed && !(flags & NIR_INTRINSIC_SUBGROUP);
+            safe &= effect_ok;
+         }
+      }
+   }
+   stage->ahit_memo_eligible = eligible;
+   stage->ahit_buffer_safe = safe;
+   ralloc_free(nir);
+}
+
 static VkResult
 ivk_rt_compile_stage(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
                      const VkPipelineShaderStageCreateInfo *info, struct ivk_rt_stage *stage)
@@ -1519,6 +1682,7 @@ ivk_rt_compile_stage(struct ivk_device *device, struct ivk_rt_pipeline *pipeline
       .push_constant_range_count = pipeline->layout->push_range_count,
       .push_constant_ranges = pipeline->layout->push_ranges,
    };
+   ivk_rt_analyze_ahit(stage);
    ivk_nir_lower_descriptors(nir, &ci);
    ivk_nir_lower_ray_queries(nir);
    nir_lower_system_values(nir);
@@ -2868,6 +3032,8 @@ ivk_rt_stage_clone(struct ivk_rt_stage *dst, const struct ivk_rt_stage *src)
    dst->nir = nir_shader_clone(NULL, src->nir);
    dst->ss_front = src->ss_front ? nir_shader_clone(dst->nir, src->ss_front) : NULL;
    dst->stack_size = src->stack_size;
+   dst->ahit_memo_eligible = src->ahit_memo_eligible;
+   dst->ahit_buffer_safe = src->ahit_buffer_safe;
    dst->resume_count = src->resume_count;
    if (!dst->nir)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -3021,6 +3187,20 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
                pipeline->stages[group->ahit_index].canonical + 1;
             group->handle.recursive = group->recursive_index == VK_SHADER_UNUSED_KHR ? 0 :
                pipeline->stages[group->recursive_index].canonical + 1;
+         }
+      }
+      if (error == VK_SUCCESS) {
+         bool eligible = false, safe = true;
+         for (uint32_t i = 0; i < pipeline->stage_count; i++) {
+            eligible |= pipeline->stages[i].ahit_memo_eligible;
+            safe &= pipeline->stages[i].ahit_buffer_safe;
+         }
+         pipeline->ahit_memo = eligible && safe && !ir_debug(IR_DEBUG_NO_AHIT_MEMO);
+         if (ir_debug(IR_DEBUG_RT)) {
+            fprintf(stderr, "IVK_AHIT_MEMO enabled=%d buffers_safe=%d\n", pipeline->ahit_memo, safe);
+            for (uint32_t i = 0; i < pipeline->stage_count; i++)
+               fprintf(stderr, "IVK_AHIT_MEMO stage=%u eligible=%d buffers_safe=%d\n", i,
+                       pipeline->stages[i].ahit_memo_eligible, pipeline->stages[i].ahit_buffer_safe);
          }
       }
       if (error == VK_SUCCESS && !(pipeline->vk.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR))

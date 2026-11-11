@@ -16,6 +16,7 @@ static const struct debug_named_value ir_debug_options[] = {
    {"nortlds", IR_DEBUG_NO_RT_LDS, "Budget the uncapped RT kernel LDS stack for full thread occupancy"},
    {"nortcap", IR_DEBUG_NO_RT_CAP, "Do not register-cap the RT megakernel to the target's lean budget"},
    {"nortdefer", IR_DEBUG_NO_RT_DEFER, "Capped RT megakernel: run any-hit/intersection shaders inside the traversal node loop"},
+   {"noahitmemo", IR_DEBUG_NO_AHIT_MEMO, "Evaluate pure instance/geometry any-hit shaders for every candidate instead of memoizing their decision"},
    {"nortoutline", IR_DEBUG_NO_RT_OUTLINE, "HIP emitter: keep RT megakernel regions (traversal node loops, capped-kernel stages) inline"},
    {"regionldstable", IR_DEBUG_REGION_LDS_TABLE, "Outlined RT regions address LDS through the dynamic LDS offset table at every access"},
    {"regionscalarargs", IR_DEBUG_REGION_SCALAR_ARGS, "Outlined RT regions take scalar VGPR arguments and output pointers (former ABI: no struct, no SGPR roots)"},
