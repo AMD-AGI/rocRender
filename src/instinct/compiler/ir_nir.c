@@ -1093,14 +1093,15 @@ ir_nir_region_boundary(struct ir_nir_emitter *e, nir_instr *marker)
    util_dynarray_foreach(&region->out_phis, nir_phi_instr *, it)
       ir_nir_printf(e, ", %s __attribute__((address_space(5))) *po%u", ir_nir_def_ctype(&(*it)->def), (*it)->def.index);
    }
-   ir_nir_printf(e, ") {\nunsigned pred=~0u;\nbool demoted = false;\n(void)pred; (void)demoted;\n"
-                    "extern __shared__ __attribute__((aligned(16))) unsigned char ir_shared[];\n"
+   ir_nir_printf(e, ") {\nunsigned pred=~0u;\nbool demoted = false;\n(void)pred; (void)demoted;\n");
+   ir_nir_printf(e, "extern __shared__ __attribute__((aligned(16))) unsigned char ir_shared[];\n"
                     "ir_shader_buffer shared = {0, %u, 0};\n"
                     "shared.address = (unsigned long long)ir_shared;\n", e->resources.shared_size);
+
    /* Divergent inputs are read from the io struct at each use (a reference,
     * not a copy at entry): the struct already holds them, so a value that is
     * not needed for a while costs a reload instead of a spill slot. */
-   const bool lazy = io && region->lazy && !ir_debug(IR_DEBUG_REGION_EAGER_INPUTS) && !ir_debug(IR_DEBUG_REGION_VGPR_ARGS);
+   const bool lazy = io && region->lazy && !ir_debug(IR_DEBUG_REGION_EAGER_INPUTS) && !ir_debug(IR_DEBUG_REGION_SCALAR_ARGS);
    /* Every SSA value and phi temporary the region names, once. */
    nir_foreach_block(block, nir_shader_get_entrypoint(e->nir)) {
       nir_foreach_instr(instr, block) {
@@ -1132,7 +1133,7 @@ ir_nir_region_boundary(struct ir_nir_emitter *e, nir_instr *marker)
     * roots, the launch grid, NIR-uniform inputs) become SGPRs again here;
     * otherwise every descriptor/UBO access re-reads a spilled VGPR copy and
     * readfirstlanes it. */
-   if (!ir_debug(IR_DEBUG_REGION_VGPR_ARGS)) {
+   if (!ir_debug(IR_DEBUG_REGION_SCALAR_ARGS)) {
       ir_nir_printf(e, "ubos = (const unsigned char *const *)ir_uniform_u64((unsigned long long)ubos);\n"
                        "resources = (const struct ir_shader_resources *)ir_uniform_u64((unsigned long long)resources);\n"
                        "inputs = (const float4 *)ir_uniform_u64((unsigned long long)inputs);\n"
@@ -1152,7 +1153,7 @@ ir_nir_region_boundary(struct ir_nir_emitter *e, nir_instr *marker)
       for (unsigned c = 0; c < (*it)->num_components; c++) {
          if (lazy && (*it)->divergent)
             break;
-         if ((*it)->divergent || ir_debug(IR_DEBUG_REGION_VGPR_ARGS))
+         if ((*it)->divergent || ir_debug(IR_DEBUG_REGION_SCALAR_ARGS))
             ir_nir_printf(e, "s%u[%u] = i%u_%u;\n", (*it)->index, c, (*it)->index, c);
          else if ((*it)->bit_size == 64)
             ir_nir_printf(e, "s%u[%u] = ir_uniform_u64(i%u_%u);\n", (*it)->index, c, (*it)->index, c);
