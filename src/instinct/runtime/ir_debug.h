@@ -54,6 +54,7 @@ enum ir_debug_flags {
 #define IR_DEBUG_NO_RT_OUTLINE (UINT64_C(1) << 34) /* HIP emitter: keep RT megakernel regions inline (no outlined functions) */
 #define IR_DEBUG_REGION_VGPR_ARGS (UINT64_C(1) << 60) /* outlined RT regions keep uniform arguments in VGPRs */
 #define IR_DEBUG_REGION_SCALAR_ARGS (UINT64_C(1) << 61) /* outlined RT regions take scalar arguments and output pointers */
+#define IR_DEBUG_REGION_EAGER_INPUTS (UINT64_C(1) << 62) /* outlined RT regions copy all inputs at entry */
 #define IR_DEBUG_PRED_PHIS   (UINT64_C(1) << 35) /* HIP emitter: resolve phis in the merge block by predecessor id */
 #define IR_DEBUG_NO_BVH_CANONICAL (UINT64_C(1) << 48) /* encode BVH nodes in IR allocation order */
 #define IR_DEBUG_BVH_STATS (UINT64_C(1) << 49) /* per-build BVH quality/content records, printed at device teardown */

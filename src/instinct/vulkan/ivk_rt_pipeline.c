@@ -2468,8 +2468,10 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
          /* A register-capped kernel outlines each stage (see
           * ir_nir_plan_regions): its spills stay in its own function, and
           * the dispatcher loop keeps its state in registers. */
+         /* (memory_modes constant: the region reads its inputs lazily) */
          if (lean)
-            ivk_rt_outline_marker(&b, false);
+            nir_barrier(&b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_NONE, .memory_semantics = 0,
+                        .memory_modes = nir_var_mem_constant);
          ivk_rt_inline_stage(&b, &compiler, j ? stage->resumes[j - 1] : stage->nir, stage->resume_base);
          if (lean)
             ivk_rt_outline_marker(&b, true);

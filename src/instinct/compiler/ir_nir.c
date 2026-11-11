@@ -69,6 +69,8 @@ struct ir_nir_region {
     * the main function. */
    struct util_dynarray in_defs, out_defs, in_phis, out_phis, consts;
    size_t text_begin;
+   /* Begun by a lazy-input marker (stage regions, not traversal loops). */
+   bool lazy;
 };
 
 static void
@@ -835,7 +837,8 @@ ir_nir_region_marker(const nir_instr *instr)
        nir_intrinsic_memory_scope(in) != SCOPE_NONE ||
        nir_intrinsic_memory_semantics(in))
       return 0;
-   return nir_intrinsic_memory_modes(in) == nir_var_mem_push_const ? 1 :
+   return nir_intrinsic_memory_modes(in) == nir_var_mem_push_const ||
+          nir_intrinsic_memory_modes(in) == nir_var_mem_constant ? 1 :
           nir_intrinsic_memory_modes(in) == nir_var_mem_task_payload ? 2 : 0;
 }
 
@@ -909,6 +912,7 @@ ir_nir_plan_regions(struct ir_nir_emitter *e, nir_function_impl *impl)
          int m = ir_nir_region_marker(instr);
          if (m == 1) {
             next++;
+            regions[next].lazy = nir_intrinsic_memory_modes(nir_instr_as_intrinsic(instr)) == nir_var_mem_constant;
             parent[next] = depth ? stack[depth - 1] : 0;
             stack[depth++] = next;
          } else if (m == 2) {
@@ -1077,6 +1081,10 @@ ir_nir_region_boundary(struct ir_nir_emitter *e, nir_instr *marker)
                     "extern __shared__ __attribute__((aligned(16))) unsigned char ir_shared[];\n"
                     "ir_shader_buffer shared = {0, %u, 0};\n"
                     "shared.address = (unsigned long long)ir_shared;\n", e->resources.shared_size);
+   /* Divergent inputs are read from the io struct at each use (a reference,
+    * not a copy at entry): the struct already holds them, so a value that is
+    * not needed for a while costs a reload instead of a spill slot. */
+   const bool lazy = io && region->lazy && !ir_debug(IR_DEBUG_REGION_EAGER_INPUTS) && !ir_debug(IR_DEBUG_REGION_VGPR_ARGS);
    /* Every SSA value and phi temporary the region names, once. */
    nir_foreach_block(block, nir_shader_get_entrypoint(e->nir)) {
       nir_foreach_instr(instr, block) {
@@ -1092,7 +1100,11 @@ ir_nir_region_boundary(struct ir_nir_emitter *e, nir_instr *marker)
             util_dynarray_foreach(&region->in_phis, nir_phi_instr *, it) phi_temp |= &(*it)->def == def;
             util_dynarray_foreach(&region->out_phis, nir_phi_instr *, it) phi_temp |= &(*it)->def == def;
          }
-         if (named)
+         bool lazy_input = false;
+         util_dynarray_foreach(&region->in_defs, nir_def *, it) lazy_input |= lazy && *it == def && def->divergent;
+         if (lazy_input)
+            ir_nir_printf(e, "auto &s%u = io->i%u;\n", def->index, def->index);
+         else if (named)
             ir_nir_printf(e, "%s s%u[%u];\n", ir_nir_def_ctype(def), def->index, def->num_components);
          if (phi_temp)
             ir_nir_printf(e, "%s p%u[%u];\n", ir_nir_def_ctype(def), def->index, def->num_components);
@@ -1114,7 +1126,7 @@ ir_nir_region_boundary(struct ir_nir_emitter *e, nir_instr *marker)
    }
    if (io) {
       util_dynarray_foreach(&region->in_defs, nir_def *, it)
-         for (unsigned c = 0; c < (*it)->num_components; c++)
+         for (unsigned c = 0; c < (*it)->num_components && !(lazy && (*it)->divergent); c++)
             ir_nir_printf(e, "%s i%u_%u = io->i%u[%u];\n", ir_nir_def_ctype(*it), (*it)->index, c, (*it)->index, c);
       util_dynarray_foreach(&region->in_phis, nir_phi_instr *, it)
          for (unsigned c = 0; c < (*it)->def.num_components; c++)
@@ -1122,6 +1134,8 @@ ir_nir_region_boundary(struct ir_nir_emitter *e, nir_instr *marker)
    }
    util_dynarray_foreach(&region->in_defs, nir_def *, it)
       for (unsigned c = 0; c < (*it)->num_components; c++) {
+         if (lazy && (*it)->divergent)
+            break;
          if ((*it)->divergent || ir_debug(IR_DEBUG_REGION_VGPR_ARGS))
             ir_nir_printf(e, "s%u[%u] = i%u_%u;\n", (*it)->index, c, (*it)->index, c);
          else if ((*it)->bit_size == 64)
