@@ -323,6 +323,8 @@ bool
 ir_hip_synchronize(struct ir_hip *hip);
 uint64_t
 ir_hip_wavelog_address(struct ir_hip *hip);
+unsigned
+ir_hip_device_tenants(struct ir_hip *hip);
 
 struct ir_hip_event *
 ir_hip_event_record(struct ir_hip *hip);

@@ -64,6 +64,7 @@ struct ivk_rt_ss_cache {
    void *partial, *control;
    uint32_t capacity, S, family;
 };
+#define IVK_RT_SPREAD_ROWS 4
 struct ivk_rt_pipeline {
    struct vk_pipeline vk;
    _Atomic(struct ivk_shader *) wave2_shader;
@@ -78,6 +79,9 @@ struct ivk_rt_pipeline {
    uint32_t lean_waves;
    uint32_t ss_words, ss_carry_fields;
    struct ivk_shader *ss_wave2_shader;
+   /* Capped megakernel with IVK_RT_SPREAD_ROWS-wave workgroups (one launch row per wave) for launches of at most
+    * one wave per SIMD: a workgroup's waves take distinct SIMDs, so no wave shares its SIMD (NULL = not built). */
+   struct ivk_shader *spread_shader;
    VkAllocationCallbacks allocator;
    uint32_t simd_count;
    struct vk_pipeline_layout *layout;

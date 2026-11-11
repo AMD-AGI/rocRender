@@ -33,6 +33,7 @@
 #include "util/simple_mtx.h"
 #include "util/u_queue.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <endian.h>
@@ -155,6 +156,10 @@ struct ir_hip {
 
    int (*set_device)(int);
    int (*device_uuid)(void *, int);
+   int (*pci_bus_id)(char *, int, int);
+   /* KFD gpu_id of this device (0 = not resolved yet, UINT32_MAX = unknown) and the cached tenant count. */
+   atomic_uint kfd_gpu_id, tenants;
+   atomic_uint_fast64_t tenants_ns;
    int (*vm_create)(void **, size_t, const struct ir_hip_properties *, unsigned long long);
    int (*vm_import)(void **, void *, int);
    int (*vm_export)(void *, void *, int, unsigned long long);
@@ -437,6 +442,100 @@ ir_hip_cache_finish(struct ir_hip *hip)
       free(entry);
    }
    return true;
+}
+
+static bool
+ir_hip_read_uint_file(const char *path, unsigned *value)
+{
+   FILE *f = fopen(path, "r");
+   if (!f)
+      return false;
+   bool ok = fscanf(f, "%u", value) == 1;
+   fclose(f);
+   return ok;
+}
+
+/* KFD topology gpu_id of the HIP device, matched by PCI domain and location (bus/device/function). */
+static unsigned
+ir_hip_kfd_gpu_id(struct ir_hip *hip)
+{
+   char bus_id[64];
+   unsigned domain, bus, dev, fn;
+   if (!hip->pci_bus_id || hip->pci_bus_id(bus_id, sizeof(bus_id), hip->device) ||
+       sscanf(bus_id, "%x:%x:%x.%x", &domain, &bus, &dev, &fn) != 4)
+      return UINT32_MAX;
+   unsigned location = bus << 8 | dev << 3 | fn;
+   DIR *nodes = opendir("/sys/class/kfd/kfd/topology/nodes");
+   if (!nodes)
+      return UINT32_MAX;
+   unsigned gpu_id = UINT32_MAX;
+   struct dirent *node;
+   while (gpu_id == UINT32_MAX && (node = readdir(nodes))) {
+      if (node->d_name[0] < '0' || node->d_name[0] > '9')
+         continue;
+      char path[160], key[64];
+      unsigned long long value;
+      snprintf(path, sizeof(path), "/sys/class/kfd/kfd/topology/nodes/%s/properties", node->d_name);
+      FILE *f = fopen(path, "r");
+      if (!f)
+         continue;
+      bool loc = false, dom = false;
+      while (fscanf(f, "%63s %llu", key, &value) == 2) {
+         if (!strcmp(key, "location_id")) loc = value == location;
+         else if (!strcmp(key, "domain")) dom = value == domain;
+      }
+      fclose(f);
+      snprintf(path, sizeof(path), "/sys/class/kfd/kfd/topology/nodes/%s/gpu_id", node->d_name);
+      unsigned id;
+      if (loc && dom && ir_hip_read_uint_file(path, &id) && id)
+         gpu_id = id;
+   }
+   closedir(nodes);
+   return gpu_id;
+}
+
+/* Number of processes (this one included) with KFD queues on this device, from /sys/class/kfd/kfd/proc; 0 if
+ * unknown. Re-read at most every 250 ms. A runtime property of the device: whether other compute work shares it. */
+unsigned
+ir_hip_device_tenants(struct ir_hip *hip)
+{
+   uint64_t now = os_time_get_nano();
+   uint64_t last = atomic_load_explicit(&hip->tenants_ns, memory_order_relaxed);
+   if (last && now - last < 250000000ull)
+      return atomic_load_explicit(&hip->tenants, memory_order_relaxed);
+   unsigned gpu_id = atomic_load_explicit(&hip->kfd_gpu_id, memory_order_relaxed);
+   if (!gpu_id) {
+      gpu_id = ir_hip_kfd_gpu_id(hip);
+      atomic_store_explicit(&hip->kfd_gpu_id, gpu_id, memory_order_relaxed);
+   }
+   unsigned count = 0;
+   DIR *procs = gpu_id != UINT32_MAX ? opendir("/sys/class/kfd/kfd/proc") : NULL;
+   struct dirent *proc;
+   while (procs && (proc = readdir(procs))) {
+      if (proc->d_name[0] < '0' || proc->d_name[0] > '9')
+         continue;
+      char path[192];
+      snprintf(path, sizeof(path), "/sys/class/kfd/kfd/proc/%s/queues", proc->d_name);
+      DIR *queues = opendir(path);
+      struct dirent *queue;
+      while (queues && (queue = readdir(queues))) {
+         unsigned id;
+         if (queue->d_name[0] < '0' || queue->d_name[0] > '9')
+            continue;
+         snprintf(path, sizeof(path), "/sys/class/kfd/kfd/proc/%s/queues/%s/gpuid", proc->d_name, queue->d_name);
+         if (ir_hip_read_uint_file(path, &id) && id == gpu_id) {
+            count++;
+            break;
+         }
+      }
+      if (queues)
+         closedir(queues);
+   }
+   if (procs)
+      closedir(procs);
+   atomic_store_explicit(&hip->tenants, count, memory_order_relaxed);
+   atomic_store_explicit(&hip->tenants_ns, now, memory_order_relaxed);
+   return count;
 }
 
 /* INSTINCT_DEBUG=rtwavelog: device buffer of per-wave records written by the RT megakernel's direct
@@ -1164,6 +1263,7 @@ ir_hip_create_internal(int ordinal, float priority)
    hip->stream_device = dlsym(hip->runtime, "hipStreamGetDevice");
    hip->runtime_id = dlsym(hip->runtime, "hipGetDevice");
    hip->device_uuid = dlsym(hip->runtime, "hipDeviceGetUuid");
+   hip->pci_bus_id = dlsym(hip->runtime, "hipDeviceGetPCIBusId");
    int (*runtime_version)(int *) = dlsym(hip->runtime, "hipRuntimeGetVersion");
    if (!runtime_version ||
        !ir_hip_ok(hip, runtime_version(&hip->runtime_version), "hipRuntimeGetVersion") ||

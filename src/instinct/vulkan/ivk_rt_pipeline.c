@@ -2238,16 +2238,31 @@ ivk_rt_lean_waves(struct ivk_device *device)
 }
 
 static VkResult
+ivk_rt_compile_variant_rows(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
+                            const VkAllocationCallbacks *alloc, enum ivk_rt_variant_mode mode, bool wave2,
+                            unsigned rows, struct ivk_shader **output);
+
+static VkResult
 ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
                        const VkAllocationCallbacks *alloc, enum ivk_rt_variant_mode mode, bool wave2,
                        struct ivk_shader **output)
+{
+   return ivk_rt_compile_variant_rows(device, pipeline, alloc, mode, wave2, 1, output);
+}
+
+/* rows > 1: workgroups of rows waves, one launch row of IVK_RT_WORKGROUP_LANES per wave (legacy mode only). */
+static VkResult
+ivk_rt_compile_variant_rows(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
+                            const VkAllocationCallbacks *alloc, enum ivk_rt_variant_mode mode, bool wave2,
+                            unsigned rows, struct ivk_shader **output)
 {
    const nir_shader_compiler_options *options = device->vk.shader_ops->get_nir_options(device->vk.physical, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
    unsigned lean = wave2 ? 0 : ivk_rt_lean_waves(device);
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options, wave2 ?
       IVK_RT_MEGAKERNEL_WAVE2_NAME : lean ? IVK_RT_MEGAKERNEL_LEAN_NAME : IVK_RT_MEGAKERNEL_NAME);
    b.shader->info.workgroup_size[0] = IVK_RT_WORKGROUP_LANES;
-   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.workgroup_size[1] = rows;
+   b.shader->info.workgroup_size[2] = 1;
    b.shader->info.first_ubo_is_default_ubo = true;
    struct ivk_ray_tracing_pipeline_compiler compiler = {.pipeline = pipeline, .flags = pipeline->vk.flags, .ss_mode = mode};
    compiler.lean = lean != 0;
@@ -2282,6 +2297,14 @@ ivk_rt_compile_variant(struct ivk_device *device, struct ivk_rt_pipeline *pipeli
             compiler.stats[i] = nir_variable_create(b.shader, nir_var_shader_temp, glsl_uint_type(), "rt stat");
    }
    nir_def *id = nir_load_global_invocation_id(&b, 32);
+   if (rows > 1) {
+      /* Wave k of workgroup j takes launch row k * groups + j: the waves sharing a CU trace rows far apart, so
+       * neighbouring (similarly expensive) rows do not all land on one CU. */
+      nir_def *local = nir_load_local_invocation_id(&b), *group = nir_load_workgroup_id(&b);
+      nir_def *row = nir_iadd(&b, nir_imul(&b, nir_channel(&b, local, 1), nir_channel(&b, nir_load_num_workgroups(&b), 1)),
+                              nir_channel(&b, group, 1));
+      id = nir_vec3(&b, nir_channel(&b, id, 0), row, nir_channel(&b, id, 2));
+   }
    nir_def *size = ivk_load_trace_ray_command_field(&b, offsetof(VkTraceRaysIndirectCommand2KHR, width), 3, 32);
    nir_def *outside;
    if (mode == IVK_RT_VARIANT_FIX_LIST || mode == IVK_RT_VARIANT_REPAIR) {
@@ -2604,6 +2627,13 @@ ivk_rt_compile(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
    if (result != VK_SUCCESS)
       return result;
    pipeline->lean_waves = ivk_rt_lean_waves(device);
+   /* A capped kernel lets several waves share a SIMD, and a launch of at most one wave per SIMD then gets a
+    * scheduling-dependent wave placement (the slowest wave sometimes shares its SIMD). The spread variant's
+    * multi-wave workgroups put their waves on distinct SIMDs. Optional: launches fall back without it. */
+   if (pipeline->lean_waves >= 2 && !ir_debug(IR_DEBUG_NO_RT_SPREAD) &&
+       ivk_rt_compile_variant_rows(device, pipeline, alloc, IVK_RT_VARIANT_LEGACY, false, IVK_RT_SPREAD_ROWS,
+                                   &pipeline->spread_shader) != VK_SUCCESS)
+      pipeline->spread_shader = NULL;
    unsigned rg = UINT_MAX;
    for (unsigned i = 0; i < pipeline->stage_count; i++) {
       if (pipeline->stages[i].nir->info.stage != MESA_SHADER_RAYGEN)
@@ -2808,6 +2838,8 @@ ivk_rt_destroy(struct vk_device *device, struct vk_pipeline *base, const VkAlloc
       vk_shader_destroy(device, &pipeline->ss_reduce_list_shader->vk, alloc);
    if (pipeline->ss_wave2_shader)
       vk_shader_destroy(device, &pipeline->ss_wave2_shader->vk, alloc);
+   if (pipeline->spread_shader)
+      vk_shader_destroy(device, &pipeline->spread_shader->vk, alloc);
    struct ivk_shader *wave2 = atomic_load_explicit(&pipeline->wave2_shader, memory_order_acquire);
    if (wave2)
       vk_shader_destroy(device, &wave2->vk, &pipeline->allocator);

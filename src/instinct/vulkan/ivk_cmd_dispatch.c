@@ -7,6 +7,7 @@
 #include "ivk_acceleration_structure.h"
 #include "ir_target.h"
 #include "ir_debug.h"
+#include "ir_hip.h"
 #include <string.h>
 #include "vk_pipeline_layout.h"
 #include "vk_descriptor_update_template.h"
@@ -298,7 +299,7 @@ ivk_record_rt_launch(struct ivk_cmd_buffer *cmd, struct ivk_shader *shader,
    memcpy(dispatch.cs.block, shader->block, sizeof(shader->block));
    dispatch.cs.grid[0] = count ? 4096 : pixels ? ((uint64_t)pixels + shader->block[0] - 1) / shader->block[0] :
                          ((uint64_t)trace->width * S + shader->block[0] - 1) / shader->block[0];
-   dispatch.cs.grid[1] = count || pixels ? 1 : trace->height;
+   dispatch.cs.grid[1] = count || pixels ? 1 : DIV_ROUND_UP(trace->height, shader->block[1]);
    dispatch.cs.grid[2] = count || pixels ? 1 : trace->depth;
    dispatch.cs.arguments.indirect_address = count;
    memcpy(dispatch.cs.arguments.block, dispatch.cs.block, sizeof(dispatch.cs.block));
@@ -420,8 +421,15 @@ ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipel
          legacy = variant;
    }
    if (!split) {
+      /* At most one wave per SIMD (no persistent lanes) on a GPU no other process uses: the spread variant keeps
+       * every wave on its own SIMD. Other tenants fill the free slots, and multi-wave groups then wait for room. */
+      if (legacy == pipeline->shader && pipeline->spread_shader && !indirect && trace->depth == 1 &&
+          P <= (uint64_t)simd_count * IR_TARGET_WAVE_SIZE && !ir_debug(IR_DEBUG_NO_RT_SPREAD) &&
+          !getenv("INSTINCT_EXP_RT_TILE") && !getenv("INSTINCT_EXP_RT_PIXELS_PER_LANE") &&
+          ir_hip_device_tenants(device->hip) == 1)
+         legacy = pipeline->spread_shader;
       ivk_record_rt_legacy(cmd, device, legacy, trace, indirect, P, simd_count,
-                           legacy == pipeline->shader ? pipeline->lean_waves : 2);
+                           legacy == pipeline->shader || legacy == pipeline->spread_shader ? pipeline->lean_waves : 2);
       return;
    }
    struct ivk_rt_ss_cache *entry = ivk_rt_ss_cache_get(cmd, pipeline, P, S);
