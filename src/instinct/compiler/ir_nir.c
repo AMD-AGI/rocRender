@@ -1094,10 +1094,23 @@ ir_nir_region_boundary(struct ir_nir_emitter *e, nir_instr *marker)
       ir_nir_printf(e, ", %s __attribute__((address_space(5))) *po%u", ir_nir_def_ctype(&(*it)->def), (*it)->def.index);
    }
    ir_nir_printf(e, ") {\nunsigned pred=~0u;\nbool demoted = false;\n(void)pred; (void)demoted;\n");
-   ir_nir_printf(e, "extern __shared__ __attribute__((aligned(16))) unsigned char ir_shared[];\n"
-                    "ir_shader_buffer shared = {0, %u, 0};\n"
-                    "shared.address = (unsigned long long)ir_shared;\n", e->resources.shared_size);
-
+   if (ir_debug(IR_DEBUG_REGION_LDS_TABLE)) {
+      ir_nir_printf(e, "extern __shared__ __attribute__((aligned(16))) unsigned char ir_shared[];\n"
+                       "ir_shader_buffer shared = {0, %u, 0};\n"
+                       "shared.address = (unsigned long long)ir_shared;\n", e->resources.shared_size);
+   } else {
+      /* A non-kernel function finds its dynamic LDS through a per-kernel
+       * offset table, and LLVM rematerializes that scalar load (with its
+       * wait) at every LDS access, e.g. each traversal stack pop. Read the
+       * base once into an opaque SGPR and shadow ir_shared with it. */
+      ir_nir_printf(e, "extern __shared__ __attribute__((aligned(16))) unsigned char ir_shared_dynamic[];\n"
+                       "ir_shader_buffer shared = {0, %u, 0};\n"
+                       "shared.address = (unsigned long long)ir_shared_dynamic;\n"
+                       "unsigned ir_shared_base = (unsigned)(unsigned long)(unsigned char __attribute__((address_space(3))) *)ir_shared_dynamic;\n"
+                       "asm volatile(\"\" : \"+s\"(ir_shared_base));\n"
+                       "unsigned char __attribute__((address_space(3))) *ir_shared = (unsigned char __attribute__((address_space(3))) *)(unsigned long)ir_shared_base;\n",
+                    e->resources.shared_size);
+   }
    /* Divergent inputs are read from the io struct at each use (a reference,
     * not a copy at entry): the struct already holds them, so a value that is
     * not needed for a while costs a reload instead of a spill slot. */

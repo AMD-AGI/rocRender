@@ -52,6 +52,7 @@ enum ir_debug_flags {
 #define IR_DEBUG_NO_RT_CAP   (UINT64_C(1) << 32) /* uncapped RT megakernel (no IR_KERNEL_RT_LEAN budget) */
 #define IR_DEBUG_NO_RT_DEFER (UINT64_C(1) << 33) /* capped RT kernel runs any-hit/intersection shaders inside the node loop */
 #define IR_DEBUG_NO_RT_OUTLINE (UINT64_C(1) << 34) /* HIP emitter: keep RT megakernel regions inline (no outlined functions) */
+#define IR_DEBUG_REGION_LDS_TABLE (UINT64_C(1) << 60) /* outlined RT regions address LDS through the dynamic LDS table */
 #define IR_DEBUG_REGION_SCALAR_ARGS (UINT64_C(1) << 61) /* outlined RT regions take scalar VGPR arguments and output pointers (former ABI) */
 #define IR_DEBUG_REGION_EAGER_INPUTS (UINT64_C(1) << 62) /* outlined RT regions copy all inputs at entry */
 #define IR_DEBUG_RT_BRANCHY_LOADS (UINT64_C(1) << 63) /* RT stages keep one branch per bounded load component */
