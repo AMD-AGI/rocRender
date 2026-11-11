@@ -59,6 +59,7 @@ enum ir_debug_flags {
 #define IR_DEBUG_NO_LOOP_LATCH (UINT64_C(1) << 56) /* HIP emitter: RT megakernel loop back edges jump straight to the header */
 #define IR_DEBUG_RT_SORTED_ANYHIT (UINT64_C(1) << 57) /* 4-wide any-hit walks sort children by entry distance */
 #define IR_DEBUG_RT_TRI_SIGN (UINT64_C(1) << 58) /* triangle test also rejects a negative t/det by its sign product */
+#define IR_DEBUG_RT_TLAS_RECIP (UINT64_C(1) << 59) /* RT traversal recomputes the world ray reciprocal at every return to the TLAS */
 #define IR_DEBUG_PRED_PHIS   (UINT64_C(1) << 35) /* HIP emitter: resolve phis in the merge block by predecessor id */
 #define IR_DEBUG_NO_BVH_CANONICAL (UINT64_C(1) << 48) /* encode BVH nodes in IR allocation order */
 #define IR_DEBUG_BVH_STATS (UINT64_C(1) << 49) /* per-build BVH quality/content records, printed at device teardown */

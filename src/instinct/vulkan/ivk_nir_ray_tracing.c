@@ -1314,6 +1314,14 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
       ivk_store_ray_setup(b, &hoist, nir_load_deref(b, args->vars.dir), nir_load_deref(b, args->vars.inv_dir), true);
    }
 
+   /* Leaving a BLAS restores the world ray: its reciprocal (and box form)
+    * is computed once here, not at every return to the TLAS. */
+   nir_def *world_inv_dir = NULL, *world_box_inv_dir = NULL;
+   if (!ir_debug(IR_DEBUG_RT_TLAS_RECIP)) {
+      world_inv_dir = nir_fdiv(b, vec3ones, args->dir);
+      world_box_inv_dir = ivk_box_inv_dir(b, args->dir, world_inv_dir);
+   }
+
    struct ivk_coop_walk cw = {.hoist = &hoist};
    if (coop)
       ivk_coop_init(b, args, &cw);
@@ -1393,9 +1401,15 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
             nir_store_deref(b, args->vars.bvh_base, args->root_bvh_base, 1);
             nir_store_deref(b, args->vars.origin, args->origin, 7);
             nir_store_deref(b, args->vars.dir, args->dir, 7);
-            nir_def *inv_dir = nir_fdiv(b, vec3ones, args->dir);
-            nir_store_deref(b, args->vars.inv_dir, inv_dir, 7);
-            ivk_store_ray_setup(b, &hoist, args->dir, inv_dir, false);
+            if (world_inv_dir) {
+               nir_store_deref(b, args->vars.inv_dir, world_inv_dir, 7);
+               if (hoist.inv_dir)
+                  nir_store_var(b, hoist.inv_dir, world_box_inv_dir, 0x7);
+            } else {
+               nir_def *inv_dir = nir_fdiv(b, vec3ones, args->dir);
+               nir_store_deref(b, args->vars.inv_dir, inv_dir, 7);
+               ivk_store_ray_setup(b, &hoist, args->dir, inv_dir, false);
+            }
          }
          nir_pop_if(b, NULL);
 
