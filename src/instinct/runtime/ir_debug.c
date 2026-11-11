@@ -138,3 +138,18 @@ ir_raster_debug_flags(void)
    if (groups & IR_DEBUG_RASTER_UNIFORM) flags |= IR_RDEBUG_UNIFORM_GROUP;
    return flags;
 }
+
+static const struct debug_named_value ir_rt_debug_options[] = {
+   DEBUG_NAMED_VALUE_END
+};
+
+DEBUG_GET_ONCE_FLAGS_OPTION(ir_rt_debug, "INSTINCT_RT_DEBUG", ir_rt_debug_options, 0)
+
+uint64_t
+ir_rt_debug_flags(void)
+{
+   static atomic_bool warned;
+   if (!atomic_load_explicit(&warned, memory_order_relaxed) && !atomic_exchange(&warned, true))
+      ir_debug_warn_unknown("INSTINCT_RT_DEBUG", ir_rt_debug_options);
+   return debug_get_option_ir_rt_debug();
+}

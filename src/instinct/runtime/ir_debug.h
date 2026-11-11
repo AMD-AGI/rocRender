@@ -96,6 +96,15 @@ enum ir_debug_flags {
 #define IR_RDEBUG_BATCH_GROUP (IR_RDEBUG_NO_CULL_REUSE | IR_RDEBUG_NO_VB_COMPACT_LARGE | IR_RDEBUG_NO_SHARED_SCRATCH)
 #define IR_RDEBUG_UNIFORM_GROUP (IR_RDEBUG_BRANCHY_UBO | IR_RDEBUG_BYTE_ALIGNED_UNIFORM)
 
+/* RT experiments have a separate 64-bit namespace; INSTINCT_DEBUG is full. */
+uint64_t ir_rt_debug_flags(void);
+
+static inline bool
+ir_rt_debug(uint64_t f)
+{
+   return ir_rt_debug_flags() & f;
+}
+
 uint64_t ir_raster_debug_flags(void);
 
 static inline bool
