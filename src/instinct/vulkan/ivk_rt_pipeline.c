@@ -3196,6 +3196,17 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
             safe &= pipeline->stages[i].ahit_buffer_safe;
          }
          pipeline->ahit_memo = eligible && safe && !ir_debug(IR_DEBUG_NO_AHIT_MEMO);
+         /* Do not fetch an immutable callback's dependent memory chain when
+          * its decision does not need it. Sinking preserves control dependence
+          * (no speculative reads) and uses the same purity/stability proof. */
+         for (uint32_t i = 0; pipeline->ahit_memo && i < pipeline->stage_count; i++) {
+            struct ivk_rt_stage *stage = pipeline->stages + i;
+            if (stage->canonical != i || !stage->ahit_memo_eligible)
+               continue;
+            nir_opt_sink(stage->nir, nir_move_load_global | nir_move_load_ubo |
+                         nir_move_load_ssbo | nir_move_alu | nir_move_copies |
+                         nir_move_comparisons);
+         }
          if (ir_debug(IR_DEBUG_RT)) {
             fprintf(stderr, "IVK_AHIT_MEMO enabled=%d buffers_safe=%d\n", pipeline->ahit_memo, safe);
             for (uint32_t i = 0; i < pipeline->stage_count; i++)
