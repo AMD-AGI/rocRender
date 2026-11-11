@@ -464,8 +464,13 @@ ivk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data,
 
    nir_def *t =
       nir_fadd(b, nir_fadd(b, nir_fmul(b, u, az), nir_fmul(b, v, bz)), nir_fmul(b, w, cz));
-   nir_def *t_signed = nir_fmul(b, nir_fsign(b, det), t);
-   nir_def *valid = nir_iand(b, cond, nir_inot(b, nir_flt_imm(b, t_signed, 0.0f)));
+   /* A negative t/det needs no test of its own: every user divides and
+    * requires tmin < t, and tmin is non-negative. */
+   nir_def *valid = cond;
+   if (ir_debug(IR_DEBUG_RT_TRI_SIGN)) {
+      nir_def *t_signed = nir_fmul(b, nir_fsign(b, det), t);
+      valid = nir_iand(b, cond, nir_inot(b, nir_flt_imm(b, t_signed, 0.0f)));
+   }
 
    /* Keep numerators in SSA; divide only at their uses, not across result phis. */
    b->fp_math_ctrl = saved_fp;

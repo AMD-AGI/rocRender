@@ -23,6 +23,7 @@ static const struct debug_named_value ir_debug_options[] = {
    {"rtbranchyloads", IR_DEBUG_RT_BRANCHY_LOADS, "RT stages keep one branch and memory round trip per bounded load component"},
    {"nolooplatch", IR_DEBUG_NO_LOOP_LATCH, "HIP emitter: RT megakernel loop back edges jump to the header, not through one non-empty latch block"},
    {"rtsortedanyhit", IR_DEBUG_RT_SORTED_ANYHIT, "4-wide any-hit (occlusion) walks sort hit children by entry distance instead of only moving them to the front"},
+   {"rttrisign", IR_DEBUG_RT_TRI_SIGN, "Triangle test also rejects a negative t/det by sign(det)*t (redundant with tmin < t)"},
    {"predphis", IR_DEBUG_PRED_PHIS, "HIP emitter: resolve phis in the merge block by predecessor id instead of edge copies"},
    {"nortinline", IR_DEBUG_NO_RT_INLINE, "Keep closest-hit-skipping traces as continuations instead of inline traversal"},
    {"rtstats", IR_DEBUG_RT_STATS, "Count RT rays, traversal steps and SIMD lane use; print at device teardown"},
