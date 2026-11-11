@@ -1666,6 +1666,59 @@ ivk_rt_analyze_ahit(struct ivk_rt_stage *stage)
    ralloc_free(nir);
 }
 
+/* The generic sink deliberately avoids general address ALU and plain
+ * load_global_constant. An immutable any-hit dependency slice can move both.
+ * Restrict this inexpensive version to loop-free callbacks: no operation is
+ * duplicated and every new execution is a subset of the original executions. */
+static void
+ivk_rt_sink_ahit_chain(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block(block, impl) {
+      for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent)
+         if (node->type == nir_cf_node_loop)
+            return;
+   }
+   nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance |
+                              nir_metadata_dominance_lca);
+   nir_foreach_block_reverse(block, impl) {
+      nir_foreach_instr_reverse_safe(instr, block) {
+         bool move = instr->type == nir_instr_type_alu ||
+                     instr->type == nir_instr_type_load_const;
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            switch (in->intrinsic) {
+            case nir_intrinsic_load_global:
+            case nir_intrinsic_load_global_constant:
+            case nir_intrinsic_load_ubo:
+            case nir_intrinsic_load_instance_id:
+            case nir_intrinsic_load_ray_instance_custom_index:
+            case nir_intrinsic_load_ray_geometry_index:
+            case nir_intrinsic_load_ray_hit_kind:
+            case nir_intrinsic_load_shader_record_ptr:
+            case nir_intrinsic_load_ray_world_to_object:
+            case nir_intrinsic_load_ray_object_to_world:
+               move = true;
+               break;
+            default:
+               break;
+            }
+         }
+         if (!move)
+            continue;
+         nir_def *def = nir_instr_def(instr);
+         nir_block *use_block = NULL;
+         nir_foreach_use_including_if(use, def)
+            use_block = nir_dominance_lca(use_block, nir_src_get_block(use));
+         if (!use_block || use_block == block)
+            continue;
+         assert(nir_block_dominates(block, use_block));
+         nir_instr_move(nir_after_phis(use_block), instr);
+      }
+   }
+   nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 static VkResult
 ivk_rt_compile_stage(struct ivk_device *device, struct ivk_rt_pipeline *pipeline,
                      const VkPipelineShaderStageCreateInfo *info, struct ivk_rt_stage *stage)
@@ -3203,9 +3256,7 @@ ivk_CreateRayTracingPipelinesKHR(VkDevice handle, VkDeferredOperationKHR deferre
             struct ivk_rt_stage *stage = pipeline->stages + i;
             if (stage->canonical != i || !stage->ahit_memo_eligible)
                continue;
-            nir_opt_sink(stage->nir, nir_move_load_global | nir_move_load_ubo |
-                         nir_move_load_ssbo | nir_move_alu | nir_move_copies |
-                         nir_move_comparisons);
+            ivk_rt_sink_ahit_chain(stage->nir);
          }
          if (ir_debug(IR_DEBUG_RT)) {
             fprintf(stderr, "IVK_AHIT_MEMO enabled=%d buffers_safe=%d\n", pipeline->ahit_memo, safe);
