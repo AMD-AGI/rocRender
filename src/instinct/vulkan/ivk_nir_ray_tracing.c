@@ -6,6 +6,7 @@
 
 #include "ivk_nir.h"
 #include "ivk_acceleration_structure.h"
+#include "ir_debug.h"
 
 
 #include "compiler/spirv/spirv.h"
@@ -1046,14 +1047,29 @@ ivk_cmp_swap(nir_builder *b, nir_def **key, nir_def **ref, unsigned i, unsigned 
  * they can issue as packed FP32). refs[] returns the intersected children
  * nearest first, then IVK_BVH_INVALID_NODE. dir == NULL: inv_dir is already
  * ivk_box_inv_dir(). */
+/* Stable partition step on validity only: a valid ref moves ahead of an
+ * invalid one (lane-mask logic plus two selects, no float compare). */
+static void
+ivk_valid_swap(nir_builder *b, nir_def **valid, nir_def **ref, unsigned i, unsigned j)
+{
+   nir_def *swap = nir_iand(b, nir_inot(b, valid[i]), valid[j]);
+   nir_def *ri = ref[i];
+   ref[i] = nir_bcsel(b, swap, ref[j], ri);
+   ref[j] = nir_bcsel(b, swap, ri, ref[j]);
+   nir_def *vi = valid[i];
+   valid[i] = nir_ior(b, vi, valid[j]);
+   valid[j] = nir_iand(b, vi, valid[j]);
+}
+
 static void
 ivk_build_intersect_ray_box4(nir_builder *b, nir_def **node_data, nir_def *ray_tmax,
-                             nir_def *origin, nir_def *dir, nir_def *inv_dir, nir_def **refs)
+                             nir_def *origin, nir_def *dir, nir_def *inv_dir, nir_def **refs,
+                             bool ordered)
 {
    if (dir)
       inv_dir = ivk_box_inv_dir(b, dir, inv_dir);
    nir_def *cull_tmax = nir_fmax(b, nir_fmul_imm(b, ray_tmax, 1.0 + 0x1p-20), ray_tmax);
-   nir_def *key[4];
+   nir_def *key[4], *valid[4];
    for (unsigned pair = 0; pair < 2; pair++) {
       nir_fp_math_control saved_fp = b->fp_math_ctrl;
       b->fp_math_ctrl = nir_fp_exact;
@@ -1080,9 +1096,20 @@ ivk_build_intersect_ray_box4(nir_builder *b, nir_def **node_data, nir_def *ray_t
          nir_def *hit = nir_iand(b, nir_feq(b, min_x, min_x),
                                  nir_iand(b, nir_fge(b, t_far, nir_fmax(b, nir_imm_float(b, 0.0f), t_near)),
                                           nir_flt(b, t_near, cull_tmax)));
+         valid[i] = hit;
          key[i] = nir_bcsel(b, hit, t_near, nir_imm_float(b, INFINITY));
          refs[i] = nir_bcsel(b, hit, node_data[24 + i], nir_imm_int(b, IVK_BVH_INVALID_NODE));
       }
+   }
+   if (!ordered) {
+      /* Any-hit walks: visit order cannot change the answer. Only move the
+       * hit children to the front (refs[0] descended, the rest pushed). */
+      ivk_valid_swap(b, valid, refs, 0, 1);
+      ivk_valid_swap(b, valid, refs, 2, 3);
+      ivk_valid_swap(b, valid, refs, 0, 2);
+      ivk_valid_swap(b, valid, refs, 1, 3);
+      ivk_valid_swap(b, valid, refs, 1, 2);
+      return;
    }
    /* A hit's entry distance is below cull_tmax <= +inf: hits sort first. */
    ivk_cmp_swap(b, key, refs, 0, 1);
@@ -1468,7 +1495,8 @@ ivk_build_ray_traversal(nir_builder *b, const struct ivk_ray_traversal_args *in_
             ivk_build_intersect_ray_box4(
                b, node_data, tmax, nir_load_deref(b, args->vars.origin),
                hoist.inv_dir ? NULL : nir_load_deref(b, args->vars.dir),
-               hoist.inv_dir ? nir_load_var(b, hoist.inv_dir) : nir_load_deref(b, args->vars.inv_dir), refs);
+               hoist.inv_dir ? nir_load_var(b, hoist.inv_dir) : nir_load_deref(b, args->vars.inv_dir), refs,
+               ordered || ir_debug(IR_DEBUG_RT_SORTED_ANYHIT));
             /* nearest descended, the others pushed far to near */
             nir_store_deref(b, args->vars.current_node, refs[0], 0x1);
             ivk_build_push_stack3(b, args, refs);
