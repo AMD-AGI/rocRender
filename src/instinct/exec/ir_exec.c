@@ -1839,7 +1839,7 @@ ir_vertex_triangles_command(struct ir_frame *frame, const struct ir_epoch_comman
 static bool
 ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                   struct util_dynarray *variants, bool allow_fs_split, bool allow_vb,
-                  bool allow_depthless, bool wave64)
+                  bool allow_depthless, bool allow_depth_atomic)
 {
    unsigned total = util_dynarray_num_elements(&frame->stream.commands, struct ir_cmd);
    for (unsigned first = 0, first_instance = 0; first < total;) {
@@ -2423,7 +2423,10 @@ epoch_complete:
                      s->primitive_kind == IR_PRIMITIVE_TRIANGLE;
                   direction = next;
                }
-               if (safe && wave64) epoch->depth_atomic = direction;
+               /* The atomic-depth fast path assigns a 16x4 strip per wave.
+                * Wave32 retains the ordered depth rasterizer. */
+               if (safe && allow_depth_atomic)
+                  epoch->depth_atomic = direction;
             }
             size_t groups = DIV_ROUND_UP(epoch->primitives, IR_BIN_CHUNK);
             size_t extra = (size_t)epoch->primitives * sizeof(uint32_t) +

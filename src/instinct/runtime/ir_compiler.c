@@ -34,7 +34,7 @@ static int io(int fd, void *data, size_t size, int writing)
 int main(int argc, char **argv)
 {
    /* Close the spawn-to-exec race with the parent's PID passed explicitly. */
-   if (argc != 7 || prctl(PR_SET_PDEATHSIG, SIGKILL) ||
+   if (argc != 8 || prctl(PR_SET_PDEATHSIG, SIGKILL) ||
        getppid() != (pid_t)strtol(argv[4], NULL, 10))
       _exit(1);
    if (!strcmp(argv[5], "idle")) {
@@ -70,7 +70,7 @@ int main(int argc, char **argv)
        !realpath(actual.dli_fname, actual_path) || strcmp(expected_path, actual_path)) goto done;
    if (!dladdr((void *)compile, &actual) || !realpath(argv[1], expected_path) ||
        !realpath(actual.dli_fname, actual_path) || strcmp(expected_path, actual_path)) goto done;
-   const char *options[] = {IR_HIPRTC_OPTIONS(argv[6], argv[2])};
+   const char *options[] = {IR_HIPRTC_OPTIONS(argv[6], argv[7], argv[2])};
    int result = compile(program, IR_HIPRTC_OPTION_COUNT(argv[2]), options);
    size_t bytes = 0;
    if (!log_size(program, &bytes) && bytes && bytes <= LOG_LIMIT) {

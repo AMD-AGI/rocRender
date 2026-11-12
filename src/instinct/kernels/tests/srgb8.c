@@ -85,8 +85,9 @@ main(void)
    CHECK(hipSetDevice(0));
    struct ir_target target;
    if (!ir_target_query(&target, hip, 0)) return 1;
-   char architecture[96];
+   char architecture[96], wave_size[32];
    snprintf(architecture, sizeof(architecture), "--gpu-architecture=%s", target.id);
+   snprintf(wave_size, sizeof(wave_size), "-DIR_WAVE_SIZE=%u", target.wave_size);
    LOAD(hip, hipMalloc);
    LOAD(hip, hipFree);
    LOAD(hip, hipMemcpyDtoH);
@@ -168,7 +169,7 @@ main(void)
    void *program = NULL;
    CHECK(hiprtcCreateProgram(&program, source, "instinct.hip", 0, NULL, NULL));
    free(source);
-   const char *options[] = {IR_HIPRTC_OPTIONS(architecture, device_lib)};
+   const char *options[] = {IR_HIPRTC_OPTIONS(architecture, wave_size, device_lib)};
    status = hiprtcCompileProgram(program, IR_HIPRTC_OPTION_COUNT(device_lib), options);
    CHECK(hiprtcGetProgramLogSize(program, &bytes));
    if (bytes) {

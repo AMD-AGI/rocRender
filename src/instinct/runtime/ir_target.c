@@ -115,21 +115,22 @@ struct ir_hip_props_r0600 {
 #define ALL_QUIRKS (IR_TARGET_QUIRK_UBO_GUARDED_LOAD)
 struct target_row {
    const char *processor;
-   unsigned kfd, simds, vgprs;
+   unsigned kfd, wave_size, simds, vgprs;
    uint32_t features;
    struct ir_target_tuning tuning[IR_KERNEL_KIND_COUNT];
 };
 /* Pool sizes include the unified accumulator allocation: do not add another
  * AGPR pool to these limits. Unmeasured targets retain uncapped codegen. */
 static const struct target_row targets[] = {
-   {"gfx1250", 120500, 0, 256, 0,
+   /* Occupancy tuning is disabled until measured on gfx1250. */
+   {"gfx1250", 120500, 32, 0, 256, 0,
     {{0,64},{0,64},{0,64},{0,64},{0,64},{0,64},{0,64}}},
-   {"gfx90a", 90010, 4, 512, IR_TARGET_DOT4,
+   {"gfx90a", 90010, 64, 4, 512, IR_TARGET_DOT4,
     {{0,64},{0,64},{0,64},{0,64},{0,64},{0,64},{0,64}}},
-   {"gfx942", 90402, 4, 512, IR_TARGET_DOT4,
+   {"gfx942", 90402, 64, 4, 512, IR_TARGET_DOT4,
     /* RT_LEAN: 168 = three waves per SIMD, measured on MI325X (results/RT-LEAN2.md). */
     {{0,64},{0,64},{0,64},{0,64},{0,64},{0,64},{168,64}}},
-   {"gfx950", 90500, 4, 512, IR_TARGET_DOT4,
+   {"gfx950", 90500, 64, 4, 512, IR_TARGET_DOT4,
     /* Only IR_KERNEL_RASTER (ir_raster_kernel) and RT carry occupancy attributes. */
     {{256,64},{0,64},{0,64},{0,64},{256,64},{0,64},{0,64}}},
 };
@@ -152,7 +153,7 @@ const char *ir_target_marketing_name(unsigned pci_device_id)
 const struct ir_target *ir_target_conservative(void)
 {
    static const struct ir_target fallback = {
-      .wave_size = IR_TARGET_WAVE_SIZE, .simds_per_cu = 4,
+      .wave_size = IR_TARGET_DEFAULT_WAVE_SIZE, .simds_per_cu = 4,
       .max_vgprs_per_simd = 256, .lds_per_cu = 65536,
       .quirks = ALL_QUIRKS,
    };
@@ -199,7 +200,7 @@ bool ir_target_query(struct ir_target *t, void *runtime, int ordinal)
 bool ir_target_admitted(const struct ir_target *t, unsigned vendor, unsigned kfd)
 {
    const struct target_row *row = row_for(t);
-   return row && vendor == 0x1002 && row->kfd == kfd && t->wave_size == (!strcmp(t->processor, "gfx1250") ? 32u : 64u);
+   return row && vendor == 0x1002 && row->kfd == kfd && t->wave_size == row->wave_size;
 }
 const struct ir_target_tuning *ir_target_tuning(const struct ir_target *t, enum ir_kernel_kind kind)
 {

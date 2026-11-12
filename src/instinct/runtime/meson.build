@@ -10,3 +10,10 @@ instinct_compiler = executable(
   install : true,
   install_dir : get_option('libexecdir'),
 )
+
+if get_option('build-tests')
+  test('instinct-target', executable(
+    'instinct_target_test', 'tests/target.c', 'ir_target.c',
+    dependencies : [dep_dl],
+  ), suite : ['instinct'])
+endif

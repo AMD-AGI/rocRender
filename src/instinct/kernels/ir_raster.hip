@@ -767,7 +767,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
    unsigned long long large_end = bins.offsets[(regions + 1) * bins.chunks];
    unsigned long long passed_samples = 0;
    unsigned long long *occlusion = nullptr;
-   /* Each wave merges and filters up to 64 candidates against its own rows,
+   /* Each native wave merges and filters its candidates against its own rows,
     * then runs survivors in primitive order; waves of a tall tile proceed
     * independently. */
    __shared__ ir_fast_tri fast_storage[(MaxThreads + IR_WAVE_SIZE - 1) / IR_WAVE_SIZE][IR_WAVE_SIZE];

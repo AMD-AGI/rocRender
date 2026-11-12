@@ -2858,7 +2858,8 @@ ir_get_compute_state_info(struct pipe_context *pipe, void *state,
                           struct pipe_compute_state_object_info *info)
 {
    *info = (struct pipe_compute_state_object_info){
-      .max_threads = 1024, .preferred_simd_size = 64,
+      .max_threads = 1024,
+      .preferred_simd_size = ir_hip_target(ir_screen(pipe->screen)->hip)->wave_size,
    };
 }
 

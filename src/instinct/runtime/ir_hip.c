@@ -7,6 +7,7 @@
 
 #include "ir_hip.h"
 #include "ir_target.h"
+#include "ir_compiler_options.h"
 #include "ir_debug.h"
 #include "util/log.h"
 #undef MESA_LOG_TAG
@@ -134,6 +135,7 @@ struct ir_hip {
    unsigned compute_units;
    struct ir_target target;
    char architecture_option[96];
+   char wave_size_option[32];
    unsigned block_threads, block_shared_bytes;
    struct disk_cache *cache;
    char device_lib_option[PATH_MAX];
@@ -762,7 +764,7 @@ ir_hip_compiler_paths(struct ir_hip *hip)
       return false;
    size_t helper_bytes; char *helper_data = os_read_file(hip->compiler_path, &helper_bytes);
    if (!helper_data) return true;
-   _mesa_blake3_update(&hash, "isolated-compiler-protocol-1", 28);
+   _mesa_blake3_update(&hash, "isolated-compiler-protocol-2", 28);
    _mesa_blake3_update(&hash, helper_data, helper_bytes); free(helper_data);
    const char *names[] = {"libhiprtc.so", "libamd_comgr.so.3", "libamdhip64.so"};
    for (unsigned i = 0; i < 3; i++) {
@@ -1360,6 +1362,8 @@ ir_hip_create_internal(int ordinal, float priority)
 
    snprintf(hip->architecture_option, sizeof(hip->architecture_option),
             "--gpu-architecture=%s", hip->target.id);
+   snprintf(hip->wave_size_option, sizeof(hip->wave_size_option),
+            "-DIR_WAVE_SIZE=%u", hip->target.wave_size);
    if (!ir_hip_compiler_paths(hip))
       goto fail;
 
@@ -1514,7 +1518,7 @@ ir_compile_child(struct ir_hip *hip, const char *source, char **code, size_t *by
    }
    char parent[32];
    snprintf(parent, sizeof(parent), "%ld", (long)getpid());
-   char *argv[] = {hip->compiler_path, hip->rtc_path, hip->device_lib_option, hip->comgr_path, parent, low_priority ? "idle" : "normal", hip->architecture_option, NULL};
+   char *argv[] = {hip->compiler_path, hip->rtc_path, hip->device_lib_option, hip->comgr_path, parent, low_priority ? "idle" : "normal", hip->architecture_option, hip->wave_size_option, NULL};
    /* A compiler child must not inherit application interposers or render DSOs. */
    unsigned env_count = 0;
    while (environ[env_count]) env_count++;
@@ -1942,10 +1946,10 @@ ir_hip_dump_code(const char *source, const void *code, size_t bytes)
 static struct ir_hip_module *
 ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error, bool low_priority, const atomic_bool *cancel)
 {
-   const char *options[] = {hip ? hip->architecture_option : NULL, "-O3", "-nogpuinc",
-                            hip && hip->target.wave_size == 32 ? "-DIR_WAVE_SIZE=32" : "-DIR_WAVE_SIZE=64",
-                            hip ? hip->device_lib_option : NULL};
-   unsigned num_options = hip && hip->device_lib_option[0] ? 5 : 4;
+   const char *options[] = {IR_HIPRTC_OPTIONS(hip ? hip->architecture_option : NULL,
+                                            hip ? hip->wave_size_option : NULL,
+                                            hip ? hip->device_lib_option : NULL)};
+   unsigned num_options = hip ? IR_HIPRTC_OPTION_COUNT(hip->device_lib_option) : 0;
    struct ir_hip_module *module = NULL;
    char *code = NULL, *log = NULL;
    cache_key key;

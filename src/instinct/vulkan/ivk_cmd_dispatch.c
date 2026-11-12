@@ -321,6 +321,7 @@ ivk_record_rt_legacy(struct ivk_cmd_buffer *cmd, struct ivk_device *device, stru
                      const VkTraceRaysIndirectCommand2KHR *trace, uint64_t indirect, uint64_t P,
                      uint32_t simd_count, uint32_t waves)
 {
+   const unsigned wave_size = ir_hip_target(device->hip)->wave_size;
    struct ivk_rt_ss_args args = {0};
    if (ir_debug(IR_DEBUG_RT_STATS)) {
       simple_mtx_lock(&device->as_mutex);
@@ -339,15 +340,15 @@ ivk_record_rt_legacy(struct ivk_cmd_buffer *cmd, struct ivk_device *device, stru
          ivk_rt_stats_print(device);
    }
    /* Persistent lanes fill the waves per SIMD the kernel can keep resident. */
-   uint64_t lane_cap = (uint64_t)MAX2(waves, 2) * simd_count * ir_hip_target(device->hip)->wave_size;
+   uint64_t lane_cap = (uint64_t)MAX2(waves, 2) * simd_count * wave_size;
    unsigned exp_k = getenv("INSTINCT_EXP_RT_PIXELS_PER_LANE") ? atoi(getenv("INSTINCT_EXP_RT_PIXELS_PER_LANE")) : 0; /* EXPERIMENT */
    if (exp_k)
-      lane_cap = MAX2(ir_hip_target(device->hip)->wave_size, ALIGN_POT(DIV_ROUND_UP(P, exp_k), ir_hip_target(device->hip)->wave_size)) * 2;
+      lane_cap = MAX2(wave_size, ALIGN_POT(DIV_ROUND_UP(P, exp_k), wave_size)) * 2;
    if (indirect || !P || !simd_count || P <= lane_cap / 2 || ir_debug(IR_DEBUG_NO_RT_PERSIST) ||
        cmd->simultaneous_use ||
-       shader->block[0] != ir_hip_target(device->hip)->wave_size) {
+       shader->block[0] != wave_size) {
       uint64_t tiles = (uint64_t)DIV_ROUND_UP(trace->width, 8) * DIV_ROUND_UP(trace->height, 8);
-      if (!indirect && trace->depth == 1 && shader->block[0] == ir_hip_target(device->hip)->wave_size && tiles * 64 <= UINT32_MAX &&
+      if (!indirect && trace->depth == 1 && shader->block[0] == wave_size && tiles * 64 <= UINT32_MAX &&
           getenv("INSTINCT_EXP_RT_TILE")) { /* EXPERIMENT */
          args.tiled = 1;
          ivk_record_rt_launch(cmd, shader, trace, 0, &args, 0, 1, (uint32_t)(tiles * 64));
@@ -388,6 +389,7 @@ ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipel
    P = !indirect && fits ? P * trace->depth : 0;
    struct ivk_device *device = container_of(cmd->vk.base.device, struct ivk_device, vk);
    struct ivk_physical_device *physical = container_of(device->vk.physical, struct ivk_physical_device, vk);
+   const unsigned wave_size = physical->info.subgroup_size;
    uint32_t simd_count = physical->info.simd_count;
    uint32_t S = 1;
    /* The separate reducer uses a host-known flattened pixel grid. Keep
@@ -407,13 +409,13 @@ ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipel
          S /= 2;
    }
    bool split = eligible && S > 1;
-   if (split && (pipeline->ss_shader->block[0] != ir_hip_target(device->hip)->wave_size ||
-       ((uint64_t)trace->width * S + ir_hip_target(device->hip)->wave_size - 1) / ir_hip_target(device->hip)->wave_size > 65535 ||
+   if (split && (pipeline->ss_shader->block[0] != wave_size ||
+       ((uint64_t)trace->width * S + wave_size - 1) / wave_size > 65535 ||
        trace->height > 65535 || trace->depth > 65535))
       split = false;
    /* Use the split kernel's effective W*S*H*D launch, not application P. */
    uint64_t effective = P * (split ? S : 1);
-   bool wave2 = !indirect && simd_count && effective >= (uint64_t)2 * simd_count * ir_hip_target(device->hip)->wave_size;
+   bool wave2 = !indirect && simd_count && effective >= (uint64_t)2 * simd_count * wave_size;
    struct ivk_shader *legacy = pipeline->shader;
    if (!split && wave2) {
       struct ivk_shader *variant = atomic_load_explicit(&pipeline->wave2_shader, memory_order_acquire);
@@ -424,7 +426,7 @@ ivk_record_rt_dispatch(struct ivk_cmd_buffer *cmd, struct ivk_rt_pipeline *pipel
       /* At most one wave per SIMD (no persistent lanes) on a GPU no other process uses: the spread variant keeps
        * every wave on its own SIMD. Other tenants fill the free slots, and multi-wave groups then wait for room. */
       if (legacy == pipeline->shader && pipeline->spread_shader && !indirect && trace->depth == 1 &&
-          P <= (uint64_t)simd_count * ir_hip_target(device->hip)->wave_size && !ir_debug(IR_DEBUG_NO_RT_SPREAD) &&
+          P <= (uint64_t)simd_count * wave_size && !ir_debug(IR_DEBUG_NO_RT_SPREAD) &&
           !getenv("INSTINCT_EXP_RT_TILE") && !getenv("INSTINCT_EXP_RT_PIXELS_PER_LANE") &&
           ir_hip_device_tenants(device->hip) == 1)
          legacy = pipeline->spread_shader;

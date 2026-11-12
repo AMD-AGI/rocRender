@@ -561,8 +561,8 @@ ir_bin_fine_kernel_compact(const ir_compact_plane *planes, bool scatter)
 {
    ir_bin_fine_kernel_body<true>(planes, scatter);
 }
-/* Four wave64 summaries below require exactly 256 lanes per launch. */
-static_assert(IR_BIN_CHUNK == 256, "compaction requires four wave64 chunks");
+/* The compaction launches contain exactly 256 threads, in native waves. */
+static_assert(IR_BIN_CHUNK == 256, "compaction requires 256-thread chunks");
 
 /* Count original slots after setup has completed in the same stream. No
  * geometry/state is copied, and padded lanes never read a primitive slot. */
@@ -579,10 +579,10 @@ ir_bin_compact_count_body(const ir_compact_plane *planes)
    unsigned n = __popcll(__ballot(live));
    if (!lane) waves[wave] = n;
    __syncthreads();
-   if (!threadIdx.x)
-      {
+   if (!threadIdx.x) {
       unsigned total = 0;
-      for (unsigned w = 0; w < 256 / IR_WAVE_SIZE; w++) total += waves[w];
+      for (unsigned w = 0; w < 256 / IR_WAVE_SIZE; w++)
+         total += waves[w];
       p.compact_counts[blockIdx.x] = total;
    }
 }
