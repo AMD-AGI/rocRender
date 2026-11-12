@@ -294,8 +294,27 @@ ir_nir_emit_integer(struct ir_nir_emitter *e, nir_alu_instr *a)
                           nir_alu_type_get_base_type(info->input_types[j]) == nir_type_int ? 'i' : 'u');
             ir_nir_printf(e, "unsigned %c = %s;\n", "xyzw"[j], src);
          }
-         ir_nir_printf(e, "s%u[%u] = %s;\n", a->def.index, c,
-                       expressions[i].format);
+         if (i < 4 && (!e->target || !(e->target->features & IR_TARGET_DOT4))) {
+            /* The generic executor includes every supported ALU case, even
+             * when NIR lowered dot4 out of the application's shader. */
+            bool signed_dot = info->name[0] == 's';
+            bool saturate = strstr(info->name, "_sat") != NULL;
+            const char *byte_type = signed_dot ? "signed char" : "unsigned char";
+            ir_nir_printf(e, "long long sum = %sz;\n", signed_dot ? "(int)" : "");
+            ir_nir_printf(e, "for (unsigned j = 0; j < 4; j++) "
+                             "sum += (%s)(x >> (j * 8)) * (%s)(y >> (j * 8));\n",
+                          byte_type, byte_type);
+            if (saturate)
+               ir_nir_printf(e, "sum = sum < %s ? %s : sum > %s ? %s : sum;\n",
+                             signed_dot ? "-2147483648ll" : "0ll",
+                             signed_dot ? "-2147483648ll" : "0ll",
+                             signed_dot ? "2147483647ll" : "4294967295ll",
+                             signed_dot ? "2147483647ll" : "4294967295ll");
+            ir_nir_printf(e, "s%u[%u] = (unsigned)sum;\n", a->def.index, c);
+         } else {
+            ir_nir_printf(e, "s%u[%u] = %s;\n", a->def.index, c,
+                          expressions[i].format);
+         }
          if (bits < 32)
             ir_nir_printf(e, "s%u[%u] &= %uu;\n", a->def.index, c, (1u << bits) - 1);
          ir_nir_printf(e, "}\n");
