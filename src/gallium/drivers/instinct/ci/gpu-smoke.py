@@ -1,9 +1,20 @@
 #!/usr/bin/env python3
 """Installed EGL/MuJoCo smoke test; select the driver before launching Python.
 
-Requires MuJoCo 3.3.7, NumPy, PyOpenGL. Checks native driver identity, color,
+Requires an installed Instinct EGL vendor, ROCm HIP/hipRTC, MuJoCo 3.3.7,
+NumPy and PyOpenGL. Checks native driver identity, color,
 finite depth, non-power-of-two extents, MSAA and repeated frames/shutdown.
 This is an execution regression check, not an image-conformance test.
+
+Example (run from the Mesa workspace with an existing install directory):
+  MUJOCO_GL=egl EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 \
+    GALLIUM_DRIVER=instinct LD_LIBRARY_PATH=/path/to/install/lib:/opt/rocm/lib \
+    LIBGL_DRIVERS_PATH=/path/to/install/lib/dri \
+    __EGL_VENDOR_LIBRARY_FILENAMES=/path/to/install/share/glvnd/egl_vendor.d/50_instinct.json \
+    python3 src/gallium/drivers/instinct/ci/gpu-smoke.py
+
+Select the installed EGL vendor before launching Python. No GL/GLSL version
+overrides are needed.
 """
 import numpy as np
 import mujoco
