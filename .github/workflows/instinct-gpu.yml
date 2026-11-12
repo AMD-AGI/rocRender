@@ -1,0 +1,122 @@
+name: Instinct GPU rendering
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 7 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    if: vars.INSTINCT_GPU_CI_ENABLED == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: vulkan
+          persist-credentials: false
+      - id: source
+        run: printf 'sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+  rendering:
+    # The group must allow only this workflow on the protected default branch.
+    # Its environment must require approval; the opt-in variable is not a trust gate.
+    if: vars.INSTINCT_GPU_CI_ENABLED == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: source
+    name: ${{ matrix.arch }} (${{ needs.source.outputs.sha }})
+    environment:
+      name: instinct-gpu
+      url: ${{ github.server_url }}/${{ github.repository }}/commit/${{ needs.source.outputs.sha }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: gfx942
+            device_variable: INSTINCT_GFX942_DEVICE
+          - arch: gfx950
+            device_variable: INSTINCT_GFX950_DEVICE
+          - arch: gfx1250
+            device_variable: INSTINCT_GFX1250_DEVICE
+    runs-on:
+      group: instinct-gpu
+      labels: [self-hosted, linux, x64, 'instinct-${{ matrix.arch }}']
+    timeout-minutes: 90
+    env:
+      ROCM_PATH: /opt/rocm
+      SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      PIGLIT_BIN: ${{ vars.INSTINCT_PIGLIT_BIN }}
+      CTS_BUILD: ${{ vars.INSTINCT_CTS_BUILD }}
+      GPU_DEVICE: ${{ vars[matrix.device_variable] || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - name: Build matched GPU and CPU drivers
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          prefix="$RUNNER_TEMP/instinct-$SOURCE_SHA"
+          meson setup build --prefix="$prefix" --libdir=lib \
+            -Dgallium-drivers=instinct,llvmpipe -Dvulkan-drivers=instinct \
+            -Degl=enabled -Dglvnd=enabled -Dglvnd-vendor-name=instinct \
+            -Dglx=disabled -Dplatforms= -Dllvm=enabled -Dmesa-clc=enabled \
+            -Dbuild-tests=true
+          meson compile -C build -j 8
+          meson install -C build
+          mkdir test-bin
+          cp build/src/instinct/kernels/tests/instinct-{srgb8,wave}-test test-bin/
+          cp build/src/instinct/vulkan/ivk-{multi-submit,lanes-hazard} test-bin/
+      - name: Check result parsers
+        id: guards
+        continue-on-error: true
+        run: |
+          python3 src/instinct/ci/test-results.py
+          python3 src/instinct/ci/test-workflow.py
+      - name: Run Meson tests
+        id: meson
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$ROCM_PATH/lib:$ROCM_PATH/lib/llvm/lib:${LD_LIBRARY_PATH:-}"
+          export HIP_VISIBLE_DEVICES="$GPU_DEVICE"
+          meson test -C build --num-processes 8 --print-errorlogs
+      - name: Run rendering matrix entry
+        id: rendering
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$ROCM_PATH/lib:$ROCM_PATH/lib/llvm/lib:${LD_LIBRARY_PATH:-}"
+          python3 src/instinct/ci/run-render-regressions.py \
+            --prefix "$RUNNER_TEMP/instinct-$SOURCE_SHA" --tests-dir "$PWD/test-bin" \
+            --piglit-bin "${PIGLIT_BIN:?Set INSTINCT_PIGLIT_BIN}" \
+            --cts-build "${CTS_BUILD:?Set INSTINCT_CTS_BUILD}" \
+            --cts-cases src/instinct/ci/gles2-render.txt \
+            --expected-arch '${{ matrix.arch }}' --device "$GPU_DEVICE" \
+            --output "$RUNNER_TEMP/render-results"
+      - name: Preserve all test outcomes
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          GUARDS_OUTCOME: ${{ steps.guards.outcome }}
+          MESON_OUTCOME: ${{ steps.meson.outcome }}
+          RENDERING_OUTCOME: ${{ steps.rendering.outcome }}
+        run: |
+          test "$GUARDS_OUTCOME" = success &&
+          test "$MESON_OUTCOME" = success &&
+          test "$RENDERING_OUTCOME" = success
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: instinct-${{ matrix.arch }}-${{ needs.source.outputs.sha }}
+          path: |
+            ${{ runner.temp }}/render-results
+            build/meson-logs
+          if-no-files-found: error
