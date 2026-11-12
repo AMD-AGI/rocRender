@@ -170,7 +170,12 @@ ivk_bounded_descriptor_address(nir_def *base)
    nir_op op = nir_scalar_alu_op(s);
    if (op != nir_op_pack_64_2x32_split && op != nir_op_pack_64_2x32)
       return NULL;
-   nir_scalar lo = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   /* pack_64_2x32 consumes a vec2; the scalar chase helper only accepts
+    * component-wise or scalar operands. Both pack forms take the low word
+    * from component zero of their first source. */
+   nir_alu_instr *pack = nir_scalar_as_alu(s);
+   nir_scalar lo = nir_scalar_resolved(pack->src[0].src.ssa,
+                                      pack->src[0].swizzle[0]);
    if (!nir_scalar_is_intrinsic(lo))
       return NULL;
    nir_intrinsic_instr *load = nir_def_as_intrinsic(lo.def);
