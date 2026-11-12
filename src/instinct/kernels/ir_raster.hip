@@ -1957,10 +1957,8 @@ ir_depth_setup_census_kernel(const ir_frame_plane *planes, unsigned capacity,
       triangles = planes[0].primitives[i].count;
       live = triangles != 0;
    }
-   for (unsigned shift = 32; shift; shift /= 2) {
-      live += __shfl_down(live, shift);
-      triangles += __shfl_down(triangles, shift);
-   }
+   live = ir_wave_sum(live);
+   triangles = ir_wave_sum(triangles);
    if (!(threadIdx.x & (IR_WAVE_SIZE - 1u))) {
       atomicAdd(stats, (unsigned long long)live);
       atomicAdd(stats + 1, (unsigned long long)triangles);
@@ -2013,10 +2011,8 @@ ir_depth_bin_census(const typename ir_bin_policy<Compact>::Plane *planes,
          }
       }
    }
-   for (unsigned shift = 32; shift; shift /= 2) {
-      fragments += __shfl_down(fragments, shift);
-      strips += __shfl_down(strips, shift);
-   }
+   fragments = ir_wave_sum(fragments);
+   strips = ir_wave_sum(strips);
    if (!(threadIdx.x & (IR_WAVE_SIZE - 1u))) {
       atomicAdd(stats + 4, strips);
       atomicAdd(stats + 5, fragments);

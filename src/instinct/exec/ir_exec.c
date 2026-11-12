@@ -19,6 +19,7 @@
 #include "ir_setup_source.h"
 #include "ir_epoch.h"
 #include "ir_epoch_header.h"
+#include "ir_wave_source.h"
 #include "ir_bin.h"
 #include "ir_bin_header.h"
 #include "ir_bin_source.h"
@@ -636,6 +637,7 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
    ir_source_append(&source, dynamic_samples ? "#define IR_DYNAMIC_SAMPLE_LOCATIONS 1\n" : "#define IR_DYNAMIC_SAMPLE_LOCATIONS 0\n");
    ir_source_append(&source, ir_state_header);
    ir_source_append(&source, ir_raster_header);
+   ir_source_append(&source, ir_wave_source);
    ir_source_append(&source, ir_epoch_header);
    ir_source_append(&source, ir_bin_header);
    ir_source_append(&source, ir_texture_header);
