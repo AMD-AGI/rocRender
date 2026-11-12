@@ -71,7 +71,7 @@ jobs:
           meson install -C build
           mkdir test-bin
           cp build/src/instinct/kernels/tests/instinct-{srgb8,wave}-test test-bin/
-          cp build/src/instinct/vulkan/ivk-{multi-submit,lanes-hazard} test-bin/
+          cp build/src/instinct/vulkan/tests/instinct-{multi-submit,lanes-hazard}-test test-bin/
       - name: Check result parsers
         id: guards
         continue-on-error: true
@@ -86,7 +86,7 @@ jobs:
           set -euo pipefail
           export LD_LIBRARY_PATH="$ROCM_PATH/lib:$ROCM_PATH/lib/llvm/lib:${LD_LIBRARY_PATH:-}"
           export HIP_VISIBLE_DEVICES="$GPU_DEVICE"
-          meson test -C build --num-processes 8 --print-errorlogs
+          meson test -C build --suite instinct --suite instinct-gpu --num-processes 1 --print-errorlogs
       - name: Run rendering matrix entry
         id: rendering
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

@@ -25,7 +25,7 @@ class Results(unittest.TestCase):
         cases = {case["name"]: case for case in manifest["vulkan"]}
         for extent in (31, 33, 65):
             case = cases[f"hazards-extent{extent}"]
-            self.assertEqual(case["binary"], "ivk-lanes-hazard")
+            self.assertEqual(case["binary"], "instinct-lanes-hazard-test")
             self.assertEqual(case["args"], ["all", str(extent)])
         for name in ("hazards", "batch-raw", "batch-disjoint", "lanes-held-raw", "lanes4-held-raw"):
             self.assertIn(name, cases)

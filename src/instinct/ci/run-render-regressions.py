@@ -260,7 +260,7 @@ def main():
                 run(binary, "instinct", [tests / binary])
             for case in manifest["vulkan"]:
                 run(case["name"], "instinct", [tests / case["binary"], *case["args"]],
-                    driver_log=case["binary"] == "ivk-lanes-hazard")
+                    driver_log=case["binary"] == "instinct-lanes-hazard-test")
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:
         report["tests"].append({"name": "runner", "backend": "host", "status": "error", "error": str(error)})
     finally:

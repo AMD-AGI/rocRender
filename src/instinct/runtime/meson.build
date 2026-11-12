@@ -12,8 +12,5 @@ instinct_compiler = executable(
 )
 
 if get_option('build-tests')
-  test('instinct-target', executable(
-    'instinct_target_test', 'tests/target.c', 'ir_target.c',
-    dependencies : [dep_dl],
-  ), suite : ['instinct'])
+  subdir('tests')
 endif
