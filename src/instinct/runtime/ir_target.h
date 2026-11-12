@@ -6,11 +6,6 @@
 #include <stdint.h>
 
 #define IR_TARGET_WAVE_SIZE 64
-#ifdef __cplusplus
-static_assert(IR_TARGET_WAVE_SIZE == 64, "software raster ABI requires wave64");
-#else
-_Static_assert(IR_TARGET_WAVE_SIZE == 64, "software raster ABI requires wave64");
-#endif
 
 enum ir_target_feature {
    IR_TARGET_DOT4 = 1u << 0,
@@ -39,7 +34,7 @@ struct ir_target_tuning {
 };
 
 /* No ROCm link/build dependency. Reads the versioned HIP device-properties ABI
- * from the dlopened runtime. Fails closed on unsupported ABI or non-wave64. */
+ * from the dlopened runtime. Fails closed on unsupported ABI or unsupported wave width. */
 bool ir_target_query(struct ir_target *target, void *runtime, int ordinal);
 /* NULL when the PCI device id has no known marketing name. */
 const char *ir_target_marketing_name(unsigned pci_device_id);

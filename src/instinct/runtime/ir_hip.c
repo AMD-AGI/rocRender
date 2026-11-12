@@ -1125,7 +1125,7 @@ ir_hip_get_device_info(int ordinal, struct ir_hip_device_info *info)
    }
    info->pci_device_id = device_id;
    dlclose(runtime);
-   return success && info->subgroup_size == 64;
+   return success && info->subgroup_size == probe.target.wave_size;
 }
 
 bool
@@ -1353,7 +1353,7 @@ ir_hip_create_internal(int ordinal, float priority)
    if (!ir_hip_kfd_device(hip, &selected) ||
        !ir_target_query(&hip->target, hip->runtime, hip->device) ||
        !ir_target_admitted(&hip->target, selected.vendor_id, selected.gfx_target_version)) {
-      mesa_loge("bridge requires verified supported AMD CDNA wave64, got %s\n",
+      mesa_loge("bridge requires a verified supported AMD GPU, got %s\n",
               device_name);
       goto fail;
    }
@@ -1943,8 +1943,9 @@ static struct ir_hip_module *
 ir_hip_compile_serialized(struct ir_hip *hip, const char *source, char **error, bool low_priority, const atomic_bool *cancel)
 {
    const char *options[] = {hip ? hip->architecture_option : NULL, "-O3", "-nogpuinc",
+                            hip && hip->target.wave_size == 32 ? "-DIR_WAVE_SIZE=32" : "-DIR_WAVE_SIZE=64",
                             hip ? hip->device_lib_option : NULL};
-   unsigned num_options = hip && hip->device_lib_option[0] ? 4 : 3;
+   unsigned num_options = hip && hip->device_lib_option[0] ? 5 : 4;
    struct ir_hip_module *module = NULL;
    char *code = NULL, *log = NULL;
    cache_key key;

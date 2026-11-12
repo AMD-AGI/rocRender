@@ -120,16 +120,16 @@ ir_statistics_add(unsigned long long counter, unsigned bit,
    unsigned long long total = value;
    if (active == ~0ull) {
       for (unsigned delta = 32; delta; delta >>= 1)
-         total += __shfl_down(total, delta, 64);
+         total += __shfl_down(total, delta, IR_WAVE_SIZE);
    } else {
       total = 0;
       while (active) {
          unsigned source = __ffsll(active) - 1;
-         total += __shfl(value, source, 64);
+         total += __shfl(value, source, IR_WAVE_SIZE);
          active &= active - 1;
       }
    }
-   if ((threadIdx.x & 63u) == leader && total)
+   if ((threadIdx.x & (IR_WAVE_SIZE - 1u)) == leader && total)
       atomicAdd((unsigned long long *)counter + bit, total);
 }
 

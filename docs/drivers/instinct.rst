@@ -1,7 +1,11 @@
 Instinct
 ========
 
-Instinct is an experimental Gallium driver for AMD Instinct MI355X (gfx950).
+Instinct is an experimental Gallium driver for AMD Instinct MI355X (gfx950)
+and gfx1250 GPUs.
+The driver verifies the selected device through KFD and compiles for its exact
+architecture: wave64 on gfx950 and wave32 on gfx1250. Binning, rasterization
+and generated shader shuffles use that native wave width.
 It uses HIP compute kernels for rendering and compiles NIR shaders through
 hipRTC. Fixed kernels are maintained as ``.hip`` source files; Mesa's build
 embeds them in generated headers so installed drivers need no source files.
@@ -298,3 +302,8 @@ Non-power-of-two dimensions are supported by the implemented texture targets.
 Mesa exposes OpenGL 4.5 and OpenGL ES 3.2 contexts; these version
 strings do not establish conformance or support for every feature of those APIs.
 Unsupported rendering operations still fail explicitly.
+
+The optional ``src/gallium/drivers/instinct/ci/gpu-smoke.py`` test uses
+MuJoCo 3.3.7, NumPy and PyOpenGL with the installed EGL vendor selected above.
+It checks color, depth, MSAA, non-power-of-two dimensions, repeated frames
+and context recreation. It does not establish image conformance.

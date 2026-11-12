@@ -129,7 +129,7 @@ ir_bin_coarse_kernel_body(const typename ir_bin_policy<Compact>::Plane *planes, 
    if (blockIdx.x >= bins.chunks || *plane.error)
       return;
    __shared__ unsigned long long pairs[IR_BIN_CHUNK * IR_BIN_MAX_REGIONS];
-   __shared__ unsigned waves[4];
+   __shared__ unsigned waves[256 / IR_WAVE_SIZE];
    unsigned thread = threadIdx.x, i = blockIdx.x * IR_BIN_CHUNK + thread;
    ir_bin_bounds b = i < bins.count ? bins.bounds[i] : ir_bin_bounds{};
    unsigned x0 = b.minx / 8, y0 = b.miny / 8;
@@ -139,20 +139,20 @@ ir_bin_coarse_kernel_body(const typename ir_bin_policy<Compact>::Plane *planes, 
    if (b.minx != b.maxx && b.miny != b.maxy)
       entries = large ? 1 : (min(x1, bins.regions_x) - min(x0, bins.regions_x)) *
                            (min(y1, bins.regions_y) - min(y0, bins.regions_y));
-   unsigned inclusive = entries, lane = thread & 63, wave = thread / 64;
+   unsigned inclusive = entries, lane = thread & (IR_WAVE_SIZE - 1u), wave = thread / IR_WAVE_SIZE;
    if (scatter) {
-      for (unsigned step = 1; step < 64; step *= 2) {
-         unsigned other = __shfl_up(inclusive, step, 64);
+      for (unsigned step = 1; step < IR_WAVE_SIZE; step *= 2) {
+         unsigned other = __shfl_up(inclusive, step, IR_WAVE_SIZE);
          if (lane >= step)
             inclusive += other;
       }
-      if (lane == 63)
+      if (lane == IR_WAVE_SIZE - 1)
          waves[wave] = inclusive;
       __syncthreads();
    }
    unsigned first = inclusive - entries, total = 0;
    if (scatter) {
-      for (unsigned w = 0; w < 4; w++) {
+      for (unsigned w = 0; w < 256 / IR_WAVE_SIZE; w++) {
          if (w < wave)
             first += waves[w];
          total += waves[w];
@@ -231,7 +231,7 @@ ir_bin_prefix_kernel_body(const typename ir_bin_policy<Compact>::Plane *planes, 
    const ir_frame_plane &plane = Policy::parent(entry);
    const ir_bins &bins = Policy::bins(entry);
    unsigned *error = plane.error;
-   __shared__ unsigned long long waves[4];
+   __shared__ unsigned long long waves[256 / IR_WAVE_SIZE];
    /* Do not branch on the shared error flag here: another block may set it. */
    unsigned n = fine ? bins.tiles_x * bins.tiles_y :
       (bins.regions_x * bins.regions_y + 1) * bins.chunks;
@@ -256,20 +256,20 @@ ir_bin_prefix_kernel_body(const typename ir_bin_policy<Compact>::Plane *planes, 
       sum = ir_bin_scan_add(sum, values[j], limit);
    }
    unsigned long long inclusive = sum;
-   unsigned lane = threadIdx.x & 63u;
-   for (unsigned step = 1; step < 64; step *= 2) {
-      unsigned long long other = __shfl_up(inclusive, step, 64);
+   unsigned lane = threadIdx.x & (IR_WAVE_SIZE - 1u);
+   for (unsigned step = 1; step < IR_WAVE_SIZE; step *= 2) {
+      unsigned long long other = __shfl_up(inclusive, step, IR_WAVE_SIZE);
       if (lane >= step)
          inclusive = ir_bin_scan_add(other, inclusive, limit);
    }
-   unsigned wave = threadIdx.x / 64;
-   if (lane == 63)
+   unsigned wave = threadIdx.x / IR_WAVE_SIZE;
+   if (lane == IR_WAVE_SIZE - 1)
       waves[wave] = inclusive;
    __syncthreads();
    unsigned long long prefix = 0;
    for (unsigned w = 0; w < wave; w++)
       prefix = ir_bin_scan_add(prefix, waves[w], limit);
-   unsigned long long previous = __shfl_up(inclusive, 1, 64);
+   unsigned long long previous = __shfl_up(inclusive, 1, IR_WAVE_SIZE);
    if (lane)
       prefix = ir_bin_scan_add(prefix, previous, limit);
 
@@ -279,7 +279,7 @@ ir_bin_prefix_kernel_body(const typename ir_bin_policy<Compact>::Plane *planes, 
    }
    if (threadIdx.x == 255) {
       unsigned long long total = 0;
-      for (unsigned w = 0; w < 4; w++)
+      for (unsigned w = 0; w < 256 / IR_WAVE_SIZE; w++)
          total = ir_bin_scan_add(total, waves[w], limit);
       if (total > capacity)
          atomicOr(error, IR_RASTER_ERROR_RANGE);
@@ -347,9 +347,9 @@ ir_bin_fine_kernel_body(const typename ir_bin_policy<Compact>::Plane *planes, bo
    const ir_bins &bins = Policy::bins(entry);
    if (blockIdx.x >= bins.regions_x * bins.regions_y || *plane.error)
       return;
-   __shared__ unsigned long long hits[64][4];
+   __shared__ unsigned long long hits[64][256 / IR_WAVE_SIZE];
    __shared__ unsigned long long written[64];
-   unsigned thread = threadIdx.x, lane = thread & 63, wave = thread / 64;
+   unsigned thread = threadIdx.x, lane = thread & (IR_WAVE_SIZE - 1u), wave = thread / IR_WAVE_SIZE;
    unsigned region = blockIdx.x;
    if (bins.sparse) {
       if (blockIdx.x >= *plane.active_region_count)
@@ -364,7 +364,8 @@ ir_bin_fine_kernel_body(const typename ir_bin_policy<Compact>::Plane *planes, bo
       written[thread] = 0;
    __syncthreads();
    for (unsigned long long base = begin; base < end; base += IR_BIN_CHUNK) {
-      hits[thread / 4][thread % 4] = 0;
+      for (unsigned j = thread; j < 64 * (256 / IR_WAVE_SIZE); j += blockDim.x)
+         hits[j / (256 / IR_WAVE_SIZE)][j % (256 / IR_WAVE_SIZE)] = 0;
       __syncthreads();
       unsigned long long at = base + thread;
       unsigned id = at < end ? bins.coarse[at] : bins.first;
@@ -390,7 +391,7 @@ ir_bin_fine_kernel_body(const typename ir_bin_policy<Compact>::Plane *planes, bo
       }
       __syncthreads();
       if (thread < 64)
-         for (unsigned w = 0; w < 4; w++)
+         for (unsigned w = 0; w < 256 / IR_WAVE_SIZE; w++)
             written[thread] += __popcll(hits[thread][w]);
       __syncthreads();
    }
@@ -573,13 +574,17 @@ ir_bin_compact_count_body(const ir_compact_plane *planes)
    bool live = i < p.compact_capacity && (p.plane.bin_live ?
       (p.plane.bin_live[i / 64] & (1ull << (i & 63))) != 0 :
       p.plane.primitives[i].count != 0);
-   __shared__ unsigned waves[4];
-   unsigned lane = threadIdx.x & 63, wave = threadIdx.x / 64;
+   __shared__ unsigned waves[256 / IR_WAVE_SIZE];
+   unsigned lane = threadIdx.x & (IR_WAVE_SIZE - 1u), wave = threadIdx.x / IR_WAVE_SIZE;
    unsigned n = __popcll(__ballot(live));
    if (!lane) waves[wave] = n;
    __syncthreads();
    if (!threadIdx.x)
-      p.compact_counts[blockIdx.x] = waves[0] + waves[1] + waves[2] + waves[3];
+      {
+      unsigned total = 0;
+      for (unsigned w = 0; w < 256 / IR_WAVE_SIZE; w++) total += waves[w];
+      p.compact_counts[blockIdx.x] = total;
+   }
 }
 
 /* One block scans group totals in contiguous lane segments, not atomically
@@ -618,9 +623,9 @@ ir_bin_compact_scatter_body(const ir_compact_plane *planes)
    bool live = i < p.compact_capacity && (p.plane.bin_live ?
       (p.plane.bin_live[i / 64] & (1ull << (i & 63))) != 0 :
       p.plane.primitives[i].count != 0);
-   unsigned lane = threadIdx.x & 63, wave = threadIdx.x / 64;
+   unsigned lane = threadIdx.x & (IR_WAVE_SIZE - 1u), wave = threadIdx.x / IR_WAVE_SIZE;
    unsigned long long mask = __ballot(live);
-   __shared__ unsigned waves[4];
+   __shared__ unsigned waves[256 / IR_WAVE_SIZE];
    if (!lane) waves[wave] = __popcll(mask);
    __syncthreads();
    unsigned rank = __popcll(mask & ((1ull << lane) - 1));

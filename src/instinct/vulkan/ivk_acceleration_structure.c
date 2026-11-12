@@ -381,9 +381,9 @@ ivk_init_radix_sort(struct ivk_device *device)
          .keyval_dwords = 2,
          .init = {.workgroup_size_log2 = 6},
          .fill = {.workgroup_size_log2 = 6, .block_rows = 4},
-         .histogram = {.workgroup_size_log2 = 7, .subgroup_size_log2 = util_logbase2(IR_TARGET_WAVE_SIZE), .block_rows = 16},
-         .prefix = {.workgroup_size_log2 = 8, .subgroup_size_log2 = util_logbase2(IR_TARGET_WAVE_SIZE)},
-         .scatter = {.workgroup_size_log2 = 7, .subgroup_size_log2 = util_logbase2(IR_TARGET_WAVE_SIZE), .block_rows = 8},
+         .histogram = {.workgroup_size_log2 = 7, .subgroup_size_log2 = util_logbase2(ir_hip_target(device->hip)->wave_size), .block_rows = 16},
+         .prefix = {.workgroup_size_log2 = 8, .subgroup_size_log2 = util_logbase2(ir_hip_target(device->hip)->wave_size)},
+         .scatter = {.workgroup_size_log2 = 7, .subgroup_size_log2 = util_logbase2(ir_hip_target(device->hip)->wave_size), .block_rows = 8},
          .nonsequential_dispatch = true,
       };
       device->radix_sort = vk_create_radix_sort_u64(ivk_device_to_handle(device), &device->vk.alloc,
@@ -402,7 +402,7 @@ ivk_device_init_accel_struct_state(struct ivk_device *device)
    if (result != VK_SUCCESS)
       return result;
    simple_mtx_init(&device->as_mutex, mtx_plain);
-   device->as_args.subgroup_size = IR_TARGET_WAVE_SIZE;
+   device->as_args.subgroup_size = ir_hip_target(device->hip)->wave_size;
    device->vk.as_build_ops = &ivk_as_ops;
    device->vk.write_buffer_cp = ivk_write_buffer_cp;
    device->vk.flush_buffer_write_cp = ivk_flush_buffer_write_cp;

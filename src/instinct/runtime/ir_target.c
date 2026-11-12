@@ -122,6 +122,8 @@ struct target_row {
 /* Pool sizes include the unified accumulator allocation: do not add another
  * AGPR pool to these limits. Unmeasured targets retain uncapped codegen. */
 static const struct target_row targets[] = {
+   {"gfx1250", 120500, 0, 256, 0,
+    {{0,64},{0,64},{0,64},{0,64},{0,64},{0,64},{0,64}}},
    {"gfx90a", 90010, 4, 512, IR_TARGET_DOT4,
     {{0,64},{0,64},{0,64},{0,64},{0,64},{0,64},{0,64}}},
    {"gfx942", 90402, 4, 512, IR_TARGET_DOT4,
@@ -165,9 +167,10 @@ bool ir_target_query(struct ir_target *t, void *runtime, int ordinal)
    if (!get_props || get_props(&p, ordinal)) return false;
    struct ir_hip_props_r0600 *h = &p.props;
    size_t len = strnlen(h->gcnArchName, sizeof(h->gcnArchName));
-   if (!len || len >= sizeof(t->id) || h->warpSize != IR_TARGET_WAVE_SIZE ||
+   if (!len || len >= sizeof(t->id) || (h->warpSize != 32 && h->warpSize != 64) ||
        h->multiProcessorCount <= 0 || !h->sharedMemPerMultiprocessor) return false;
    *t = *ir_target_conservative();
+   t->wave_size = h->warpSize;
    memcpy(t->id, h->gcnArchName, len + 1);
    size_t n = strcspn(t->id, ":");
    if (n < 6 || n >= sizeof(t->processor) || strncmp(t->id, "gfx", 3)) return false;
@@ -175,8 +178,9 @@ bool ir_target_query(struct ir_target *t, void *runtime, int ordinal)
    for (size_t i = 3; i < n; i++)
       if (!isxdigit((unsigned char)t->processor[i])) return false;
    /* CDNA processor spelling has a decimal generation and hex stepping. */
-   if (n != 6 || t->processor[3] != '9') return false;
-   t->minor = t->processor[4] - '0';
+   if (strcmp(t->processor, "gfx1250") &&
+       (n != 6 || t->processor[3] != '9')) return false;
+   t->minor = !strcmp(t->processor, "gfx1250") ? 5 : t->processor[4] - '0';
    if (t->minor > 9) return false;
    t->cus = h->multiProcessorCount;
    t->lds_per_cu = h->sharedMemPerMultiprocessor;
@@ -195,7 +199,7 @@ bool ir_target_query(struct ir_target *t, void *runtime, int ordinal)
 bool ir_target_admitted(const struct ir_target *t, unsigned vendor, unsigned kfd)
 {
    const struct target_row *row = row_for(t);
-   return row && vendor == 0x1002 && row->kfd == kfd && t->wave_size == IR_TARGET_WAVE_SIZE;
+   return row && vendor == 0x1002 && row->kfd == kfd && t->wave_size == (!strcmp(t->processor, "gfx1250") ? 32u : 64u);
 }
 const struct ir_target_tuning *ir_target_tuning(const struct ir_target *t, enum ir_kernel_kind kind)
 {
