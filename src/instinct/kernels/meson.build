@@ -3,6 +3,7 @@ ir_embedded_sources = []
 foreach source : [
   ['ir_state.h', 'ir_state_header.h', 'ir_state_header'],
   ['ir_format.hip', 'ir_format_source.h', 'ir_format_source'],
+  ['ir_wave.hip', 'ir_wave_source.h', 'ir_wave_source'],
   ['ir_epoch.h', 'ir_epoch_header.h', 'ir_epoch_header'],
   ['ir_raster.h', 'ir_raster_header.h', 'ir_raster_header'],
   ['ir_raster.hip', 'ir_raster_source.h', 'ir_raster_source'],

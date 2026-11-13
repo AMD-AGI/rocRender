@@ -54,14 +54,8 @@ ir_bin_sparse_active_tiles(const ir_frame_plane *planes)
            !active && at < bins.offsets[(regions + 1) * bins.chunks]; at++)
          active = ir_bin_contains(bins.bounds[bins.coarse[at] - bins.first], x, y);
    }
-   unsigned long long ballot = __ballot(active);
-   __shared__ unsigned first;
-   if (!lane) {
-      unsigned count = __popcll(ballot);
-      first = count ? atomicAdd((unsigned *)p.active_tile_count, count) : 0;
-   }
-   __syncthreads();
+   unsigned index = ir_wave_append_index(active, (unsigned *)p.active_tile_count);
    if (active)
-      ((unsigned *)p.active_tiles)[first + __popcll(ballot & (~0ull >> (63 - lane))) - 1] = tile;
+      ((unsigned *)p.active_tiles)[index] = tile;
 }
 #endif

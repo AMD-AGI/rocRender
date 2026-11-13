@@ -85,3 +85,7 @@ foreach installed : [true, false]
     devenv.append('VK_DRIVER_FILES', ivk_icd.full_path())
   endif
 endforeach
+
+if get_option('build-tests')
+  subdir('tests')
+endif

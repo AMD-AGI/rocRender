@@ -7,3 +7,12 @@ srgb8_test = executable(
   dependencies : dep_dl,
 )
 test('instinct-srgb8', srgb8_test, suite : 'instinct')
+
+wave_test = executable(
+  'instinct-wave-test',
+  'wave.c', '../../runtime/ir_target.c',
+  ir_embedded_sources,
+  include_directories : inc_instinct,
+  dependencies : dep_dl,
+)
+test('instinct-wave', wave_test, suite : 'instinct')

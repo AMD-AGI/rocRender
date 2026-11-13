@@ -1,7 +1,7 @@
 Instinct
 ========
 
-Instinct is an experimental Gallium driver for AMD Instinct MI355X (gfx950).
+Instinct is an experimental Gallium driver for AMD Instinct MI355X (gfx950) and gfx1250 GPUs.
 It uses HIP compute kernels for rendering and compiles NIR shaders through
 hipRTC. Fixed kernels are maintained as ``.hip`` source files; Mesa's build
 embeds them in generated headers so installed drivers need no source files.

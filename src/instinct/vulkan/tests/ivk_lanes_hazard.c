@@ -19,7 +19,8 @@
  * defer, conflict-flush and batched-launch counters (see batch_test).
  *
  * Build: gcc -I<mesa>/include ivk_lanes_hazard.c -lvulkan -o ivk_lanes_hazard
- * Run:   ivk_lanes_hazard [raw|war|waw|disjoint|unknown|all|batch-<mode>]   (VK_DRIVER_FILES selects the ICD)
+ * Run:   ivk_lanes_hazard [raw|war|waw|disjoint|unknown|all|batch-<mode>] [extent]
+ *        (VK_DRIVER_FILES selects the ICD; default extent is 64, maximum 256.)
  * Shaders are compiled with glslangValidator found in PATH. Needs Vulkan 1.3. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,14 +28,58 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <unistd.h>
+#include <limits.h>
 #include <vulkan/vulkan.h>
 
-#define N 64
+static unsigned image_size = 64;
+#define N image_size
 #define IMAGES 40
 static bool lanes_test;
 static bool held_test;
 static unsigned lane_count = 2;
 static unsigned draw_repeat = 1;
+static bool retain_log;
+static bool warmup_phase;
+static long measured_log_offset;
+static bool validate;
+static unsigned validation_errors, validation_warnings;
+
+static VKAPI_ATTR VkBool32 VKAPI_CALL
+validation_message(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                   VkDebugUtilsMessageTypeFlagsEXT type,
+                   const VkDebugUtilsMessengerCallbackDataEXT *data, void *user)
+{
+   (void)type; (void)user;
+   validation_errors += !!(severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT);
+   validation_warnings += !!(severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT);
+   fprintf(stderr, "validation: %s\n", data->pMessage);
+   return VK_FALSE;
+}
+
+static bool validation_failed(void)
+{
+   if (validate)
+      printf("validation: errors=%u warnings=%u\n", validation_errors, validation_warnings);
+   return validation_errors || validation_warnings;
+}
+
+static FILE *open_measured_log(const char *path)
+{
+   FILE *log = fopen(path, "r");
+   if (log && fseek(log, measured_log_offset, SEEK_SET)) {
+      fclose(log);
+      return NULL;
+   }
+   return log;
+}
+
+static void finish_log(const char *path)
+{
+   if (retain_log)
+      printf("driver log kept: %s\n", path);
+   else
+      unlink(path);
+}
 #define CK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { fprintf(stderr, "%s:%d %s = %d\n", __FILE__, __LINE__, #x, r_); exit(2); } } while (0)
 
 static const char *vert_src =
@@ -107,6 +152,15 @@ static VkCommandBuffer begin(VkCommandPool pool)
    return cb;
 }
 
+static void copy_to_host(VkCommandBuffer cb)
+{
+   vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1, .pMemoryBarriers = &(VkMemoryBarrier2){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT}});
+}
+
 /* One full-screen draw into `target`: solid `color` if set is NULL, else a copy of the sampled set. */
 static VkCommandBuffer render(VkCommandPool pool, VkImageView target, bool load, VkPipeline p,
                               VkPipelineLayout layout, VkDescriptorSet set, const float color[4])
@@ -142,13 +196,13 @@ static unsigned check_pixels(const uint8_t *px, const char *name, const uint8_t 
       if (memcmp(px + i * 4, want, 4) && bad++ < 2)
          fprintf(stderr, "%s pixel %u = %u,%u,%u,%u, want %u,%u,%u,%u\n", name, i, px[i * 4], px[i * 4 + 1],
                  px[i * 4 + 2], px[i * 4 + 3], want[0], want[1], want[2], want[3]);
-   printf("%-8s image %s\n", name, bad ? "FAIL" : "PASS");
+   printf("%-8s image %s (%u pixels)\n", name, bad ? "FAIL" : "PASS", N * N);
    return bad != 0;
 }
 
 static unsigned count_log(const char *log_path, const char *what)
 {
-   FILE *log = fopen(log_path, "r");
+   FILE *log = open_measured_log(log_path);
    char line[512]; unsigned n = 0;
    while (log && fgets(line, sizeof line, log))
       n += strstr(line, what) != NULL;
@@ -248,6 +302,7 @@ static int batch_test(const char *mode, VkQueue q, VkCommandPool pool, VkImageVi
    for (int i = 0; i < 2; i++)
       vkCmdCopyImageToBuffer(copy, img[read[i]], VK_IMAGE_LAYOUT_GENERAL, buf, 1,
          &(VkBufferImageCopy){.bufferOffset = i * N * N * 4, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {N, N, 1}});
+   copy_to_host(copy);
    CK(vkEndCommandBuffer(copy));
    VkSemaphore done = VK_NULL_HANDLE;
    if (lanes_test) {
@@ -283,6 +338,14 @@ static int batch_test(const char *mode, VkQueue q, VkCommandPool pool, VkImageVi
       bad += check_pixels((uint8_t *)map + 2 * N * N * 4, "T copy", GREEN);
    vkUnmapMemory(dev, bufmem);
    vkDeviceWaitIdle(dev);
+   /* The rehearsal warms the exact mixed heavy/solid batch, solid batches,
+    * sampling and readback modules. Its pixels must be correct, but it is not
+    * counted as overlap coverage: only the following measured run must prove
+    * a still-live source conflict. */
+   if (warmup_phase) {
+      printf("held fixture rehearsal: pixel failures=%u\n", bad);
+      return bad != 0;
+   }
    unsigned defers = count_log(log_path, "batch: submit defers");
    unsigned flushes = count_log(log_path, "batch: submit flushes first");
    unsigned batched = count_log(log_path, "batch: emitted");
@@ -292,7 +355,7 @@ static int batch_test(const char *mode, VkQueue q, VkCommandPool pool, VkImageVi
    unsigned lane0 = 0, lane1 = 0, joins = 0;
    unsigned lane_submits[4] = {0};
    if (lanes_test) {
-      FILE *log = fopen(log_path, "r"); char line[512];
+      FILE *log = open_measured_log(log_path); char line[512];
       while (log && fgets(line, sizeof line, log)) {
          unsigned lane, submits;
          char *p = strstr(line, "lanes: emitted lane=");
@@ -321,7 +384,8 @@ static int batch_test(const char *mode, VkQueue q, VkCommandPool pool, VkImageVi
    printf("%-8s deferred %u, conflict flushes %u, batched launches %u %s\n", mode, defers, flushes, batched,
           ok ? "PASS" : "FAIL");
    bad += !ok;
-   if (!getenv("IVK_LH_KEEP_LOG")) unlink(log_path); else printf("driver log kept: %s\n", log_path);
+   bad += validation_failed();
+   finish_log(log_path);
    printf("%s: batch %s\n", bad ? "FAIL" : "PASS", mode);
    return bad != 0;
 }
@@ -329,8 +393,27 @@ static int batch_test(const char *mode, VkQueue q, VkCommandPool pool, VkImageVi
 int main(int argc, char **argv)
 {
    const char *mode = argc > 1 ? argv[1] : "all";
-   char log_path[64];
-   snprintf(log_path, sizeof log_path, "/tmp/ivk_lanes_hazard_%d.log", (int)getpid());
+   if (argc > 2) {
+      char *end = NULL;
+      unsigned long value = strtoul(argv[2], &end, 10);
+      if (!argv[2][0] || *end || value < 1 || value > 256) {
+         fprintf(stderr, "image extent must be in [1,256]\n");
+         return 2;
+      }
+      image_size = value;
+   }
+   if (argc > 3) return 2;
+   printf("image extent=%ux%u\n", N, N);
+   char log_path[PATH_MAX];
+   const char *requested_log = getenv("IVK_LH_LOG_FILE");
+   int log_size = requested_log && requested_log[0] ?
+      snprintf(log_path, sizeof log_path, "%s", requested_log) :
+      snprintf(log_path, sizeof log_path, "/tmp/ivk_lanes_hazard_%d.log", (int)getpid());
+   if (log_size < 0 || (size_t)log_size >= sizeof log_path) {
+      fprintf(stderr, "driver log path is too long\n");
+      return 2;
+   }
+   retain_log = (requested_log && requested_log[0]) || getenv("IVK_LH_KEEP_LOG");
    lanes_test = !strncmp(mode, "lanes-", 6);
    held_test = !strcmp(mode, "lanes-held-raw") || !strcmp(mode, "lanes4-held-raw");
    if (!strncmp(mode, "lanes4-", 7)) {
@@ -345,9 +428,30 @@ int main(int argc, char **argv)
           "hazards,nolanes" : "hazards", 1);
    setenv("MESA_LOG_FILE", log_path, 1);
 
+   const char *layer = "VK_LAYER_KHRONOS_validation", *extension = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+   validate = getenv("IVK_LH_VALIDATE") && !strcmp(getenv("IVK_LH_VALIDATE"), "1");
+   VkDebugUtilsMessengerCreateInfoEXT debug_info = {
+      .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+      .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT |
+                         VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+      .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                     VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                     VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
+      .pfnUserCallback = validation_message,
+   };
    VkInstance inst;
    CK(vkCreateInstance(&(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-      .pApplicationInfo = &(VkApplicationInfo){.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3}}, NULL, &inst));
+      .pApplicationInfo = &(VkApplicationInfo){.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3},
+      .pNext = validate ? &debug_info : NULL, .enabledLayerCount = validate,
+      .ppEnabledLayerNames = &layer, .enabledExtensionCount = validate,
+      .ppEnabledExtensionNames = &extension}, NULL, &inst));
+   if (validate) {
+      PFN_vkCreateDebugUtilsMessengerEXT create_debug =
+         (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(inst, "vkCreateDebugUtilsMessengerEXT");
+      VkDebugUtilsMessengerEXT messenger;
+      if (!create_debug) return 2;
+      CK(create_debug(inst, &debug_info, NULL, &messenger));
+   }
    uint32_t n = 1; VkPhysicalDevice pd;
    VkResult r = vkEnumeratePhysicalDevices(inst, &n, &pd);
    if (r != VK_SUCCESS && r != VK_INCOMPLETE) return 2;
@@ -422,7 +526,48 @@ int main(int argc, char **argv)
 
    VkCommandPool pool;
    CK(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}, NULL, &pool));
+   /* Layout initialization is not a hazard verdict case. Complete it before
+    * warming/measuring graphics and exclude its trace from every gate. */
+   VkCommandBuffer init = begin(pool);
+   VkImageMemoryBarrier2 transitions[IMAGES];
+   for (unsigned i = 0; i < IMAGES; i++)
+      transitions[i] = (VkImageMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_NONE, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = img[i], .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+   vkCmdPipelineBarrier2(init, &(VkDependencyInfo){.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = IMAGES, .pImageMemoryBarriers = transitions});
+   CK(vkEndCommandBuffer(init));
+   submit(q, init, NULL);
+   CK(vkQueueWaitIdle(q));
+   fflush(NULL);
+   FILE *init_log = fopen(log_path, "r");
+   if (!init_log || fseek(init_log, 0, SEEK_END) || (measured_log_offset = ftell(init_log)) < 0) {
+      fprintf(stderr, "cannot delimit initialization trace\n");
+      if (init_log) fclose(init_log);
+      return 2;
+   }
+   fclose(init_log);
+   printf("fixture initialization log ends at byte %ld\n", measured_log_offset);
    const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1}, blue[4] = {0, 0, 1, 1};
+   if (held_test) {
+      warmup_phase = true;
+      int bad = batch_test(mode + (lane_count == 4 ? 7 : 6), q, pool, view, img, buf, bufmem,
+                           solid, solid_layout, sample, sample_layout, sets, log_path);
+      warmup_phase = false;
+      if (bad) return bad;
+      fflush(NULL);
+      FILE *log = fopen(log_path, "r");
+      if (!log || fseek(log, 0, SEEK_END) || (measured_log_offset = ftell(log)) < 0) {
+         fprintf(stderr, "cannot delimit warmed fixture log\n");
+         if (log) fclose(log);
+         return 2;
+      }
+      fclose(log);
+      printf("held fixture measured log starts at byte %ld\n", measured_log_offset);
+   }
    if (lanes_test || !strncmp(mode, "batch-", 6))
       return batch_test(mode + (lane_count == 4 ? 7 : 6), q, pool, view, img, buf, bufmem, solid, solid_layout, sample, sample_layout, sets, log_path);
    enum { DRAW_A, LOAD_A, DRAW_T, A_TO_B, T_TO_A, T_TO_B, COPY_B };
@@ -453,6 +598,7 @@ int main(int argc, char **argv)
          cb = begin(pool);
          vkCmdCopyImageToBuffer(cb, img[1], VK_IMAGE_LAYOUT_GENERAL, buf, 1,
             &(VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {N, N, 1}});
+         copy_to_host(cb);
          CK(vkEndCommandBuffer(cb));
       }
       CK(vkQueueSubmit(q, 1, &(VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb}, VK_NULL_HANDLE));
@@ -463,12 +609,14 @@ int main(int argc, char **argv)
    void *map; CK(vkMapMemory(dev, bufmem, 0, VK_WHOLE_SIZE, 0, &map));
    const uint8_t *px = map, want[4] = {0, 255, 0, 255}; /* B = T = green */
    if (!strcmp(mode, "all") || !strcmp(mode, "unknown"))
-      for (unsigned i = 0; i < N * N; i += 97)
+      for (unsigned i = 0; i < N * N; i++)
          if (memcmp(px + i * 4, want, 4) && bad++ < 4)
             fprintf(stderr, "B pixel %u = %u,%u,%u,%u, want 0,255,0,255\n", i, px[i * 4], px[i * 4 + 1], px[i * 4 + 2], px[i * 4 + 3]);
+   if (!strcmp(mode, "all") || !strcmp(mode, "unknown"))
+      printf("B reference: %u pixels checked against 0,255,0,255\n", N * N);
    vkDeviceWaitIdle(dev);
 
-   FILE *log = fopen(log_path, "r");
+   FILE *log = open_measured_log(log_path);
    if (!log) { fprintf(stderr, "no driver log %s (driver without INSTINCT_DEBUG=hazards?)\n", log_path); return 2; }
    char line[512]; unsigned seen = 0;
    while (fgets(line, sizeof line, log)) {
@@ -488,7 +636,8 @@ int main(int argc, char **argv)
       fprintf(stderr, "saw %u hazard verdicts, want %u\n", seen, count);
       bad++;
    }
-   unlink(log_path);
+   bad += validation_failed();
+   finish_log(log_path);
    printf("%s: %s\n", bad ? "FAIL" : "PASS", mode);
    return bad != 0;
 }

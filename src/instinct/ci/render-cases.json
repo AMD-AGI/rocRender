@@ -1,0 +1,201 @@
+{
+  "schema": 1,
+  "piglit": [
+    {
+      "name": "gl-1.0-scissor-clear",
+      "binary": "gl-1.0-scissor-clear",
+      "args": []
+    },
+    {
+      "name": "gl-1.0-scissor-depth-clear",
+      "binary": "gl-1.0-scissor-depth-clear",
+      "args": []
+    },
+    {
+      "name": "depthrange-clear",
+      "binary": "depthrange-clear",
+      "args": []
+    },
+    {
+      "name": "dlist-clear",
+      "binary": "dlist-clear",
+      "args": []
+    },
+    {
+      "name": "fbo-blit",
+      "binary": "fbo-blit",
+      "args": []
+    },
+    {
+      "name": "fbo-depth",
+      "binary": "fbo-depth",
+      "args": [
+        "GL_DEPTH_COMPONENT32F",
+        "clear"
+      ]
+    },
+    {
+      "name": "fbo-depthstencil",
+      "binary": "fbo-depthstencil",
+      "args": [
+        "GL_DEPTH24_STENCIL8",
+        "clear"
+      ]
+    },
+    {
+      "name": "glsl-fwidth",
+      "binary": "glsl-fwidth",
+      "args": []
+    },
+    {
+      "name": "arb_draw_indirect-draw-arrays",
+      "binary": "arb_draw_indirect-draw-arrays",
+      "args": []
+    },
+    {
+      "name": "arb_draw_indirect-draw-elements",
+      "binary": "arb_draw_indirect-draw-elements",
+      "args": []
+    },
+    {
+      "name": "msaa-2-color-clear",
+      "binary": "ext_framebuffer_multisample-clear",
+      "args": [
+        "2",
+        "color"
+      ]
+    },
+    {
+      "name": "msaa-2-depth-clear",
+      "binary": "ext_framebuffer_multisample-clear",
+      "args": [
+        "2",
+        "depth"
+      ]
+    },
+    {
+      "name": "msaa-2-stencil-clear",
+      "binary": "ext_framebuffer_multisample-clear",
+      "args": [
+        "2",
+        "stencil"
+      ]
+    },
+    {
+      "name": "msaa-4-color-clear",
+      "binary": "ext_framebuffer_multisample-clear",
+      "args": [
+        "4",
+        "color"
+      ]
+    },
+    {
+      "name": "msaa-4-depth-clear",
+      "binary": "ext_framebuffer_multisample-clear",
+      "args": [
+        "4",
+        "depth"
+      ]
+    },
+    {
+      "name": "msaa-4-stencil-clear",
+      "binary": "ext_framebuffer_multisample-clear",
+      "args": [
+        "4",
+        "stencil"
+      ]
+    },
+    {
+      "name": "msaa-8-color-clear",
+      "binary": "ext_framebuffer_multisample-clear",
+      "args": [
+        "8",
+        "color"
+      ]
+    },
+    {
+      "name": "msaa-8-depth-clear",
+      "binary": "ext_framebuffer_multisample-clear",
+      "args": [
+        "8",
+        "depth"
+      ]
+    },
+    {
+      "name": "msaa-8-stencil-clear",
+      "binary": "ext_framebuffer_multisample-clear",
+      "args": [
+        "8",
+        "stencil"
+      ]
+    }
+  ],
+  "vulkan": [
+    {
+      "name": "multi-submit-8",
+      "binary": "instinct-multi-submit-test",
+      "args": [
+        "8",
+        "50"
+      ]
+    },
+    {
+      "name": "multi-submit-32",
+      "binary": "instinct-multi-submit-test",
+      "args": [
+        "32",
+        "10"
+      ]
+    },
+    {
+      "name": "hazards",
+      "binary": "instinct-lanes-hazard-test",
+      "args": [
+        "all"
+      ]
+    },
+    {
+      "name": "hazards-extent31",
+      "binary": "instinct-lanes-hazard-test",
+      "args": ["all", "31"]
+    },
+    {
+      "name": "hazards-extent33",
+      "binary": "instinct-lanes-hazard-test",
+      "args": ["all", "33"]
+    },
+    {
+      "name": "hazards-extent65",
+      "binary": "instinct-lanes-hazard-test",
+      "args": ["all", "65"]
+    },
+    {
+      "name": "batch-raw",
+      "binary": "instinct-lanes-hazard-test",
+      "args": [
+        "batch-raw"
+      ]
+    },
+    {
+      "name": "batch-disjoint",
+      "binary": "instinct-lanes-hazard-test",
+      "args": [
+        "batch-disjoint"
+      ]
+    },
+    {
+      "name": "lanes-held-raw",
+      "binary": "instinct-lanes-hazard-test",
+      "args": [
+        "lanes-held-raw"
+      ]
+    },
+    {
+      "name": "lanes4-held-raw",
+      "binary": "instinct-lanes-hazard-test",
+      "args": [
+        "lanes4-held-raw"
+      ]
+    }
+  ]
+}

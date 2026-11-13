@@ -19,6 +19,7 @@
 #include "ir_setup_source.h"
 #include "ir_epoch.h"
 #include "ir_epoch_header.h"
+#include "ir_wave_source.h"
 #include "ir_bin.h"
 #include "ir_bin_header.h"
 #include "ir_bin_source.h"
@@ -636,6 +637,7 @@ ir_module_source(struct ir_exec_device *screen, struct util_dynarray *variants,
    ir_source_append(&source, dynamic_samples ? "#define IR_DYNAMIC_SAMPLE_LOCATIONS 1\n" : "#define IR_DYNAMIC_SAMPLE_LOCATIONS 0\n");
    ir_source_append(&source, ir_state_header);
    ir_source_append(&source, ir_raster_header);
+   ir_source_append(&source, ir_wave_source);
    ir_source_append(&source, ir_epoch_header);
    ir_source_append(&source, ir_bin_header);
    ir_source_append(&source, ir_texture_header);
@@ -1839,7 +1841,7 @@ ir_vertex_triangles_command(struct ir_frame *frame, const struct ir_epoch_comman
 static bool
 ir_prepare_epochs(struct ir_frame *frame, struct util_dynarray *epochs,
                   struct util_dynarray *variants, bool allow_fs_split, bool allow_vb,
-                  bool allow_depthless)
+                  bool allow_depthless, bool allow_depth_atomic)
 {
    unsigned total = util_dynarray_num_elements(&frame->stream.commands, struct ir_cmd);
    for (unsigned first = 0, first_instance = 0; first < total;) {
@@ -2423,7 +2425,10 @@ epoch_complete:
                      s->primitive_kind == IR_PRIMITIVE_TRIANGLE;
                   direction = next;
                }
-               if (safe) epoch->depth_atomic = direction;
+               /* The atomic-depth fast path assigns a 16x4 strip per wave.
+                * Wave32 retains the ordered depth rasterizer. */
+               if (safe && allow_depth_atomic)
+                  epoch->depth_atomic = direction;
             }
             size_t groups = DIV_ROUND_UP(epoch->primitives, IR_BIN_CHUNK);
             size_t extra = (size_t)epoch->primitives * sizeof(uint32_t) +
@@ -3508,7 +3513,7 @@ ir_submit_prepare(struct ir_exec_context *ctx, struct ir_frame *frame,
    ralloc_free(frame->cull_cache_mem);
    frame->cull_cache_mem = NULL;
    frame->cull_cache = NULL;
-   if (!ir_prepare_epochs(frame, &frame->epochs, &frame->variants, !plane && frame->module != ir_generic_ready(ctx->screen), !plane && ctx->screen->enable_vb, ctx->screen->enable_vb_depthless)) {
+   if (!ir_prepare_epochs(frame, &frame->epochs, &frame->variants, !plane && frame->module != ir_generic_ready(ctx->screen), !plane && ctx->screen->enable_vb, ctx->screen->enable_vb_depthless, ir_hip_target(ctx->screen->hip)->wave_size == 64)) {
       ctx->out_of_memory = true;
       ir_submission_fail(ctx->screen, "epoch preparation allocation");
       return false;

@@ -674,7 +674,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
    unsigned x = tile_x * 16 + threadIdx.x % 16;
    unsigned y = tile_y * initial_bins.tile_height + threadIdx.x / 16;
    bool live = x < state.width && y < state.height;
-   unsigned lane = threadIdx.x & 63u;
+   unsigned lane = threadIdx.x & (IR_WAVE_SIZE - 1u);
    const unsigned long long wave_lanes = __ballot(true);
    unsigned long long quad = 0x30003ull << (lane & ~17u);
 
@@ -767,13 +767,13 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
    unsigned long long large_end = bins.offsets[(regions + 1) * bins.chunks];
    unsigned long long passed_samples = 0;
    unsigned long long *occlusion = nullptr;
-   /* Each wave merges and filters up to 64 candidates against its own rows,
+   /* Each native wave merges and filters its candidates against its own rows,
     * then runs survivors in primitive order; waves of a tall tile proceed
     * independently. */
-   __shared__ ir_fast_tri fast_storage[(MaxThreads + 63) / 64][64];
-   ir_fast_tri *fast = fast_storage[threadIdx.x / 64];
-   unsigned wave_row = (threadIdx.x & ~63u) / 16;
-   unsigned wave_rows = min(4u, bins.tile_height - min(wave_row, bins.tile_height));
+   __shared__ ir_fast_tri fast_storage[(MaxThreads + IR_WAVE_SIZE - 1) / IR_WAVE_SIZE][IR_WAVE_SIZE];
+   ir_fast_tri *fast = fast_storage[threadIdx.x / IR_WAVE_SIZE];
+   unsigned wave_row = (threadIdx.x & ~(IR_WAVE_SIZE - 1u)) / 16;
+   unsigned wave_rows = min(IR_WAVE_SIZE / 16u, bins.tile_height - min(wave_row, bins.tile_height));
    unsigned long long pending = 0;
    unsigned candidate = 0;
    while (true) {
@@ -827,7 +827,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
       }
       unsigned source = __ffsll(pending) - 1;
       pending &= pending - 1;
-      unsigned t = __shfl(candidate, source, 64);
+      unsigned t = __shfl(candidate, source, IR_WAVE_SIZE);
       unsigned fast_coverage = ~0u;
       if (fast[source].flags & 1) {
          const ir_fast_tri &f = fast[source];
@@ -859,7 +859,7 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
                continue;
             }
             pending &= ~(1ull << c);
-            unsigned id = __shfl(candidate, c, 64);
+            unsigned id = __shfl(candidate, c, IR_WAVE_SIZE);
             if (lanes & (1ull << lane)) {
                t = id;
                fast_coverage = live ? (ms ? covered : (covered ? all_samples : 0u)) : 0u;
@@ -1368,20 +1368,20 @@ ir_raster_execute_counted(const unsigned char *arena, const unsigned char *scrat
       unsigned long long queries = __ballot(passed_samples != 0);
       while (queries) {
          unsigned leader = __ffsll(queries) - 1;
-         unsigned long long address = __shfl((unsigned long long)occlusion, leader, 64);
+         unsigned long long address = __shfl((unsigned long long)occlusion, leader, IR_WAVE_SIZE);
          bool member = (queries & (1ull << lane)) &&
                        (unsigned long long)occlusion == address;
          unsigned long long group = __ballot(member);
          unsigned long long total = member ? passed_samples : 0;
          if (active == ~0ull) {
             for (unsigned delta = 32; delta; delta >>= 1)
-               total += __shfl_down(total, delta, 64);
+               total += __shfl_down(total, delta, IR_WAVE_SIZE);
          } else {
             total = 0;
             unsigned long long sources = group;
             while (sources) {
                unsigned source = __ffsll(sources) - 1;
-               total += __shfl(passed_samples, source, 64);
+               total += __shfl(passed_samples, source, IR_WAVE_SIZE);
                sources &= sources - 1;
             }
          }
@@ -1680,7 +1680,7 @@ ir_vb_shade_body(const ir_frame_plane *planes, unsigned split)
    const ir_frame_plane &p = planes[blockIdx.z / split];
    unsigned x = blockIdx.x * 16 + threadIdx.x % 16;
    unsigned y = blockIdx.y * 4 + threadIdx.x / 16;
-   unsigned lane = threadIdx.x & 63u;
+   unsigned lane = threadIdx.x & (IR_WAVE_SIZE - 1u);
    bool live = x < p.state.width && y < p.state.height;
    unsigned long long quad = 0x30003ull << (lane & ~17u);
    bool post = p.vb_post && *p.vb_post;
@@ -1693,10 +1693,10 @@ ir_vb_shade_body(const ir_frame_plane *planes, unsigned split)
    while (true) {
       unsigned long long owners = __ballot(!done);
       if (!owners) break;
-      unsigned first = __shfl(winner, __ffsll(owners) - 1, 64);
+      unsigned first = __shfl(winner, __ffsll(owners) - 1, IR_WAVE_SIZE);
       unsigned command = __builtin_amdgcn_readfirstlane(p.primitives[first].command);
       unsigned long long quad_owners = owners & quad;
-      unsigned t = quad_owners ? __shfl(winner, __ffsll(quad_owners) - 1, 64) : first;
+      unsigned t = quad_owners ? __shfl(winner, __ffsll(quad_owners) - 1, IR_WAVE_SIZE) : first;
       bool participate = quad_owners && p.primitives[t].command == command;
       if (!participate) t = first;
       done |= participate && winner == t;
@@ -1957,11 +1957,9 @@ ir_depth_setup_census_kernel(const ir_frame_plane *planes, unsigned capacity,
       triangles = planes[0].primitives[i].count;
       live = triangles != 0;
    }
-   for (unsigned shift = 32; shift; shift /= 2) {
-      live += __shfl_down(live, shift);
-      triangles += __shfl_down(triangles, shift);
-   }
-   if (!(threadIdx.x & 63)) {
+   live = ir_wave_sum(live);
+   triangles = ir_wave_sum(triangles);
+   if (!(threadIdx.x & (IR_WAVE_SIZE - 1u))) {
       atomicAdd(stats, (unsigned long long)live);
       atomicAdd(stats + 1, (unsigned long long)triangles);
    }
@@ -2013,11 +2011,9 @@ ir_depth_bin_census(const typename ir_bin_policy<Compact>::Plane *planes,
          }
       }
    }
-   for (unsigned shift = 32; shift; shift /= 2) {
-      fragments += __shfl_down(fragments, shift);
-      strips += __shfl_down(strips, shift);
-   }
-   if (!(threadIdx.x & 63)) {
+   fragments = ir_wave_sum(fragments);
+   strips = ir_wave_sum(strips);
+   if (!(threadIdx.x & (IR_WAVE_SIZE - 1u))) {
       atomicAdd(stats + 4, strips);
       atomicAdd(stats + 5, fragments);
    }
@@ -2070,10 +2066,10 @@ ir_raster_depth_execute(const typename ir_bin_policy<Compact>::Plane *planes,
       (size_t)y * target.depth_stride + (size_t)x * ir_depth_bytes(target.depth_format) : nullptr;
    float depth = ptr ? ir_load_depth(ptr, target.depth_format) : 1.f;
    bool dirty = false;
-   unsigned lane = threadIdx.x & 63u;
+   unsigned lane = threadIdx.x & (IR_WAVE_SIZE - 1u);
    const unsigned long long wave_lanes = __ballot(true);
-   unsigned row = (threadIdx.x & ~63u) / 16;
-   unsigned rows = min(4u, p.bins.tile_height - min(row, p.bins.tile_height));
+   unsigned row = (threadIdx.x & ~(IR_WAVE_SIZE - 1u)) / 16;
+   unsigned rows = min(IR_WAVE_SIZE / 16u, p.bins.tile_height - min(row, p.bins.tile_height));
    unsigned ranges;
    if constexpr (Compact)
       ranges = ir_compact_ranges(planes[0]);
@@ -2264,8 +2260,8 @@ ir_raster_depth_atomic_kernel(const ir_compact_plane *planes)
    if (*r.error || !r.depth || r.layer >= r.state.depth_layers) return;
    unsigned total = *p.compact_total;
    unsigned long long end = p.depth_work_offsets[p.compact_capacity];
-   unsigned lane = threadIdx.x & 63;
-   unsigned long long first = (unsigned long long)blockIdx.x * 4 + threadIdx.x / 64;
+   unsigned lane = threadIdx.x & (IR_WAVE_SIZE - 1u);
+   unsigned long long first = (unsigned long long)blockIdx.x * 4 + threadIdx.x / IR_WAVE_SIZE;
    for (unsigned long long at = first; at < end; at += (unsigned long long)gridDim.x * 4) {
       unsigned lo = 0, hi = total;
       while (lo < hi) {
@@ -2394,9 +2390,9 @@ ir_raster_depth_atomic_chunk(const ir_compact_plane *planes)
    if (*r.error || !r.depth || r.layer >= r.state.depth_layers) return;
    unsigned total = *p.compact_total;
    unsigned long long end = p.depth_work_offsets[p.compact_capacity];
-   unsigned lane = threadIdx.x & 63;
+   unsigned lane = threadIdx.x & (IR_WAVE_SIZE - 1u);
    unsigned long long waves = (unsigned long long)gridDim.x * 4;
-   unsigned long long wave = (unsigned long long)blockIdx.x * 4 + threadIdx.x / 64;
+   unsigned long long wave = (unsigned long long)blockIdx.x * 4 + threadIdx.x / IR_WAVE_SIZE;
    unsigned long long chunk = (end + waves - 1) / waves;
    unsigned long long at = wave * chunk, stop = min(end, at + chunk);
    if (at >= stop) return;
@@ -2465,7 +2461,7 @@ ir_depth_nan_scan(const ir_frame_plane *planes)
       for (unsigned x = threadIdx.x; x < r.state.width; x += 256)
          nan |= (row[x] & 0x7fffffffu) > 0x7f800000u;
    }
-   if (__ballot(nan) && !(threadIdx.x & 63)) atomicOr(p.depth_nan, 1u);
+   if (__ballot(nan) && !(threadIdx.x & (IR_WAVE_SIZE - 1u))) atomicOr(p.depth_nan, 1u);
 }
 
 /* Setup-time depth update of one triangle of an atomic depth epoch: exactly

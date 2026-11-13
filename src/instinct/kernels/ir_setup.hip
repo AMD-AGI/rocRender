@@ -838,10 +838,10 @@ ir_vertex_triangles_kernel(const unsigned char *arena, unsigned char *scratch,
        * visits rejected triangles, so they get their empty records here. */
       bool keep = !reject;
       unsigned long long wave = __ballot(keep);
-      unsigned lane = threadIdx.x & 63u, base = 0;
+      unsigned lane = threadIdx.x & (IR_WAVE_SIZE - 1u), base = 0;
       if (wave && lane == __ffsll(wave) - 1)
          base = atomicAdd(list_count, (unsigned)__popcll(wave));
-      base = __shfl(base, __ffsll(wave ? wave : 1) - 1, 64);
+      base = __shfl(base, __ffsll(wave ? wave : 1) - 1, IR_WAVE_SIZE);
       if (keep) {
          unsigned at = base + __popcll(wave & ((1ull << lane) - 1));
          list[2 * at] = job.command;
@@ -1072,13 +1072,13 @@ ir_setup_execute(const ir_frame_plane *planes, unsigned item = 0)
    /* Assembly can return early for absent or invalid primitives. Ballot only
     * surviving lanes and group by the complete counter address, stream included.
     * Each contribution is one, so popcount is the exact 64-bit wave sum. */
-   unsigned lane = threadIdx.x & 63u;
+   unsigned lane = threadIdx.x & (IR_WAVE_SIZE - 1u);
    unsigned long long counters = __ballot(state.generated_primitives != 0);
    unsigned long long address = state.generated_primitives ?
       state.generated_primitives + primitive.stream * 8ull : 0;
    while (counters) {
       unsigned leader = __ffsll(counters) - 1;
-      unsigned long long key = __shfl(address, leader, 64);
+      unsigned long long key = __shfl(address, leader, IR_WAVE_SIZE);
       unsigned long long group = __ballot((counters & (1ull << lane)) && address == key);
       if (lane == leader)
          atomicAdd((unsigned long long *)key, (unsigned long long)__popcll(group));

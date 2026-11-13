@@ -10,3 +10,7 @@ instinct_compiler = executable(
   install : true,
   install_dir : get_option('libexecdir'),
 )
+
+if get_option('build-tests')
+  subdir('tests')
+endif

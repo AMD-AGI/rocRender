@@ -294,8 +294,27 @@ ir_nir_emit_integer(struct ir_nir_emitter *e, nir_alu_instr *a)
                           nir_alu_type_get_base_type(info->input_types[j]) == nir_type_int ? 'i' : 'u');
             ir_nir_printf(e, "unsigned %c = %s;\n", "xyzw"[j], src);
          }
-         ir_nir_printf(e, "s%u[%u] = %s;\n", a->def.index, c,
-                       expressions[i].format);
+         if (i < 4 && (!e->target || !(e->target->features & IR_TARGET_DOT4))) {
+            /* The generic executor includes every supported ALU case, even
+             * when NIR lowered dot4 out of the application's shader. */
+            bool signed_dot = info->name[0] == 's';
+            bool saturate = strstr(info->name, "_sat") != NULL;
+            const char *byte_type = signed_dot ? "signed char" : "unsigned char";
+            ir_nir_printf(e, "long long sum = %sz;\n", signed_dot ? "(int)" : "");
+            ir_nir_printf(e, "for (unsigned j = 0; j < 4; j++) "
+                             "sum += (%s)(x >> (j * 8)) * (%s)(y >> (j * 8));\n",
+                          byte_type, byte_type);
+            if (saturate)
+               ir_nir_printf(e, "sum = sum < %s ? %s : sum > %s ? %s : sum;\n",
+                             signed_dot ? "-2147483648ll" : "0ll",
+                             signed_dot ? "-2147483648ll" : "0ll",
+                             signed_dot ? "2147483647ll" : "4294967295ll",
+                             signed_dot ? "2147483647ll" : "4294967295ll");
+            ir_nir_printf(e, "s%u[%u] = (unsigned)sum;\n", a->def.index, c);
+         } else {
+            ir_nir_printf(e, "s%u[%u] = %s;\n", a->def.index, c,
+                          expressions[i].format);
+         }
          if (bits < 32)
             ir_nir_printf(e, "s%u[%u] &= %uu;\n", a->def.index, c, (1u << bits) - 1);
          ir_nir_printf(e, "}\n");
@@ -1554,16 +1573,16 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       return;
    }
    case nir_intrinsic_load_subgroup_size:
-      ir_nir_printf(e, "s%u[0] = 64u;\n", id);
+      ir_nir_printf(e, "s%u[0] = IR_WAVE_SIZE;\n", id);
       return;
    case nir_intrinsic_load_subgroup_invocation:
       ir_nir_printf(e, "s%u[0] = __lane_id();\n", id);
       return;
    case nir_intrinsic_load_subgroup_id:
-      ir_nir_printf(e, "s%u[0] = (threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)) / 64u;\n", id);
+      ir_nir_printf(e, "s%u[0] = (threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)) / IR_WAVE_SIZE;\n", id);
       return;
    case nir_intrinsic_load_num_subgroups:
-      ir_nir_printf(e, "s%u[0] = (blockDim.x * blockDim.y * blockDim.z + 63u) / 64u;\n", id);
+      ir_nir_printf(e, "s%u[0] = (blockDim.x * blockDim.y * blockDim.z + IR_WAVE_SIZE - 1u) / IR_WAVE_SIZE;\n", id);
       return;
    case nir_intrinsic_elect:
       ir_nir_printf(e, "s%u[0] = __lane_id() == (unsigned)(__ffsll(__ballot(true)) - 1);\n", id);
@@ -1599,7 +1618,7 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
          if (in->intrinsic == nir_intrinsic_read_invocation && in->def.bit_size <= 32)
             ir_nir_printf(e, "s%u[%u] = (unsigned)__builtin_amdgcn_readlane((int)%s, (int)%s);\n", id, c, x, y);
          else
-            ir_nir_printf(e, "s%u[%u] = __shfl(%s, %s, 64);\n", id, c, x, y);
+            ir_nir_printf(e, "s%u[%u] = __shfl(%s, %s, IR_WAVE_SIZE);\n", id, c, x, y);
       }
       return;
    case nir_intrinsic_load_tess_param_buffer_poly:
@@ -2166,12 +2185,12 @@ ir_nir_emit_intrinsic(struct ir_nir_emitter *e, nir_intrinsic_instr *in)
       for (unsigned c = 0; c < n; c++) {
          ir_nir_source(x, sizeof(x), in->src[0], c, 'f');
          ir_nir_printf(e,
-            "{ unsigned lane = threadIdx.x & 63u; float v = %s; "
-            "float other = __shfl_xor(v, %u, 64); "
+            "{ unsigned lane = threadIdx.x & (IR_WAVE_SIZE - 1u); float v = %s; "
+            "float other = __shfl_xor(v, %u, IR_WAVE_SIZE); "
             "float d = (lane & %u) ? v - other : other - v;\n",
             x, mask, mask);
          if (coarse)
-            ir_nir_printf(e, "d = __shfl(d, lane & ~17u, 64);\n");
+            ir_nir_printf(e, "d = __shfl(d, lane & ~17u, IR_WAVE_SIZE);\n");
          ir_nir_printf(e, "s%u[%u] = __float_as_uint(d); }\n", id, c);
       }
       return;
@@ -2518,13 +2537,13 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
       if (implicit) {
          ir_nir_printf(e,
             "if (%s || __ballot(resources->needs_texture_gradients & (1u << sampler_index))) {\n"
-            "unsigned lane = threadIdx.x & 63u;\n"
+            "unsigned lane = threadIdx.x & (IR_WAVE_SIZE - 1u);\n"
             "float3 dx, dy;\n", lod_query ? "true" : "false");
          for (unsigned c = 0; c < 3; c++) {
             char v = "xyz"[c];
             ir_nir_printf(e,
-               "{ float v = direction.%c; float x = __shfl_xor(v, 1, 64); "
-               "float y = __shfl_xor(v, 16, 64);\n"
+               "{ float v = direction.%c; float x = __shfl_xor(v, 1, IR_WAVE_SIZE); "
+               "float y = __shfl_xor(v, 16, IR_WAVE_SIZE);\n"
                "dx.%c = (lane & 1u) ? v - x : x - v; "
                "dy.%c = (lane & 16u) ? v - y : y - v; }\n", v, v, v);
          }
@@ -2614,15 +2633,15 @@ ir_nir_emit_texture_static(struct ir_nir_emitter *e, nir_tex_instr *tex)
    if (implicit) {
       ir_nir_printf(e,
          "if (%s || __ballot(resources->needs_texture_gradients & (1u << sampler_index))) {\n"
-         "unsigned base = (threadIdx.x & 63u) & ~17u;\n"
-         "float s0 = __shfl(s, base, 64), t0 = __shfl(t, base, 64);\n"
-         "float dsdx = __shfl(s, base | 1u, 64) - s0;\n"
-         "float dtdx = __shfl(t, base | 1u, 64) - t0;\n"
-         "float dsdy = __shfl(s, base | 16u, 64) - s0;\n"
-         "float dtdy = __shfl(t, base | 16u, 64) - t0;\n"
-         "float r0 = __shfl(r, base, 64);\n"
-         "float drdx = __shfl(r, base | 1u, 64) - r0;\n"
-         "float drdy = __shfl(r, base | 16u, 64) - r0;\n"
+         "unsigned base = (threadIdx.x & (IR_WAVE_SIZE - 1u)) & ~17u;\n"
+         "float s0 = __shfl(s, base, IR_WAVE_SIZE), t0 = __shfl(t, base, IR_WAVE_SIZE);\n"
+         "float dsdx = __shfl(s, base | 1u, IR_WAVE_SIZE) - s0;\n"
+         "float dtdx = __shfl(t, base | 1u, IR_WAVE_SIZE) - t0;\n"
+         "float dsdy = __shfl(s, base | 16u, IR_WAVE_SIZE) - s0;\n"
+         "float dtdy = __shfl(t, base | 16u, IR_WAVE_SIZE) - t0;\n"
+         "float r0 = __shfl(r, base, IR_WAVE_SIZE);\n"
+         "float drdx = __shfl(r, base | 1u, IR_WAVE_SIZE) - r0;\n"
+         "float drdy = __shfl(r, base | 16u, IR_WAVE_SIZE) - r0;\n"
          "if (%s || (resources->needs_texture_gradients & (1u << sampler_index))) "
          "lod += ir_texture_lod<%s>(resources->textures[%s], resources->samplers[%s], dsdx, dtdx, dsdy, dtdy, drdx, drdy, %s);\n"
          "}\n", lod_query ? "true" : "false", lod_query ? "true" : "false", traits, "texture_index", "sampler_index",
@@ -2792,10 +2811,10 @@ ir_nir_emit_bindless_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
             if (query || biased) {
                char value[160];
                ir_nir_source(value, sizeof(value), tex->src[coord].src, c, 'f');
-               ir_nir_printf(e, "float coord%u = %s; unsigned base%u = (threadIdx.x & 63u) & ~17u;\n"
-                                "float origin%u = __shfl(coord%u, base%u, 64);\n"
-                                "float gx%u = __shfl(coord%u, base%u | 1u, 64) - origin%u;\n"
-                                "float gy%u = __shfl(coord%u, base%u | 16u, 64) - origin%u;\n",
+               ir_nir_printf(e, "float coord%u = %s; unsigned base%u = (threadIdx.x & (IR_WAVE_SIZE - 1u)) & ~17u;\n"
+                                "float origin%u = __shfl(coord%u, base%u, IR_WAVE_SIZE);\n"
+                                "float gx%u = __shfl(coord%u, base%u | 1u, IR_WAVE_SIZE) - origin%u;\n"
+                                "float gy%u = __shfl(coord%u, base%u | 16u, IR_WAVE_SIZE) - origin%u;\n",
                              c, value, c, c, c, c, c, c, c, c, c, c, c, c);
                snprintf(gradient[c], sizeof(gradient[c]), "gx%u", c);
                snprintf(gradient[c + 3], sizeof(gradient[c + 3]), "gy%u", c);
@@ -2845,9 +2864,9 @@ ir_nir_emit_bindless_texture(struct ir_nir_emitter *e, nir_tex_instr *tex)
          ir_nir_source(gradient[2], sizeof(gradient[2]), tex->src[dy].src, 0, 'f');
          ir_nir_source(gradient[3], sizeof(gradient[3]), tex->src[dy].src, 1, 'f');
          if (e->nir->info.stage == MESA_SHADER_FRAGMENT) {
-            ir_nir_printf(e, "unsigned lane = threadIdx.x & 63u; float sample_s = %s, sample_t = %s;\n"
-                             "float sx = __shfl_xor(sample_s, 1, 64), sy = __shfl_xor(sample_s, 16, 64);\n"
-                             "float tx = __shfl_xor(sample_t, 1, 64), ty = __shfl_xor(sample_t, 16, 64);\n"
+            ir_nir_printf(e, "unsigned lane = threadIdx.x & (IR_WAVE_SIZE - 1u); float sample_s = %s, sample_t = %s;\n"
+                             "float sx = __shfl_xor(sample_s, 1, IR_WAVE_SIZE), sy = __shfl_xor(sample_s, 16, IR_WAVE_SIZE);\n"
+                             "float tx = __shfl_xor(sample_t, 1, IR_WAVE_SIZE), ty = __shfl_xor(sample_t, 16, IR_WAVE_SIZE);\n"
                              "float tap_dx_s = (lane & 1) ? sample_s - sx : sx - sample_s;\n"
                              "float tap_dx_t = (lane & 1) ? sample_t - tx : tx - sample_t;\n"
                              "float tap_dy_s = (lane & 16) ? sample_s - sy : sy - sample_s;\n"

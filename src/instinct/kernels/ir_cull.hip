@@ -144,14 +144,14 @@ ir_cull_bounds_kernel(struct ir_cull_batch batch)
     * block and component: same-address global atomics serialize. */
    for (unsigned c = 0; c < 3; c++)
       for (unsigned o = 32; o; o /= 2) {
-         lo[c] = min(lo[c], (unsigned)__shfl_xor((int)lo[c], o, 64));
-         hi[c] = max(hi[c], (unsigned)__shfl_xor((int)hi[c], o, 64));
+         lo[c] = min(lo[c], (unsigned)__shfl_xor((int)lo[c], o, IR_WAVE_SIZE));
+         hi[c] = max(hi[c], (unsigned)__shfl_xor((int)hi[c], o, IR_WAVE_SIZE));
       }
    __shared__ unsigned block[7];
    if (threadIdx.x < 7) block[threadIdx.x] = threadIdx.x < 3 ? ~0u : 0u;
    __syncthreads();
    bool any_invalid = __ballot(invalid) != 0;
-   if ((threadIdx.x & 63u) == 0) {
+   if ((threadIdx.x & (IR_WAVE_SIZE - 1u)) == 0) {
       for (unsigned c = 0; c < 3; c++) {
          atomicMin(&block[c], lo[c]);
          atomicMax(&block[3 + c], hi[c]);

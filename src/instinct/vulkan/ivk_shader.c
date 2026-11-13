@@ -481,7 +481,7 @@ ivk_compile_shaders(struct vk_device *vk_device, uint32_t count,
          nir_lower_vars_to_ssa(nir);
       }
       const nir_lower_subgroups_options subgroups = {
-         .subgroup_size = IR_TARGET_WAVE_SIZE, .ballot_bit_size = 32, .ballot_components = 4,
+         .subgroup_size = ir_hip_target(device->hip)->wave_size, .ballot_bit_size = 32, .ballot_components = 4,
          .lower_to_scalar = true, .lower_subgroup_masks = true,
          .lower_quad = true, .lower_quad_vote = true,
          .lower_rotate_to_shuffle = true, .lower_rotate_clustered_to_shuffle = true,
