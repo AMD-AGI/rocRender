@@ -1,14 +1,13 @@
-InstinctRender
-==============
+rocRender
+=========
 
-InstinctRender is a Vulkan and OpenGL driver for AMD Instinct GPUs.
+rocRender is a Vulkan and OpenGL driver for AMD Instinct GPUs.
 
-AMD Instinct datacenter GPUs are built for compute: they have no rasterizer,
-no ROPs, and no ray-tracing or texture units. On these machines, graphics
-workloads such as simulation, visualization, offline or remote rendering, or a
-game engine fall back to CPU rendering. InstinctRender implements the full
-graphics pipeline, including ray tracing, in GPU compute, so standard Vulkan
-and OpenGL applications run unmodified on Instinct GPUs.
+rocRender implements the full graphics pipeline, including ray tracing, in GPU
+compute, so standard Vulkan and OpenGL applications run unmodified and
+GPU-accelerated on Instinct GPUs. That brings graphics workloads such as
+simulation, visualization, offline or remote rendering, and game engines to
+the same datacenter GPUs.
 
 Highlights
 ----------
@@ -26,13 +25,13 @@ Highlights
 How it works
 ------------
 
-InstinctRender is a Mesa driver: a Vulkan driver (``src/instinct/vulkan``) and
+rocRender is a Mesa driver: a Vulkan driver (``src/instinct/vulkan``) and
 an OpenGL / OpenGL ES Gallium driver (``src/gallium/drivers/instinct``) that
 share a common backend (``src/instinct``).
 
 Shaders: Mesa's front ends translate application shaders (SPIR-V for Vulkan,
 GLSL for OpenGL) into NIR, the intermediate representation shared by all Mesa
-drivers. InstinctRender translates NIR into HIP C++, and the standard hipRTC
+drivers. rocRender translates NIR into HIP C++, and the standard hipRTC
 compiler turns that into machine code for the target GPU.
 
 Fixed-function stages: the work that graphics hardware would otherwise do is
@@ -305,9 +304,7 @@ recorder collection and alias ordering. Focused installed checks pass concurrent
 cross-screen collection and independently imported VMM alias ordering. Framebuffer
 changes and resource dependencies split epochs. Up to eight single-layer bin
 ranges share a raster launch and keep tile attachments in LDS; larger or layered
-epochs still add launches. A focused 32K covered-primitive comparison reduced
-eight raster launches to one but increased wait time from 549.8 to 568.5 ms.
-That regression and the full traffic, occupancy and roofline gates remain open.
+epochs still add launches.
 
 Vertex and fragment sampling support 1D, 2D, 3D, rectangle, 1D/2D-array, cube and
 cube-array textures in selected normalized, floating-point, sRGB and depth

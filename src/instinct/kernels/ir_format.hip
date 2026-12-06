@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 /* Shared color/texture/vertex format conversion. */
 static __device__ float
 ir_half_to_float(unsigned value)

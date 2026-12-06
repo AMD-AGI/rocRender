@@ -1,3 +1,5 @@
+# Copyright © 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
 install_headers('instinct_interop.h', 'instinct_batch.h', subdir : 'instinct')
 
 libinstinct = static_library(

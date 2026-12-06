@@ -24,7 +24,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(checkout["with"]["ref"], "${{ needs.source.outputs.sha }}")
         source = WORKFLOW["jobs"]["source"]
         self.assertEqual(source["runs-on"], "ubuntu-latest")
-        self.assertEqual(source["steps"][0]["with"]["ref"], "vulkan")
+        self.assertEqual(source["steps"][0]["with"]["ref"], "main")
         self.assertIn("github.event.repository.default_branch", JOB["if"])
 
     @unittest.skipUnless(os.name == "posix", "Bash workflow steps")

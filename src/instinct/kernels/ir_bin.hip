@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 static __device__ bool
 ir_bin_contains(const ir_bin_bounds &b, unsigned x, unsigned y)
 {

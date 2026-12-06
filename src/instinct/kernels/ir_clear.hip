@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 /* The device constant-rate counter, not the variable-frequency core clock. */
 extern "C" __global__ void
 ir_timestamp(unsigned long long *ticks)

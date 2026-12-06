@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 /* OpenCL spelling compatibility; topology and ABI types come from Mesa poly. */
 #define global
 #define constant const

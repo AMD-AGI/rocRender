@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 #ifndef IR_NIR_H
 #define IR_NIR_H
 

@@ -1,4 +1,9 @@
 /*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
  * Experimental HIP-backed Gallium driver.
  *
  * Unsupported shader, raster and resource state fails explicitly through

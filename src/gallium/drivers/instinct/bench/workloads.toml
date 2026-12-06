@@ -1,3 +1,6 @@
+# Copyright © 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Execute command strings from this directory in the selected pinned app env.
 # API provenance: prior focused application probes used MuJoCo 3.3.7 classic,
 # Genesis World 1.4.2 and Newton 1.6.0. This new loop code has syntax/CPU-mock

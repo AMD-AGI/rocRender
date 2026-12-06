@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 /* Conservative draw-level frustum cull, compiled as its own module after the
  * frame's state, epoch, vertex and generated draw-cull shader sources. The
  * rendering module is untouched: a culled draw is skipped through data the

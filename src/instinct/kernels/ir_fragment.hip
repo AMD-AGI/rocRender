@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 static __device__ __forceinline__ unsigned
 ir_edge_covered(const ir_setup_edge &edge, unsigned inclusive, int x, int y)
 {

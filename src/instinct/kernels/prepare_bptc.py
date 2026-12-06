@@ -1,3 +1,6 @@
+# Copyright © 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Generate the HIP BPTC decoder from Mesa's texcompress_bptc_tmp.h.
 # Only the fetch (decode) tables and functions are imported, by name.
 import pathlib

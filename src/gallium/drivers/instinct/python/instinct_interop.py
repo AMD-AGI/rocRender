@@ -1,3 +1,5 @@
+# Copyright © 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
 """Small Linux/ROCm PyTorch bridge for instinct_interop.h version 1.
 
 Use normal EGL/GL rendering. Only HIP VMM POSIX-fd-backed GL_TEXTURE_2D

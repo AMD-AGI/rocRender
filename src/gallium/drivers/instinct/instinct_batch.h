@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 #ifndef INSTINCT_BATCH_H
 #define INSTINCT_BATCH_H
 

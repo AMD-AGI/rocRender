@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 #define _GNU_SOURCE
 /* HIPRTC runs outside the renderer: compiler global destructors cannot race
  * renderer compiler jobs or another framework's runtime teardown. */

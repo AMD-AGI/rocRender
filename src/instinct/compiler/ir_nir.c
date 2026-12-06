@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 /* Emit the supported NIR subset as HIP device functions. */
 #include "ir_nir.h"
 #include "ir_target.h"

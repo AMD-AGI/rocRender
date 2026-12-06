@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 #ifndef IR_TEXTURE_H
 #define IR_TEXTURE_H
 

@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 /* Keep intermediate rounding stable across setup/raster kernel boundaries. */
 #pragma clang fp contract(off)
 

@@ -1,3 +1,6 @@
+# Copyright © 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Adapted from src/gallium/drivers/llvmpipe/ci/deqp-llvmpipe.toml.
 # prepare-suite.py selects gl41 or gl45 and relocates canonical CI paths.
 # Same-source llvmpipe baseline required. No version overrides or new xfails.

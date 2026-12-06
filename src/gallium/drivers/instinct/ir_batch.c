@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 /* Native scene recorder. No frontend or separate execution pipeline. */
 #include "instinct_batch.h"
 #include "instinct_interop.h"

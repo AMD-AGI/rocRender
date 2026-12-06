@@ -1,0 +1,5 @@
+# Default owners for everything in the repository.
+* @AMD-AGI/efficient-genai
+
+# Ownership rules and CI workflows need an admin's review.
+/.github/ @AMD-AGI/rocrender-admins

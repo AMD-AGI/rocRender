@@ -1,3 +1,9 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * Copyright © 2024 Valve Corporation
+ * SPDX-License-Identifier: MIT
+ */
+
 /* Software intersections adapted from lavapipe (Valve, MIT).
  * Mesa shader-call continuations run in a per-ray compute state machine.
  */

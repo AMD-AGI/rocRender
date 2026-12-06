@@ -1,3 +1,6 @@
+# Copyright © 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Import Mesa's shared topology implementation and ABI types for HIPRTC.
 # OpenCL spelling and the Instinct count-only statistic are adapted;
 # upstream sources and notices remain unchanged.

@@ -1,4 +1,9 @@
 /*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
  * HIP runtime wrapper for the instinct driver.
  *
  * The HIP runtime and hipRTC are bound at run time with dlopen/dlsym so the

@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 /* Each patch is owned by one wave64. Mesa's maximum level-64 quad needs
  * 24576 indices; raw domain IDs use the shared 8192-point patch stride.
  */

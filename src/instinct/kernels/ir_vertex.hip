@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 /* Byte loads also handle legal unaligned vertex and index data. */
 static __device__ unsigned
 ir_vertex_load(const unsigned char *p, unsigned bytes)

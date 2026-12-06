@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 /* NIR-known shape and operation traits. Negative boolean traits and dimension
  * zero retain the descriptor/argument-driven path for generic callers. Formats,
  * filtering, wrapping and LOD clamps deliberately remain descriptor state.

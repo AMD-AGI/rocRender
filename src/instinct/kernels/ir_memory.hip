@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 /* SSBO descriptors refer to device-global memory, but the same bounded
  * helpers also service LDS. Keep LDS/default callers on generic pointers.
  */

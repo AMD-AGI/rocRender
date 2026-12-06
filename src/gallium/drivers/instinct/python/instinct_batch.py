@@ -1,3 +1,5 @@
+# Copyright © 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
 """Native Gallium scene recorder with the existing HIP-VMM/DLPack helper.
 
 No EGL/GL context is used. Load the installed libgallium containing instinct.

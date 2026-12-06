@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 /* GS input assembly is not raster triangulation: adjacency keeps all 4/6
  * vertices, and PrimitiveID counts assembled primitives across restart cuts.
  * Store segment-local IDs and counts for Mesa's shared Poly assembly helper.

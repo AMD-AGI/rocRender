@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright © 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
 """Installed EGL/MuJoCo smoke test; select the driver before launching Python.
 
 Requires an installed Instinct EGL vendor, ROCm HIP/hipRTC, MuJoCo 3.3.7,
